@@ -6,10 +6,15 @@ an agent or another team sees. Product and component names are fixed in
 here, copy the nearest example in the [spec](spec/spec.md) and add the rule
 to this page in the same pull request.
 
+This page guides new names. Where a rule here adds something to a contract
+(name formats, time formats, filter syntax), it binds only once the owning
+team writes it into that contract (C3 `openapi.yaml`, C4 config schemas) with
+the usual approvals; until then the spec wins.
+
 ## The one rule
 
 One concept has one name everywhere: in config, API, CLI, metrics, logs and
-docs. `fail_mode` is `fail_mode` in `shriked.yaml`, in the API's JSON, in
+docs. `fail_mode` is `fail_mode` in Site resources, in the API's JSON, in
 `shrikectl` output and in the docs. Never introduce a synonym.
 
 ## Glossary
@@ -37,9 +42,9 @@ docs. `fail_mode` is `fail_mode` in `shriked.yaml`, in the API's JSON, in
 | Enum values (config, API, labels) | lowercase `snake_case` | `skip_engine`, `exclude_field` |
 | Protocol constants (wire only) | `UPPER_SNAKE` | `NEED_BODY` |
 | Metrics | `shrike_` + `snake_case`, Prometheus suffixes | `shrike_requests_total`, `shrike_engine_inspect_duration_seconds` |
-| nginx directives and variables | `shrike_` + `snake_case` | `shrike_timeout`, `$shrike_id` |
+| nginx directives and variables | `shrike_` + `snake_case`; the switch itself is `shrike on\|off` | `shrike_timeout`, `$shrike_id` |
 | CLI flags | the API field with `_` replaced by `-` | `min_score` is `--min-score` |
-| Environment variables | none; configuration lives in files | |
+| Environment variables | client tools only (`shrikectl`), `SHRIKE_` + `UPPER_SNAKE`; the daemon reads none | `SHRIKE_ENDPOINT`, `SHRIKE_TOKEN` |
 
 ## Names chosen by operators
 
@@ -54,6 +59,9 @@ short hostname, lowercased. An invalid name is rejected where it is set
 - Singletons are singular nouns: `/v1/status`.
 - Actions are `POST` to a verb, at the top (`/v1/apply`) or on an item
   (`/v1/revisions/{n}/rollback`).
+- A sub-resource of an item or collection is a noun under it: setting an
+  event's label is `POST /v1/events/{id}/label`, a computed view is
+  `GET /v1/events/summary`.
 - Unversioned paths are only `/healthz` and `/metrics`.
 - Query booleans are `true` or `false`.
 
@@ -74,8 +82,10 @@ Put the unit in the name and use one unit per kind:
 
 ## Defaults
 
-- Every key has a default that is safe and works. A missing key means the
-  default; there is no "required unless".
+- Every `shriked.yaml` key and every optional resource field has a default
+  that is safe and works. A missing key means the default; there is no
+  "required unless". Fields that identify or link resources (`name`,
+  `policy`, `engine`) are required.
 - A new key needs a sentence in its pull request saying why the default is
   not enough (AGENTS.md principle 1).
 - Booleans are positive statements (`inspect`, not `skip_inspect`). The
@@ -100,9 +110,10 @@ invalid config /etc/shrike/shriked.yaml line 7: unknown key api.listn (did you m
 cannot delete Policy "default": used by Site "default"
 ```
 
-API problem `type` values are relative URI references, `/problems/<kebab-case>`
-(allowed by RFC 9457, no domain needed). `title` is a fixed sentence per type;
-`detail` carries the specifics.
+API problem `type` values are `urn:shrike:problem:<kebab-case>`: absolute, so
+they mean the same when relayed through the control plane, and tied to no
+domain. The namespace is deliberately unregistered. `title` is a fixed
+sentence per type; `detail` carries the specifics.
 
 ## Logs
 
@@ -135,7 +146,5 @@ for the owning team (spec 14.4) and is tracked as an issue, not changed here:
   `host:port`) everywhere.
 - `Exception.engines[]` does not say whether it holds engine kinds or config
   names.
-- The label `kind` on `shrike_connector_connections` means a transport
-  (proposed: `transport`).
 - `sample_clean_rate` is a fraction; `_rate` reads as per-second in
   Prometheus (proposed: `clean_sample_ratio`).
