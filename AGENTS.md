@@ -70,6 +70,12 @@ example `claude --agent team1-daemon-lead`) and delegates to role subagents.
 
 ## How teams coordinate
 
+Agents and teams talk to each other in GitHub issues and pull request
+comments. Questions, handoffs, review requests, blockers and answers between
+leads or roles are written there, so every exchange is visible, linkable and
+outlives the session that wrote it. A conclusion reached anywhere else is
+posted to the relevant issue before anyone acts on it.
+
 - **Work items** are GitHub issues labelled `team:<n>`. A handoff to another
   team is an issue for that team, linking what it needs.
 - **Contracts** between teams are files in `dev-docs/contracts/`. A change to
