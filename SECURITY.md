@@ -26,5 +26,6 @@ Not vulnerabilities:
 - An attack the ML model does not detect. Open a public issue with a
   synthetic sample; this is how the model improves.
 - Traffic passing while the daemon is down or slow. Failing open is the
-  documented default (spec 3.6 and 8.4); operators who prefer to fail closed
-  can set `fail_mode: closed`.
+  documented default (spec 3.6 and 8.4). Operators who prefer to fail closed
+  set `shrike_fail closed` in nginx (daemon down or slow) and
+  `fail_mode: closed` on the site (deadline or engine error).

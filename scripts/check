@@ -12,7 +12,7 @@ nostd() {
     # shrike-proto must build without std (spec 5): build it for a target
     # that has no standard library.
     rustup target add thumbv7em-none-eabihf >/dev/null
-    cargo build -p shrike-proto --target thumbv7em-none-eabihf --locked
+    RUSTFLAGS='-D warnings' cargo build -p shrike-proto --target thumbv7em-none-eabihf --locked
 }
 deny()  { cargo deny --locked check; }
 

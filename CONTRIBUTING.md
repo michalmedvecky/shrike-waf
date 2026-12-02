@@ -23,7 +23,8 @@ RustSec advisories and dependency sources):
 scripts/check
 ```
 
-CI runs the same script on x86-64 and ARM64 Linux. Most crates also build on
+CI runs the same script on x86-64 and ARM64 Linux (the licence and advisory
+check runs there through the cargo-deny GitHub Action, same tool and config). Most crates also build on
 macOS; what needs Linux (the nginx module, packaging, end-to-end tests) runs
 in CI or on the machines in [dev-docs/resources.md](dev-docs/resources.md).
 
