@@ -1,0 +1,6 @@
+# Pinned so that CI, developers and release builds use the same compiler
+# (spec 12.1, reproducible builds). Raise it in a dedicated pull request.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+profile = "minimal"

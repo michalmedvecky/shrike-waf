@@ -1,0 +1,27 @@
+#!/bin/sh
+# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all]
+# CI calls the same steps, so a green run here means a green run there
+# (except the second architecture, which only CI covers).
+set -eu
+cd "$(dirname "$0")/.."
+
+fmt()   { cargo fmt --all --check; }
+lint()  { cargo clippy --workspace --all-targets --locked -- -D warnings; }
+test_() { cargo test --workspace --locked; }
+nostd() {
+    # shrike-proto must build without std (spec 5): build it for a target
+    # that has no standard library.
+    rustup target add thumbv7em-none-eabihf >/dev/null
+    RUSTFLAGS='-D warnings' cargo build -p shrike-proto --target thumbv7em-none-eabihf --locked
+}
+deny()  { cargo deny --locked check; }
+
+case "${1:-all}" in
+    fmt) fmt ;;
+    lint) lint ;;
+    test) test_ ;;
+    nostd) nostd ;;
+    deny) deny ;;
+    all) fmt; lint; test_; nostd; deny ;;
+    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all]" >&2; exit 2 ;;
+esac
