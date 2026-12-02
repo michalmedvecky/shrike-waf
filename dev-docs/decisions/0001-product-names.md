@@ -1,7 +1,7 @@
 # 0001 Product and component names
 
-Status: proposed, pending confirmation by the product owner (plan section 8,
-item 2). Everyone uses these names until the product owner changes one.
+Status: accepted. Confirmed by the product owner on 2026-12-02 (plan section 8,
+item 2).
 
 ## Context
 
