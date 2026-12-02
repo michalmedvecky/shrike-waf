@@ -8,20 +8,45 @@ request more. Never put credentials here; record where they are kept instead.
 | Resource | Purpose | Access | Notes |
 | --- | --- | --- | --- |
 | GitHub-hosted runners `ubuntu-24.04` (x86-64) and `ubuntu-24.04-arm` (ARM64) | CI: fmt, lint, test, licence and advisory checks | Automatic for every pull request and push to `main` | Free for this public repository. Not for performance numbers (shared hardware). |
-| Product owner's MacBook (Apple silicon, macOS) | Development by agents over Remote Control | Product owner's sessions only | Not Linux: the nginx module, packaging and end-to-end tests cannot run here. |
+| Product owner's laptop (Apple silicon, macOS) | Development by agents over Remote Control | Product owner's sessions only | Not Linux: the nginx module, packaging and end-to-end tests run on the VMs below. |
+| Dev, ref and lab VMs (below) | Linux builds, nginx module, end-to-end tests, benchmarks, attack lab | SSH as `shrike` with the agents' key, through the hypervisor as jump host | Provisioned 2026-12-02 ([#8](https://github.com/michalmedvecky/shrike-waf/issues/8)) |
+
+### VMs
+
+All x86-64 with AVX2, on one KVM host and one bridge (`192.168.122.0/24`).
+User `shrike` with passwordless sudo, key-only SSH, no Rust installed (the
+repository pins its own toolchain). The agents' private key and the jump
+host account live on the product owner's development laptop; ask the
+product owner for access.
+
+| Name | IP | OS | vCPU | RAM | Disk | Internet | Use |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `shrike-dev-d12` | .34 | Debian 12 | 4 | 4 GiB | 60 GB | yes | Builds and e2e tests |
+| `shrike-dev-d13` | .35 | Debian 13 | 4 | 4 GiB | 60 GB | yes | Builds and e2e tests |
+| `shrike-dev-u24` | .33 | Ubuntu 24.04 | 4 | 4 GiB | 60 GB | yes | Builds and e2e tests |
+| `shrike-ref-a` | .31 | Ubuntu 24.04 | 4, pinned | 8 GiB | 40 GB | yes | Benchmarks: nginx and `shriked` |
+| `shrike-ref-b` | .32 | Ubuntu 24.04 | 4, pinned | 8 GiB | 40 GB | yes | Benchmarks: load generator and stub upstream |
+| `shrike-lab` | .36 | Debian 12 | 2 | 4 GiB | 100 GB | **no** | Attack lab; reachable only from the dev VMs and the hypervisor |
+
+Known limits:
+
+- **The ref pair is smaller than the reference machine of spec 11.4** (4
+  instead of 8 vCPU, 8 instead of 16 GB) and shares memory bandwidth and
+  cache with other VMs on the host. Use it to build and tune `shrike-bench`
+  and for indicative numbers. Benchmark results always name the machine; a
+  gate passed here is not a gate passed on the reference machine.
+- Dev VMs have 4 GiB RAM: limit parallel Rust builds (`cargo build -j 2`)
+  or add swap if the linker runs out of memory.
+- `shrike-lab` has no time source (its clock drifts) and can still resolve
+  DNS through the hypervisor.
 
 ## Requested, not yet available
 
-Requested from the product owner at the start of P0 (plan, section 7).
-Work that needs them is ordered so it does not block on them.
-
 | Resource | Needed by | For | Status |
 | --- | --- | --- | --- |
-| 3 dev VMs: Debian 12, Debian 13 or Ubuntu 24.04; 4 vCPU, 8 GB; SSH for agents | P2 (W5, W8) | Linux builds, nginx module, end-to-end tests (X3) | Requested 2026-12-02 |
-| 2 reference VMs: 8 dedicated vCPUs with AVX2, 16 GB, same network, nothing else running | P2 (W9) | Performance gates of spec 11.4 | Requested 2026-12-02 |
-| Self-hosted runner registration on the reference VMs and the DGX Spark | P2 | Nightly performance and ARM64 performance runs (X5) | Waiting for the VMs |
+| Reference machine to spec 11.4 (8 dedicated vCPUs with AVX2, 16 GB, nothing else running) | P2 (W9 gate run) | Performance gates P2, P3 | Open; the ref pair is used until then |
+| Self-hosted runners on the ref pair and the DGX Spark | P2 | Nightly benchmark and ARM64 runs (X5) | Ref pair ready, runners not registered yet |
 | DGX Spark job access and an encrypted volume for live data | P4 (W10) | Training, spec 10.5 | Requested 2026-12-02 |
-| Isolated network with no egress | P2 (attack lab) | Recording attack traffic for W10 | Requested 2026-12-02 |
 
 Self-hosted runners are only ever used for trusted workflows (pushes to
 `main`, schedules, and manual runs), never for pull requests from forks.
