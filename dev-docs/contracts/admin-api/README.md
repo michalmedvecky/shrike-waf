@@ -51,6 +51,11 @@ Schema style for generators: a nullable reference is
 `type: [T, 'null']`, and a description sits next to `$ref` (no one-element
 `allOf` wrappers).
 
+Lengths of request and response data are limits in bytes (conventions,
+"Binary data"). JSON Schema `maxLength` counts characters, so it is only an
+upper bound; the server enforces the stated byte limit with `422`, and X8
+tests the byte limit, not the schema.
+
 ### Lint
 
 ```sh
@@ -154,6 +159,10 @@ the product owner and the architect.
     removes them), but only those still unmodified since creation (`ETag`
     unchanged); exceptions the operator edited are kept and listed in
     `kept_exceptions`. Label accepts `If-Match` on the event's `ETag`.
+    Findings of class `budget` (a field the engine could not inspect) never
+    become exceptions. The path match uses the decoded path the event record
+    stores (C7); if it has a `.` or `..` segment or is not valid UTF-8, no
+    exception is created and `exception_outcome` is `path_not_matchable`.
 12. **Event decisions are per engine entry and phase.** Spec 3.4 has one
     decision per phase, so each entry carries `phase`, wraps the core
     `Decision` and has `failure_reason` when the engine produced none.

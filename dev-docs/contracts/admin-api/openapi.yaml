@@ -1456,7 +1456,7 @@ paths:
                     time: '2026-12-03T09:15:30.123Z'
                     site: default
                     client: {address: 203.0.113.7, port: 51544}
-                    peer: {address: 192.0.2.10, port: 443}
+                    peer: {address: 198.51.100.4, port: 40122}
                     method: GET
                     target: /search?q=1%27%20OR%201%3D1--
                     decisions:
@@ -1470,12 +1470,12 @@ paths:
                           verdict: block
                           score: 0.97
                           reason: ml.sqli
-                          message: query parameter q looks like SQL injection
+                          message: SQL injection in a query parameter
                           findings:
                             - field: {kind: query, name: q}
                               class: sqli
                               score: 0.97
-                              range: {start: 0, end: 12}
+                              range: {start: 0, end: 11}
                           tags: []
                     action: allow
                     status: null
@@ -1569,7 +1569,7 @@ paths:
                 time: '2026-12-03T09:15:30.123Z'
                 site: default
                 client: {address: 203.0.113.7, port: 51544}
-                peer: {address: 192.0.2.10, port: 443}
+                peer: {address: 198.51.100.4, port: 40122}
                 method: GET
                 target: /search?q=1%27%20OR%201%3D1--
                 headers:
@@ -1591,12 +1591,12 @@ paths:
                       verdict: block
                       score: 0.97
                       reason: ml.sqli
-                      message: query parameter q looks like SQL injection
+                      message: SQL injection in a query parameter
                       findings:
                         - field: {kind: query, name: q}
                           class: sqli
                           score: 0.97
-                          range: {start: 0, end: 12}
+                          range: {start: 0, end: 11}
                       tags: []
                 action: allow
                 status: null
@@ -1630,11 +1630,21 @@ paths:
         daemon derives exceptions with origin `api` from the event (spec
         7.3.4): for each distinct field named by a finding, one Exception
         with the event's `site`, `match.path` exact on the event's decoded
-        path, `match.field` that field, `action: exclude_field`, `configs`
+        path (the normalised `path` field, which the event record stores
+        beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
         the configs whose findings named the field (that is what "scoped to
         the engine that produced it" means when two configs flag the same
         field), and `source_event` the event id. Header names are folded to
         lower case to find distinct fields.
+
+        Findings of class `budget` name a field the engine could not
+        inspect, not evidence, so they produce no exception; an event with
+        only such findings has `exception_outcome: no_findings`. If the
+        decoded path contains a `.` or `..` segment, or is not valid UTF-8,
+        no `match.path` could ever match it (see `PathMatch`), so no
+        exception is created and `exception_outcome` is
+        `path_not_matchable`; the operator can write a narrower exception by
+        hand.
 
         Each is named `event-<id in lowercase>-<kind>-<hash>`: `kind` is the
         location kind with `_` replaced by `-`, and `hash` the first 8 hex
@@ -1650,8 +1660,7 @@ paths:
         `legit` without `create_exception`). An exception the operator has
         edited since is kept unchanged and listed in `kept_exceptions`; a
         newly derived exception with the same name is then not created.
-        All exception changes
-        are activated as one change set (one revision) before the label is
+        All exception changes are activated as one change set (one revision) before the label is
         stored; if storing the label then fails the response is `500` and
         the exceptions stay.
 
@@ -2269,14 +2278,17 @@ components:
       maxLength: 63
       examples: [default]
     EngineKind:
-      description: An engine kind, such as `ml` or `noop`.
+      description: An engine kind, such as `ml` or `noop`. At most 62 characters, so that a reason `<kind>.<code>` fits in 64.
       type: string
-      pattern: '^[a-z][a-z0-9_]{0,62}$'
+      pattern: '^[a-z][a-z0-9_]{0,61}$'
       examples: [ml]
     Ulid:
-      description: A ULID in canonical form (26 characters, Crockford base32, upper case).
+      description: |
+        A ULID in canonical form: 26 Crockford base32 characters in upper
+        case, the first `0` to `7` (larger values overflow 128 bits). Lower
+        case is not canonical and is a `400` in a path.
       type: string
-      pattern: '^[0-9A-HJKMNP-TV-Z]{26}$'
+      pattern: '^[0-7][0-9A-HJKMNP-TV-Z]{25}$'
       examples: [01JDZ3K7Q4R8S6T2V9W5X1Y0AB]
     RevisionNumber:
       description: A revision number. Revisions count up from 1 and are never reused.
@@ -2508,7 +2520,7 @@ components:
           type: string
           enum: [skip_engine, exclude_field]
         reason:
-          description: Why the exception exists, for people.
+          description: Why the exception exists, for people. At most 1024 bytes of UTF-8.
           type: string
           maxLength: 1024
           default: ''
@@ -2580,11 +2592,18 @@ components:
         cookie or JSON path name. Exactly one of `name` (valid UTF-8) and
         `name_base64` (any other bytes, conventions "Binary data") is
         present; `name` is the empty string for kinds that have no name
-        (`path`, `body_raw`). Names are at most 1024 bytes. Header names
+        (`path`, `body_raw`). Names are at most 1024 bytes; `maxLength` is
+        only the character upper bound, and the server rejects a longer
+        name in a request with `422`. Header names
         compare without regard to ASCII case; other names compare byte for
         byte.
       type: object
       required: [kind]
+      # Exactly one of name and name_base64: "not both" is the not clause,
+      # "at least one" is minProperties (kind plus one name). A oneOf of two
+      # required sets would say it directly, but generators turn such a
+      # oneOf into a union type, so it is left out.
+      minProperties: 2
       properties:
         kind:
           $ref: '#/components/schemas/LocationKind'
@@ -2776,8 +2795,10 @@ components:
       description: |
         A `WriteResult` plus the exceptions the label created.
         `exception_outcome` is `created` (see `exceptions`), `no_findings`
-        (the event had no findings, so none was created) or `not_requested`
-        (`create_exception` was false). Exceptions removed by the label
+        (the event had no findings other than class `budget`, so none was
+        created), `path_not_matchable` (the event's decoded path has a `.`
+        or `..` segment or is not valid UTF-8, so no exception could match
+        it) or `not_requested` (`create_exception` was false). Exceptions removed by the label
         appear in `changes` as `deleted`.
       allOf:
         - $ref: '#/components/schemas/WriteResult'
@@ -2786,7 +2807,7 @@ components:
           properties:
             exception_outcome:
               type: string
-              enum: [created, no_findings, not_requested]
+              enum: [created, no_findings, path_not_matchable, not_requested]
             exceptions:
               description: The exceptions created or replaced, as stored (or as they would be, for a dry run).
               type: array
@@ -2880,11 +2901,11 @@ components:
           description: Why the state is `degraded` or `failed`; present only then.
           type: string
         phases:
-          description: The phases this instance declared.
+          description: The phases this instance declared. `response_headers` and `response_body` are reserved (spec 3.3) and not used in the MVP.
           type: array
           items:
             type: string
-            enum: [request_headers, request_body, log]
+            enum: [request_headers, request_body, response_headers, response_body, log]
     Engine:
       description: A registered engine kind. The phases an engine uses belong to each built instance; see `EngineHealth.phases` in `GET /v1/status`.
       type: object
@@ -3151,8 +3172,9 @@ components:
           $ref: '#/components/schemas/Reason'
         message:
           description: |
-            One human-readable sentence, at most 512 bytes. It never quotes
-            redacted values.
+            One human-readable sentence, at most 512 bytes of UTF-8
+            (`maxLength` is the character upper bound). It names no
+            client-chosen data, so it never quotes redacted values.
           type: string
           maxLength: 512
         findings:
@@ -3160,7 +3182,7 @@ components:
           items:
             $ref: '#/components/schemas/Finding'
         tags:
-          description: Free-form strings for filtering; at most 16, each at most 64 bytes.
+          description: Free-form strings for filtering; at most 16, each at most 64 bytes of UTF-8 (`maxLength` is the character upper bound).
           type: array
           maxItems: 16
           items:
@@ -3175,8 +3197,12 @@ components:
         field:
           $ref: '#/components/schemas/FieldRef'
         class:
-          description: The attack class, such as `sqli` or `xss`.
+          description: |
+            The attack class, such as `sqli` or `xss`. Class `budget` marks
+            the first field an engine could not inspect (core C1); it is not
+            evidence and never becomes an exception.
           type: string
+          minLength: 1
         score:
           $ref: '#/components/schemas/Score'
         range:
