@@ -54,6 +54,13 @@ info:
     A client may send `origin` back unchanged; the server ignores it, so a
     `GET` body can be edited and sent with `PUT`.
 
+    The three default resources of spec 6.3 (EngineConfig `ml-default`,
+    Policy `default`, Site `default`) are api-origin. On first start, when
+    `state_dir` holds no revision, the daemon creates them from a file the
+    package installs outside `resources_dir` and activates them as revision
+    1 (`cause: start`); `resources_dir` ships empty. So a fresh install can
+    switch the engine to block with one `PATCH` and roll back to revision 1.
+
     Every write is validated together with the rest of the active
     configuration and activated atomically; a failure returns `422` and
     changes nothing. A successful write that changes the active
@@ -321,7 +328,7 @@ paths:
                 items:
                   - kind: Site
                     name: default
-                    origin: file
+                    origin: api
                     policy: default
                     fail_mode: open
                     deadline_ms: 20
@@ -357,7 +364,7 @@ paths:
               example:
                 kind: Site
                 name: default
-                origin: file
+                origin: api
                 policy: default
                 fail_mode: open
                 deadline_ms: 20
@@ -462,7 +469,7 @@ paths:
                 items:
                   - kind: Policy
                     name: default
-                    origin: file
+                    origin: api
                     body: {inspect: true, max_bytes: 131072}
                     block: {status: 403}
                     engines:
@@ -659,7 +666,7 @@ paths:
                 items:
                   - kind: EngineConfig
                     name: ml-default
-                    origin: file
+                    origin: api
                     engine: ml
                     spec:
                       model: builtin:general
@@ -696,7 +703,7 @@ paths:
               example:
                 kind: EngineConfig
                 name: ml-default
-                origin: file
+                origin: api
                 engine: ml
                 spec:
                   model: builtin:general
@@ -1127,19 +1134,19 @@ paths:
                 resources:
                   - kind: EngineConfig
                     name: ml-default
-                    origin: file
+                    origin: api
                     engine: ml
                     spec: {model: builtin:general, sensitivity: medium}
                   - kind: Policy
                     name: default
-                    origin: file
+                    origin: api
                     body: {inspect: true, max_bytes: 131072}
                     block: {status: 403}
                     engines:
                       - {config: ml-default, mode: detect}
                   - kind: Site
                     name: default
-                    origin: file
+                    origin: api
                     policy: default
                     fail_mode: open
                     deadline_ms: 20
@@ -1167,6 +1174,9 @@ paths:
         snapshot resource references a file-origin resource that no longer
         exists) and activated as a new revision. Rolling back to a revision
         whose api-origin resources equal the active ones changes nothing.
+        Api-origin resources created after that revision are deleted,
+        including exceptions created by labelling; rolling back to revision
+        1 restores the three defaults as installed.
         `404` if the revision is no longer kept. No body.
       tags: [config]
       responses:
@@ -1964,8 +1974,8 @@ components:
             type: urn:shrike:problem:file-origin
             title: The resource is defined in a file
             status: 409
-            detail: Policy "default" is defined in /etc/shrike/resources/default.yaml; edit the file and reload
-            file: /etc/shrike/resources/default.yaml
+            detail: Policy "edge" is defined in /etc/shrike/resources/edge.yaml; edit the file and reload
+            file: /etc/shrike/resources/edge.yaml
     DeleteConflict:
       description: |
         `urn:shrike:problem:file-origin` (the resource is defined in a file,
@@ -1991,8 +2001,8 @@ components:
                 type: urn:shrike:problem:file-origin
                 title: The resource is defined in a file
                 status: 409
-                detail: Policy "default" is defined in /etc/shrike/resources/default.yaml; edit the file and reload
-                file: /etc/shrike/resources/default.yaml
+                detail: Policy "edge" is defined in /etc/shrike/resources/edge.yaml; edit the file and reload
+                file: /etc/shrike/resources/edge.yaml
     ArtifactConflict:
       description: |
         `urn:shrike:problem:in-use` (kept revisions reference the artifact,
@@ -2183,8 +2193,9 @@ components:
     Origin:
       description: |
         Where a resource comes from: `file` (loaded from `resources_dir`,
-        read-only through the API) or `api` (created through the API). Read
-        only; a value sent by a client is ignored. Milestone M5 adds a third
+        read-only through the API) or `api` (created through the API, or one
+        of the three defaults the daemon creates in revision 1 on first
+        start). Read only; a value sent by a client is ignored. Milestone M5 adds a third
         value for resources delivered by the control plane.
       type: string
       enum: [file, api]
