@@ -27,6 +27,11 @@ confidence-threshold = 0.9
 # The list is policy, not inventory: allowing a licence no dependency uses yet
 # is fine.
 unused-allowed-license = "allow"
+# libfuzzer-sys bundles LLVM's libFuzzer (NCSA, permissive). It is a
+# dependency of the fuzz targets in fuzz/ only and is never shipped.
+exceptions = [
+    { allow = ["NCSA"], crate = "libfuzzer-sys" },
+]
 
 [bans]
 multiple-versions = "warn"

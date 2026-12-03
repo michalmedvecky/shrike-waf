@@ -1,7 +1,7 @@
 #!/bin/sh
 # Runs the checks CI runs.
 #
-# Usage: scripts/check [fmt|lint|test|nostd|deny|all]
+# Usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]
 #        scripts/check fuzz [seconds per target] [target...]
 #
 # CI calls the same steps, so a green run here means a green run there
@@ -26,7 +26,26 @@ nostd() {
     rustup target add thumbv7em-none-eabihf >/dev/null
     RUSTFLAGS='-D warnings' cargo build -p shrike-proto --target thumbv7em-none-eabihf --locked
 }
-deny()  { cargo deny --locked check; }
+deny() {
+    # The licence exception for the fuzz-only libfuzzer-sys is unused in the
+    # root workspace; do not warn about it there.
+    cargo deny --locked check -A license-exception-not-encountered
+    # fuzz/ is its own workspace: check its dependencies too.
+    cargo deny --manifest-path fuzz/Cargo.toml --locked check
+}
+golden() {
+    # The golden frames must be exactly what generate.py writes
+    # (testdata/proto/README.md).
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    python3 testdata/proto/generate.py "$tmp" >/dev/null
+    if ! diff -r "$tmp/valid" testdata/proto/valid >/dev/null ||
+       ! diff -r "$tmp/invalid" testdata/proto/invalid >/dev/null; then
+        echo "testdata/proto differs from generate.py output: run python3 testdata/proto/generate.py" >&2
+        diff -r "$tmp" testdata/proto | grep -v '^Only in testdata/proto: ' >&2 || true
+        exit 1
+    fi
+}
 
 fuzz_seeds() {
     # Seed corpus: the golden valid frames as raw bytes (testdata/proto/README.md).
@@ -50,17 +69,21 @@ fuzz() {
     [ "$#" -gt 0 ] && shift
     targets="${*:-decode roundtrip}"
     fuzz_seeds
+    # cargo-fuzz has no --locked: fail here if fuzz/Cargo.lock is stale,
+    # then build offline so nothing is re-resolved.
+    cargo "+$FUZZ_TOOLCHAIN" fetch --locked --manifest-path fuzz/Cargo.toml
     for t in $targets; do
         echo "fuzzing $t for ${secs}s"
         mkdir -p "fuzz/corpus/$t"
         # 128 KiB covers the largest REQ_BODY frame and keeps runs fast.
-        cargo "+$FUZZ_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$t" "fuzz/corpus/$t" fuzz/seeds -- \
+        CARGO_NET_OFFLINE=true cargo "+$FUZZ_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$t" \
+            "fuzz/corpus/$t" fuzz/seeds -- \
             -max_total_time="$secs" -max_len=131072 -print_final_stats=1
     done
 }
 
 usage() {
-    echo "usage: scripts/check [fmt|lint|test|nostd|deny|all]" >&2
+    echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     exit 2
 }
@@ -71,7 +94,8 @@ case "${1:-all}" in
     test) test_ ;;
     nostd) nostd ;;
     deny) deny ;;
-    all) fmt; lint; test_; nostd; deny ;;
+    golden) golden ;;
+    all) fmt; lint; test_; nostd; deny; golden ;;
     fuzz) shift; fuzz "$@" ;;
     *) usage ;;
 esac

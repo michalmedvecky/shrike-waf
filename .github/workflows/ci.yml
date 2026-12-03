@@ -25,6 +25,8 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/check fmt
+      - name: golden frames match generate.py
+        run: scripts/check golden
 
   rust:
     name: lint and test (${{ matrix.arch }})
@@ -71,7 +73,20 @@ jobs:
           workspaces: fuzz
           cache-bin: true
       - run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      # The corpus grows across nightly runs. Every run reads the latest one;
+      # only the nightly run on the default branch writes it, so a pull
+      # request cannot change what later runs start from.
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
       - run: scripts/check fuzz "$FUZZ_SECONDS" "${{ matrix.target }}"
+      - if: github.event_name == 'schedule'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
       - name: keep the crashing input
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -79,6 +94,7 @@ jobs:
           name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
+          retention-days: 14
 
   deny:
     name: licences and advisories
@@ -90,3 +106,10 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
+          # The licence exception for the fuzz-only libfuzzer-sys is unused here.
+          command-arguments: -A license-exception-not-encountered
+      - name: fuzz dependencies
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          manifest-path: fuzz/Cargo.toml
