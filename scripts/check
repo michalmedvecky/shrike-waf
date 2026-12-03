@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all|manifest]
+# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all|openapi|manifest]
 # "all" runs the Rust checks; "manifest" (the training data manifest and its
 # checker's tests) needs Python 3 with PyYAML (training/requirements-check.txt).
 # CI calls the same steps, so a green run here means a green run there
@@ -21,6 +21,17 @@ manifest() {
     python3 -I -B training/scripts/check_manifest.py
     python3 -I -B -m unittest discover -s training/tests -t training/tests
 }
+openapi() {
+    # Lints the admin API contract (C3). Needs Node.js and npm, so it is not
+    # part of `all`, which covers the Rust workspace. The whole dependency
+    # tree is pinned in tools/openapi/package-lock.json; install scripts are
+    # not run.
+    npm ci --prefix tools/openapi --ignore-scripts --no-audit --no-fund --silent
+    REDOCLY_TELEMETRY=off REDOCLY_SUPPRESS_UPDATE_NOTICE=true \
+        tools/openapi/node_modules/.bin/redocly lint \
+        --config dev-docs/contracts/admin-api/redocly.yaml \
+        dev-docs/contracts/admin-api/openapi.yaml
+}
 
 case "${1:-all}" in
     fmt) fmt ;;
@@ -29,6 +40,7 @@ case "${1:-all}" in
     nostd) nostd ;;
     deny) deny ;;
     all) fmt; lint; test_; nostd; deny ;;
+    openapi) openapi ;;
     manifest) manifest ;;
-    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all|manifest]" >&2; exit 2 ;;
+    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all|openapi|manifest]" >&2; exit 2 ;;
 esac
