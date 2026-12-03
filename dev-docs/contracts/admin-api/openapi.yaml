@@ -61,6 +61,11 @@ info:
     1 (`cause: start`); `resources_dir` ships empty. So a fresh install can
     switch the engine to block with one `PATCH` and roll back to revision 1.
 
+    Request bodies must not contain unknown keys: the server rejects them
+    with `422` (`validation-failed`), naming the key. Response schemas are
+    open (no `additionalProperties: false`), so that clients generated
+    today keep decoding responses after an additive change.
+
     Every write is validated together with the rest of the active
     configuration and activated atomically; a failure returns `422` and
     changes nothing. A successful write that changes the active
@@ -383,8 +388,9 @@ paths:
       summary: Create or replace a site
       description: |
         Replaces the whole resource; omitted optional fields take their
-        defaults. `name` in the body must equal the path. Returns `201` when
-        the site was created and `200` when it was replaced.
+        defaults. `name` in the body must equal the path. Unknown keys are
+        rejected with `422`. Returns `201` when the site was created and
+        `200` when it was replaced.
       tags: [sites]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
@@ -527,8 +533,9 @@ paths:
       description: |
         Replaces the whole resource; omitted optional fields take their
         defaults. `name` in the body must equal the path. Each `config` may
-        appear at most once in `engines`. Returns `201` when the policy was
-        created and `200` when it was replaced.
+        appear at most once in `engines`. Unknown keys are rejected with
+        `422`. Returns `201` when the policy was created and `200` when it
+        was replaced.
       tags: [policies]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
@@ -725,7 +732,8 @@ paths:
         Replaces the whole resource. `spec` is validated against
         `GET /v1/engines/{kind}/schema` for the given `engine`, and the
         engine instance must build (for example its model artifact must
-        load). Returns `201` when created and `200` when replaced.
+        load). Unknown keys are rejected with `422`. Returns `201` when
+        created and `200` when replaced.
       tags: [engine-configs]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
@@ -876,8 +884,8 @@ paths:
       summary: Create or replace an exception
       description: |
         Replaces the whole resource. An exception without `match.field` must
-        use `action: skip_engine`. Returns `201` when created and `200` when
-        replaced.
+        use `action: skip_engine`. Unknown keys are rejected with `422`.
+        Returns `201` when created and `200` when replaced.
       tags: [exceptions]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
@@ -960,7 +968,8 @@ paths:
         would-be changes are returned, but nothing is activated and no
         revision is created. Apply does not delete; use `DELETE` on the
         resource. Naming a file-origin resource returns `409`. The same
-        kind and name twice in one body is a `422`.
+        kind and name twice in one body, or an unknown key in any resource,
+        is a `422`.
       tags: [config]
       parameters:
         - $ref: '#/components/parameters/DryRun'
@@ -2241,7 +2250,6 @@ components:
     Site:
       description: Binds a connector's site name to a policy.
       type: object
-      additionalProperties: false
       required: [kind, name, policy]
       properties:
         kind:
@@ -2253,13 +2261,11 @@ components:
           $ref: '#/components/schemas/Origin'
         policy:
           description: Name of the Policy this site uses.
-          allOf:
-            - $ref: '#/components/schemas/Name'
+          $ref: '#/components/schemas/Name'
         fail_mode:
           description: '`open` allows and `closed` blocks with status 503 when the deadline passes or an engine fails.'
           default: open
-          allOf:
-            - $ref: '#/components/schemas/FailMode'
+          $ref: '#/components/schemas/FailMode'
         deadline_ms:
           description: Time from receipt of the headers after which the daemon stops waiting for engines.
           type: number
@@ -2268,7 +2274,6 @@ components:
     Policy:
       description: An ordered list of engine entries and the request handling around them.
       type: object
-      additionalProperties: false
       required: [kind, name, engines]
       properties:
         kind:
@@ -2290,7 +2295,6 @@ components:
     PolicyBody:
       description: Request body inspection.
       type: object
-      additionalProperties: false
       properties:
         inspect:
           description: Request the body from the connector when an engine needs it.
@@ -2304,7 +2308,6 @@ components:
     PolicyBlock:
       description: The response sent when a request is blocked.
       type: object
-      additionalProperties: false
       properties:
         status:
           description: HTTP status of the block response.
@@ -2315,19 +2318,16 @@ components:
     PolicyEngine:
       description: One engine entry of a policy.
       type: object
-      additionalProperties: false
       required: [config, mode]
       properties:
         config:
           description: Name of the EngineConfig to run.
-          allOf:
-            - $ref: '#/components/schemas/Name'
+          $ref: '#/components/schemas/Name'
         mode:
           $ref: '#/components/schemas/Mode'
     EngineConfig:
       description: Engine-specific settings, validated against the engine's schema.
       type: object
-      additionalProperties: false
       required: [kind, name, engine]
       properties:
         kind:
@@ -2352,7 +2352,6 @@ components:
         the same names as `Policy.engines[].config`. An exception without
         `match.field` must use `action: skip_engine`.
       type: object
-      additionalProperties: false
       required: [kind, name, site, engines, match, action]
       properties:
         kind:
@@ -2364,8 +2363,7 @@ components:
           $ref: '#/components/schemas/Origin'
         site:
           description: Name of the Site the exception applies to.
-          allOf:
-            - $ref: '#/components/schemas/Name'
+          $ref: '#/components/schemas/Name'
         engines:
           description: Names of the EngineConfigs the exception applies to.
           type: array
@@ -2386,8 +2384,7 @@ components:
           default: ''
         source_event:
           description: The event the exception was derived from, if any.
-          allOf:
-            - $ref: '#/components/schemas/Ulid'
+          $ref: '#/components/schemas/Ulid'
       # An exception without match.field must use skip_engine (spec 6.4).
       # The explicit additionalProperties: true keep these partial
       # subschemas from being read as closed objects.
@@ -2413,7 +2410,6 @@ components:
     ExceptionMatch:
       description: Which requests (and fields) an exception matches. All given conditions must hold; at least one is required.
       type: object
-      additionalProperties: false
       minProperties: 1
       properties:
         path:
@@ -2431,7 +2427,6 @@ components:
         compares the whole path, `prefix` its beginning, `pattern` the whole
         path where `*` matches any run of characters, `/` included.
       type: object
-      additionalProperties: false
       required: [kind, value]
       properties:
         kind:
@@ -2449,7 +2444,6 @@ components:
         that have no name (`path`, `body_raw`). Header names compare without
         regard to case; other names compare exactly.
       type: object
-      additionalProperties: false
       required: [kind, name]
       properties:
         kind:
@@ -2665,12 +2659,10 @@ components:
           $ref: '#/components/schemas/Instance'
         started_at:
           description: When the daemon process started. Uptime is the server's now minus this.
-          allOf:
-            - $ref: '#/components/schemas/Timestamp'
+          $ref: '#/components/schemas/Timestamp'
         revision:
           description: The active revision.
-          allOf:
-            - $ref: '#/components/schemas/RevisionNumber'
+          $ref: '#/components/schemas/RevisionNumber'
         connectors:
           description: Connected connectors, one entry per connection.
           type: array
@@ -2753,8 +2745,7 @@ components:
           $ref: '#/components/schemas/RevisionNumber'
         time:
           description: When the revision was activated.
-          allOf:
-            - $ref: '#/components/schemas/Timestamp'
+          $ref: '#/components/schemas/Timestamp'
         cause:
           description: |
             What created it: `start` (the configuration loaded at start
@@ -2765,7 +2756,7 @@ components:
           enum: [start, reload, write, apply, rollback, label]
         source_revision:
           description: For `rollback`, the revision that was rolled back to; otherwise `null`.
-          oneOf:
+          anyOf:
             - $ref: '#/components/schemas/RevisionNumber'
             - type: 'null'
         changes:
@@ -2794,8 +2785,7 @@ components:
       properties:
         ref:
           description: How resources reference it.
-          allOf:
-            - $ref: '#/components/schemas/ArtifactRef'
+          $ref: '#/components/schemas/ArtifactRef'
         digest:
           $ref: '#/components/schemas/Digest'
         builtin:
@@ -2807,8 +2797,7 @@ components:
           minimum: 0
         created_at:
           description: When the artifact was uploaded or installed.
-          allOf:
-            - $ref: '#/components/schemas/Timestamp'
+          $ref: '#/components/schemas/Timestamp'
         revisions:
           description: Kept revisions that reference it. An uploaded artifact can be deleted only when this is empty.
           type: array
@@ -2828,12 +2817,10 @@ components:
           $ref: '#/components/schemas/Ulid'
         time:
           description: When the daemon received the request headers.
-          allOf:
-            - $ref: '#/components/schemas/Timestamp'
+          $ref: '#/components/schemas/Timestamp'
         site:
           description: The Site that handled the request (after falling back to `default`).
-          allOf:
-            - $ref: '#/components/schemas/Name'
+          $ref: '#/components/schemas/Name'
         client:
           $ref: '#/components/schemas/Client'
         method:
@@ -2850,17 +2837,15 @@ components:
           $ref: '#/components/schemas/Action'
         failure_reason:
           description: Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`.
-          oneOf:
+          anyOf:
             - $ref: '#/components/schemas/FailureReason'
             - type: 'null'
         duration_ms:
           description: Time from receipt of the headers to the verdict.
-          allOf:
-            - $ref: '#/components/schemas/DurationMs'
+          $ref: '#/components/schemas/DurationMs'
         revision:
           description: The configuration revision that handled the request.
-          allOf:
-            - $ref: '#/components/schemas/RevisionNumber'
+          $ref: '#/components/schemas/RevisionNumber'
         flags:
           description: |
             Flags of the transaction. Known values: `partial_parse` (the
@@ -2950,11 +2935,11 @@ components:
         duration_ms:
           $ref: '#/components/schemas/DurationMs'
         decision:
-          oneOf:
+          anyOf:
             - $ref: '#/components/schemas/Decision'
             - type: 'null'
         failure_reason:
-          oneOf:
+          anyOf:
             - $ref: '#/components/schemas/FailureReason'
             - type: 'null'
     Decision:
@@ -3016,12 +3001,10 @@ components:
           enum: [reason, path, client, site]
         since:
           description: The start of the range, resolved to a time.
-          allOf:
-            - $ref: '#/components/schemas/Timestamp'
+          $ref: '#/components/schemas/Timestamp'
         until:
           description: The end of the range (exclusive), resolved to a time.
-          allOf:
-            - $ref: '#/components/schemas/Timestamp'
+          $ref: '#/components/schemas/Timestamp'
         total:
           description: Matching events. With `group_by=reason` an event can count in several groups, so the groups may add up to more than this.
           type: integer
