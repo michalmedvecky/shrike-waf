@@ -1,0 +1,3147 @@
+openapi: 3.1.0
+info:
+  title: Shrike admin API
+  version: 1.0.0
+  summary: Local admin API of shriked, also served through the control plane gateway.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  description: |
+    The admin API of `shriked` (spec section 7). This file is the contract
+    (C3). It is written before the implementation; the daemon is tested
+    against it, and `shrikectl`, the OpenTofu provider, the control plane
+    gateway and the contract test suite are generated from it. Read
+    `README.md` in the same folder for versioning, approvals and the reasons
+    behind each choice.
+
+    ## Transport and versioning
+
+    HTTP/1.1 with JSON bodies. Every path is under `/v1` except `/healthz`
+    and `/metrics`. Additive changes (new paths, new optional request
+    fields, new response fields, new enum values in responses, new problem
+    types) stay in `/v1`; clients MUST ignore unknown response fields and
+    tolerate unknown enum values in responses. A breaking change needs `/v2`.
+
+    ## Authentication
+
+    A bearer token in the `Authorization` header (`Authorization: Bearer
+    <token>`), compared in constant time. There is no authorization: a valid
+    token may do everything. When the daemon runs with `api.auth: none`, no
+    header is needed and a header that is sent is ignored. `/healthz` and
+    `/metrics` need no token while `api.metrics_public` is true (the
+    default). The API never returns the token.
+
+    Failed authentication is rate limited to 10 attempts per second for the
+    whole API. Above that rate, requests that would fail authentication get
+    `429` with `Retry-After` instead of `401`; requests with a valid token
+    are never limited.
+
+    ## Request forgery defence
+
+    The API rejects with `403` (`urn:shrike:problem:forbidden-origin`) every
+    request that carries an `Origin` header, and every request whose `Host`
+    header is not the daemon's listen address. For a loopback listen address
+    `localhost:<port>` is accepted as well. Browsers always send `Origin` on
+    cross-site requests, so a page the protected application serves cannot
+    drive the API. This check runs before authentication.
+
+    ## Resources and writes
+
+    Four resource kinds (`Site`, `Policy`, `EngineConfig`, `Exception`) use
+    the same schema here as in YAML files under `resources_dir`. Each
+    response includes the read-only `origin`: `file` or `api`. File-origin
+    resources cannot be changed through the API (`409`, naming the file).
+    A client may send `origin` back unchanged; the server ignores it, so a
+    `GET` body can be edited and sent with `PUT`.
+
+    Every write is validated together with the rest of the active
+    configuration and activated atomically; a failure returns `422` and
+    changes nothing. A successful write that changes the active
+    configuration creates a new revision. Every write (`PUT`, `PATCH`,
+    `DELETE`, apply, reload, rollback, and labelling) returns a
+    `WriteResult`: the active revision after the call and the list of
+    resources it changed. A write that changes nothing creates no revision
+    and returns an empty change list.
+
+    ## Concurrency
+
+    Every resource response carries a strong `ETag`. `PUT`, `PATCH` and
+    `DELETE` accept `If-Match`; on a mismatch they return `412` and change
+    nothing. `If-Match` is optional: without it the write is unconditional.
+    `PUT` also accepts `If-None-Match: *`, which makes it create-only. The
+    response to `PUT` and `PATCH` carries the `ETag` of the stored resource,
+    which equals what a following `GET` returns.
+
+    ## Pagination
+
+    List endpoints take an opaque `cursor` and a `limit` (default 100,
+    maximum 1000) and return `{"items": [...], "next_cursor": "..."}`.
+    `next_cursor` is `null` on the last page. A cursor is valid only with the
+    same filters it was issued for.
+
+    ## Errors
+
+    Errors are problem details (RFC 9457) with media type
+    `application/problem+json`. `type` is one of the stable URNs listed under
+    `Problem` and in `README.md`; `title` is fixed per type; `detail` says
+    what failed, where, and what to do.
+  contact:
+    name: Shrike team 3 (control plane)
+    url: https://github.com/michalmedvecky/shrike-waf/issues
+servers:
+  - url: http://127.0.0.1:7480
+    description: The daemon's default listen address (`api.listen` in `shriked.yaml`).
+  - url: https://{host}/v1/instances/{instance}/api
+    description: |
+      The control plane gateway (milestone M5, spec 15.5). It forwards every
+      call to the named instance's local API and returns the answer unchanged.
+    variables:
+      host:
+        default: shrike-cp.internal
+        description: Host and port of the control plane.
+      instance:
+        default: web-01
+        description: The instance id.
+security:
+  - bearer: []
+tags:
+  - name: health
+    description: Liveness, readiness and Prometheus metrics.
+  - name: status
+    description: The daemon's identity, revision and health.
+  - name: engines
+    description: Registered engine kinds and the schemas of their config.
+  - name: sites
+    description: Site resources bind a connector's site name to a policy.
+  - name: policies
+    description: Policy resources list the engines a site runs and their modes.
+  - name: engine-configs
+    description: EngineConfig resources hold engine-specific settings.
+  - name: exceptions
+    description: Exception resources narrow what an engine inspects.
+  - name: config
+    description: Atomic change sets, reload, revisions and rollback.
+  - name: artifacts
+    description: Immutable files addressed by digest, such as model bundles.
+  - name: events
+    description: Recorded transactions, labelling and summaries.
+
+paths:
+  /healthz:
+    get:
+      operationId: getHealth
+      summary: Check that the daemon can serve verdicts
+      description: |
+        `200` with body `ok` when the daemon can serve verdicts, `503`
+        otherwise. Needs no token while `api.metrics_public` is true.
+      tags: [health]
+      security:
+        - {}
+        - bearer: []
+      responses:
+        '200':
+          description: The daemon can serve verdicts.
+          content:
+            text/plain:
+              schema:
+                type: string
+                const: ok
+              example: ok
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /metrics:
+    get:
+      operationId: getMetrics
+      summary: Read Prometheus metrics
+      description: |
+        Prometheus text exposition format, version 0.0.4 (spec 6.8). Needs no
+        token while `api.metrics_public` is true.
+      tags: [health]
+      security:
+        - {}
+        - bearer: []
+      responses:
+        '200':
+          description: Metrics in Prometheus text format.
+          content:
+            text/plain:
+              schema:
+                type: string
+              example: |
+                # TYPE shrike_requests_total counter
+                shrike_requests_total{site="default",action="allow"} 1027
+                # TYPE shrike_config_revision gauge
+                shrike_config_revision 7
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/status:
+    get:
+      operationId: getStatus
+      summary: Show version, identity, revision and health
+      tags: [status]
+      responses:
+        '200':
+          description: The daemon's status.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+              example:
+                version: 0.1.0
+                commit: '2085538'
+                instance:
+                  name: web-01
+                  labels: {env: prod}
+                started_at: '2026-12-03T08:00:00.000Z'
+                revision: 7
+                connectors:
+                  - kind: unix
+                    peer: nginx pid 4123
+                    connected_at: '2026-12-03T08:00:01.250Z'
+                    streams_in_flight: 3
+                engines:
+                  - config: ml-default
+                    engine: ml
+                    state: ready
+                    reason: null
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/engines:
+    get:
+      operationId: listEngines
+      summary: List registered engine kinds
+      tags: [engines]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Engine kinds, ordered by kind.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineList'
+              example:
+                items:
+                  - kind: ml
+                    version: 0.1.0
+                    phases: [request_headers, request_body]
+                  - kind: noop
+                    version: 0.1.0
+                    phases: [request_headers, request_body, log]
+                next_cursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/engines/{kind}/schema:
+    parameters:
+      - $ref: '#/components/parameters/EngineKindPath'
+    get:
+      operationId: getEngineSchema
+      summary: Read the JSON Schema of an engine's config spec
+      description: |
+        A JSON Schema (draft 2020-12) document that the `spec` of every
+        `EngineConfig` with this `engine` must satisfy. Clients may use it
+        to validate before writing; the server validates in any case.
+      tags: [engines]
+      responses:
+        '200':
+          description: The JSON Schema document.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineSchema'
+              example:
+                $schema: https://json-schema.org/draft/2020-12/schema
+                type: object
+                additionalProperties: false
+                properties:
+                  model:
+                    type: string
+                    default: builtin:general
+                  sensitivity:
+                    enum: [low, medium, high]
+                    default: medium
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/sites:
+    get:
+      operationId: listSites
+      summary: List sites
+      tags: [sites]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Sites of both origins, ordered by name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SiteList'
+              example:
+                items:
+                  - kind: Site
+                    name: default
+                    origin: file
+                    policy: default
+                    fail_mode: open
+                    deadline_ms: 20
+                next_cursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/sites/{name}:
+    parameters:
+      - $ref: '#/components/parameters/NamePath'
+    get:
+      operationId: getSite
+      summary: Read a site
+      tags: [sites]
+      responses:
+        '200':
+          description: The site.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Site'
+              example:
+                kind: Site
+                name: default
+                origin: file
+                policy: default
+                fail_mode: open
+                deadline_ms: 20
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      operationId: putSite
+      summary: Create or replace a site
+      description: |
+        Replaces the whole resource; omitted optional fields take their
+        defaults. `name` in the body must equal the path. Returns `201` when
+        the site was created and `200` when it was replaced.
+      tags: [sites]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Site'
+            example:
+              kind: Site
+              name: shop
+              policy: default
+              fail_mode: open
+              deadline_ms: 20
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceWritten'
+        '201':
+          $ref: '#/components/responses/ResourceCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '409':
+          $ref: '#/components/responses/FileOrigin'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteSite
+      summary: Delete a site
+      tags: [sites]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceDeleted'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/DeleteConflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/policies:
+    get:
+      operationId: listPolicies
+      summary: List policies
+      tags: [policies]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Policies of both origins, ordered by name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/PolicyList'
+              example:
+                items:
+                  - kind: Policy
+                    name: default
+                    origin: file
+                    body: {inspect: true, max_bytes: 131072}
+                    block: {status: 403}
+                    engines:
+                      - {config: ml-default, mode: detect}
+                next_cursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/policies/{name}:
+    parameters:
+      - $ref: '#/components/parameters/NamePath'
+    get:
+      operationId: getPolicy
+      summary: Read a policy
+      tags: [policies]
+      responses:
+        '200':
+          description: The policy.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+              example:
+                kind: Policy
+                name: default
+                origin: api
+                body: {inspect: true, max_bytes: 131072}
+                block: {status: 403}
+                engines:
+                  - {config: ml-default, mode: detect}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      operationId: putPolicy
+      summary: Create or replace a policy
+      description: |
+        Replaces the whole resource; omitted optional fields take their
+        defaults. `name` in the body must equal the path. Each `config` may
+        appear at most once in `engines`. Returns `201` when the policy was
+        created and `200` when it was replaced.
+      tags: [policies]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Policy'
+            example:
+              kind: Policy
+              name: default
+              body: {inspect: true, max_bytes: 131072}
+              block: {status: 403}
+              engines:
+                - {config: ml-default, mode: block}
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceWritten'
+        '201':
+          $ref: '#/components/responses/ResourceCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '409':
+          $ref: '#/components/responses/FileOrigin'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deletePolicy
+      summary: Delete a policy
+      description: Refused with `409` while a site references the policy.
+      tags: [policies]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceDeleted'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/DeleteConflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/policies/{name}/engines/{config}:
+    parameters:
+      - $ref: '#/components/parameters/NamePath'
+      - $ref: '#/components/parameters/ConfigPath'
+    patch:
+      operationId: patchPolicyEngineMode
+      summary: Change the mode of one engine entry in a policy
+      description: |
+        Changes only `mode` of the entry whose `config` is the path's
+        `config`; everything else in the policy stays. This is the one call
+        that switches an engine between `detect` and `block` (spec 14.3
+        step 5). `If-Match` takes the policy's `ETag`, and the response
+        carries the policy's new `ETag`. `404` when the policy has no entry
+        for that config.
+      tags: [policies]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EngineModePatch'
+            example:
+              mode: block
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceWritten'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/FileOrigin'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/engine-configs:
+    get:
+      operationId: listEngineConfigs
+      summary: List engine configs
+      tags: [engine-configs]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Engine configs of both origins, ordered by name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineConfigList'
+              example:
+                items:
+                  - kind: EngineConfig
+                    name: ml-default
+                    origin: file
+                    engine: ml
+                    spec:
+                      model: builtin:general
+                      sensitivity: medium
+                next_cursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/engine-configs/{name}:
+    parameters:
+      - $ref: '#/components/parameters/NamePath'
+    get:
+      operationId: getEngineConfig
+      summary: Read an engine config
+      tags: [engine-configs]
+      responses:
+        '200':
+          description: The engine config.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EngineConfig'
+              example:
+                kind: EngineConfig
+                name: ml-default
+                origin: file
+                engine: ml
+                spec:
+                  model: builtin:general
+                  sensitivity: medium
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      operationId: putEngineConfig
+      summary: Create or replace an engine config
+      description: |
+        Replaces the whole resource. `spec` is validated against
+        `GET /v1/engines/{kind}/schema` for the given `engine`, and the
+        engine instance must build (for example its model artifact must
+        load). Returns `201` when created and `200` when replaced.
+      tags: [engine-configs]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EngineConfig'
+            example:
+              kind: EngineConfig
+              name: ml-strict
+              engine: ml
+              spec:
+                model: builtin:general
+                sensitivity: high
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceWritten'
+        '201':
+          $ref: '#/components/responses/ResourceCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '409':
+          $ref: '#/components/responses/FileOrigin'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteEngineConfig
+      summary: Delete an engine config
+      description: Refused with `409` while a policy or an exception references the config.
+      tags: [engine-configs]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceDeleted'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/DeleteConflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/exceptions:
+    get:
+      operationId: listExceptions
+      summary: List exceptions
+      tags: [exceptions]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Exceptions of both origins, ordered by name.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ExceptionList'
+              example:
+                items:
+                  - kind: Exception
+                    name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-1
+                    origin: api
+                    site: default
+                    engines: [ml-default]
+                    match:
+                      path: {kind: exact, value: /search}
+                      field: {kind: query, name: q}
+                    action: exclude_field
+                    reason: labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                    source_event: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                next_cursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/exceptions/{name}:
+    parameters:
+      - $ref: '#/components/parameters/NamePath'
+    get:
+      operationId: getException
+      summary: Read an exception
+      tags: [exceptions]
+      responses:
+        '200':
+          description: The exception.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Exception'
+              example:
+                kind: Exception
+                name: health-check
+                origin: api
+                site: default
+                engines: [ml-default]
+                match:
+                  path: {kind: prefix, value: /health/}
+                  method: GET
+                action: skip_engine
+                reason: load balancer probes
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    put:
+      operationId: putException
+      summary: Create or replace an exception
+      description: |
+        Replaces the whole resource. An exception without `match.field` must
+        use `action: skip_engine`. Returns `201` when created and `200` when
+        replaced.
+      tags: [exceptions]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IfNoneMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Exception'
+            example:
+              kind: Exception
+              name: health-check
+              site: default
+              engines: [ml-default]
+              match:
+                path: {kind: prefix, value: /health/}
+                method: GET
+              action: skip_engine
+              reason: load balancer probes
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceWritten'
+        '201':
+          $ref: '#/components/responses/ResourceCreated'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '409':
+          $ref: '#/components/responses/FileOrigin'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteException
+      summary: Delete an exception
+      tags: [exceptions]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          $ref: '#/components/responses/ResourceDeleted'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/FileOrigin'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/apply:
+    post:
+      operationId: applyResources
+      summary: Apply several resources as one atomic change set
+      description: |
+        Creates or replaces every resource in `resources` (any kinds, in any
+        order) as one change set: all are validated together with the rest
+        of the active configuration and activated at once, or none is.
+        A resource that is identical to the active one is not reported as
+        changed. With `dry_run=true` the change set is validated and the
+        would-be changes are returned, but nothing is activated and no
+        revision is created. Apply does not delete; use `DELETE` on the
+        resource. Naming a file-origin resource returns `409`. The same
+        kind and name twice in one body is a `422`.
+      tags: [config]
+      parameters:
+        - $ref: '#/components/parameters/DryRun'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ApplyRequest'
+            example:
+              resources:
+                - kind: EngineConfig
+                  name: ml-strict
+                  engine: ml
+                  spec: {model: builtin:general, sensitivity: high}
+                - kind: Policy
+                  name: strict
+                  engines:
+                    - {config: ml-strict, mode: block}
+                - kind: Site
+                  name: shop
+                  policy: strict
+      responses:
+        '200':
+          description: The change set was activated, or validated when `dry_run=true`.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WriteResult'
+              examples:
+                applied:
+                  summary: Activated as revision 8
+                  value:
+                    revision: 8
+                    dry_run: false
+                    changes:
+                      - {kind: EngineConfig, name: ml-strict, operation: created}
+                      - {kind: Policy, name: strict, operation: created}
+                      - {kind: Site, name: shop, operation: created}
+                dry_run:
+                  summary: Validated only; revision 7 stays active
+                  value:
+                    revision: 7
+                    dry_run: true
+                    changes:
+                      - {kind: EngineConfig, name: ml-strict, operation: created}
+                      - {kind: Policy, name: strict, operation: created}
+                      - {kind: Site, name: shop, operation: created}
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '409':
+          $ref: '#/components/responses/FileOrigin'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/reload:
+    post:
+      operationId: reloadResources
+      summary: Re-read file-origin resources
+      description: |
+        Re-reads every file under `resources_dir`, the same as `SIGHUP`. The
+        new file-origin resources are validated together with the
+        api-origin resources and activated atomically. If they are invalid
+        the call returns `422` naming the file and line, and the running
+        configuration stays. No body.
+      tags: [config]
+      responses:
+        '200':
+          description: The files were re-read. A new revision exists only if something changed.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WriteResult'
+              example:
+                revision: 9
+                dry_run: false
+                changes:
+                  - {kind: Policy, name: default, operation: updated}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/revisions:
+    get:
+      operationId: listRevisions
+      summary: List kept revisions
+      description: The daemon keeps the last 50 revisions. Newest first.
+      tags: [config]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Revisions, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RevisionList'
+              example:
+                items:
+                  - revision: 8
+                    time: '2026-12-03T09:12:44.512Z'
+                    cause: rollback
+                    source_revision: 1
+                    changes:
+                      - {kind: Policy, name: default, operation: updated}
+                  - revision: 7
+                    time: '2026-12-03T09:02:10.003Z'
+                    cause: write
+                    source_revision: null
+                    changes:
+                      - {kind: Policy, name: default, operation: updated}
+                next_cursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/revisions/{revision}:
+    parameters:
+      - $ref: '#/components/parameters/RevisionPath'
+    get:
+      operationId: getRevision
+      summary: Read a revision and its full snapshot
+      description: The snapshot holds every resource that was active in that revision, of both origins.
+      tags: [config]
+      responses:
+        '200':
+          description: The revision with its snapshot. A revision never changes.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Revision'
+              example:
+                revision: 1
+                time: '2026-12-03T08:00:00.120Z'
+                cause: start
+                source_revision: null
+                changes:
+                  - {kind: EngineConfig, name: ml-default, operation: created}
+                  - {kind: Policy, name: default, operation: created}
+                  - {kind: Site, name: default, operation: created}
+                resources:
+                  - kind: EngineConfig
+                    name: ml-default
+                    origin: file
+                    engine: ml
+                    spec: {model: builtin:general, sensitivity: medium}
+                  - kind: Policy
+                    name: default
+                    origin: file
+                    body: {inspect: true, max_bytes: 131072}
+                    block: {status: 403}
+                    engines:
+                      - {config: ml-default, mode: detect}
+                  - kind: Site
+                    name: default
+                    origin: file
+                    policy: default
+                    fail_mode: open
+                    deadline_ms: 20
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/revisions/{revision}/rollback:
+    parameters:
+      - $ref: '#/components/parameters/RevisionPath'
+    post:
+      operationId: rollbackRevision
+      summary: Activate an earlier revision's api-origin resources as a new revision
+      description: |
+        Replaces the active api-origin resources with those of the given
+        revision; file-origin resources stay as the files are now. The
+        result is validated like any change set (`422` if, for example, a
+        snapshot resource references a file-origin resource that no longer
+        exists) and activated as a new revision. Rolling back to a revision
+        whose api-origin resources equal the active ones changes nothing.
+        `404` if the revision is no longer kept. No body.
+      tags: [config]
+      responses:
+        '200':
+          description: The snapshot was activated.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WriteResult'
+              example:
+                revision: 8
+                dry_run: false
+                changes:
+                  - {kind: Policy, name: default, operation: updated}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/artifacts:
+    get:
+      operationId: listArtifacts
+      summary: List artifacts
+      description: Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`.
+      tags: [artifacts]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Artifacts.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactList'
+              example:
+                items:
+                  - ref: builtin:general
+                    digest: sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                    builtin: true
+                    size_bytes: 48234112
+                    created_at: '2026-12-01T12:00:00.000Z'
+                    revisions: [1, 2, 3]
+                next_cursor: null
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    post:
+      operationId: uploadArtifact
+      summary: Upload an artifact
+      description: |
+        The body is the artifact's bytes. The daemon stores them under
+        `state_dir/artifacts/`, addressed by their SHA-256 digest, and
+        returns the metadata; reference it from an engine config as
+        `sha256:<digest>`. The contents are verified when an engine config
+        that references the artifact is validated, not at upload. Uploading
+        bytes that are already stored returns `200` with the existing
+        artifact; a new artifact returns `201`. Uploading creates no
+        revision, because artifacts are not part of the configuration until
+        a resource references them.
+      tags: [artifacts]
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              contentMediaType: application/octet-stream
+      responses:
+        '200':
+          description: The same bytes were already stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Artifact'
+              example:
+                ref: sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+                digest: sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+                builtin: false
+                size_bytes: 51200381
+                created_at: '2026-12-03T09:30:00.000Z'
+                revisions: []
+        '201':
+          description: The artifact was stored.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Artifact'
+              example:
+                ref: sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+                digest: sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae
+                builtin: false
+                size_bytes: 51200381
+                created_at: '2026-12-03T09:30:00.000Z'
+                revisions: []
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/artifacts/{ref}:
+    parameters:
+      - $ref: '#/components/parameters/ArtifactRefPath'
+    get:
+      operationId: getArtifact
+      summary: Read an artifact's metadata
+      tags: [artifacts]
+      responses:
+        '200':
+          description: The artifact's metadata.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Artifact'
+              example:
+                ref: builtin:general
+                digest: sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+                builtin: true
+                size_bytes: 48234112
+                created_at: '2026-12-01T12:00:00.000Z'
+                revisions: [1, 2, 3]
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+    delete:
+      operationId: deleteArtifact
+      summary: Delete an uploaded artifact
+      description: |
+        Refused with `409` while any kept revision references the artifact
+        (`in-use`, naming the revisions) and for packaged artifacts
+        (`builtin-artifact`). Deleting creates no revision.
+      tags: [artifacts]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '204':
+          description: The artifact was deleted.
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/ArtifactConflict'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/events:
+    get:
+      operationId: listEvents
+      summary: Query events
+      description: |
+        Events newest first (by `time`, then `id`). All filters are optional
+        and combine with AND. Items are summaries; read one event with
+        `GET /v1/events/{id}` for headers, body and decisions.
+      tags: [events]
+      parameters:
+        - $ref: '#/components/parameters/Since'
+        - $ref: '#/components/parameters/Until'
+        - $ref: '#/components/parameters/SiteFilter'
+        - $ref: '#/components/parameters/ActionFilter'
+        - $ref: '#/components/parameters/EngineFilter'
+        - $ref: '#/components/parameters/ReasonFilter'
+        - $ref: '#/components/parameters/MinScore'
+        - $ref: '#/components/parameters/LabelFilter'
+        - $ref: '#/components/parameters/ClientFilter'
+        - $ref: '#/components/parameters/PathFilter'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Matching events, newest first.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventList'
+              example:
+                items:
+                  - id: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                    time: '2026-12-03T09:15:30.123Z'
+                    site: default
+                    client: {peer: unix, address: 203.0.113.7}
+                    method: GET
+                    target: /search?q=1%27%20OR%201%3D1--
+                    action: allow
+                    failure_reason: null
+                    score: 0.97
+                    reasons: [ml.sqli]
+                    flags: [would_block]
+                    label: none
+                    revision: 7
+                next_cursor: 'eyJ0IjoiMjAyNi0xMi0wM1QwOToxNTozMC4xMjNaIn0'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/events/summary:
+    get:
+      operationId: getEventSummary
+      summary: Count events grouped by one dimension
+      description: |
+        Counts the events that match the filters (the same filters as
+        `GET /v1/events`), grouped by `group_by`, largest group first. At
+        most `limit` groups are returned; the events in the remaining groups
+        are counted in `other_count`. `since` defaults to `24h`.
+      tags: [events]
+      parameters:
+        - $ref: '#/components/parameters/GroupBy'
+        - $ref: '#/components/parameters/Since'
+        - $ref: '#/components/parameters/Until'
+        - $ref: '#/components/parameters/SiteFilter'
+        - $ref: '#/components/parameters/ActionFilter'
+        - $ref: '#/components/parameters/EngineFilter'
+        - $ref: '#/components/parameters/ReasonFilter'
+        - $ref: '#/components/parameters/MinScore'
+        - $ref: '#/components/parameters/LabelFilter'
+        - $ref: '#/components/parameters/ClientFilter'
+        - $ref: '#/components/parameters/PathFilter'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Counts per group.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EventSummaryReport'
+              example:
+                group_by: reason
+                since: '2026-12-02T09:20:00.000Z'
+                until: '2026-12-03T09:20:00.000Z'
+                total: 1290
+                groups:
+                  - {key: ml.sqli, count: 1102}
+                  - {key: ml.xss, count: 180}
+                other_count: 8
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/events/{id}:
+    parameters:
+      - $ref: '#/components/parameters/EventIdPath'
+    get:
+      operationId: getEvent
+      summary: Read one event in full
+      tags: [events]
+      responses:
+        '200':
+          description: The event. Its `ETag` changes when its label changes.
+          headers:
+            ETag:
+              $ref: '#/components/headers/ETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Event'
+              example:
+                id: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                time: '2026-12-03T09:15:30.123Z'
+                site: default
+                client: {peer: unix, address: 203.0.113.7}
+                method: GET
+                target: /search?q=1%27%20OR%201%3D1--
+                headers:
+                  - {name: Host, value: shop.example.com}
+                  - {name: User-Agent, value: curl/8.5.0}
+                  - {name: Cookie, value: '[redacted 41 bytes]'}
+                body:
+                  state: none
+                  size_bytes: 0
+                  prefix_base64: ''
+                decisions:
+                  - config: ml-default
+                    engine: ml
+                    mode: detect
+                    phase: request_headers
+                    duration_ms: 1.84
+                    failure_reason: null
+                    decision:
+                      verdict: block
+                      score: 0.97
+                      reason: ml.sqli
+                      message: query parameter q looks like SQL injection
+                      findings:
+                        - field: {kind: query, name: q}
+                          class: sqli
+                          score: 0.97
+                          range: {start: 0, end: 12}
+                      tags: []
+                action: allow
+                failure_reason: null
+                duration_ms: 2.31
+                revision: 7
+                flags: [would_block]
+                label: none
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+  /v1/events/{id}/label:
+    parameters:
+      - $ref: '#/components/parameters/EventIdPath'
+    post:
+      operationId: labelEvent
+      summary: Set an event's label, optionally creating exceptions
+      description: |
+        Sets `label`. With `label: legit` and `create_exception: true`, the
+        daemon derives exceptions with origin `api` from the event (spec
+        7.3.4): for each distinct field named by a finding, one Exception
+        with the event's `site`, `match.path` exact on the event's path,
+        `match.field` that field, `action: exclude_field`, `engines` the
+        configs whose findings named the field, and `source_event` the
+        event id. They are named `event-<id in lowercase>-<n>`, `n` counting
+        from 1 in the order the fields first appear in `decisions`, and are
+        activated as one change set (one revision). Labelling the same
+        event again replaces them. If the event has no findings, no
+        exception is created and `exception_outcome` is `no_findings`.
+        `create_exception: true` with any label other than `legit` is a
+        `422`.
+      tags: [events]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LabelRequest'
+            example:
+              label: legit
+              create_exception: true
+      responses:
+        '200':
+          description: The label was set.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LabelResult'
+              examples:
+                created:
+                  summary: One exception created
+                  value:
+                    revision: 9
+                    dry_run: false
+                    changes:
+                      - {kind: Exception, name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-1, operation: created}
+                    id: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                    label: legit
+                    exception_outcome: created
+                    exceptions:
+                      - kind: Exception
+                        name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-1
+                        origin: api
+                        site: default
+                        engines: [ml-default]
+                        match:
+                          path: {kind: exact, value: /search}
+                          field: {kind: query, name: q}
+                        action: exclude_field
+                        reason: labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                        source_event: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                no_findings:
+                  summary: The event had no findings
+                  value:
+                    revision: 8
+                    dry_run: false
+                    changes: []
+                    id: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                    label: legit
+                    exception_outcome: no_findings
+                    exceptions: []
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/ForbiddenOrigin'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/FileOrigin'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMediaType'
+        '422':
+          $ref: '#/components/responses/ValidationFailed'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+
+components:
+  securitySchemes:
+    bearer:
+      type: http
+      scheme: bearer
+      description: |
+        The token from `api.token_file` (generated on first start, 256 bits).
+        Not needed when the daemon runs with `api.auth: none`.
+
+  headers:
+    ETag:
+      description: Strong entity tag of the resource. Send it back in `If-Match`.
+      schema:
+        type: string
+      example: '"5f2b1c9e"'
+    RetryAfter:
+      description: Seconds to wait before trying again.
+      schema:
+        type: integer
+        minimum: 1
+      example: 1
+    WWWAuthenticate:
+      description: The authentication scheme the API expects.
+      schema:
+        type: string
+      example: Bearer
+
+  parameters:
+    NamePath:
+      name: name
+      in: path
+      required: true
+      description: The resource name.
+      schema:
+        $ref: '#/components/schemas/Name'
+    ConfigPath:
+      name: config
+      in: path
+      required: true
+      description: The name of the EngineConfig whose entry in the policy is changed.
+      schema:
+        $ref: '#/components/schemas/Name'
+    EngineKindPath:
+      name: kind
+      in: path
+      required: true
+      description: The engine kind, such as `ml`.
+      schema:
+        $ref: '#/components/schemas/EngineKind'
+    RevisionPath:
+      name: revision
+      in: path
+      required: true
+      description: The revision number.
+      schema:
+        $ref: '#/components/schemas/RevisionNumber'
+    ArtifactRefPath:
+      name: ref
+      in: path
+      required: true
+      description: The artifact reference, `sha256:<digest>` or `builtin:<name>`.
+      schema:
+        $ref: '#/components/schemas/ArtifactRef'
+    EventIdPath:
+      name: id
+      in: path
+      required: true
+      description: The event id, which is the transaction's ULID.
+      schema:
+        $ref: '#/components/schemas/Ulid'
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      description: |
+        Opaque cursor from a previous page's `next_cursor`. Valid only with
+        the same filters it was issued for; anything else is a `400`.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 1024
+    Limit:
+      name: limit
+      in: query
+      required: false
+      description: Maximum number of items (or groups) to return. A value above 1000 is a `400`.
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 1000
+        default: 100
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      description: |
+        The `ETag` of the resource as last read. On a mismatch the write
+        returns `412` and changes nothing. `*` means "the resource must
+        exist". Optional; without it the write is unconditional.
+      schema:
+        type: string
+      example: '"5f2b1c9e"'
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      description: |
+        Only `*` is accepted: the `PUT` creates the resource and fails with
+        `412` if it already exists. Any other value is a `400`.
+      schema:
+        type: string
+        const: '*'
+    DryRun:
+      name: dry_run
+      in: query
+      required: false
+      description: Validate only; activate nothing.
+      schema:
+        type: boolean
+        default: false
+    Since:
+      name: since
+      in: query
+      required: false
+      description: |
+        Only events at or after this point: an RFC 3339 time, or a duration
+        back from now made of a positive integer and a unit `s`, `m`, `h`
+        or `d` (such as `15m`).
+      schema:
+        $ref: '#/components/schemas/TimeFilter'
+      example: 15m
+    Until:
+      name: until
+      in: query
+      required: false
+      description: Only events before this point (exclusive). Same formats as `since`. Defaults to now.
+      schema:
+        $ref: '#/components/schemas/TimeFilter'
+      example: '2026-12-03T10:00:00.000Z'
+    SiteFilter:
+      name: site
+      in: query
+      required: false
+      description: Only events of this site.
+      schema:
+        $ref: '#/components/schemas/Name'
+    ActionFilter:
+      name: action
+      in: query
+      required: false
+      description: Only events with this final action.
+      schema:
+        $ref: '#/components/schemas/Action'
+    EngineFilter:
+      name: engine
+      in: query
+      required: false
+      description: Only events with at least one decision from an engine of this kind.
+      schema:
+        $ref: '#/components/schemas/EngineKind'
+    ReasonFilter:
+      name: reason
+      in: query
+      required: false
+      description: Only events with at least one decision whose `reason` equals this code exactly.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 128
+      example: ml.sqli
+    MinScore:
+      name: min_score
+      in: query
+      required: false
+      description: Only events with at least one decision whose `score` is at or above this value.
+      schema:
+        $ref: '#/components/schemas/Score'
+    LabelFilter:
+      name: label
+      in: query
+      required: false
+      description: Only events with this label.
+      schema:
+        $ref: '#/components/schemas/Label'
+    ClientFilter:
+      name: client
+      in: query
+      required: false
+      description: Only events whose `client.address` equals this IP address or lies in this CIDR range.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 64
+      example: 203.0.113.0/24
+    PathFilter:
+      name: path
+      in: query
+      required: false
+      description: Only events whose request path (the target without its query) starts with this prefix.
+      schema:
+        type: string
+        minLength: 1
+        maxLength: 2048
+      example: /search
+    GroupBy:
+      name: group_by
+      in: query
+      required: true
+      description: |
+        The dimension to group by: `reason` (each decision's reason; an
+        event with several reasons counts once in each), `path` (the target
+        without its query), `client` (`client.address`) or `site`.
+      schema:
+        type: string
+        enum: [reason, path, client, site]
+
+  responses:
+    ResourceWritten:
+      description: The resource was replaced or changed.
+      headers:
+        ETag:
+          $ref: '#/components/headers/ETag'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WriteResult'
+          example:
+            revision: 8
+            dry_run: false
+            changes:
+              - {kind: Policy, name: default, operation: updated}
+    ResourceCreated:
+      description: The resource was created.
+      headers:
+        ETag:
+          $ref: '#/components/headers/ETag'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WriteResult'
+          example:
+            revision: 8
+            dry_run: false
+            changes:
+              - {kind: Site, name: shop, operation: created}
+    ResourceDeleted:
+      description: The resource was deleted.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/WriteResult'
+          example:
+            revision: 10
+            dry_run: false
+            changes:
+              - {kind: Site, name: shop, operation: deleted}
+    BadRequest:
+      description: |
+        `urn:shrike:problem:bad-request`: the request is malformed (the body
+        is not JSON, a query or path parameter is invalid, the cursor does not
+        fit the query).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:bad-request
+            title: The request is malformed
+            status: 400
+            detail: 'invalid query parameter limit: 5000 is above the maximum 1000'
+    Unauthorized:
+      description: |
+        `urn:shrike:problem:unauthorized`: the bearer token is missing or
+        wrong.
+      headers:
+        WWW-Authenticate:
+          $ref: '#/components/headers/WWWAuthenticate'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:unauthorized
+            title: Authentication is required
+            status: 401
+            detail: 'missing or invalid bearer token: send Authorization: Bearer <token> with the token from api.token_file'
+    ForbiddenOrigin:
+      description: |
+        `urn:shrike:problem:forbidden-origin`: the request carries an `Origin`
+        header, or its `Host` is not the daemon's listen address (request
+        forgery defence, spec 12.1).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:forbidden-origin
+            title: Cross-origin requests are refused
+            status: 403
+            detail: 'request has an Origin header: the admin API refuses browser cross-origin requests'
+    NotFound:
+      description: '`urn:shrike:problem:not-found`: nothing exists at this path.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:not-found
+            title: The resource does not exist
+            status: 404
+            detail: Site "shop" does not exist
+    FileOrigin:
+      description: |
+        `urn:shrike:problem:file-origin`: the target resource was loaded from
+        a file under `resources_dir` and is read-only through the API. `file`
+        names the file.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:file-origin
+            title: The resource is defined in a file
+            status: 409
+            detail: Policy "default" is defined in /etc/shrike/resources/default.yaml; edit the file and reload
+            file: /etc/shrike/resources/default.yaml
+    DeleteConflict:
+      description: |
+        `urn:shrike:problem:file-origin` (the resource is defined in a file,
+        named in `file`) or `urn:shrike:problem:in-use` (other resources
+        reference it, named in `referrers`).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            in_use:
+              summary: Referenced by a site
+              value:
+                type: urn:shrike:problem:in-use
+                title: The resource is in use
+                status: 409
+                detail: 'cannot delete Policy "default": used by Site "default"'
+                referrers:
+                  - {kind: Site, name: default}
+            file_origin:
+              summary: Defined in a file
+              value:
+                type: urn:shrike:problem:file-origin
+                title: The resource is defined in a file
+                status: 409
+                detail: Policy "default" is defined in /etc/shrike/resources/default.yaml; edit the file and reload
+                file: /etc/shrike/resources/default.yaml
+    ArtifactConflict:
+      description: |
+        `urn:shrike:problem:in-use` (kept revisions reference the artifact,
+        named in `revisions`) or `urn:shrike:problem:builtin-artifact` (a
+        packaged artifact cannot be deleted).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          examples:
+            in_use:
+              summary: Referenced by kept revisions
+              value:
+                type: urn:shrike:problem:in-use
+                title: The resource is in use
+                status: 409
+                detail: 'cannot delete artifact sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae: referenced by revisions 8, 9'
+                revisions: [8, 9]
+            builtin:
+              summary: A packaged artifact
+              value:
+                type: urn:shrike:problem:builtin-artifact
+                title: Packaged artifacts cannot be deleted
+                status: 409
+                detail: 'cannot delete builtin:general: it is installed by the shrike package'
+    PreconditionFailed:
+      description: |
+        `urn:shrike:problem:precondition-failed`: `If-Match` does not match
+        the current `ETag`, or `If-None-Match: *` was sent and the resource
+        exists. Nothing was changed; read the resource again and retry.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:precondition-failed
+            title: The resource has changed
+            status: 412
+            detail: Policy "default" has changed since it was read; read it again and retry
+    PayloadTooLarge:
+      description: |
+        `urn:shrike:problem:payload-too-large`: the body is larger than the
+        limit, which `detail` states (1 MiB for JSON bodies).
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:payload-too-large
+            title: The request body is too large
+            status: 413
+            detail: request body is larger than 1048576 bytes
+    UnsupportedMediaType:
+      description: |
+        `urn:shrike:problem:unsupported-media-type`: the body's
+        `Content-Type` is not the one the operation accepts.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:unsupported-media-type
+            title: The content type is not supported
+            status: 415
+            detail: 'Content-Type text/plain is not accepted here: send application/json'
+    ValidationFailed:
+      description: |
+        `urn:shrike:problem:validation-failed`: the change set is invalid (a
+        schema violation, an unknown key, a reference that does not resolve,
+        an engine config that does not build). `errors` lists every failing
+        path. Nothing was changed.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:validation-failed
+            title: The configuration is invalid
+            status: 422
+            detail: 2 errors in the change set; nothing was changed
+            errors:
+              - path: /resources/1/engines/0/config
+                message: EngineConfig "ml-strct" does not exist (did you mean ml-strict?)
+              - path: /resources/2/fail_mode
+                message: 'invalid value "half": expected open or closed'
+    RateLimited:
+      description: |
+        `urn:shrike:problem:rate-limited`: more than 10 failed authentication
+        attempts per second across the API. Requests with a valid token are
+        not limited.
+      headers:
+        Retry-After:
+          $ref: '#/components/headers/RetryAfter'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:rate-limited
+            title: Too many failed authentication attempts
+            status: 429
+            detail: too many failed authentication attempts; retry after 1 second
+    InternalError:
+      description: '`urn:shrike:problem:internal-error`: an unexpected failure in the daemon. Nothing was changed.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:internal-error
+            title: Internal error
+            status: 500
+            detail: 'writing revision 9 to /var/lib/shrike: no space left on device'
+    Unavailable:
+      description: '`urn:shrike:problem:unavailable`: the daemon cannot serve verdicts now.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:unavailable
+            title: The daemon cannot serve verdicts
+            status: 503
+            detail: no engine is ready; see GET /v1/status
+
+  schemas:
+    # --- Scalars -----------------------------------------------------------
+    Name:
+      description: An RFC 1123 label, used for resource and site names.
+      type: string
+      pattern: '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$'
+      maxLength: 63
+      examples: [default]
+    EngineKind:
+      description: An engine kind, such as `ml` or `noop`.
+      type: string
+      pattern: '^[a-z][a-z0-9_]{0,62}$'
+      examples: [ml]
+    Ulid:
+      description: A ULID in canonical form (26 characters, Crockford base32, upper case).
+      type: string
+      pattern: '^[0-9A-HJKMNP-TV-Z]{26}$'
+      examples: [01JDZ3K7Q4R8S6T2V9W5X1Y0AB]
+    RevisionNumber:
+      description: A revision number. Revisions count up from 1 and are never reused.
+      type: integer
+      format: int64
+      minimum: 1
+      examples: [7]
+    Timestamp:
+      description: A point in time, RFC 3339 in UTC with milliseconds.
+      type: string
+      format: date-time
+      examples: ['2026-12-03T09:15:30.123Z']
+    TimeFilter:
+      description: An RFC 3339 time, or a duration back from now such as `15m` (units `s`, `m`, `h`, `d`).
+      type: string
+      anyOf:
+        - format: date-time
+        - pattern: '^[1-9][0-9]{0,8}(s|m|h|d)$'
+    DurationMs:
+      description: A duration in milliseconds; fractions allowed.
+      type: number
+      minimum: 0
+      examples: [1.84]
+    Score:
+      description: A score from 0 to 1; higher means more likely an attack.
+      type: number
+      minimum: 0
+      maximum: 1
+      examples: [0.97]
+    ArtifactRef:
+      description: An artifact reference, `sha256:<64 hex digits>` for uploads or `builtin:<name>` for packaged artifacts.
+      type: string
+      pattern: '^(sha256:[0-9a-f]{64}|builtin:[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)$'
+      examples: ['builtin:general']
+    Digest:
+      description: A SHA-256 digest as `sha256:<64 lowercase hex digits>`.
+      type: string
+      pattern: '^sha256:[0-9a-f]{64}$'
+      examples: ['sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08']
+    NextCursor:
+      description: Cursor for the next page, or `null` on the last page.
+      type: [string, 'null']
+      examples: [null]
+
+    # --- Enumerations ------------------------------------------------------
+    Origin:
+      description: |
+        Where a resource comes from: `file` (loaded from `resources_dir`,
+        read-only through the API) or `api` (created through the API). Read
+        only; a value sent by a client is ignored. Milestone M5 adds a third
+        value for resources delivered by the control plane.
+      type: string
+      enum: [file, api]
+      readOnly: true
+    Mode:
+      description: How a policy applies an engine (spec 3.5).
+      type: string
+      enum: ['off', detect, block]
+    FailMode:
+      description: What happens when the deadline passes or an engine fails.
+      type: string
+      enum: [open, closed]
+    LocationKind:
+      description: The location kind of a request field (spec 3.2).
+      type: string
+      enum: [path, query, query_name, header, cookie, form, form_name, json, json_name, multipart, body_raw]
+    Verdict:
+      description: What one engine returned for a phase.
+      type: string
+      enum: [pass, block, allow]
+    Action:
+      description: The final outcome of a transaction.
+      type: string
+      enum: [allow, block, fail_open, fail_closed]
+    FailureReason:
+      description: Why the fail mode was applied or an engine produced no decision.
+      type: string
+      enum: [deadline, engine_error, overloaded]
+    Label:
+      description: An operator's classification of an event.
+      type: string
+      enum: [none, legit, attack]
+    Phase:
+      description: The phase in which an engine decided (spec 3.3).
+      type: string
+      enum: [request_headers, request_body]
+    ResourceKind:
+      description: The kind of a resource.
+      type: string
+      enum: [Site, Policy, EngineConfig, Exception]
+
+    # --- Resources ---------------------------------------------------------
+    Site:
+      description: Binds a connector's site name to a policy.
+      type: object
+      additionalProperties: false
+      required: [kind, name, policy]
+      properties:
+        kind:
+          type: string
+          const: Site
+        name:
+          $ref: '#/components/schemas/Name'
+        origin:
+          $ref: '#/components/schemas/Origin'
+        policy:
+          description: Name of the Policy this site uses.
+          allOf:
+            - $ref: '#/components/schemas/Name'
+        fail_mode:
+          description: '`open` allows and `closed` blocks with status 503 when the deadline passes or an engine fails.'
+          default: open
+          allOf:
+            - $ref: '#/components/schemas/FailMode'
+        deadline_ms:
+          description: Time from receipt of the headers after which the daemon stops waiting for engines.
+          type: number
+          exclusiveMinimum: 0
+          default: 20
+    Policy:
+      description: An ordered list of engine entries and the request handling around them.
+      type: object
+      additionalProperties: false
+      required: [kind, name, engines]
+      properties:
+        kind:
+          type: string
+          const: Policy
+        name:
+          $ref: '#/components/schemas/Name'
+        origin:
+          $ref: '#/components/schemas/Origin'
+        body:
+          $ref: '#/components/schemas/PolicyBody'
+        block:
+          $ref: '#/components/schemas/PolicyBlock'
+        engines:
+          description: Engine entries in the order they run. Each `config` appears at most once. May be empty.
+          type: array
+          items:
+            $ref: '#/components/schemas/PolicyEngine'
+    PolicyBody:
+      description: Request body inspection.
+      type: object
+      additionalProperties: false
+      properties:
+        inspect:
+          description: Request the body from the connector when an engine needs it.
+          type: boolean
+          default: true
+        max_bytes:
+          description: Largest body prefix that is inspected.
+          type: integer
+          minimum: 0
+          default: 131072
+    PolicyBlock:
+      description: The response sent when a request is blocked.
+      type: object
+      additionalProperties: false
+      properties:
+        status:
+          description: HTTP status of the block response.
+          type: integer
+          minimum: 400
+          maximum: 599
+          default: 403
+    PolicyEngine:
+      description: One engine entry of a policy.
+      type: object
+      additionalProperties: false
+      required: [config, mode]
+      properties:
+        config:
+          description: Name of the EngineConfig to run.
+          allOf:
+            - $ref: '#/components/schemas/Name'
+        mode:
+          $ref: '#/components/schemas/Mode'
+    EngineConfig:
+      description: Engine-specific settings, validated against the engine's schema.
+      type: object
+      additionalProperties: false
+      required: [kind, name, engine]
+      properties:
+        kind:
+          type: string
+          const: EngineConfig
+        name:
+          $ref: '#/components/schemas/Name'
+        origin:
+          $ref: '#/components/schemas/Origin'
+        engine:
+          $ref: '#/components/schemas/EngineKind'
+        spec:
+          description: |
+            Settings for the engine, validated against
+            `GET /v1/engines/{kind}/schema`. Omitted keys take the engine's
+            defaults.
+          type: object
+          default: {}
+    Exception:
+      description: |
+        A scoped exemption (spec 6.4). `engines` holds EngineConfig names,
+        the same names as `Policy.engines[].config`. An exception without
+        `match.field` must use `action: skip_engine`.
+      type: object
+      additionalProperties: false
+      required: [kind, name, site, engines, match, action]
+      properties:
+        kind:
+          type: string
+          const: Exception
+        name:
+          $ref: '#/components/schemas/Name'
+        origin:
+          $ref: '#/components/schemas/Origin'
+        site:
+          description: Name of the Site the exception applies to.
+          allOf:
+            - $ref: '#/components/schemas/Name'
+        engines:
+          description: Names of the EngineConfigs the exception applies to.
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/Name'
+        match:
+          $ref: '#/components/schemas/ExceptionMatch'
+        action:
+          description: '`skip_engine`: the engines are not called for matching requests. `exclude_field`: the matching field is hidden from the engines.'
+          type: string
+          enum: [skip_engine, exclude_field]
+        reason:
+          description: Why the exception exists, for people.
+          type: string
+          maxLength: 1024
+          default: ''
+        source_event:
+          description: The event the exception was derived from, if any.
+          allOf:
+            - $ref: '#/components/schemas/Ulid'
+      # An exception without match.field must use skip_engine (spec 6.4).
+      # The explicit additionalProperties: true keep these partial
+      # subschemas from being read as closed objects.
+      if:
+        type: object
+        additionalProperties: true
+        properties:
+          match:
+            type: object
+            additionalProperties: true
+            not:
+              type: object
+              additionalProperties: true
+              properties:
+                field: true
+              required: [field]
+      then:
+        type: object
+        additionalProperties: true
+        properties:
+          action:
+            const: skip_engine
+    ExceptionMatch:
+      description: Which requests (and fields) an exception matches. All given conditions must hold; at least one is required.
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        path:
+          $ref: '#/components/schemas/PathMatch'
+        method:
+          description: The request method, compared exactly.
+          type: string
+          pattern: '^[A-Z]{1,16}$'
+          examples: [POST]
+        field:
+          $ref: '#/components/schemas/FieldRef'
+    PathMatch:
+      description: |
+        Matches the request path (the target without its query). `exact`
+        compares the whole path, `prefix` its beginning, `pattern` the whole
+        path where `*` matches any run of characters, `/` included.
+      type: object
+      additionalProperties: false
+      required: [kind, value]
+      properties:
+        kind:
+          type: string
+          enum: [exact, prefix, pattern]
+        value:
+          type: string
+          minLength: 1
+          maxLength: 2048
+          pattern: '^/'
+    FieldRef:
+      description: |
+        A request field by location kind and name. `name` is the parameter,
+        header, cookie or JSON path name; it is the empty string for kinds
+        that have no name (`path`, `body_raw`). Header names compare without
+        regard to case; other names compare exactly.
+      type: object
+      additionalProperties: false
+      required: [kind, name]
+      properties:
+        kind:
+          $ref: '#/components/schemas/LocationKind'
+        name:
+          type: string
+          maxLength: 1024
+    Resource:
+      description: Any resource, selected by `kind`.
+      oneOf:
+        - $ref: '#/components/schemas/Site'
+        - $ref: '#/components/schemas/Policy'
+        - $ref: '#/components/schemas/EngineConfig'
+        - $ref: '#/components/schemas/Exception'
+      discriminator:
+        propertyName: kind
+        mapping:
+          Site: '#/components/schemas/Site'
+          Policy: '#/components/schemas/Policy'
+          EngineConfig: '#/components/schemas/EngineConfig'
+          Exception: '#/components/schemas/Exception'
+
+    # --- Lists ---------------------------------------------------------------
+    SiteList:
+      description: A page of sites.
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Site'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    PolicyList:
+      description: A page of policies.
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Policy'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    EngineConfigList:
+      description: A page of engine configs.
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EngineConfig'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    ExceptionList:
+      description: A page of exceptions.
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Exception'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    EngineList:
+      description: A page of engine kinds.
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Engine'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    RevisionList:
+      description: A page of revisions, without snapshots.
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/RevisionSummary'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    ArtifactList:
+      description: A page of artifacts.
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Artifact'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    EventList:
+      description: A page of event summaries.
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/EventListItem'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+
+    # --- Writes --------------------------------------------------------------
+    WriteResult:
+      description: |
+        The result of every write. `revision` is the active revision after
+        the call: a new number when the configuration changed, the
+        unchanged current number when it did not (no change, or
+        `dry_run`).
+      type: object
+      required: [revision, dry_run, changes]
+      properties:
+        revision:
+          $ref: '#/components/schemas/RevisionNumber'
+        dry_run:
+          description: True when nothing was activated because `dry_run=true` was given.
+          type: boolean
+        changes:
+          description: The resources that changed (or would change, for a dry run), in no particular order.
+          type: array
+          items:
+            $ref: '#/components/schemas/Change'
+    Change:
+      description: One resource changed by a write.
+      type: object
+      required: [kind, name, operation]
+      properties:
+        kind:
+          $ref: '#/components/schemas/ResourceKind'
+        name:
+          $ref: '#/components/schemas/Name'
+        operation:
+          type: string
+          enum: [created, updated, deleted]
+    ApplyRequest:
+      description: A change set of resources of any kind.
+      type: object
+      additionalProperties: false
+      required: [resources]
+      properties:
+        resources:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/Resource'
+    EngineModePatch:
+      description: The new mode of one engine entry.
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          $ref: '#/components/schemas/Mode'
+    LabelRequest:
+      description: The label to set.
+      type: object
+      additionalProperties: false
+      required: [label]
+      properties:
+        label:
+          $ref: '#/components/schemas/Label'
+        create_exception:
+          description: With `label` set to `legit`, derive exceptions from the event's findings.
+          type: boolean
+          default: false
+    LabelResult:
+      description: |
+        A `WriteResult` plus the event's new label and the exceptions it
+        created. `exception_outcome` is `created` (see `exceptions`),
+        `no_findings` (the event had no findings, so none was created) or
+        `not_requested` (`create_exception` was false).
+      allOf:
+        - $ref: '#/components/schemas/WriteResult'
+        - type: object
+          required: [id, label, exception_outcome, exceptions]
+          properties:
+            id:
+              $ref: '#/components/schemas/Ulid'
+            label:
+              $ref: '#/components/schemas/Label'
+            exception_outcome:
+              type: string
+              enum: [created, no_findings, not_requested]
+            exceptions:
+              description: The exceptions created or replaced, as stored.
+              type: array
+              items:
+                $ref: '#/components/schemas/Exception'
+
+    # --- Status and engines --------------------------------------------------
+    Status:
+      description: The daemon's identity, revision and health.
+      type: object
+      required: [version, commit, instance, started_at, revision, connectors, engines]
+      properties:
+        version:
+          description: The daemon's version.
+          type: string
+        commit:
+          description: The source commit it was built from.
+          type: string
+        instance:
+          $ref: '#/components/schemas/Instance'
+        started_at:
+          description: When the daemon process started. Uptime is the server's now minus this.
+          allOf:
+            - $ref: '#/components/schemas/Timestamp'
+        revision:
+          description: The active revision.
+          allOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+        connectors:
+          description: Connected connectors, one entry per connection.
+          type: array
+          items:
+            $ref: '#/components/schemas/Connector'
+        engines:
+          description: Health of each engine instance (one per EngineConfig used by an active policy).
+          type: array
+          items:
+            $ref: '#/components/schemas/EngineHealth'
+    Instance:
+      description: The instance identity from `shriked.yaml`.
+      type: object
+      required: [name, labels]
+      properties:
+        name:
+          $ref: '#/components/schemas/Name'
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+    Connector:
+      description: One connector connection.
+      type: object
+      required: [kind, peer, connected_at, streams_in_flight]
+      properties:
+        kind:
+          description: The transport.
+          type: string
+          enum: [unix, tcp]
+        peer:
+          description: The peer, for people (a process id for unix sockets, address and port for TCP).
+          type: string
+        connected_at:
+          $ref: '#/components/schemas/Timestamp'
+        streams_in_flight:
+          type: integer
+          minimum: 0
+    EngineHealth:
+      description: Health of one engine instance.
+      type: object
+      required: [config, engine, state, reason]
+      properties:
+        config:
+          $ref: '#/components/schemas/Name'
+        engine:
+          $ref: '#/components/schemas/EngineKind'
+        state:
+          type: string
+          enum: [ready, degraded, failed]
+        reason:
+          description: Why the state is not `ready`; `null` when it is.
+          type: [string, 'null']
+    Engine:
+      description: A registered engine kind.
+      type: object
+      required: [kind, version, phases]
+      properties:
+        kind:
+          $ref: '#/components/schemas/EngineKind'
+        version:
+          type: string
+        phases:
+          description: The phases the engine declared.
+          type: array
+          items:
+            type: string
+            enum: [request_headers, request_body, log]
+    EngineSchema:
+      description: A JSON Schema (draft 2020-12) document.
+      type: object
+
+    # --- Revisions -----------------------------------------------------------
+    RevisionSummary:
+      description: A revision without its snapshot.
+      type: object
+      required: [revision, time, cause, source_revision, changes]
+      properties:
+        revision:
+          $ref: '#/components/schemas/RevisionNumber'
+        time:
+          description: When the revision was activated.
+          allOf:
+            - $ref: '#/components/schemas/Timestamp'
+        cause:
+          description: |
+            What created it: `start` (the configuration loaded at start
+            differed from the last revision), `reload`, `write` (`PUT`,
+            `PATCH` or `DELETE` of one resource), `apply`, `rollback` or
+            `label` (exceptions created by labelling).
+          type: string
+          enum: [start, reload, write, apply, rollback, label]
+        source_revision:
+          description: For `rollback`, the revision that was rolled back to; otherwise `null`.
+          oneOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+            - type: 'null'
+        changes:
+          description: What changed against the previous revision.
+          type: array
+          items:
+            $ref: '#/components/schemas/Change'
+    Revision:
+      description: A revision with the full snapshot of its active resources.
+      allOf:
+        - $ref: '#/components/schemas/RevisionSummary'
+        - type: object
+          required: [resources]
+          properties:
+            resources:
+              description: Every resource active in this revision, of both origins, ordered by kind then name.
+              type: array
+              items:
+                $ref: '#/components/schemas/Resource'
+
+    # --- Artifacts -----------------------------------------------------------
+    Artifact:
+      description: Metadata of an immutable artifact.
+      type: object
+      required: [ref, digest, builtin, size_bytes, created_at, revisions]
+      properties:
+        ref:
+          description: How resources reference it.
+          allOf:
+            - $ref: '#/components/schemas/ArtifactRef'
+        digest:
+          $ref: '#/components/schemas/Digest'
+        builtin:
+          description: True for packaged artifacts under `/usr/share/shrike/artifacts/`.
+          type: boolean
+        size_bytes:
+          type: integer
+          format: int64
+          minimum: 0
+        created_at:
+          description: When the artifact was uploaded or installed.
+          allOf:
+            - $ref: '#/components/schemas/Timestamp'
+        revisions:
+          description: Kept revisions that reference it. An uploaded artifact can be deleted only when this is empty.
+          type: array
+          items:
+            $ref: '#/components/schemas/RevisionNumber'
+
+    # --- Events --------------------------------------------------------------
+    EventListItem:
+      description: An event without headers, body and decisions.
+      type: object
+      required: [id, time, site, client, method, target, action, failure_reason, score, reasons, flags, label, revision]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        time:
+          description: When the daemon received the request headers.
+          allOf:
+            - $ref: '#/components/schemas/Timestamp'
+        site:
+          description: The Site that handled the request (after falling back to `default`).
+          allOf:
+            - $ref: '#/components/schemas/Name'
+        client:
+          $ref: '#/components/schemas/Client'
+        method:
+          type: string
+        target:
+          description: The raw request target as received (path and query).
+          type: string
+        action:
+          $ref: '#/components/schemas/Action'
+        failure_reason:
+          description: Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`.
+          oneOf:
+            - $ref: '#/components/schemas/FailureReason'
+            - type: 'null'
+        score:
+          description: The highest score of any decision; 0 when there is none.
+          allOf:
+            - $ref: '#/components/schemas/Score'
+        reasons:
+          description: Distinct `reason` codes of decisions with a `block` verdict or a score at or above the engine's detect threshold.
+          type: array
+          items:
+            type: string
+        flags:
+          description: |
+            Flags of the transaction. Known values: `partial_parse` (the
+            normaliser hit a limit), `would_block` (an engine in `detect`
+            mode returned `block`), `sampled` (stored by clean sampling).
+            More may be added; clients ignore unknown flags.
+          type: array
+          items:
+            type: string
+        label:
+          $ref: '#/components/schemas/Label'
+        revision:
+          description: The configuration revision that handled the request.
+          allOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+    Event:
+      description: One event in full (spec 6.7). Redaction has already been applied.
+      type: object
+      required: [id, time, site, client, method, target, headers, body, decisions, action, failure_reason, duration_ms, revision, flags, label]
+      properties:
+        id:
+          $ref: '#/components/schemas/Ulid'
+        time:
+          description: When the daemon received the request headers.
+          allOf:
+            - $ref: '#/components/schemas/Timestamp'
+        site:
+          description: The Site that handled the request (after falling back to `default`).
+          allOf:
+            - $ref: '#/components/schemas/Name'
+        client:
+          $ref: '#/components/schemas/Client'
+        method:
+          type: string
+        target:
+          description: The raw request target as received (path and query).
+          type: string
+        headers:
+          description: Request headers in received order with original case.
+          type: array
+          items:
+            $ref: '#/components/schemas/Header'
+        body:
+          $ref: '#/components/schemas/Body'
+        decisions:
+          description: One entry per engine entry and phase that ran, in the order they ran.
+          type: array
+          items:
+            $ref: '#/components/schemas/EngineDecision'
+        action:
+          $ref: '#/components/schemas/Action'
+        failure_reason:
+          description: Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`.
+          oneOf:
+            - $ref: '#/components/schemas/FailureReason'
+            - type: 'null'
+        duration_ms:
+          description: Time from receipt of the headers to the verdict.
+          allOf:
+            - $ref: '#/components/schemas/DurationMs'
+        revision:
+          description: The configuration revision that handled the request.
+          allOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+        flags:
+          description: Flags of the transaction; see `EventListItem.flags`.
+          type: array
+          items:
+            type: string
+        label:
+          $ref: '#/components/schemas/Label'
+    Client:
+      description: Who sent the request.
+      type: object
+      required: [peer, address]
+      properties:
+        peer:
+          description: The socket peer address of the web server's connection to its client, as the connector reported it.
+          type: string
+        address:
+          description: The client address as the web server resolved it (after any real-IP handling).
+          type: string
+    Header:
+      description: |
+        One request header. Exactly one of `value` (valid UTF-8) and
+        `value_base64` (any other bytes) is present. Redacted values are
+        replaced by a placeholder that records only the length.
+      type: object
+      required: [name]
+      properties:
+        name:
+          type: string
+        value:
+          type: string
+        value_base64:
+          type: string
+          contentEncoding: base64
+    Body:
+      description: The request body as captured.
+      type: object
+      required: [state, size_bytes, prefix_base64]
+      properties:
+        state:
+          description: '`none` (no body or not requested), `complete` (the whole body was received), `truncated` (only a prefix was received).'
+          type: string
+          enum: [none, complete, truncated]
+        size_bytes:
+          description: The full body size when known (from the received body or `Content-Length`), otherwise `null`.
+          type: [integer, 'null']
+          format: int64
+          minimum: 0
+        prefix_base64:
+          description: The first `events.capture_body_bytes` bytes of the body after redaction, base64. Empty when there is no body.
+          type: string
+          contentEncoding: base64
+    EngineDecision:
+      description: |
+        What one engine entry did in one phase: the entry's `config`,
+        `engine` and `mode`, how long it took, and its `decision`.
+        `decision` is `null` when the engine produced none, and then
+        `failure_reason` says why.
+      type: object
+      required: [config, engine, mode, phase, duration_ms, decision, failure_reason]
+      properties:
+        config:
+          $ref: '#/components/schemas/Name'
+        engine:
+          $ref: '#/components/schemas/EngineKind'
+        mode:
+          $ref: '#/components/schemas/Mode'
+        phase:
+          $ref: '#/components/schemas/Phase'
+        duration_ms:
+          $ref: '#/components/schemas/DurationMs'
+        decision:
+          oneOf:
+            - $ref: '#/components/schemas/Decision'
+            - type: 'null'
+        failure_reason:
+          oneOf:
+            - $ref: '#/components/schemas/FailureReason'
+            - type: 'null'
+    Decision:
+      description: One engine's decision for one phase (spec 3.4), as the core types serialize it.
+      type: object
+      required: [verdict, score, reason, message, findings, tags]
+      properties:
+        verdict:
+          $ref: '#/components/schemas/Verdict'
+        score:
+          $ref: '#/components/schemas/Score'
+        reason:
+          description: A stable machine-readable code such as `ml.sqli` or `modsec.942100`.
+          type: string
+        message:
+          description: One human-readable sentence.
+          type: string
+        findings:
+          type: array
+          items:
+            $ref: '#/components/schemas/Finding'
+        tags:
+          description: Free-form strings for filtering.
+          type: array
+          items:
+            type: string
+    Finding:
+      description: What triggered a decision.
+      type: object
+      required: [field, class, score, range]
+      properties:
+        field:
+          $ref: '#/components/schemas/FieldRef'
+        class:
+          description: The attack class, such as `sqli` or `xss`.
+          type: string
+        score:
+          $ref: '#/components/schemas/Score'
+        range:
+          $ref: '#/components/schemas/ByteRange'
+    ByteRange:
+      description: A half-open byte range `[start, end)` in the field's decoded value.
+      type: object
+      required: [start, end]
+      properties:
+        start:
+          type: integer
+          minimum: 0
+        end:
+          type: integer
+          minimum: 0
+    EventSummaryReport:
+      description: Event counts grouped by one dimension.
+      type: object
+      required: [group_by, since, until, total, groups, other_count]
+      properties:
+        group_by:
+          type: string
+          enum: [reason, path, client, site]
+        since:
+          description: The start of the range, resolved to a time.
+          allOf:
+            - $ref: '#/components/schemas/Timestamp'
+        until:
+          description: The end of the range (exclusive), resolved to a time.
+          allOf:
+            - $ref: '#/components/schemas/Timestamp'
+        total:
+          description: Matching events. With `group_by=reason` an event can count in several groups, so the groups may add up to more than this.
+          type: integer
+          minimum: 0
+        groups:
+          description: Groups, largest first.
+          type: array
+          items:
+            $ref: '#/components/schemas/EventGroup'
+        other_count:
+          description: Events in groups beyond `limit`.
+          type: integer
+          minimum: 0
+    EventGroup:
+      description: One group of a summary.
+      type: object
+      required: [key, count]
+      properties:
+        key:
+          description: The value of the grouping dimension.
+          type: string
+        count:
+          type: integer
+          minimum: 0
+
+    # --- Problems ------------------------------------------------------------
+    Problem:
+      description: |
+        Problem details (RFC 9457). `type` is one of the URNs below, `title`
+        is fixed per type, `detail` says what failed, where and what to do.
+        Extension members appear only with the types that use them. Clients
+        treat an unknown `type` like the generic error of its status code.
+
+        | type | status | title |
+        | --- | --- | --- |
+        | `urn:shrike:problem:bad-request` | 400 | The request is malformed |
+        | `urn:shrike:problem:unauthorized` | 401 | Authentication is required |
+        | `urn:shrike:problem:forbidden-origin` | 403 | Cross-origin requests are refused |
+        | `urn:shrike:problem:not-found` | 404 | The resource does not exist |
+        | `urn:shrike:problem:method-not-allowed` | 405 | The method is not allowed here |
+        | `urn:shrike:problem:file-origin` | 409 | The resource is defined in a file |
+        | `urn:shrike:problem:in-use` | 409 | The resource is in use |
+        | `urn:shrike:problem:builtin-artifact` | 409 | Packaged artifacts cannot be deleted |
+        | `urn:shrike:problem:precondition-failed` | 412 | The resource has changed |
+        | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
+        | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
+        | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+        | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
+        | `urn:shrike:problem:internal-error` | 500 | Internal error |
+        | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
+      type: object
+      required: [type, title, status, detail]
+      properties:
+        type:
+          type: string
+          pattern: '^urn:shrike:problem:[a-z0-9]+(-[a-z0-9]+)*$'
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+        instance:
+          description: The request path, when useful.
+          type: string
+        errors:
+          description: '`validation-failed`: every failing path.'
+          type: array
+          items:
+            $ref: '#/components/schemas/ValidationError'
+        file:
+          description: '`file-origin`: the file under `resources_dir` that defines the resource.'
+          type: string
+        referrers:
+          description: '`in-use`: the resources that reference the target.'
+          type: array
+          items:
+            $ref: '#/components/schemas/Referrer'
+        revisions:
+          description: '`in-use` on an artifact: the kept revisions that reference it.'
+          type: array
+          items:
+            $ref: '#/components/schemas/RevisionNumber'
+    ValidationError:
+      description: |
+        One validation failure. `path` is a JSON Pointer (RFC 6901) into the
+        request body, such as `/resources/1/engines/0/config`; it is empty
+        for a failure not tied to one place. For file-origin resources
+        (reload) `file` and `line` say where the problem is and `path`
+        points into that resource.
+      type: object
+      required: [path, message]
+      properties:
+        path:
+          type: string
+        message:
+          type: string
+        file:
+          type: string
+        line:
+          type: integer
+          minimum: 1
+    Referrer:
+      description: A resource that references another.
+      type: object
+      required: [kind, name]
+      properties:
+        kind:
+          $ref: '#/components/schemas/ResourceKind'
+        name:
+          $ref: '#/components/schemas/Name'
