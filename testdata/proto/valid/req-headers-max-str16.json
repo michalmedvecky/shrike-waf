@@ -1,0 +1,51 @@
+{
+  "name": "req-headers-max-str16",
+  "description": "Site, method and a header name of 65535 bytes (largest str16), the largest content length and the largest stream id",
+  "hex": [
+    "3700030010010000ffffffffffffffffffff",
+    {
+      "repeat": "73",
+      "count": 65535
+    },
+    "04c000020a86c804c633640786c850000bffff",
+    {
+      "repeat": "4d",
+      "count": 65535
+    },
+    "100000002f7365617263683f713d736872696b65ffffffffffffff7f0100ffff",
+    {
+      "repeat": "6e",
+      "count": 65535
+    },
+    "0100000076"
+  ],
+  "frame": {
+    "type": "REQ_HEADERS",
+    "stream_id": 18446744073709551615,
+    "no_body": true,
+    "tls": false,
+    "site": {
+      "repeat": "s",
+      "count": 65535
+    },
+    "peer": "192.0.2.10:51334",
+    "client": "198.51.100.7:51334",
+    "server_port": 80,
+    "http_version": 11,
+    "method": {
+      "repeat": "M",
+      "count": 65535
+    },
+    "target": "/search?q=shrike",
+    "content_length": 9223372036854775807,
+    "headers": [
+      [
+        {
+          "repeat": "n",
+          "count": 65535
+        },
+        "v"
+      ]
+    ]
+  }
+}

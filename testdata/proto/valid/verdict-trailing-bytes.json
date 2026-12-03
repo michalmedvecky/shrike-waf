@@ -1,0 +1,16 @@
+{
+  "name": "verdict-trailing-bytes",
+  "description": "VERDICT with 8 bytes after the body limit: ignored",
+  "hex": "2800000020000000010000000000000001930101938f4a6c7e7b2c9d1e5f60718293a46306006d6c2e787373000000000000000000000000",
+  "frame": {
+    "type": "VERDICT",
+    "stream_id": 1,
+    "action": 1,
+    "status": 403,
+    "id": "01938f4a6c7e7b2c9d1e5f60718293a4",
+    "score": 99,
+    "reason": "ml.xss",
+    "body_limit": 0
+  },
+  "canonical": false
+}

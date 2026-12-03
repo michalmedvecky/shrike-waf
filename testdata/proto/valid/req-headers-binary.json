@@ -1,0 +1,29 @@
+{
+  "name": "req-headers-binary",
+  "description": "Strings are opaque bytes: non-UTF-8 bytes in the target and a header value",
+  "hex": "45000000100100000600000000000000070064656661756c7404c000020a86c804c633640786c850000b03004745540a0000002f636166e93f783dff00ffffffffffffffff01000500582d5261770300000080fe01",
+  "frame": {
+    "type": "REQ_HEADERS",
+    "stream_id": 6,
+    "no_body": true,
+    "tls": false,
+    "site": "default",
+    "peer": "192.0.2.10:51334",
+    "client": "198.51.100.7:51334",
+    "server_port": 80,
+    "http_version": 11,
+    "method": "GET",
+    "target": {
+      "hex": "2f636166e93f783dff00"
+    },
+    "content_length": -1,
+    "headers": [
+      [
+        "X-Raw",
+        {
+          "hex": "80fe01"
+        }
+      ]
+    ]
+  }
+}

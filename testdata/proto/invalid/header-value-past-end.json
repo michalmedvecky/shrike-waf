@@ -1,0 +1,6 @@
+{
+  "name": "header-value-past-end",
+  "description": "Last header value cut short by the payload end",
+  "hex": "47000000100000000100000000000000070064656661756c7404c000020a86c804c633640786c850000b0300474554100000002f7365617263683f713d736872696b65ffffffffffffffff010001006105000000626364",
+  "error": "short_payload"
+}

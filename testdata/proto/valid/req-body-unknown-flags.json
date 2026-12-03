@@ -1,0 +1,13 @@
+{
+  "name": "req-body-unknown-flags",
+  "description": "Flags 0xFD: bit 0 set, bit 1 clear, undefined bits ignored",
+  "hex": "0c00000011fd000001000000000000006e616d653d736872696b6526",
+  "frame": {
+    "type": "REQ_BODY",
+    "stream_id": 1,
+    "last": true,
+    "truncated": false,
+    "data": "name=shrike&"
+  },
+  "canonical": false
+}

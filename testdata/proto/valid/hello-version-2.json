@@ -1,0 +1,14 @@
+{
+  "name": "hello-version-2",
+  "description": "HELLO for protocol version 2 decodes; the daemon answers it with ERROR UNSUPPORTED_VERSION",
+  "hex": "2000000001000000000000000000000053574146020005006e67696e780500302e312e300600312e32362e3392100000",
+  "frame": {
+    "type": "HELLO",
+    "stream_id": 0,
+    "version": 2,
+    "connector_kind": "nginx",
+    "connector_version": "0.1.0",
+    "server_version": "1.26.3",
+    "pid": 4242
+  }
+}

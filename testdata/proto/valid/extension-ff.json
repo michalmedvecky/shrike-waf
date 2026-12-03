@@ -1,0 +1,14 @@
+{
+  "name": "extension-ff",
+  "description": "Extension type 0xFF on a stream, with flags and a payload; receivers that do not know it ignore it",
+  "hex": "04000000ffa500000300000000000000deadbeef",
+  "frame": {
+    "type": "EXTENSION",
+    "stream_id": 3,
+    "ext_type": 255,
+    "flags": 165,
+    "payload": {
+      "hex": "deadbeef"
+    }
+  }
+}

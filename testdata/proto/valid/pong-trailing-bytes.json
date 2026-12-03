@@ -1,0 +1,13 @@
+{
+  "name": "pong-trailing-bytes",
+  "description": "PONG with 4 bytes after the 8 echoed bytes: ignored",
+  "hex": "0c000000510000000000000000000000112233445566778899999999",
+  "frame": {
+    "type": "PONG",
+    "stream_id": 0,
+    "data": {
+      "hex": "1122334455667788"
+    }
+  },
+  "canonical": false
+}

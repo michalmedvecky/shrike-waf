@@ -1,0 +1,14 @@
+{
+  "name": "hello-ack-trailing-bytes",
+  "description": "HELLO_ACK with 5 bytes after the known fields: they are ignored (spec 5.5)",
+  "hex": "1a00000002000000000000000000000001000500302e312e3006007765622d3031000400000102030405",
+  "frame": {
+    "type": "HELLO_ACK",
+    "stream_id": 0,
+    "version": 1,
+    "daemon_version": "0.1.0",
+    "instance_id": "web-01",
+    "max_streams": 1024
+  },
+  "canonical": false
+}

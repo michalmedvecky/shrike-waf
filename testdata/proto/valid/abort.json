@@ -1,0 +1,9 @@
+{
+  "name": "abort",
+  "description": "ABORT on stream 12",
+  "hex": "00000000400000000c00000000000000",
+  "frame": {
+    "type": "ABORT",
+    "stream_id": 12
+  }
+}

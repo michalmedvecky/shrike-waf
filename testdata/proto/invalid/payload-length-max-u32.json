@@ -1,0 +1,6 @@
+{
+  "name": "payload-length-max-u32",
+  "description": "Header declares 0xFFFFFFFF bytes",
+  "hex": "ffffffff400000000100000000000000",
+  "error": "payload_too_large"
+}

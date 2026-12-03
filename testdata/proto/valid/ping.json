@@ -1,0 +1,12 @@
+{
+  "name": "ping",
+  "description": "PING on stream 0",
+  "hex": "080000005000000000000000000000000102030405060708",
+  "frame": {
+    "type": "PING",
+    "stream_id": 0,
+    "data": {
+      "hex": "0102030405060708"
+    }
+  }
+}

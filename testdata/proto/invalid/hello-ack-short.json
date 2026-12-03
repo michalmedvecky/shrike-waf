@@ -1,0 +1,6 @@
+{
+  "name": "hello-ack-short",
+  "description": "HELLO_ACK without max streams",
+  "hex": "1100000002000000000000000000000001000500302e312e3006007765622d3031",
+  "error": "short_payload"
+}

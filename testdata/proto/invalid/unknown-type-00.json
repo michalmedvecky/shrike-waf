@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-00",
+  "description": "Type 0x00 is not defined",
+  "hex": "00000000000000000000000000000000",
+  "error": "unknown_type"
+}

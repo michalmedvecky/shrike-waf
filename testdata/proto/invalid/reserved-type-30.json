@@ -1,0 +1,6 @@
+{
+  "name": "reserved-type-30",
+  "description": "Type 0x30 RESP_HEADERS is reserved in version 1",
+  "hex": "00000000300000000100000000000000",
+  "error": "reserved_type"
+}
