@@ -1364,8 +1364,9 @@ paths:
       summary: Query events
       description: |
         Events newest first (by `time`, then `id`). All filters are optional
-        and combine with AND. Items are summaries; read one event with
-        `GET /v1/events/{id}` for headers, body and decisions.
+        and combine with AND. Items carry everything but headers and body,
+        including the decisions and their findings; read one event with
+        `GET /v1/events/{id}` for headers and body.
       tags: [events]
       parameters:
         - $ref: '#/components/parameters/Since'
@@ -1395,13 +1396,30 @@ paths:
                     client: {peer: unix, address: 203.0.113.7}
                     method: GET
                     target: /search?q=1%27%20OR%201%3D1--
+                    decisions:
+                      - config: ml-default
+                        engine: ml
+                        mode: detect
+                        phase: request_headers
+                        duration_ms: 1.84
+                        failure_reason: null
+                        decision:
+                          verdict: block
+                          score: 0.97
+                          reason: ml.sqli
+                          message: query parameter q looks like SQL injection
+                          findings:
+                            - field: {kind: query, name: q}
+                              class: sqli
+                              score: 0.97
+                              range: {start: 0, end: 12}
+                          tags: []
                     action: allow
                     failure_reason: null
-                    score: 0.97
-                    reasons: [ml.sqli]
+                    duration_ms: 2.31
+                    revision: 7
                     flags: [would_block]
                     label: none
-                    revision: 7
                 next_cursor: 'eyJ0IjoiMjAyNi0xMi0wM1QwOToxNTozMC4xMjNaIn0'
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -2788,9 +2806,12 @@ components:
 
     # --- Events --------------------------------------------------------------
     EventListItem:
-      description: An event without headers, body and decisions.
+      description: |
+        An event without its headers and body, as `GET /v1/events` lists it.
+        The decisions with their findings are included, so a listing shows
+        which field triggered and why.
       type: object
-      required: [id, time, site, client, method, target, action, failure_reason, score, reasons, flags, label, revision]
+      required: [id, time, site, client, method, target, decisions, action, failure_reason, duration_ms, revision, flags, label]
       properties:
         id:
           $ref: '#/components/schemas/Ulid'
@@ -2809,66 +2830,6 @@ components:
         target:
           description: The raw request target as received (path and query).
           type: string
-        action:
-          $ref: '#/components/schemas/Action'
-        failure_reason:
-          description: Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`.
-          oneOf:
-            - $ref: '#/components/schemas/FailureReason'
-            - type: 'null'
-        score:
-          description: The highest score of any decision; 0 when there is none.
-          allOf:
-            - $ref: '#/components/schemas/Score'
-        reasons:
-          description: Distinct `reason` codes of decisions with a `block` verdict or a score at or above the engine's detect threshold.
-          type: array
-          items:
-            type: string
-        flags:
-          description: |
-            Flags of the transaction. Known values: `partial_parse` (the
-            normaliser hit a limit), `would_block` (an engine in `detect`
-            mode returned `block`), `sampled` (stored by clean sampling).
-            More may be added; clients ignore unknown flags.
-          type: array
-          items:
-            type: string
-        label:
-          $ref: '#/components/schemas/Label'
-        revision:
-          description: The configuration revision that handled the request.
-          allOf:
-            - $ref: '#/components/schemas/RevisionNumber'
-    Event:
-      description: One event in full (spec 6.7). Redaction has already been applied.
-      type: object
-      required: [id, time, site, client, method, target, headers, body, decisions, action, failure_reason, duration_ms, revision, flags, label]
-      properties:
-        id:
-          $ref: '#/components/schemas/Ulid'
-        time:
-          description: When the daemon received the request headers.
-          allOf:
-            - $ref: '#/components/schemas/Timestamp'
-        site:
-          description: The Site that handled the request (after falling back to `default`).
-          allOf:
-            - $ref: '#/components/schemas/Name'
-        client:
-          $ref: '#/components/schemas/Client'
-        method:
-          type: string
-        target:
-          description: The raw request target as received (path and query).
-          type: string
-        headers:
-          description: Request headers in received order with original case.
-          type: array
-          items:
-            $ref: '#/components/schemas/Header'
-        body:
-          $ref: '#/components/schemas/Body'
         decisions:
           description: One entry per engine entry and phase that ran, in the order they ran.
           type: array
@@ -2890,12 +2851,30 @@ components:
           allOf:
             - $ref: '#/components/schemas/RevisionNumber'
         flags:
-          description: Flags of the transaction; see `EventListItem.flags`.
+          description: |
+            Flags of the transaction. Known values: `partial_parse` (the
+            normaliser hit a limit), `would_block` (an engine in `detect`
+            mode returned `block`), `sampled` (stored by clean sampling).
+            More may be added; clients ignore unknown flags.
           type: array
           items:
             type: string
         label:
           $ref: '#/components/schemas/Label'
+    Event:
+      description: One event in full (spec 6.7). Redaction has already been applied.
+      allOf:
+        - $ref: '#/components/schemas/EventListItem'
+        - type: object
+          required: [headers, body]
+          properties:
+            headers:
+              description: Request headers in received order with original case.
+              type: array
+              items:
+                $ref: '#/components/schemas/Header'
+            body:
+              $ref: '#/components/schemas/Body'
     Client:
       description: Who sent the request.
       type: object

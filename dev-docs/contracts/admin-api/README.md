@@ -225,10 +225,11 @@ contract; none changes the spec text.
 
 ### Events
 
-29. **List items are summaries** (`EventListItem`): id, time, site, client,
-    method, target, action, failure reason, highest score, reasons, flags,
-    label, revision. Headers, body and decisions are in `GET /v1/events/{id}`
-    only. This keeps a 1000-item page small.
+29. **List items are events without headers and body** (`EventListItem`;
+    `Event` extends it). The decisions and their findings stay in the list,
+    so step 3 of the acceptance scenario (spec 14.3: each attack "appears in
+    `GET /v1/events` with a finding that names the right field and class")
+    needs one call, while a 1000-item page stays free of request payloads.
 30. **Body** is `{state, size_bytes, prefix_base64}`. `size_bytes` is `null`
     when the full size is unknown (truncated without `Content-Length`). The
     base64 rule was added to the conventions ("Binary data").
