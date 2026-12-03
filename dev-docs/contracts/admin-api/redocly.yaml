@@ -1,0 +1,37 @@
+# Lint configuration for the admin API contract (C3). Run from the repository
+# root with: scripts/check openapi
+#
+# recommended-strict is the recommended ruleset with every warning raised to
+# an error. The rules below only tighten it; none is turned off.
+extends:
+  - recommended-strict
+
+rules:
+  # Every 4xx response uses problem details (spec 7.1).
+  operation-4xx-problem-details-rfc7807: error
+  # Paths follow the conventions: kebab-case collection names.
+  paths-kebab-case: error
+  # Actions are POST to a verb that is not an HTTP method name.
+  no-http-verbs-in-paths: error
+  # Generated clients need one name per component.
+  component-name-unique: error
+  # Every request and response body declares a media type the API supports.
+  request-mime-type:
+    severity: error
+    allowedValues:
+      - application/json
+      - application/octet-stream
+  response-mime-type:
+    severity: error
+    allowedValues:
+      - application/json
+      - application/problem+json
+      - text/plain
+  # Every operation is tagged and every tag is described.
+  operation-tag-defined: error
+  tag-description: error
+  # Every operation has a description or summary and a 4xx response.
+  operation-summary: error
+  operation-4xx-response: error
+  # Parameters and schemas carry descriptions where clients show them.
+  parameter-description: error

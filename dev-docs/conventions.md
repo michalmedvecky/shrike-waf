@@ -80,6 +80,17 @@ Put the unit in the name and use one unit per kind:
   (`created_at`). Time filters (`since`, `until`) also accept a duration
   back from now, such as `15m`.
 
+## Binary data
+
+Request data may hold any bytes, so the API never puts it in a JSON string
+as if it were text. Bytes that are not guaranteed to be valid UTF-8 are
+sent as standard base64 with padding (RFC 4648 section 4) in a field whose
+name ends in `_base64`, for example `prefix_base64`. Where the value is
+usually text (a header value), the field carries the text when it is valid
+UTF-8 and is replaced by its `_base64` twin when it is not, so exactly one
+of the two is present and nothing is lost. Lengths count bytes, never
+characters.
+
 ## Defaults
 
 - Every `shriked.yaml` key and every optional resource field has a default
