@@ -1,11 +1,23 @@
 #!/bin/sh
-# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all]
+# Runs the checks CI runs.
+#
+# Usage: scripts/check [fmt|lint|test|nostd|deny|all]
+#        scripts/check fuzz [seconds per target] [target...]
+#
 # CI calls the same steps, so a green run here means a green run there
-# (except the second architecture, which only CI covers).
+# (except the second architecture, which only CI covers). `fuzz` is not part
+# of `all`: it needs the nightly toolchain below and cargo-fuzz
+# (`cargo install cargo-fuzz --version 0.13.2 --locked`).
 set -eu
 cd "$(dirname "$0")/.."
 
-fmt()   { cargo fmt --all --check; }
+# Pinned nightly for fuzzing; CI installs the same one.
+FUZZ_TOOLCHAIN=nightly-2026-12-03
+
+fmt() {
+    cargo fmt --all --check
+    cargo fmt --manifest-path fuzz/Cargo.toml --check
+}
 lint()  { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 test_() { cargo test --workspace --locked; }
 nostd() {
@@ -16,6 +28,43 @@ nostd() {
 }
 deny()  { cargo deny --locked check; }
 
+fuzz_seeds() {
+    # Seed corpus: the golden valid frames as raw bytes (testdata/proto/README.md).
+    python3 - <<'EOF'
+import json, pathlib
+out = pathlib.Path("fuzz/seeds")
+out.mkdir(exist_ok=True)
+def wire(v):
+    if isinstance(v, str):
+        return bytes.fromhex(v)
+    if isinstance(v, list):
+        return b"".join(wire(s) for s in v)
+    return bytes.fromhex(v["repeat"]) * v["count"]
+for f in sorted(pathlib.Path("testdata/proto/valid").glob("*.json")):
+    (out / (f.stem + ".bin")).write_bytes(wire(json.loads(f.read_text())["hex"]))
+EOF
+}
+
+fuzz() {
+    secs="${1:-300}"
+    [ "$#" -gt 0 ] && shift
+    targets="${*:-decode roundtrip}"
+    fuzz_seeds
+    for t in $targets; do
+        echo "fuzzing $t for ${secs}s"
+        mkdir -p "fuzz/corpus/$t"
+        # 128 KiB covers the largest REQ_BODY frame and keeps runs fast.
+        cargo "+$FUZZ_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$t" "fuzz/corpus/$t" fuzz/seeds -- \
+            -max_total_time="$secs" -max_len=131072 -print_final_stats=1
+    done
+}
+
+usage() {
+    echo "usage: scripts/check [fmt|lint|test|nostd|deny|all]" >&2
+    echo "       scripts/check fuzz [seconds per target] [target...]" >&2
+    exit 2
+}
+
 case "${1:-all}" in
     fmt) fmt ;;
     lint) lint ;;
@@ -23,5 +72,6 @@ case "${1:-all}" in
     nostd) nostd ;;
     deny) deny ;;
     all) fmt; lint; test_; nostd; deny ;;
-    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all]" >&2; exit 2 ;;
+    fuzz) shift; fuzz "$@" ;;
+    *) usage ;;
 esac

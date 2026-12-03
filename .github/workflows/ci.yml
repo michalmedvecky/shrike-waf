@@ -46,6 +46,40 @@ jobs:
       - run: scripts/check test
       - run: scripts/check nostd
 
+  fuzz:
+    # Spec 11.1: 5 minutes per target on every pull request, 1 hour nightly.
+    name: fuzz (${{ matrix.target }})
+    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [decode, roundtrip]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      # Keep in step with FUZZ_TOOLCHAIN in scripts/check.
+      FUZZ_TOOLCHAIN: nightly-2026-12-03
+      CARGO_FUZZ_VERSION: 0.13.2
+      FUZZ_SECONDS: ${{ github.event_name == 'schedule' && 3600 || 300 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          cache-bin: true
+      - run: cargo install cargo-fuzz --version "$CARGO_FUZZ_VERSION" --locked
+      - run: scripts/check fuzz "$FUZZ_SECONDS" "${{ matrix.target }}"
+      - name: keep the crashing input
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-artifacts-${{ matrix.target }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
   deny:
     name: licences and advisories
     runs-on: ubuntu-24.04

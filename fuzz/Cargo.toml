@@ -1,0 +1,37 @@
+# Fuzz targets for shrike-proto (spec 5.6, 11.1). Not a member of the root
+# workspace: it needs a nightly toolchain and cargo-fuzz. Run it with
+# `scripts/check fuzz`.
+[package]
+name = "shrike-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+shrike-proto = { path = "../crates/shrike-proto" }
+
+# Its own workspace, so that the root workspace does not claim it.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "decode"
+path = "fuzz_targets/decode.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roundtrip"
+path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
