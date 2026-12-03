@@ -245,7 +245,8 @@ fn address<S: Sink>(s: &mut S, a: Address) {
 /// [`new`](Self::new) writes the frame header and the fixed fields, then
 /// [`push`](Self::push) appends one header at a time, and
 /// [`finish`](Self::finish) fills in the header count and the payload
-/// length. The bytes are a valid frame only after `finish`.
+/// length. The bytes are not a frame until `finish`: before it, the length
+/// field holds `u32::MAX`, so a receiver rejects them.
 ///
 /// ```
 /// use shrike_proto::{Headers, HttpVersion, Payload, ReqHeaders, ReqHeadersEncoder, decode_frame};
@@ -303,6 +304,12 @@ impl<'b> ReqHeadersEncoder<'b> {
             }),
         };
         let len = fixed.encode(buf)?;
+        // Until finish() the length field says u32::MAX, which every
+        // receiver rejects at once: unfinished bytes, sent by mistake, can
+        // never decode as a frame with client-supplied header bytes after it.
+        if let Some(dst) = buf.get_mut(..4) {
+            dst.copy_from_slice(&u32::MAX.to_le_bytes());
+        }
         // The header count (u16) is the last fixed field.
         let count_at = len.saturating_sub(2);
         let mut enc = Self {
@@ -360,7 +367,8 @@ impl<'b> ReqHeadersEncoder<'b> {
         Ok(())
     }
 
-    /// Bytes written so far.
+    /// Bytes written so far. They are not a frame until
+    /// [`finish`](Self::finish).
     #[must_use]
     pub const fn written(&self) -> usize {
         self.len

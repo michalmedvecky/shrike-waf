@@ -175,15 +175,20 @@ def hex_json(data):
 VALID, INVALID = [], []
 
 
-def valid(name, description, m, raw=None, canonical=None):
-    """A valid case. `raw` overrides the bytes (tolerance cases)."""
+def valid(name, description, m, raw=None, canonical=None, encode_error=None):
+    """A valid case. `raw` overrides the bytes (tolerance cases).
+    `encode_error` marks a frame that decodes but that an encoder refuses."""
     data = encode(m) if raw is None else raw
     case = {"name": name, "description": description, "hex": hex_json(data),
             "frame": to_json(m)}
-    if canonical is None:
-        canonical = raw is None
-    if not canonical:
-        case["canonical"] = False
+    if encode_error:
+        case["encode"] = "refused"
+        case["encode_error"] = encode_error
+    else:
+        if canonical is None:
+            canonical = raw is None
+        if not canonical:
+            case["canonical"] = False
     VALID.append(case)
 
 
@@ -333,7 +338,7 @@ def build():
         m = verdict(action=1, status=status, score=90, reason="ml.sqli")
         valid(f"verdict-block-status-{status}", f"BLOCK with status {status}, which a "
               "daemon must not send (C2 rule 17). It decodes; the connector answers 403. "
-              "An encoder refuses it", m, raw=encode(m), canonical=False)
+              "An encoder refuses it", m, encode_error="bad_block_status")
     m = verdict(action=1, status=403, score=99, reason="ml.xss")
     valid("verdict-trailing-bytes", "VERDICT with 8 bytes after the body limit: ignored",
           m, raw=add_trailing(encode(m), b"\x00" * 8))

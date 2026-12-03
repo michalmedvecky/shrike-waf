@@ -32,14 +32,17 @@ committed ones.
 | `description` | What the case shows. |
 | `hex` | The whole frame, header included. See [Bytes](#bytes). |
 | `frame` | The decoded meaning, below. |
-| `canonical` | Optional, default `true`. `false` marks a tolerance case: it decodes to `frame`, but encoding `frame` gives a shorter or different byte sequence (trailing payload bytes, unknown flag bits), or an encoder refuses it (a BLOCK status a daemon must not send, C2 rule 17). |
+| `canonical` | Optional, default `true`. `false` marks a tolerance case: it decodes to `frame`, but encoding `frame` gives a shorter or different byte sequence (trailing payload bytes, unknown flag bits). |
+| `encode`, `encode_error` | Optional. `"encode": "refused"` marks a frame that decodes but that an encoder must refuse to send, with the encoder's stable error name in `encode_error` (today only `bad_block_status`: a BLOCK status a daemon must not send, C2 rule 17). Such a case has no `canonical` key. |
 
 A test of a valid case checks that:
 
 1. Decoding `hex` succeeds, consumes all of it and gives `frame`.
-2. Unless `canonical` is `false`, encoding `frame` gives exactly `hex`. If
-   it is `false`, encoding `frame` either fails or gives other bytes that
-   decode to `frame`.
+2. Encoding `frame`:
+   - with `"encode": "refused"`, fails with `encode_error`;
+   - with `"canonical": false`, succeeds and gives other bytes that decode
+     to `frame`;
+   - otherwise gives exactly `hex`.
 3. In streaming mode, every prefix of `hex` is incomplete: before 16 bytes
    it needs the rest of the header, after that the rest of the frame.
 

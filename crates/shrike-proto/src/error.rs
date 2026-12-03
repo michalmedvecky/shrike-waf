@@ -126,6 +126,27 @@ pub enum EncodeError {
     NonCanonicalAction,
 }
 
+impl EncodeError {
+    /// The stable name of the error, as used in golden frames
+    /// (`"encode_error"`).
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::BufferTooSmall { .. } => "buffer_too_small",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::StringTooLong => "string_too_long",
+            Self::TooManyHeaders => "too_many_headers",
+            Self::BodyTooLarge => "body_too_large",
+            Self::ScoreOutOfRange => "score_out_of_range",
+            Self::BadContentLength => "bad_content_length",
+            Self::BadBlockStatus => "bad_block_status",
+            Self::InvalidStreamId => "invalid_stream_id",
+            Self::InvalidExtensionType => "invalid_extension_type",
+            Self::NonCanonicalAction => "non_canonical_action",
+        }
+    }
+}
+
 impl fmt::Display for EncodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

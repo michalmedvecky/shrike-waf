@@ -370,6 +370,35 @@ fn errors_display_lowercase_without_period() {
     }
     let names: std::collections::BTreeSet<_> = decode.iter().map(|e| e.name()).collect();
     assert_eq!(names.len(), decode.len(), "names are unique");
+    let names: std::collections::BTreeSet<_> = encode.iter().map(|e| e.name()).collect();
+    assert_eq!(names.len(), encode.len(), "names are unique");
+    assert_eq!(EncodeError::BadBlockStatus.name(), "bad_block_status");
+}
+
+#[test]
+fn unfinished_req_headers_never_decode() {
+    let Payload::ReqHeaders(fixed) = req(Headers::default()).payload else {
+        panic!()
+    };
+    let mut buf = vec![0u8; 512];
+    let mut enc = ReqHeadersEncoder::new(&mut buf, 1, &fixed).unwrap();
+    // Header bytes a client could choose, shaped like a frame.
+    enc.push(b"x", &[0u8; 32]).unwrap();
+    let n = enc.written();
+    let len = enc.finish();
+    assert_eq!(n, len);
+    assert!(decode_frame(&buf[..len]).is_ok());
+
+    // The encoder dropped without finish().
+    let mut buf = vec![0u8; 512];
+    let n = {
+        let mut enc = ReqHeadersEncoder::new(&mut buf, 1, &fixed).unwrap();
+        enc.push(b"x", &[0u8; 32]).unwrap();
+        enc.written()
+    };
+    assert_eq!(buf[..4], u32::MAX.to_le_bytes());
+    assert_eq!(decode(&buf[..n]), Err(DecodeError::PayloadTooLarge));
+    assert_eq!(decode_frame(&buf[..n]), Err(DecodeError::PayloadTooLarge));
 }
 
 #[test]

@@ -209,21 +209,30 @@ fn valid_frames_decode_to_their_meaning_and_encode_back() {
 
         let canonical = case.get("canonical").is_none_or(|c| c.as_bool().unwrap());
         let mut buf = vec![0u8; wire.len() + 8];
-        match expected.encode(&mut buf) {
-            Ok(n) => {
-                assert_eq!(expected.encoded_len(), Ok(n), "{name}: encoded_len");
-                if canonical {
-                    assert_eq!(&buf[..n], &wire[..], "{name}: encoded bytes");
-                } else {
-                    assert!(
-                        n < wire.len() || buf[..n] != wire[..],
-                        "{name}: marked non-canonical but encodes to the same bytes"
-                    );
-                    assert_eq!(decode_frame(&buf[..n]).unwrap().0, expected, "{name}");
-                }
-            }
-            // A non-canonical case may be one the encoder refuses to send.
-            Err(e) => assert!(!canonical, "{name}: encode failed: {e:?}"),
+        let encoded = expected.encode(&mut buf);
+        if let Some(refused) = case.get("encode") {
+            // A frame that decodes but that an encoder must refuse.
+            assert_eq!(refused, "refused", "{name}: encode");
+            assert!(
+                case.get("canonical").is_none(),
+                "{name}: encode and canonical"
+            );
+            let want = case["encode_error"].as_str().unwrap();
+            let err = encoded.expect_err(&name);
+            assert_eq!(err.name(), want, "{name}: encode error");
+            assert_eq!(expected.encoded_len(), Err(err), "{name}: encoded_len");
+            continue;
+        }
+        let n = encoded.unwrap_or_else(|e| panic!("{name}: encode failed: {e:?}"));
+        assert_eq!(expected.encoded_len(), Ok(n), "{name}: encoded_len");
+        if canonical {
+            assert_eq!(&buf[..n], &wire[..], "{name}: encoded bytes");
+        } else {
+            assert!(
+                n < wire.len() || buf[..n] != wire[..],
+                "{name}: marked non-canonical but encodes to the same bytes"
+            );
+            assert_eq!(decode_frame(&buf[..n]).unwrap().0, expected, "{name}");
         }
     }
 }

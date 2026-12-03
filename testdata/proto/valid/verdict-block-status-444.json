@@ -12,5 +12,6 @@
     "reason": "ml.sqli",
     "body_limit": 0
   },
-  "canonical": false
+  "encode": "refused",
+  "encode_error": "bad_block_status"
 }

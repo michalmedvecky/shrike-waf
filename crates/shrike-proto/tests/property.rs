@@ -111,9 +111,16 @@ impl Rng {
                 data: self.leaked(65536),
             }),
             4 => Payload::Verdict(Verdict {
-                action: Action::from_u8(self.next() as u8),
-                // Valid for every action, BLOCK included.
-                status: [403, 400, 451, 599][self.below(4) as usize],
+                action: match self.below(5) {
+                    0 => Action::Allow,
+                    1 => Action::Block,
+                    2 => Action::NeedBody,
+                    3 => Action::Deceive,
+                    _ => Action::from_u8(self.next() as u8),
+                },
+                // Any status: the encoder must refuse exactly the BLOCK and
+                // DECEIVE verdicts whose status is not a block status.
+                status: self.next() as u16,
                 id: (u128::from(self.next()) << 64 | u128::from(self.next())).to_be_bytes(),
                 score: self.below(101) as u8,
                 reason: self.leaked(300),
@@ -146,6 +153,17 @@ impl Rng {
     }
 }
 
+/// The refusal rule: the encoder refuses a frame it could otherwise encode
+/// exactly when it is a BLOCK or DECEIVE verdict without a block status.
+fn refused(f: &Frame<'_>) -> bool {
+    matches!(
+        f.payload,
+        Payload::Verdict(v)
+            if matches!(v.action, Action::Block | Action::Deceive)
+                && !Verdict::is_block_status(v.status)
+    )
+}
+
 fn encode(f: &Frame<'_>) -> Vec<u8> {
     let mut buf = vec![0; f.encoded_len().expect("valid frame")];
     let n = f.encode(&mut buf).expect("encode");
@@ -161,7 +179,12 @@ fn check_input(input: &[u8]) -> bool {
         assert!(len <= input.len());
         // The one frame that decodes but does not re-encode: a BLOCK or
         // DECEIVE with a status a daemon must not send (C2 rule 17).
-        if frame.encoded_len() == Err(EncodeError::BadBlockStatus) {
+        if refused(&frame) {
+            assert_eq!(frame.encoded_len(), Err(EncodeError::BadBlockStatus));
+            let Payload::Verdict(v) = frame.payload else {
+                unreachable!()
+            };
+            assert_eq!(v.block_status(), Verdict::FALLBACK_BLOCK_STATUS);
             return true;
         }
         // Re-encoding gives a frame that decodes equal, and is never longer
@@ -200,8 +223,16 @@ fn check_input(input: &[u8]) -> bool {
 #[test]
 fn valid_frames_roundtrip() {
     let mut rng = Rng(0x5EED_5481);
+    let mut refusals = 0;
     for _ in 0..20_000 {
         let f = rng.frame();
+        if refused(&f) {
+            assert_eq!(f.encoded_len(), Err(EncodeError::BadBlockStatus));
+            let mut buf = vec![0; 1 << 17];
+            assert_eq!(f.encode(&mut buf), Err(EncodeError::BadBlockStatus));
+            refusals += 1;
+            continue;
+        }
         let wire = encode(&f);
         assert_eq!(
             decode(&wire),
@@ -212,6 +243,9 @@ fn valid_frames_roundtrip() {
         );
         assert!(check_input(&wire));
     }
+    // Most random statuses are not block statuses, so BLOCK and DECEIVE
+    // are refused often, and other actions are not refused at all.
+    assert!(refusals > 100, "only {refusals} refusals");
 }
 
 #[test]
@@ -219,7 +253,11 @@ fn mutated_frames_never_panic() {
     let mut rng = Rng(0xBAD_F00D);
     let mut decoded = 0;
     for _ in 0..50_000 {
-        let mut wire = encode(&rng.frame());
+        let f = rng.frame();
+        if refused(&f) {
+            continue;
+        }
+        let mut wire = encode(&f);
         for _ in 0..1 + rng.below(4) {
             let i = rng.below(wire.len() as u64) as usize;
             match rng.below(4) {
