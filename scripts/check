@@ -1,5 +1,5 @@
 #!/bin/sh
-# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all]
+# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all|openapi]
 # CI calls the same steps, so a green run here means a green run there
 # (except the second architecture, which only CI covers).
 set -eu
@@ -15,6 +15,15 @@ nostd() {
     RUSTFLAGS='-D warnings' cargo build -p shrike-proto --target thumbv7em-none-eabihf --locked
 }
 deny()  { cargo deny --locked check; }
+openapi() {
+    # Lints the admin API contract (C3). Needs Node.js, so it is not part of
+    # `all`, which covers the Rust workspace. Redocly CLI is pinned to an
+    # exact version so that a new release cannot change the result.
+    REDOCLY_TELEMETRY=off REDOCLY_SUPPRESS_UPDATE_NOTICE=true \
+        npx --yes @redocly/cli@2.87.0 lint \
+        --config dev-docs/contracts/admin-api/redocly.yaml \
+        dev-docs/contracts/admin-api/openapi.yaml
+}
 
 case "${1:-all}" in
     fmt) fmt ;;
@@ -23,5 +32,6 @@ case "${1:-all}" in
     nostd) nostd ;;
     deny) deny ;;
     all) fmt; lint; test_; nostd; deny ;;
-    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all]" >&2; exit 2 ;;
+    openapi) openapi ;;
+    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all|openapi]" >&2; exit 2 ;;
 esac
