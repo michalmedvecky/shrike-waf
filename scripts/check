@@ -2,6 +2,8 @@
 # Runs the checks CI runs.
 #
 # Usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]
+#        scripts/check openapi    (admin API lint; needs Node.js and npm)
+#        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
 #        scripts/check fuzz [seconds per target] [target...]
 #        scripts/check fuzz-cmin [target...]   (minimise fuzz/corpus/<target>)
 #        scripts/check deny-prep               (used by the CI deny job)
@@ -69,6 +71,22 @@ golden() {
     fi
 }
 
+manifest() {
+    python3 -I -B training/scripts/check_manifest.py
+    python3 -I -B -m unittest discover -s training/tests -t training/tests
+}
+openapi() {
+    # Lints the admin API contract (C3). Needs Node.js and npm, so it is not
+    # part of `all`, which covers the Rust workspace. The whole dependency
+    # tree is pinned in tools/openapi/package-lock.json; install scripts are
+    # not run.
+    npm ci --prefix tools/openapi --ignore-scripts --no-audit --no-fund --silent
+    REDOCLY_TELEMETRY=off REDOCLY_SUPPRESS_UPDATE_NOTICE=true \
+        tools/openapi/node_modules/.bin/redocly lint \
+        --config dev-docs/contracts/admin-api/redocly.yaml \
+        dev-docs/contracts/admin-api/openapi.yaml
+}
+
 fuzz_seeds() {
     # Seed corpus: the golden valid frames as raw bytes (testdata/proto/README.md).
     python3 - <<'EOF'
@@ -120,6 +138,7 @@ fuzz_cmin() {
 
 usage() {
     echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]" >&2
+    echo "       scripts/check openapi|manifest" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
     echo "       scripts/check deny-prep" >&2
@@ -137,5 +156,7 @@ case "${1:-all}" in
     fuzz) shift; fuzz "$@" ;;
     fuzz-cmin) shift; fuzz_cmin "$@" ;;
     deny-prep) deny_prep ;;
+    openapi) openapi ;;
+    manifest) manifest ;;
     *) usage ;;
 esac

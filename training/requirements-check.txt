@@ -1,0 +1,12 @@
+# Dependencies of training/scripts/check_manifest.py, the only Python CI runs
+# before the W10 pipeline (and its lock file) exists. Install with:
+#   python3 -m pip install --require-hashes --only-binary :all: -r training/requirements-check.txt
+# Hashes are from PyPI for PyYAML 6.0.4 (MIT): the CPython 3.14 wheels for
+# Linux x86-64 and aarch64 and for macOS, plus the sdist. CI pins Python
+# 3.14.x, so a wheel always matches and nothing is built from source.
+pyyaml==6.0.4 \
+    --hash=sha256:4a329472db6c8858ebd94f2214a54c8bff8f035a6cc7af1ab39cc1b33a5f0e56 \
+    --hash=sha256:7335809813ec838d9cd334b1744cda33deb141c9ef23a9c0df371c37980d3851 \
+    --hash=sha256:ed9b957abb12f6ffcd92d5db32fa3ffd4e4a8423d80ddd51b4efa63b42f6a76b \
+    --hash=sha256:c604dc2613c417130479cdd6e55c2faa691b6365aa82b3dafddfcecc2eaf1ac7 \
+    --hash=sha256:e24bf71af8a432d7808fabff134d38dfe16d3cbb41f2873bb4b1e42422de0a1a
