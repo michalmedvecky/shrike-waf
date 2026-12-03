@@ -1,0 +1,614 @@
+# Training and evaluation data manifest (spec 10.3, 10.4, 10.5).
+#
+# Every source the pipeline may read is listed here, and nothing else is read.
+# Fields and rules: training/data/README.md. Schema: manifest.schema.json.
+# Check: python3 -I training/scripts/check_manifest.py (CI runs it).
+#
+# The licence reviews below are an engineering reading of each licence, not
+# legal advice. Licensing and data handling are the product owner's
+# decisions (AGENTS.md); entries marked PROPOSAL wait for them.
+#
+# sha256 is null everywhere until W10's ingest stage fetches each source and
+# records the hash of exactly what it read.
+
+version: 1
+
+sources:
+  # ---------------------------------------------------------------- attack
+  - name: payloadsallthethings
+    description: >-
+      Payload lists and cheat sheets per vulnerability class (SQLi, XSS,
+      command injection, SSTI, path traversal and more). Ingest reads the
+      Intruder lists and the payloads in code blocks.
+    kind: attack
+    origin: https://github.com/swisskyrepo/PayloadsAllTheThings
+    pin: 08ea40e77db3f42ef8f20c65196f3936a19b6c86
+    sha256: null
+    licence: MIT
+    licence_url: https://github.com/swisskyrepo/PayloadsAllTheThings/blob/08ea40e77db3f42ef8f20c65196f3936a19b6c86/LICENSE
+    attribution: PayloadsAllTheThings, Copyright (c) 2019 Swissky, MIT License
+    licence_review:
+      outcome: cleared
+      notes: >-
+        MIT, compatible with training and publishing an Apache-2.0 model.
+        The repository collects payloads from many authors under its own MIT
+        licence; per-file provenance was not traced. Keep the MIT notice in
+        the model card.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: seclists
+    description: >-
+      Fuzzing lists for injection classes. Files that SecLists took from
+      FuzzDB or commix are excluded (see notes).
+    kind: attack
+    origin: https://github.com/danielmiessler/SecLists
+    pin: c4a05c45d5d2120bad53a2e9decdb860b0b516d3
+    paths:
+      - "Fuzzing/**"
+      - "!**/*fuzzdb*"
+      - "!**/*commix*"
+    sha256: null
+    licence: MIT
+    licence_url: https://github.com/danielmiessler/SecLists/blob/c4a05c45d5d2120bad53a2e9decdb860b0b516d3/LICENSE
+    attribution: SecLists, Copyright (c) 2018 Daniel Miessler, MIT License
+    licence_review:
+      outcome: cleared
+      notes: >-
+        MIT for the repository. SecLists aggregates lists from other
+        projects, named in the file names. Fuzzing/command-injection-commix.txt
+        comes from commix (GPL-3.0-or-later), so commix-derived files are
+        excluded to stay conservative. FuzzDB-derived files are excluded
+        so that FuzzDB stays a held-out source (split_hint of fuzzdb). Other
+        aggregated files were not traced one by one; W10 may narrow paths
+        further but must not widen them without a new review.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: fuzzdb
+    description: >-
+      Attack pattern lists from FuzzDB (unmaintained since 2020), kept as a
+      held-out payload source for the test set.
+    kind: attack
+    origin: https://github.com/fuzzdb-project/fuzzdb
+    pin: 5656ab25dc6bb43bae32236fab775658a90d7380
+    paths:
+      - "attack/**"
+    sha256: null
+    licence: BSD-3-Clause AND CC-BY-3.0
+    licence_url: https://github.com/fuzzdb-project/fuzzdb/blob/5656ab25dc6bb43bae32236fab775658a90d7380/_copyright.txt
+    attribution: >-
+      FuzzDB, (c) Adam Muntner 2010-2019, New BSD and CC BY 3.0; the project
+      asks to be cited
+    licence_review:
+      outcome: eval_only
+      notes: >-
+        The README says New BSD and Creative Commons Attribution, and
+        _copyright.txt adds Apache-2.0 (Skipfish) and MIT parts. It also says
+        portions are copyrighted by others "as noted in commit comments and
+        README.md files", which was not reviewed file by file. Eval only
+        until that review is done; it also serves as a payload source absent
+        from training (spec 10.4).
+      reviewed_at: "2026-12-03"
+    use: eval_only
+    split_hint: test
+    live_traffic: false
+    public_model: false
+
+  - name: crs-regression-tests
+    description: >-
+      Regression tests of the OWASP Core Rule Set (go-ftw YAML). Tests that
+      expect a rule match are attacks; tests that expect none are benign.
+    kind: mixed
+    origin: https://github.com/coreruleset/coreruleset
+    pin: af4996c059bb1bdfc269f685b5c816d33027f242 # tag v4.31.0
+    paths:
+      - "tests/regression/tests/**"
+    sha256: null
+    licence: Apache-2.0
+    licence_url: https://github.com/coreruleset/coreruleset/blob/af4996c059bb1bdfc269f685b5c816d33027f242/LICENSE
+    attribution: OWASP CRS regression tests, Copyright the OWASP CRS project, Apache License 2.0
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Apache-2.0, the same licence as Shrike. There is no NOTICE file at
+        the pinned tag.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: sqlmap-payload-files
+    description: >-
+      The payload and query templates shipped in sqlmap's data/xml
+      directory, read directly as a payload list. Listed so that nobody
+      adds it later without seeing this review.
+    kind: attack
+    origin: https://github.com/sqlmapproject/sqlmap
+    pin: ea8c6bdb63a3b2da1584f328836eb0d28116f7c4 # tag 1.10
+    paths:
+      - "data/xml/**"
+    sha256: null
+    licence: GPL-2.0-or-later
+    licence_url: https://github.com/sqlmapproject/sqlmap/blob/ea8c6bdb63a3b2da1584f328836eb0d28116f7c4/LICENSE
+    attribution: null
+    licence_review:
+      outcome: excluded
+      notes: >-
+        GPL-2.0-or-later with the authors' own clarification that software
+        which "reads or includes sqlmap copyrighted data files, such as
+        xml/queries.xml" is a derived work. Reading these files into the
+        training set conflicts with publishing the model under Apache-2.0.
+        Not used at all.
+      reviewed_at: "2026-12-03"
+    use: eval_only
+    live_traffic: false
+    public_model: false
+
+  # Attack lab recordings (plan: isolated attack lab, team 5 with team 2).
+  # The tools run against the targets listed on lab-sqlmap, in a network
+  # with no egress, and are recorded through shriked. How these recordings
+  # are treated:
+  # - The recording is our own data, so licence is "own". The tool and
+  #   target licences are recorded in generator and targets.
+  # - The GPL governs copying and modifying the program, not what it
+  #   outputs, unless the output reproduces the program itself (GNU GPL FAQ,
+  #   "Is there some way that I can GPL the output people get from use of
+  #   my program?"). The requests contain short, functional attack strings.
+  # - Responses from the (often GPL) target apps are discarded, so no app
+  #   content enters the data. The recordings are never distributed.
+  # - Where the tool's authors claim a stricter reading (sqlmap), we follow
+  #   the stricter reading.
+  # Training on these recordings is a PROPOSAL for the product owner.
+  - name: lab-sqlmap
+    description: >-
+      Requests sqlmap sends against the lab targets. Also the SQL injection
+      tool held out of training (spec 10.4).
+    kind: attack
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    generator:
+      name: sqlmap
+      origin: https://github.com/sqlmapproject/sqlmap
+      pin: ea8c6bdb63a3b2da1584f328836eb0d28116f7c4 # tag 1.10
+      licence: GPL-2.0-or-later
+      licence_url: https://github.com/sqlmapproject/sqlmap/blob/ea8c6bdb63a3b2da1584f328836eb0d28116f7c4/LICENSE
+    # The deliberately vulnerable applications of the lab; the other lab
+    # sources refer to this list.
+    targets: &lab_targets
+      - name: dvwa
+        origin: https://github.com/digininja/DVWA
+        pin: a96943dc1f52f390ee5df72144660636c4b7dd06 # tag 2.5
+        licence: GPL-3.0-only
+      - name: juice-shop
+        origin: https://github.com/juice-shop/juice-shop
+        pin: ab1f9935be5aaaaab0e9f9cfe5daf6f237764f23 # tag v20.5.0
+        licence: MIT
+      - name: webgoat
+        origin: https://github.com/WebGoat/WebGoat
+        pin: 7e198f39189f33e1912f7cbb60e24e42635ca06a # tag v2026.5
+        licence: GPL-2.0-or-later
+    licence_review:
+      outcome: eval_only
+      notes: >-
+        sqlmap's licence calls software that reads its data files or parses
+        its results a derived work. The recorded requests reproduce its
+        payload templates verbatim, so under the authors' broad reading
+        training on them is doubtful. Eval only.
+      reviewed_at: "2026-12-03"
+    use: eval_only
+    split_hint: test
+    live_traffic: false
+    public_model: false
+
+  - name: lab-commix
+    description: Requests commix sends against the lab targets (command injection).
+    kind: attack
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    generator:
+      name: commix
+      origin: https://github.com/commixproject/commix
+      pin: 06beb622db6f9b8ffe4e51f7dea4414303c750ce # tag v4.1
+      licence: GPL-3.0-or-later
+      licence_url: https://github.com/commixproject/commix/blob/06beb622db6f9b8ffe4e51f7dea4414303c750ce/LICENSE.txt
+    targets: *lab_targets
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Our own recording of a GPL tool's output; see the comment above the
+        lab sources. PROPOSAL for the product owner.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: lab-ghauri
+    description: >-
+      Requests ghauri sends against the lab targets. The SQL injection tool
+      used for training, since sqlmap is eval only.
+    kind: attack
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    generator:
+      name: ghauri
+      origin: https://github.com/r0oth3x49/ghauri
+      pin: 18e367781caca5f9783a242f34aa90164edc902a # tag 1.4.3
+      licence: MIT
+      licence_url: https://github.com/r0oth3x49/ghauri/blob/18e367781caca5f9783a242f34aa90164edc902a/LICENSE
+    targets: *lab_targets
+    licence_review:
+      outcome: cleared
+      notes: >-
+        MIT tool. Whether any of its payload strings were copied from
+        sqlmap was not checked; if they were, the sqlmap note applies.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: lab-xsstrike
+    description: Requests XSStrike sends against the lab targets (XSS).
+    kind: attack
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    generator:
+      name: XSStrike
+      origin: https://github.com/s0md3v/XSStrike
+      pin: 65dd68ae9051ce7cecf3be23fbda6e329d8580af # tag 3.1.6
+      licence: GPL-3.0-only
+      licence_url: https://github.com/s0md3v/XSStrike/blob/65dd68ae9051ce7cecf3be23fbda6e329d8580af/LICENSE
+    targets: *lab_targets
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Our own recording of a GPL tool's output; see the comment above the
+        lab sources. PROPOSAL for the product owner.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: lab-tplmap
+    description: >-
+      Requests tplmap sends against the lab targets. The template injection
+      tool held out of training (spec 10.4).
+    kind: attack
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    generator:
+      name: tplmap
+      origin: https://github.com/epinna/tplmap
+      pin: 616b0e527f62dd0930e6346ede6bef79e9bcf717 # last commit, 2022; last tag v0.5 is older
+      licence: GPL-3.0-only
+      licence_url: https://github.com/epinna/tplmap/blob/616b0e527f62dd0930e6346ede6bef79e9bcf717/LICENSE.md
+    targets: *lab_targets
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Our own recording of a GPL tool's output; see the comment above the
+        lab sources. Placed in the test set by split_hint, so it is not
+        trained on in any case.
+      reviewed_at: "2026-12-03"
+    use: train
+    split_hint: test
+    live_traffic: false
+    public_model: true
+
+  - name: lab-dalfox
+    description: >-
+      Requests dalfox sends against the lab targets. The XSS tool held out
+      of training (spec 10.4).
+    kind: attack
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    generator:
+      name: dalfox
+      origin: https://github.com/hahwul/dalfox
+      pin: 7b0b1a89320c80aa0382866fa70fb16c4b9d3e9c # tag v3.3.0
+      licence: MIT
+      licence_url: https://github.com/hahwul/dalfox/blob/7b0b1a89320c80aa0382866fa70fb16c4b9d3e9c/LICENSE.txt
+    targets: *lab_targets
+    licence_review:
+      outcome: cleared
+      notes: MIT tool, recording is our own. Test set only by split_hint.
+      reviewed_at: "2026-12-03"
+    use: train
+    split_hint: test
+    live_traffic: false
+    public_model: true
+
+  # ------------------------------------------------- research datasets
+  - name: csic-2010
+    description: >-
+      HTTP dataset CSIC 2010: generated normal and anomalous requests to a
+      CSIC e-commerce test application.
+    kind: mixed
+    origin: https://www.tic.itefi.csic.es/dataset/
+    pin: "unversioned download; fixed by sha256 at ingest"
+    sha256: null
+    licence: unknown
+    licence_url: https://www.tic.itefi.csic.es/dataset/
+    attribution: >-
+      C. T. Gimenez, A. P. Villegas, G. A. Maranon, HTTP data set CSIC 2010,
+      Information Security Institute of CSIC
+    licence_review:
+      outcome: eval_only
+      notes: >-
+        No licence found. The dataset page refused connections on
+        2026-12-03, and web searches found no licence statement from CSIC.
+        Copies on GitHub and Hugging Face are third-party and carry no
+        licence from CSIC. Eval only until CSIC's terms are confirmed
+        (spec 10.3). licence_url is the page that was checked.
+      reviewed_at: "2026-12-03"
+    use: eval_only
+    split_hint: test
+    live_traffic: false
+    public_model: false
+
+  - name: ecml-pkdd-2007
+    description: >-
+      ECML/PKDD 2007 Discovery Challenge web traffic: requests labelled as
+      valid or one of seven attack classes, anonymised by the organisers.
+    kind: mixed
+    origin: https://www.lirmm.fr/pkdd2007-challenge/
+    pin: "unversioned download; fixed by sha256 at ingest"
+    sha256: null
+    licence: unknown
+    licence_url: https://www.lirmm.fr/pkdd2007-challenge/index.html
+    attribution: ECML/PKDD 2007 Discovery Challenge, LIRMM and LGI2P with Bee Ware
+    licence_review:
+      outcome: eval_only
+      notes: >-
+        The challenge page states no licence or terms of use; the data page
+        returned HTTP 500 on 2026-12-03. Eval only until the organisers'
+        terms are confirmed (spec 10.3).
+      reviewed_at: "2026-12-03"
+    use: eval_only
+    split_hint: test
+    live_traffic: false
+    public_model: false
+
+  # ---------------------------------------------------------------- benign
+  - name: live-capture
+    description: >-
+      Requests from the product owner's sites, captured by shriked with
+      clean sampling, redacted at capture and exported by the operator
+      (spec 10.5). Unlabelled: requests the current model flags go to a
+      review queue, the rest enter the benign set as presumed_benign.
+    kind: mixed
+    origin: local
+    pin: null
+    sha256: null
+    licence: private
+    licence_url: null
+    attribution: null
+    licence_review:
+      outcome: cleared
+      notes: >-
+        The product owner's own traffic, under the data handling rules of
+        spec 10.5 and 12.2. Trains the private model only (X12); may
+        evaluate the public model, since only aggregate numbers are
+        reported (10.5.6). Never leaves infrastructure the product owner
+        controls and never goes to a cloud API (10.5.2).
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: true
+    public_model: false
+    storage: >-
+      Encrypted volume on the DGX Spark (requested from team 5, see
+      dev-docs/resources.md); never in the repository
+    # PROPOSAL for the product owner: 365 days keeps a full year of traffic,
+    # which the one-million-request benign test set may need on low-traffic
+    # sites, while bounding how long redacted user data is kept.
+    max_age_days: 365
+
+  - name: benign-apps-train
+    description: >-
+      Scripted use (logins, posts, searches, uploads, settings) of open
+      source web applications installed in the lab, recorded through
+      shriked. Text typed into forms comes only from cleared sources.
+    kind: benign
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    targets:
+      - name: gitea
+        origin: https://github.com/go-gitea/gitea
+        pin: 0b5dfdeeeaadf6350314246c5936b53cce38170c # tag v28.4.0
+        licence: MIT
+      - name: wordpress
+        origin: https://github.com/WordPress/WordPress
+        pin: 7be93a9688cfcac7ea1c3ff00ad970ed8a47849b # tag 7.1.5
+        licence: GPL-2.0-or-later
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Our own recording of requests our scripts make; responses are
+        discarded, so the applications' licences do not reach the data.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: benign-apps-test
+    description: >-
+      Scripted use of applications that are absent from training (spec
+      10.4), recorded the same way as benign-apps-train.
+    kind: benign
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    targets:
+      - name: discourse
+        origin: https://github.com/discourse/discourse
+        pin: d452f325649fb2daae49cdc103180b10a3bd0f14 # tag v2026.11.0
+        licence: GPL-2.0-only
+      - name: nextcloud
+        origin: https://github.com/nextcloud/server
+        pin: 7764ef4927e5f85071e495ce7602ccd247bb6b30 # tag v35.0.3
+        licence: AGPL-3.0-only
+    licence_review:
+      outcome: cleared
+      notes: Same as benign-apps-train.
+      reviewed_at: "2026-12-03"
+    use: train
+    split_hint: test
+    live_traffic: false
+    public_model: true
+
+  - name: hard-negatives
+    description: >-
+      Generated locally by the W10 generator: ordinary values that look
+      dangerous to a naive model (names with apostrophes, prose about SQL
+      or shell, code in forum posts, Markdown, maths, long URLs, Base64 and
+      JSON blobs), spec 10.3. Text comes from templates and cleared sources
+      only.
+    kind: benign
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Our own generated data. Third-party text may be mixed in only from
+        sources whose use is train.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: hard-negatives-test
+    description: >-
+      Hard negatives from templates and generator families held out of
+      training, so the test set measures generalisation (spec 10.4).
+    kind: benign
+    origin: local
+    pin: null
+    sha256: null
+    licence: own
+    licence_url: null
+    attribution: null
+    licence_review:
+      outcome: cleared
+      notes: Same as hard-negatives.
+      reviewed_at: "2026-12-03"
+    use: train
+    split_hint: test
+    live_traffic: false
+    public_model: true
+
+  - name: postgres-docs
+    description: >-
+      PostgreSQL documentation sources: prose that discusses SQL, with
+      many SQL examples. Raw text for hard negatives.
+    kind: benign
+    origin: https://github.com/postgres/postgres
+    pin: 70fc594194ba386e3a2a5ff4221297890291c834
+    paths:
+      - "doc/src/sgml/**"
+    sha256: null
+    licence: PostgreSQL
+    licence_url: https://github.com/postgres/postgres/blob/70fc594194ba386e3a2a5ff4221297890291c834/COPYRIGHT
+    attribution: >-
+      PostgreSQL documentation, Portions Copyright (c) 1996-2026 PostgreSQL
+      Global Development Group, Portions Copyright (c) 1994 The Regents of
+      the University of California, PostgreSQL License
+    licence_review:
+      outcome: cleared
+      notes: >-
+        The PostgreSQL License is a permissive BSD/MIT-style licence. Keep
+        the copyright notice in the model card.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: tldr-pages
+    description: >-
+      Short command-line examples with prose (shell commands that are
+      benign as content). Raw text for hard negatives.
+    kind: benign
+    origin: https://github.com/tldr-pages/tldr
+    pin: c78e0c18bc555d238c48936aa3fc83550615cb45
+    paths:
+      - "pages/**"
+    sha256: null
+    licence: CC-BY-4.0
+    licence_url: https://github.com/tldr-pages/tldr/blob/c78e0c18bc555d238c48936aa3fc83550615cb45/LICENSE.md
+    attribution: >-
+      tldr-pages, Copyright (c) 2014-present the tldr-pages team and
+      contributors, CC BY 4.0, modified
+    licence_review:
+      outcome: cleared
+      notes: >-
+        CC BY 4.0 for the pages (the scripts are MIT and not used).
+        Attribution with notice of changes is required; there is no
+        share-alike term.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true
+
+  - name: stackexchange
+    description: >-
+      Post bodies from the Stack Exchange data dump (Stack Overflow,
+      Security, Unix and Linux, Database Administrators): real questions
+      full of SQL, shell and code. Evaluation of false positives only.
+    kind: benign
+    origin: https://archive.org/details/stackexchange
+    pin: "April 2024 release on the Internet Archive (files dated 2024-04-06)"
+    sha256: null
+    licence: CC-BY-SA-4.0
+    licence_url: https://creativecommons.org/licenses/by-sa/4.0/legalcode
+    attribution: Stack Exchange contributors, CC BY-SA, from the Stack Exchange data dump
+    licence_review:
+      outcome: eval_only
+      notes: >-
+        Share-alike (CC BY-SA 4.0; content before 2018-05-02 is under 2.5 or
+        3.0). Training an Apache-2.0 model on share-alike text is avoided
+        to stay conservative. Dumps after April 2024 are reported to come
+        with access terms that forbid AI training, so only the April 2024 release is used.
+        Only post bodies are read; user names and profiles are not.
+      reviewed_at: "2026-12-03"
+    use: eval_only
+    split_hint: test
+    live_traffic: false
+    public_model: false
