@@ -2,16 +2,23 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/michalmedvecky/shrike-waf/training/data/manifest.schema.json",
   "title": "Shrike training data manifest, version 1",
-  "description": "Shape of training/data/manifest.yaml. training/scripts/check_manifest.py enforces this shape by hand plus the cross-field rules that JSON Schema cannot express well; training/tests checks that the two stay in sync. Field meanings: training/data/README.md.",
+  "description": "Shape of training/data/manifest.yaml. training/scripts/check_manifest.py enforces this shape by hand plus the cross-field rules that JSON Schema cannot express well; training/tests checks that the two stay in sync. Field meanings and rules: training/data/README.md.",
   "type": "object",
   "additionalProperties": false,
-  "required": ["version", "sources"],
+  "required": [
+    "version",
+    "sources"
+  ],
   "properties": {
-    "version": { "const": 1 },
+    "version": {
+      "const": 1
+    },
     "sources": {
       "type": "array",
       "minItems": 1,
-      "items": { "$ref": "#/$defs/source" }
+      "items": {
+        "$ref": "#/$defs/source"
+      }
     }
   },
   "$defs": {
@@ -19,53 +26,140 @@
       "type": "string",
       "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
     },
-    "url": { "type": "string", "pattern": "^https?://[^\\s]+$" },
-    "text": { "type": "string", "minLength": 1 },
-    "date": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+    "url": {
+      "type": "string",
+      "pattern": "^https?://[^\\s]+$"
+    },
+    "text": {
+      "type": "string",
+      "minLength": 1
+    },
+    "date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
     "source": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "name", "description", "kind", "origin", "pin", "sha256",
-        "licence", "licence_url", "attribution", "licence_review", "use",
-        "live_traffic", "public_model"
+        "name",
+        "description",
+        "kind",
+        "origin",
+        "pin",
+        "licence",
+        "licence_url",
+        "attribution",
+        "licence_review",
+        "split",
+        "live_traffic",
+        "public_model"
       ],
       "properties": {
-        "name": { "$ref": "#/$defs/name" },
-        "description": { "$ref": "#/$defs/text" },
-        "kind": { "enum": ["attack", "benign", "mixed"] },
-        "origin": {
-          "anyOf": [{ "const": "local" }, { "$ref": "#/$defs/url" }]
+        "name": {
+          "$ref": "#/$defs/name"
         },
-        "pin": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/text" }] },
+        "description": {
+          "$ref": "#/$defs/text"
+        },
+        "kind": {
+          "enum": [
+            "attack",
+            "benign",
+            "mixed"
+          ]
+        },
+        "origin": {
+          "anyOf": [
+            {
+              "const": "local"
+            },
+            {
+              "$ref": "#/$defs/url"
+            }
+          ]
+        },
+        "pin": {
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/text"
+            }
+          ]
+        },
         "paths": {
           "type": "array",
           "minItems": 1,
-          "items": { "$ref": "#/$defs/text" }
+          "items": {
+            "$ref": "#/$defs/text"
+          }
         },
         "sha256": {
           "anyOf": [
-            { "type": "null" },
-            { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+            {
+              "type": "null"
+            },
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
           ]
         },
-        "licence": { "$ref": "#/$defs/text" },
+        "licence": {
+          "$ref": "#/$defs/text"
+        },
         "licence_url": {
-          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/url" }]
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/url"
+            }
+          ]
         },
         "attribution": {
-          "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/text" }]
+          "anyOf": [
+            {
+              "type": "null"
+            },
+            {
+              "$ref": "#/$defs/text"
+            }
+          ]
         },
-        "generator": {
-          "type": "object",
-          "additionalProperties": false,
-          "required": ["name", "origin", "pin", "licence", "licence_url"],
-          "properties": {
-            "name": { "$ref": "#/$defs/text" },
-            "origin": { "$ref": "#/$defs/url" },
-            "pin": { "$ref": "#/$defs/text" },
-            "licence": { "$ref": "#/$defs/text" },
-            "licence_url": { "$ref": "#/$defs/url" }
+        "generators": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name",
+              "origin",
+              "pin",
+              "licence",
+              "licence_url"
+            ],
+            "properties": {
+              "name": {
+                "$ref": "#/$defs/text"
+              },
+              "origin": {
+                "$ref": "#/$defs/url"
+              },
+              "pin": {
+                "$ref": "#/$defs/text"
+              },
+              "licence": {
+                "$ref": "#/$defs/text"
+              },
+              "licence_url": {
+                "$ref": "#/$defs/url"
+              }
+            }
           }
         },
         "targets": {
@@ -74,31 +168,83 @@
           "items": {
             "type": "object",
             "additionalProperties": false,
-            "required": ["name", "origin", "pin", "licence"],
+            "required": [
+              "name",
+              "origin",
+              "pin",
+              "licence"
+            ],
             "properties": {
-              "name": { "$ref": "#/$defs/name" },
-              "origin": { "$ref": "#/$defs/url" },
-              "pin": { "$ref": "#/$defs/text" },
-              "licence": { "$ref": "#/$defs/text" }
+              "name": {
+                "$ref": "#/$defs/text"
+              },
+              "origin": {
+                "$ref": "#/$defs/url"
+              },
+              "pin": {
+                "$ref": "#/$defs/text"
+              },
+              "licence": {
+                "$ref": "#/$defs/text"
+              }
             }
+          }
+        },
+        "inputs": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/name"
           }
         },
         "licence_review": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["outcome", "notes", "reviewed_at"],
+          "required": [
+            "outcome",
+            "notes",
+            "reviewed_at"
+          ],
           "properties": {
-            "outcome": { "enum": ["cleared", "eval_only", "excluded"] },
-            "notes": { "$ref": "#/$defs/text" },
-            "reviewed_at": { "$ref": "#/$defs/date" }
+            "outcome": {
+              "enum": [
+                "cleared",
+                "eval_only",
+                "excluded"
+              ]
+            },
+            "notes": {
+              "$ref": "#/$defs/text"
+            },
+            "reviewed_at": {
+              "$ref": "#/$defs/date"
+            }
           }
         },
-        "use": { "enum": ["train", "eval_only"] },
-        "split_hint": { "anyOf": [{ "type": "null" }, { "const": "test" }] },
-        "live_traffic": { "type": "boolean" },
-        "public_model": { "type": "boolean" },
-        "storage": { "$ref": "#/$defs/text" },
-        "max_age_days": { "type": "integer", "minimum": 1 }
+        "split": {
+          "enum": [
+            "auto",
+            "test",
+            "none"
+          ]
+        },
+        "live_traffic": {
+          "type": "boolean"
+        },
+        "public_model": {
+          "type": "boolean"
+        },
+        "expected_requests": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "storage": {
+          "$ref": "#/$defs/text"
+        },
+        "max_age_days": {
+          "type": "integer",
+          "minimum": 1
+        }
       }
     }
   }

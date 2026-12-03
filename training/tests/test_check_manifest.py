@@ -1,10 +1,12 @@
 """Tests for training/scripts/check_manifest.py.
 
-Run: python3 -I -m unittest discover -s training/tests -t training/tests
+Run: python3 -I -B -m unittest discover -s training/tests -t training/tests
 (or scripts/check manifest, which also checks the real manifest).
 
-Each file in manifests/ except valid.yaml breaks exactly one rule; the test
-asserts that the checker reports that rule and nothing else.
+valid.yaml is a small manifest that uses every kind of source. Each other
+file in manifests/ is valid.yaml with one change that breaks exactly one
+rule; the test asserts that the checker reports that rule and nothing else.
+There is one fixture per rule, so removing any rule fails a test.
 """
 
 import contextlib
@@ -22,30 +24,58 @@ import check_manifest as cm  # noqa: E402
 
 MANIFESTS = HERE / "manifests"
 
-# File name -> a substring of the single expected error.
+# File name (without .yaml) -> a substring of the single expected error.
 NEGATIVE = {
-    "duplicate-name.yaml": "duplicate name",
-    "live-public-model.yaml": "must have public_model false",
-    "live-missing-storage.yaml": "need storage",
-    "unknown-licence-train.yaml": "licence unknown requires use eval_only",
-    "eval-only-outcome-train.yaml": "outcome eval_only requires use eval_only",
-    "excluded-train.yaml": "outcome excluded requires use eval_only",
-    "public-missing-pin.yaml": "public sources need a pin",
-    "public-missing-licence-url.yaml": "public sources need licence_url",
-    "github-short-pin.yaml": "40-digit commit SHA",
-    "public-model-eval-only.yaml": "public_model true requires use train",
-    "unknown-key.yaml": "unknown key usage",
-    "bad-enum.yaml": "use must be one of train, eval_only",
-}
-
-# Errors that come in pairs because one mistake breaks two fields.
-EXTRA_ALLOWED = {
-    "live-missing-storage.yaml": ["need max_age_days"],
+    # Schema.
+    "unknown-key": "unknown key use",
+    "bad-enum": "split must be one of auto, test, none",
+    "version-2": "version must be 1",
+    "empty-sources": "sources must be a non-empty list",
+    "max-age-zero": "max_age_days must be a whole number of days, at least 1",
+    # Rule 1.
+    "duplicate-name": "duplicate name",
+    # Rules 2 and 3: live traffic.
+    "live-public-model": "live_traffic sources must have public_model false",
+    "live-missing-storage": "live_traffic sources need storage",
+    "live-missing-max-age": "live_traffic sources need max_age_days",
+    "live-remote-origin": "live_traffic sources must have origin local",
+    "live-not-private": "live_traffic sources must have licence private",
+    "storage-not-live": "storage applies only to live_traffic sources",
+    "max-age-not-live": "max_age_days applies only to live_traffic sources",
+    "private-not-live": "licence private is only for live_traffic sources",
+    # Rules 4 to 7: licence review and split.
+    "unknown-licence-auto": "licence unknown requires split test or none",
+    "eval-only-outcome-auto": "outcome eval_only requires split test",
+    "excluded-not-none": "outcome excluded requires split none",
+    "public-model-not-auto": "public_model true requires split auto",
+    # Rules 8 to 14: pins and provenance.
+    "public-missing-pin": "public sources need a pin",
+    "public-missing-licence-url": "public sources need licence_url",
+    "github-http-origin": "GitHub origin must use https",
+    "github-branch-pin": "pin of a GitHub source must be a full 40-digit commit SHA",
+    "github-licence-url-unpinned": "licence_url of a GitHub source must point at the pinned commit",
+    "missing-attribution": "need attribution for the model card",
+    "local-with-pin": "pin applies only to public sources",
+    "paths-without-commit": "paths applies only to sources pinned by a full commit SHA",
+    "sha256-with-commit": "sha256 applies only to downloads without a commit pin",
+    "download-missing-sha256": "downloads without a commit pin need sha256",
+    "generator-http-origin": "GitHub origin of tool must use https",
+    "generator-branch-pin": "pin of tool must be a full 40-digit commit SHA",
+    "target-tag-pin": "pin of app must be a full 40-digit commit SHA",
+    # Rules 15 to 18: derived sources.
+    "input-self": "inputs must not name the source itself",
+    "input-unknown": "input example-missing is not a source in this manifest",
+    "input-split-less-restrictive": "split auto is less restrictive than input example-download",
+    "input-not-public": "public_model true requires every input to have public_model true",
+    "inputs-on-public-source": "inputs applies only to local sources",
+    # Rule 19: volume.
+    "expected-requests-missing": "need expected_requests",
+    "expected-requests-on-attack": "remove it from attack sources",
 }
 
 
 def errors_of(name):
-    return cm.check(cm.load(MANIFESTS / name), name)
+    return cm.check(cm.load(MANIFESTS / f"{name}.yaml"), name)
 
 
 class ManifestRules(unittest.TestCase):
@@ -53,31 +83,84 @@ class ManifestRules(unittest.TestCase):
         self.assertEqual(cm.check(cm.load(cm.DEFAULT_MANIFEST)), [])
 
     def test_valid_fixture(self):
-        self.assertEqual(errors_of("valid.yaml"), [])
+        self.assertEqual(errors_of("valid"), [])
 
     def test_every_fixture_is_covered(self):
-        on_disk = {p.name for p in MANIFESTS.glob("*.yaml")}
-        self.assertEqual(on_disk, set(NEGATIVE) | {"valid.yaml", "duplicate-key.yaml"})
+        on_disk = {p.stem for p in MANIFESTS.glob("*.yaml")}
+        self.assertEqual(on_disk, set(NEGATIVE) | {"valid", "duplicate-key"})
 
     def test_negative_fixtures(self):
         for name, expected in NEGATIVE.items():
             with self.subTest(name):
                 errors = errors_of(name)
-                self.assertTrue(any(expected in e for e in errors), errors)
-                others = [
-                    e for e in errors
-                    if expected not in e
-                    and not any(x in e for x in EXTRA_ALLOWED.get(name, []))
-                ]
-                self.assertEqual(others, [], f"{name} breaks more than one rule")
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(expected, errors[0])
 
     def test_duplicate_yaml_key_is_rejected(self):
-        with self.assertRaisesRegex(cm.yaml.YAMLError, "duplicate key 'use'"):
+        with self.assertRaisesRegex(cm.yaml.YAMLError, "duplicate key 'split'"):
             cm.load(MANIFESTS / "duplicate-key.yaml")
 
     def test_dates_stay_strings(self):
         doc = cm.load(MANIFESTS / "valid.yaml")
         self.assertEqual(doc["sources"][0]["licence_review"]["reviewed_at"], "2026-12-03")
+
+    def test_github_host_is_matched_case_insensitively(self):
+        doc = cm.load(MANIFESTS / "github-branch-pin.yaml")
+        doc["sources"][0]["origin"] = "https://WWW.GitHub.com/example/payloads"
+        errors = cm.check(doc)
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("40-digit commit SHA", errors[0])
+
+
+class ShapeChecks(unittest.TestCase):
+    """Each type check of the schema, on a copy of valid.yaml in memory."""
+
+    # (source index in valid.yaml, key path, bad value, expected substring).
+    # Sources: 0 example-git, 3 example-derived, 4 example-live.
+    CASES = [
+        (0, ("description",), None, "missing key description"),
+        (0, ("name",), "Bad_Name", "name must be a lowercase RFC 1123 label"),
+        (0, ("description",), " ", "description must be a non-empty string"),
+        (0, ("kind",), "other", "kind must be one of"),
+        (0, ("origin",), "ftp://example.org/x", "origin must be an http(s) URL or local"),
+        (0, ("pin",), "", "pin must be null or a non-empty string"),
+        (0, ("paths",), [], "paths must be a non-empty list"),
+        (0, ("sha256",), "abc", "sha256 must be null or 64 lowercase hex digits"),
+        (0, ("licence",), "", "licence must be a non-empty string"),
+        (0, ("licence_url",), "ftp://example.org/x", "licence_url must be null or an http(s) URL"),
+        (0, ("attribution",), "", "attribution must be null or a non-empty string"),
+        (0, ("licence_review",), "cleared", "licence_review: must be a mapping"),
+        (0, ("licence_review", "outcome"), "maybe", "licence_review.outcome: must be one of"),
+        (0, ("licence_review", "notes"), "", "licence_review.notes: must be a non-empty string"),
+        (0, ("licence_review", "reviewed_at"), "03.12.2026", "licence_review.reviewed_at: must be a date"),
+        (0, ("live_traffic",), "no", "live_traffic must be true or false"),
+        (3, ("generators",), "tool", "generators: must be a non-empty list"),
+        (3, ("generators", 0), "tool", "generators[0]: must be a mapping"),
+        (3, ("generators", 0, "name"), "", "generators[0].name: must be a non-empty string"),
+        (3, ("generators", 0, "origin"), "ftp://example.org/x", "generators[0].origin: must be an http(s) URL"),
+        (3, ("inputs",), ["Not A Name"], "inputs must be a non-empty list of source names"),
+        (3, ("expected_requests",), -1, "expected_requests must be a whole number"),
+        (4, ("storage",), "", "storage must be a non-empty string"),
+    ]
+
+    def test_cases(self):
+        for index, path, value, expected in self.CASES:
+            with self.subTest(path=path, value=value):
+                doc = cm.load(MANIFESTS / "valid.yaml")
+                obj = doc["sources"][index]
+                for key in path[:-1]:
+                    obj = obj[key]
+                if value is None:
+                    del obj[path[-1]]
+                else:
+                    obj[path[-1]] = value
+                errors = cm.check(doc)
+                self.assertTrue(any(expected in e for e in errors), errors)
+
+    def test_source_must_be_a_mapping(self):
+        doc = cm.load(MANIFESTS / "valid.yaml")
+        doc["sources"][0] = "example-git"
+        self.assertTrue(any("sources[0]: must be a mapping" in e for e in cm.check(doc)))
 
 
 class ExitCodes(unittest.TestCase):
@@ -93,7 +176,7 @@ class ExitCodes(unittest.TestCase):
         self.assertIn("valid", out)
 
     def test_invalid(self):
-        code, _, err = self.run_main(str(MANIFESTS / "excluded-train.yaml"))
+        code, _, err = self.run_main(str(MANIFESTS / "excluded-not-none.yaml"))
         self.assertEqual(code, 1)
         self.assertIn("excluded", err)
 
@@ -132,7 +215,7 @@ class SchemaInSync(unittest.TestCase):
         self.assertEqual(set(self.props), cm.SOURCE_REQUIRED | cm.SOURCE_OPTIONAL)
 
     def test_nested_fields(self):
-        gen = self.props["generator"]
+        gen = self.props["generators"]["items"]
         self.assertEqual(set(gen["properties"]), cm.GENERATOR_FIELDS)
         self.assertEqual(set(gen["required"]), cm.GENERATOR_FIELDS)
         tgt = self.props["targets"]["items"]
@@ -144,9 +227,8 @@ class SchemaInSync(unittest.TestCase):
 
     def test_enums(self):
         self.assertEqual(tuple(self.props["kind"]["enum"]), cm.KINDS)
-        self.assertEqual(tuple(self.props["use"]["enum"]), cm.USES)
+        self.assertEqual(tuple(self.props["split"]["enum"]), cm.SPLITS)
         self.assertEqual(tuple(self.props["licence_review"]["properties"]["outcome"]["enum"]), cm.OUTCOMES)
-        self.assertEqual(self.props["split_hint"]["anyOf"][1]["const"], cm.SPLIT_HINTS[0])
 
     def test_patterns(self):
         defs = self.schema["$defs"]

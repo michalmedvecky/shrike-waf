@@ -1,0 +1,113 @@
+# GitHub source pinned by a branch name.
+version: 1
+sources:
+- name: example-git
+  description: A public payload list pinned by commit.
+  kind: attack
+  origin: https://github.com/example/payloads
+  pin: main
+  licence: MIT
+  licence_url: https://github.com/example/payloads/blob/main/LICENSE
+  attribution: Example payloads, MIT License
+  licence_review:
+    outcome: cleared
+    notes: Example review.
+    reviewed_at: '2026-12-03'
+  split: auto
+  live_traffic: false
+  public_model: true
+- name: example-download
+  description: A research dataset without version control.
+  kind: mixed
+  origin: https://example.org/dataset/
+  pin: 2010 release
+  sha256: null
+  licence: unknown
+  licence_url: https://example.org/dataset/
+  attribution: null
+  licence_review:
+    outcome: eval_only
+    notes: Example review.
+    reviewed_at: '2026-12-03'
+  split: test
+  live_traffic: false
+  public_model: false
+  expected_requests: 1000
+- name: example-corpus
+  description: A permissive text corpus.
+  kind: benign
+  origin: https://github.com/example/corpus
+  pin: 89abcdef0123456789abcdef0123456789abcdef
+  licence: CC-BY-4.0
+  licence_url: https://github.com/example/corpus/blob/89abcdef0123456789abcdef0123456789abcdef/LICENSE
+  attribution: Example corpus, CC BY 4.0
+  licence_review:
+    outcome: cleared
+    notes: Example review.
+    reviewed_at: '2026-12-03'
+  split: auto
+  live_traffic: false
+  public_model: true
+  expected_requests: 5000
+- name: example-derived
+  description: Recorded locally with a tool against an app.
+  kind: benign
+  origin: local
+  pin: null
+  licence: own
+  licence_url: null
+  attribution: null
+  generators:
+  - name: tool
+    origin: https://github.com/example/tool
+    pin: 0123456789abcdef0123456789abcdef01234567
+    licence: MIT
+    licence_url: https://github.com/example/tool/blob/0123456789abcdef0123456789abcdef01234567/LICENSE
+  targets:
+  - name: app
+    origin: https://github.com/example/app
+    pin: 89abcdef0123456789abcdef0123456789abcdef
+    licence: MIT
+  inputs:
+  - example-corpus
+  licence_review:
+    outcome: cleared
+    notes: Example review.
+    reviewed_at: '2026-12-03'
+  split: auto
+  live_traffic: false
+  public_model: true
+  expected_requests: 1000
+- name: example-live
+  description: Live capture from the operator's own sites.
+  kind: mixed
+  origin: local
+  pin: null
+  licence: private
+  licence_url: null
+  attribution: null
+  licence_review:
+    outcome: cleared
+    notes: Example review.
+    reviewed_at: '2026-12-03'
+  split: auto
+  live_traffic: true
+  public_model: false
+  expected_requests: 100
+  storage: Encrypted volume
+  max_age_days: 180
+- name: example-excluded
+  description: A source the pipeline never reads.
+  kind: attack
+  origin: https://github.com/example/excluded
+  pin: 0123456789abcdef0123456789abcdef01234567
+  licence: GPL-2.0-or-later
+  licence_url: https://github.com/example/excluded/blob/0123456789abcdef0123456789abcdef01234567/LICENSE
+  attribution: null
+  licence_review:
+    outcome: excluded
+    notes: Example review.
+    reviewed_at: '2026-12-03'
+  split: none
+  live_traffic: false
+  public_model: false
