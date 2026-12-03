@@ -106,7 +106,10 @@ info:
 
     List endpoints take an opaque `cursor` and a `limit` (default 100,
     maximum 1000) and return `{"items": [...], "next_cursor": "..."}`.
-    `next_cursor` is `null` on the last page. A cursor is valid only with the
+    `next_cursor` is `null` on the last page. A page may hold fewer items
+    than `limit` while `next_cursor` is not `null`: the server cuts pages at
+    a fixed memory budget (events with many findings are large). Clients
+    stop only when `next_cursor` is `null`. A cursor is valid only with the
     same filters it was issued for.
 
     ## Errors
@@ -1437,7 +1440,8 @@ paths:
                   - id: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
                     time: '2026-12-03T09:15:30.123Z'
                     site: default
-                    client: {peer: unix, address: 203.0.113.7}
+                    client: {address: 203.0.113.7, port: 51544}
+                    peer: {address: 192.0.2.10, port: 443}
                     method: GET
                     target: /search?q=1%27%20OR%201%3D1--
                     decisions:
@@ -1459,6 +1463,8 @@ paths:
                               range: {start: 0, end: 12}
                           tags: []
                     action: allow
+                    status: null
+                    enforced_by: null
                     failure_reason: null
                     duration_ms: 2.31
                     revision: 7
@@ -1547,13 +1553,14 @@ paths:
                 id: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
                 time: '2026-12-03T09:15:30.123Z'
                 site: default
-                client: {peer: unix, address: 203.0.113.7}
+                client: {address: 203.0.113.7, port: 51544}
+                peer: {address: 192.0.2.10, port: 443}
                 method: GET
                 target: /search?q=1%27%20OR%201%3D1--
                 headers:
                   - {name: Host, value: shop.example.com}
                   - {name: User-Agent, value: curl/8.5.0}
-                  - {name: Cookie, value: '[redacted 41 bytes]'}
+                  - {name: Cookie, value: null, redacted_bytes: 41}
                 body:
                   state: none
                   size_bytes: 0
@@ -1577,6 +1584,8 @@ paths:
                           range: {start: 0, end: 12}
                       tags: []
                 action: allow
+                status: null
+                enforced_by: null
                 failure_reason: null
                 duration_ms: 2.31
                 revision: 7
@@ -1772,7 +1781,10 @@ components:
       name: limit
       in: query
       required: false
-      description: Maximum number of items (or groups) to return. A value above 1000 is a `400`.
+      description: |
+        Maximum number of items (or groups) to return. A value above 1000 is
+        a `400`. A page may hold fewer items while `next_cursor` is not
+        `null`; follow `next_cursor` until it is `null`.
       schema:
         type: integer
         minimum: 1
@@ -1851,17 +1863,20 @@ components:
       name: reason
       in: query
       required: false
-      description: Only events with at least one decision whose `reason` equals this code exactly.
+      description: |
+        Only events with at least one detecting decision (verdict not `pass`,
+        or at least one finding) whose `reason` equals this code exactly.
       schema:
-        type: string
-        minLength: 1
-        maxLength: 128
+        $ref: '#/components/schemas/Reason'
       example: ml.sqli
     MinScore:
       name: min_score
       in: query
       required: false
-      description: Only events with at least one decision whose `score` is at or above this value.
+      description: |
+        Only events with at least one decision whose `score` is at or above
+        this value. Scores compare at the precision they are stored with, so
+        an event whose score reads `0.7` matches `min_score=0.7`.
       schema:
         $ref: '#/components/schemas/Score'
     LabelFilter:
@@ -1875,7 +1890,7 @@ components:
       name: client
       in: query
       required: false
-      description: Only events whose `client.address` equals this IP address or lies in this CIDR range.
+      description: Only events whose `client.address` equals this IP address or lies in this CIDR range. The port is not compared.
       schema:
         type: string
         minLength: 1
@@ -1885,7 +1900,9 @@ components:
       name: path
       in: query
       required: false
-      description: Only events whose request path (the target without its query) starts with this prefix.
+      description: |
+        Only events whose `target`, up to its query, starts with this prefix,
+        compared byte for byte on the target as received (not decoded).
       schema:
         type: string
         minLength: 1
@@ -1896,9 +1913,17 @@ components:
       in: query
       required: true
       description: |
-        The dimension to group by: `reason` (each decision's reason; an
-        event with several reasons counts once in each), `path` (the target
-        without its query), `client` (`client.address`) or `site`.
+        The dimension to group by. Each event counts in exactly one group.
+
+        - `reason`: the reason of the decision that ended the pipeline
+          (`enforced_by`); otherwise of the highest-scoring detecting
+          decision (verdict not `pass`, or at least one finding); otherwise
+          the empty string. Reasons of `pass` decisions without findings
+          are never counted.
+        - `path`: the target up to its query, as received.
+        - `client`: `client.address` (without port); the empty string when
+          there is no client address.
+        - `site`: the event's `site`.
       schema:
         type: string
         enum: [reason, path, client, site]
@@ -2220,9 +2245,13 @@ components:
     TimeFilter:
       description: An RFC 3339 time, or a duration back from now such as `15m` (units `s`, `m`, `h`, `d`).
       type: string
-      anyOf:
-        - format: date-time
-        - pattern: '^[1-9][0-9]{0,8}(s|m|h|d)$'
+      pattern: '^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})|[1-9][0-9]{0,8}(s|m|h|d))$'
+    Reason:
+      description: A stable machine-readable reason code, `<engine>.<code>`, at most 64 bytes.
+      type: string
+      pattern: '^[a-z][a-z0-9_]*\.[a-z0-9_]+$'
+      maxLength: 64
+      examples: [ml.sqli]
     DurationMs:
       description: A duration in milliseconds; fractions allowed.
       type: number
@@ -2490,18 +2519,32 @@ components:
           pattern: '^/'
     FieldRef:
       description: |
-        A request field by location kind and name. `name` is the parameter,
-        header, cookie or JSON path name; it is the empty string for kinds
-        that have no name (`path`, `body_raw`). Header names compare without
-        regard to case; other names compare exactly.
+        A request field by location kind and name: the parameter, header,
+        cookie or JSON path name. Exactly one of `name` (valid UTF-8) and
+        `name_base64` (any other bytes, conventions "Binary data") is
+        present; `name` is the empty string for kinds that have no name
+        (`path`, `body_raw`). Names are at most 1024 bytes. Header names
+        compare without regard to ASCII case; other names compare byte for
+        byte.
       type: object
-      required: [kind, name]
+      required: [kind]
       properties:
         kind:
           $ref: '#/components/schemas/LocationKind'
         name:
           type: string
           maxLength: 1024
+        name_base64:
+          type: string
+          contentEncoding: base64
+          maxLength: 1368
+      not:
+        type: object
+        additionalProperties: true
+        properties:
+          name: true
+          name_base64: true
+        required: [name, name_base64]
     Resource:
       description: Any resource, selected by `kind`.
       oneOf:
@@ -2596,7 +2639,9 @@ components:
         next_cursor:
           $ref: '#/components/schemas/NextCursor'
     EventList:
-      description: A page of event summaries.
+      description: |
+        A page of events. The server may return fewer than `limit` items with
+        a non-null `next_cursor` to keep a page within its memory budget.
       type: object
       required: [items, next_cursor]
       properties:
@@ -2862,7 +2907,7 @@ components:
         The decisions with their findings are included, so a listing shows
         which field triggered and why.
       type: object
-      required: [id, time, site, client, method, target, decisions, action, failure_reason, duration_ms, revision, flags, label]
+      required: [id, time, site, client, peer, method, target, decisions, action, status, enforced_by, failure_reason, duration_ms, revision, flags, label]
       properties:
         id:
           $ref: '#/components/schemas/Ulid'
@@ -2873,11 +2918,27 @@ components:
           description: The Site that handled the request (after falling back to `default`).
           $ref: '#/components/schemas/Name'
         client:
-          $ref: '#/components/schemas/Client'
+          description: |
+            The client address as the web server resolved it (after any
+            real-IP handling); `null` when the connector sent none (address
+            family 0, for example a web server listening on a Unix socket).
+          anyOf:
+            - $ref: '#/components/schemas/SocketAddress'
+            - type: 'null'
+        peer:
+          description: |
+            The socket peer of the web server's connection to its client;
+            `null` when the connector sent none (address family 0).
+          anyOf:
+            - $ref: '#/components/schemas/SocketAddress'
+            - type: 'null'
         method:
           type: string
         target:
-          description: The raw request target as received (path and query).
+          description: |
+            The request target (path and query) as received, after
+            redaction: the values of query parameters whose names match the
+            redaction rules (spec 6.7) are replaced by the placeholder.
           type: string
         decisions:
           description: One entry per engine entry and phase that ran, in the order they ran.
@@ -2886,6 +2947,16 @@ components:
             $ref: '#/components/schemas/EngineDecision'
         action:
           $ref: '#/components/schemas/Action'
+        status:
+          description: The HTTP status the connector was told to send when `action` is `block` or `fail_closed`; otherwise `null`.
+          type: [integer, 'null']
+          minimum: 100
+          maximum: 599
+        enforced_by:
+          description: The config whose enforced `block` or `allow` ended the pipeline (spec 3.5 rule 1); `null` when none did.
+          anyOf:
+            - $ref: '#/components/schemas/Name'
+            - type: 'null'
         failure_reason:
           description: Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`.
           anyOf:
@@ -2922,32 +2993,39 @@ components:
                 $ref: '#/components/schemas/Header'
             body:
               $ref: '#/components/schemas/Body'
-    Client:
-      description: Who sent the request.
+    SocketAddress:
+      description: An IP address and a port.
       type: object
-      required: [peer, address]
+      required: [address, port]
       properties:
-        peer:
-          description: The socket peer address of the web server's connection to its client, as the connector reported it.
-          type: string
         address:
-          description: The client address as the web server resolved it (after any real-IP handling).
+          description: An IPv4 or IPv6 address without port or brackets.
           type: string
+          examples: [203.0.113.7]
+        port:
+          type: integer
+          minimum: 0
+          maximum: 65535
     Header:
       description: |
-        One request header. Exactly one of `value` (valid UTF-8) and
-        `value_base64` (any other bytes) is present. Redacted values are
-        replaced by a placeholder that records only the length.
+        One request header. Exactly one of `value` and `value_base64` is
+        present. `value` is the text when the bytes are valid UTF-8;
+        `value_base64` carries any other bytes. A redacted header (spec 6.7)
+        has `value: null` and `redacted_bytes`, the original length, so
+        clients can tell it from a real value.
       type: object
       required: [name]
       properties:
         name:
           type: string
         value:
-          type: string
+          type: [string, 'null']
         value_base64:
           type: string
           contentEncoding: base64
+        redacted_bytes:
+          type: integer
+          minimum: 0
     Body:
       description: The request body as captured.
       type: object
@@ -3003,20 +3081,25 @@ components:
         score:
           $ref: '#/components/schemas/Score'
         reason:
-          description: A stable machine-readable code such as `ml.sqli` or `modsec.942100`.
-          type: string
+          $ref: '#/components/schemas/Reason'
         message:
-          description: One human-readable sentence.
+          description: |
+            One human-readable sentence, at most 512 bytes. It never quotes
+            redacted values.
           type: string
+          maxLength: 512
         findings:
           type: array
           items:
             $ref: '#/components/schemas/Finding'
         tags:
-          description: Free-form strings for filtering.
+          description: Free-form strings for filtering; at most 16, each at most 64 bytes.
           type: array
+          maxItems: 16
           items:
             type: string
+            minLength: 1
+            maxLength: 64
     Finding:
       description: What triggered a decision.
       type: object
@@ -3032,7 +3115,9 @@ components:
         range:
           $ref: '#/components/schemas/ByteRange'
     ByteRange:
-      description: A half-open byte range `[start, end)` in the field's decoded value.
+      description: |
+        A half-open byte range `[start, end)` in the field's decoded value;
+        `start` is at most `end`. Consumers clamp it to the value's length.
       type: object
       required: [start, end]
       properties:
@@ -3057,7 +3142,7 @@ components:
           description: The end of the range (exclusive), resolved to a time.
           $ref: '#/components/schemas/Timestamp'
         total:
-          description: Matching events. With `group_by=reason` an event can count in several groups, so the groups may add up to more than this.
+          description: Matching events. Each counts in exactly one group, so the counts of `groups` plus `other_count` equal this.
           type: integer
           minimum: 0
         groups:
