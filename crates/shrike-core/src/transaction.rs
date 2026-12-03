@@ -99,8 +99,8 @@ impl<'de> Deserialize<'de> for TransactionId {
 ///
 /// Each address is `None` when it is not an IP socket address: the
 /// connector protocol sends address family 0 when the web server listens on
-/// a Unix socket. The API shows such an address as `address` and `port`
-/// both `null`.
+/// a Unix socket (family 0 is defined in contract C2). The API then shows
+/// the whole `client` (or `peer`) as `null`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Client {
     /// The socket peer of the web server's connection: the last hop, such as

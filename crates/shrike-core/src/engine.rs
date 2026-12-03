@@ -20,8 +20,10 @@ use crate::transaction::Transaction;
 /// Builds engine instances of one kind. Registered once per engine kind at
 /// daemon start (spec 4).
 pub trait EngineFactory: Send + Sync {
-    /// Stable kind name: `ml`, `modsec`, `ipfilter`, `noop`. Lowercase
-    /// letters, digits and `_`; it is the `<engine>` part of every
+    /// Stable kind name: `ml`, `modsec`, `ipfilter`, `noop`. It matches
+    /// `^[a-z][a-z0-9_]{0,61}$` (see [`is_valid_engine_kind`]; the daemon
+    /// rejects any other kind at registration), so that a reason
+    /// `<kind>.<code>` fits in 64 bytes. It is the `<engine>` part of every
     /// [`Reason`](crate::Reason) the engine returns and of its metric names.
     fn kind(&self) -> &'static str;
 
@@ -52,6 +54,27 @@ pub trait EngineFactory: Send + Sync {
     ) -> Result<Arc<dyn Engine>, ConfigError>;
 }
 
+/// Whether `kind` is a valid engine kind: `^[a-z][a-z0-9_]{0,61}$`.
+///
+/// The daemon calls it when it registers an [`EngineFactory`] and refuses to
+/// start on an invalid kind. The 62-byte limit leaves room for a dot and at
+/// least one code character within the 64-byte [`Reason`](crate::Reason).
+pub const fn is_valid_engine_kind(kind: &str) -> bool {
+    let b = kind.as_bytes();
+    if b.is_empty() || b.len() > 62 || !b[0].is_ascii_lowercase() {
+        return false;
+    }
+    let mut i = 1;
+    while i < b.len() {
+        let c = b[i];
+        if !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
 /// One immutable engine instance, built from one engine config (spec 4).
 ///
 /// A config change builds a new instance and the pipeline swaps the pointer;
@@ -60,7 +83,9 @@ pub trait EngineFactory: Send + Sync {
 pub trait Engine: Send + Sync {
     /// Phases this instance wants to be called in. [`Phase::Log`] means
     /// [`observe`](Self::observe) calls; any other phase means
-    /// [`inspect`](Self::inspect) calls.
+    /// [`inspect`](Self::inspect) calls. The reserved response phases may be
+    /// declared (the API lists all five phases) but are never called in the
+    /// MVP.
     fn phases(&self) -> PhaseSet;
 
     /// Inspects one phase of one transaction.
@@ -97,8 +122,9 @@ pub trait Engine: Send + Sync {
     /// It runs off the request path, on a runtime or thread pool separate
     /// from the one serving connectors and the API, where blocking calls
     /// (such as [`StateStore`] calls) are allowed. It is called for every
-    /// engine of the policy that declared `log`, except one skipped by a
-    /// `skip_engine` exception: also when `inspect` failed or was never
+    /// engine entry of the policy that is not in mode `off` and declared
+    /// `log` (an engine in mode `off` is never called), except one skipped
+    /// by a `skip_engine` exception; it is also called when `inspect` failed or was never
     /// called because an earlier engine ended the pipeline (scratch is then
     /// whatever `inspect` left, possibly nothing). The deadline in `cx` has
     /// no meaning here.
@@ -793,6 +819,29 @@ mod tests {
         assert_eq!(e.failure_reason(), FailureReason::Overloaded);
         assert_eq!(e.message(), "inference pool full");
         assert_eq!(e.to_string(), "inference pool full");
+    }
+
+    #[test]
+    fn engine_kinds_are_validated() {
+        for ok in ["ml", "modsec", "ip_filter", "noop", "a", "x9"] {
+            assert!(is_valid_engine_kind(ok), "{ok}");
+        }
+        let max = "a".repeat(62);
+        assert!(is_valid_engine_kind(&max));
+        let too_long = "a".repeat(63);
+        for bad in [
+            "",
+            "ML",
+            "9ml",
+            "_ml",
+            "ml-x",
+            "ml.x",
+            "mé",
+            too_long.as_str(),
+        ] {
+            assert!(!is_valid_engine_kind(bad), "{bad}");
+        }
+        assert!(is_valid_engine_kind(FakeFactory.kind()));
     }
 
     #[test]

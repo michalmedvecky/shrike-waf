@@ -105,7 +105,7 @@ pub use decision::{
 };
 pub use engine::{
     ConfigError, ConfigIssue, Engine, EngineCx, EngineDeps, EngineError, EngineErrorKind,
-    EngineFactory, Health, Outcome,
+    EngineFactory, Health, Outcome, is_valid_engine_kind,
 };
 pub use normalised::{
     Field, FieldRef, InvalidFieldRef, LocationKind, NORMALISER_VERSION, NormalisedView,

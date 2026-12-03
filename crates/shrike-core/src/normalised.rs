@@ -170,9 +170,10 @@ impl Field {
     /// The reference that identifies this field.
     ///
     /// The normaliser keeps names within [`FieldRef::MAX_NAME_BYTES`]; a
-    /// longer name in a field built by hand is cut to that length here.
+    /// longer name in a field built by hand is cut here the same way the
+    /// normaliser cuts it ([`FieldRef::truncated_name_len`]).
     pub fn field_ref(&self) -> FieldRef {
-        let len = self.name.len().min(FieldRef::MAX_NAME_BYTES);
+        let len = FieldRef::truncated_name_len(&self.name);
         FieldRef {
             kind: self.kind,
             name: self.name.slice(..len),
@@ -240,6 +241,24 @@ impl FieldRef {
             return Err(InvalidFieldRef(name.len()));
         }
         Ok(FieldRef { kind, name })
+    }
+
+    /// The length a name is cut to so it fits
+    /// [`MAX_NAME_BYTES`](Self::MAX_NAME_BYTES): the name's own length if it
+    /// fits; otherwise, for a name that is valid UTF-8, the last character
+    /// boundary at or before the limit, so it stays text; for any other name,
+    /// the limit itself.
+    pub fn truncated_name_len(name: &[u8]) -> usize {
+        if name.len() <= Self::MAX_NAME_BYTES {
+            return name.len();
+        }
+        match std::str::from_utf8(name) {
+            Ok(s) => (0..=Self::MAX_NAME_BYTES)
+                .rev()
+                .find(|&i| s.is_char_boundary(i))
+                .unwrap_or(0),
+            Err(_) => Self::MAX_NAME_BYTES,
+        }
     }
 
     /// The location kind.
@@ -544,6 +563,15 @@ mod tests {
             decoded: Bytes::new(),
         };
         assert_eq!(f.field_ref().name().len(), 1024, "cut, not rejected");
+
+        // 1023 ASCII bytes, then a two-byte character across the limit.
+        let mut text = "a".repeat(1023);
+        text.push('é');
+        assert_eq!(FieldRef::truncated_name_len(text.as_bytes()), 1023);
+        let mut binary = vec![b'a'; 1023];
+        binary.extend_from_slice(b"\xc3\xa9\xff");
+        assert_eq!(FieldRef::truncated_name_len(&binary), 1024);
+        assert_eq!(FieldRef::truncated_name_len(b"short"), 5);
     }
 
     #[test]

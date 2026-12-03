@@ -281,6 +281,16 @@ impl TryFrom<FindingJson> for Finding {
 }
 
 impl Finding {
+    /// The class of the finding an engine adds when it ran out of budget
+    /// (spec 9.1, `ml.budget`): placed on the first field the engine could
+    /// not score, with range `0..0` and the engine's detect threshold as its
+    /// score.
+    ///
+    /// It is not evidence against that field, which was never inspected:
+    /// consumers that derive exceptions from findings (labelling an event as
+    /// legitimate, spec 7.3 rule 4) skip findings of this class.
+    pub const BUDGET_CLASS: &'static str = "budget";
+
     /// A finding, if `class` is not empty and `range.start <= range.end`.
     ///
     /// `range` is a byte range into the field's **decoded** value
@@ -314,8 +324,7 @@ impl Finding {
     }
 
     /// The attack class, such as `sqli` or `xss`; the ML engine uses its
-    /// model's class names (spec 9.2), plus `budget` (see
-    /// [`Decision::is_detection`]).
+    /// model's class names (spec 9.2), plus [`Finding::BUDGET_CLASS`].
     pub fn class(&self) -> &str {
         &self.class
     }
@@ -356,8 +365,9 @@ impl std::error::Error for InvalidFinding {}
 /// [`is_detection`](Self::is_detection). Engines therefore add a finding for
 /// every field at or above their detect threshold. The ML engine's
 /// `ml.budget` decision (spec 9.1), which has no field to blame, carries one
-/// finding on the first field it could not score, with class `budget`, so the
-/// rule holds without a separate flag.
+/// finding of class [`Finding::BUDGET_CLASS`] on the first field it could not
+/// score, scored at the detect threshold, so the rule holds without a
+/// separate flag.
 ///
 /// # Size limits
 ///
@@ -768,7 +778,7 @@ mod tests {
         budget.findings.push(
             Finding::new(
                 FieldRef::new(LocationKind::Json, "items[40]").unwrap(),
-                "budget",
+                Finding::BUDGET_CLASS,
                 Score::new(0.62).unwrap(),
                 0..0,
             )

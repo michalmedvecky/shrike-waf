@@ -62,7 +62,7 @@ Other shapes:
 | Type | JSON |
 | --- | --- |
 | `FieldRef` | `{"kind":"query","name":"id"}` or `{"kind":"cookie","name_base64":"Yf9i"}` |
-| `Health` | `{"state":"ready"}`, `{"state":"degraded","reason":"…"}`, `{"state":"failed","reason":"…"}`; the API adds `config` and `engine` per instance |
+| `Health` | `{"state":"ready"}`, `{"state":"degraded","reason":"…"}`, `{"state":"failed","reason":"…"}`; the API adds `config`, `engine` and `phases` per instance |
 | `ConfigIssue` | `{"path":"/thresholds/block","message":"…"}`, path relative to the config `spec` |
 | `TransactionId` | `"01JF3Q8Z6V2K9X4T7R5N1M0B8C"` (canonical ULID, uppercase) |
 | `ArtifactRef` | `"builtin:general"` or `"sha256:<64 lowercase hex>"` |
@@ -93,13 +93,22 @@ invariants, so they can grow anyway.
   (`Decision::is_detection`). Engines add a finding for every field at or
   above their detect threshold. The ML engine's `ml.budget` decision (spec
   9.1) carries one finding on the first field it could not score, class
-  `budget`, so the rule holds without a new field.
+  `budget` (`Finding::BUDGET_CLASS`), range `0..0`, scored at the detect
+  threshold, so the rule holds without a new field.
+- **Budget findings are not evidence.** A finding of class `budget` names a
+  field that was never inspected. Consumers that derive exceptions from
+  findings (labelling an event as legitimate, spec 7.3 rule 4) skip it.
 - **Observe.** The pipeline keeps each engine's `EngineCx` from the first
   `inspect` until `observe` returns, and runs `observe` after the verdict was
   sent, on a runtime or thread pool separate from the request path, where
   blocking calls such as `StateStore` are allowed. `observe` is called for
-  every engine of the policy that declared `log`, except one skipped by a
-  `skip_engine` exception; also when its `inspect` failed or never ran.
+  every engine entry not in mode `off` that declared `log` (an engine in mode
+  `off` is never called), except one skipped by a `skip_engine` exception;
+  also when its `inspect` failed or never ran.
+- **Engine kinds.** W5 rejects at registration a kind that does not match
+  `^[a-z][a-z0-9_]{0,61}$` (`is_valid_engine_kind`), so `<kind>.<code>` fits
+  the 64-byte reason. W4 counts decisions whose `reason.engine()` is not the
+  engine's kind (a `debug_assert` and a counter, never a request failure).
 - **Build.** `build` runs on a thread where blocking is allowed. An instance
   is rebuilt only when its own `EngineConfig` changes.
 - **Metrics lifecycle.** A build registers into a registry scoped to that
@@ -143,8 +152,10 @@ invariants, so they can grow anyway.
   request from its parts, and to decode one value of a location kind), for
   the Python bindings and the training `extract` stage.
 - Field names are at most 1024 bytes (`FieldRef::MAX_NAME_BYTES`, the API's
-  `maxLength`). The normaliser truncates a longer name to that length and
-  sets `partial_parse`.
+  `maxLength`). The normaliser truncates a longer name and sets
+  `partial_parse`: at the last UTF-8 character boundary at or before 1024
+  bytes when the name is valid UTF-8 (so it stays text, not `name_base64`),
+  at 1024 bytes otherwise (`FieldRef::truncated_name_len`).
 - `LocationKind` ids (`as_u8`, `from_u8`) are shared with the model's
   location tokens and the Python bindings, and are append-only. The
   normaliser golden vectors include them.
@@ -211,7 +222,8 @@ marked **spec** should be written back into the spec by the architect.
     non-exhaustive so M2 can add the response status.
 13. **What `phases()` means for `log`.** `Phase::Log` in `phases()` means
     `observe` calls; `inspect` is never called with `Phase::Log`. The
-    reserved response phases are never called in the MVP.
+    reserved response phases may be declared, and the API lists all five
+    phases, but they are never called in the MVP.
 14. **Request fields beyond spec 3.1.** `Request` carries `has_body` (the
     protocol's no-body flag, for pipeline rule 2 of spec 3.5) and
     `content_length` (`None` when the protocol sends -1). The server port of
@@ -219,7 +231,7 @@ marked **spec** should be written back into the spec by the architect.
 15. **Client addresses.** `peer` and `address` are `Option<SocketAddr>`:
     `None` when the protocol sends address family 0 (the web server listens
     on a Unix socket; family 0 is defined in contract C2, PR #48); the API
-    shows `address` and `port` both `null` then.
+    then shows the whole `client` (or `peer`) as `null`.
     `address` equals `peer` when the web server does no real-IP handling.
 16. **HTTP version values** serialize as `http10`, `http11`, `http20`,
     `http30`, mirroring the protocol's 10, 11, 20, 30.
