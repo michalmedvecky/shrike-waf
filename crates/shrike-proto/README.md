@@ -19,7 +19,10 @@ the crate).
 | `decode_header(buf)` | Validates just the 16-byte header (`FrameHeader`). |
 | `Frame { stream_id, payload }` | A frame. `Payload` has one variant per frame type, plus `Extension` for types `0x80` and up. |
 | `Frame::encoded_len()`, `Frame::encode(&mut buf)` | Encode into a caller's buffer. A short buffer gives `EncodeError::BufferTooSmall { needed }`. |
+| `ReqHeadersEncoder` | Encode REQ_HEADERS one header at a time (`new`, `push`, `finish`), straight from the web server's header list, without building a pairs array first. |
+| `Frame::header()`, `FrameHeader::encode()` | The validated header of a frame, and its 16 bytes. Send a REQ_BODY with vectored I/O as `[header bytes, body slice]` instead of copying the body. `FrameHeader::encode` does not validate, so tests can build malformed frames with it. |
 | `Headers::from_pairs`, `Headers::iter` | REQ_HEADERS header fields: build from pairs to encode; iterate a decoded frame's headers. |
+| `Verdict::block_status()` | The status to block with: the verdict's status if it is 400 to 599 and not 444, otherwise 403 (C2 rule 17). |
 | `Action`, `ErrorCode`, `HttpVersion`, `Address` | Field values. `Address` is `Option<SocketAddr>`, `None` for a Unix socket. |
 
 Decoded frames borrow every byte string from the input buffer: nothing is
@@ -52,19 +55,34 @@ loop {
 ```
 
 - The header is checked as soon as 16 bytes are there, so a buffer of
-  `MAX_FRAME_LEN` (16 bytes + 1 MiB) always suffices for one frame. A
-  connector that only receives HELLO_ACK, VERDICT, PING, PONG and ERROR can
-  use a much smaller buffer and treat a larger declared length as a
-  protocol error.
+  `MAX_FRAME_LEN` (16 bytes + 1 MiB) always suffices for one frame.
+- Every receiver, the connector included, must accept any valid frame up
+  to that size: a later daemon may send an extension frame or a VERDICT
+  with appended fields that is larger than anything version 1 sends, and
+  spec 5.5 says to ignore what is not understood, not to drop the
+  connection. A receiver that wants a smaller buffer can call
+  `decode_header` and skip the `payload_len` bytes of an extension type it
+  does not know without buffering them; it must still be able to take in
+  a known frame of up to 1 MiB.
 - On any `DecodeError`, close the connection: the byte stream cannot be
   resynchronised (spec 11.2 case 9). The daemon may first send ERROR
   `PROTOCOL_ERROR` on stream 0.
 - To send, build a `Frame` and call `encode` into the send buffer. The
-  encoder refuses frames the decoder would reject.
+  encoder refuses frames the decoder would reject, and also a BLOCK or
+  DECEIVE verdict with a status outside 400 to 599 (or 444), which the
+  decoder accepts.
 
 The codec checks single frames only. The session rules of spec 5.4 (HELLO
-first, which side may send which frame, increasing stream ids, what may
-follow NEED_BODY, the stream limit) belong to the daemon and the connector.
+first, version negotiation, which side may send which frame, increasing
+stream ids, what may follow NEED_BODY, the stream limit) and the timeouts
+and connection limit in C2 belong to the daemon and the connector.
+
+## C interface
+
+The crate forbids `unsafe` and its types (borrowed slices, enums with
+data) are not FFI types. If the nginx module falls back to C (spec 8.1),
+its header will come from a separate `shrike-proto-ffi` crate that wraps
+this one, so that this crate stays free of `unsafe`.
 
 ## Tests
 

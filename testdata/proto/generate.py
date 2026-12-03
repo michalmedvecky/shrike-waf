@@ -5,16 +5,20 @@ This is a second implementation of spec section 5, independent of the Rust
 codec, so that the golden frames do not inherit the codec's mistakes. The
 format of the files is described in README.md next to this script.
 
-Usage: python3 testdata/proto/generate.py   (standard library only)
+Usage: python3 testdata/proto/generate.py [output directory]
+(standard library only)
 
-The generator removes and rewrites every *.json file in valid/ and invalid/.
-Change a case here, never in the JSON files.
+The generator removes and rewrites every *.json file in valid/ and invalid/
+under the output directory, by default the directory of this script.
+Change a case here, never in the JSON files: CI regenerates them and fails
+if they differ (scripts/check golden).
 """
 
 import ipaddress
 import json
 import pathlib
 import struct
+import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 MIB = 1 << 20
@@ -183,9 +187,14 @@ def valid(name, description, m, raw=None, canonical=None):
     VALID.append(case)
 
 
-def invalid(name, description, data, error):
-    INVALID.append({"name": name, "description": description, "hex": hex_json(data),
-                    "error": error})
+def invalid(name, description, data, error, frames=()):
+    """An invalid case. `frames` are meanings of valid frames at the start of
+    `data` that decode before the error."""
+    case = {"name": name, "description": description, "hex": hex_json(data)}
+    if frames:
+        case["frames"] = [to_json(m) for m in frames]
+    case["error"] = error
+    INVALID.append(case)
 
 
 def hello(**kw):
@@ -227,8 +236,14 @@ def build():
           hello(connector_kind="", connector_version="", server_version="", pid=0))
     valid("hello-max-string", "HELLO with a 65535-byte server version (largest str16)",
           hello(server_version=Rep("v", 65535), pid=0xFFFFFFFF))
-    valid("hello-version-2", "HELLO for protocol version 2 decodes; the daemon answers "
-          "it with ERROR UNSUPPORTED_VERSION", hello(version=2))
+    m = hello(version=2)
+    valid("hello-version-2", "HELLO from a connector whose highest version is 2, with "
+          "fields appended after pid. It decodes, the appended bytes are ignored, and a "
+          "version 1 daemon answers HELLO_ACK version 1 (C2 rule 9)", m,
+          raw=add_trailing(encode(m), b"\x05\x00extra\x01\x00\x00\x00"))
+    m = hello()
+    valid("hello-trailing-bytes", "HELLO with 4 bytes after pid: ignored (HELLO only "
+          "grows by appending, C2 rule 8)", m, raw=add_trailing(encode(m), b"\xde\xad\xbe\xef"))
     valid("hello-ack", "HELLO_ACK from the daemon",
           {"type": "HELLO_ACK", "stream_id": 0, "version": 1, "daemon_version": "0.1.0",
            "instance_id": "web-01", "max_streams": 1024})
@@ -310,10 +325,15 @@ def build():
                                                     reason="deception"))
     valid("verdict-unknown-action", "Action 200 is unknown; a connector treats it as "
           "BLOCK with the status given (spec 5.3)", verdict(action=200, status=451, score=0))
-    valid("verdict-max-values", "Score 100, status 65535, body limit 0xFFFFFFFF, "
-          "65535-byte reason",
-          verdict(stream_id=0xFFFFFFFFFFFFFFFF, action=1, status=65535, score=100,
+    valid("verdict-max-values", "Score 100, the highest BLOCK status 599, body limit "
+          "0xFFFFFFFF, 65535-byte reason",
+          verdict(stream_id=0xFFFFFFFFFFFFFFFF, action=1, status=599, score=100,
                   reason=Rep("r", 65535), body_limit=0xFFFFFFFF))
+    for status in (200, 444, 65535):
+        m = verdict(action=1, status=status, score=90, reason="ml.sqli")
+        valid(f"verdict-block-status-{status}", f"BLOCK with status {status}, which a "
+              "daemon must not send (C2 rule 17). It decodes; the connector answers 403. "
+              "An encoder refuses it", m, raw=encode(m), canonical=False)
     m = verdict(action=1, status=403, score=99, reason="ml.xss")
     valid("verdict-trailing-bytes", "VERDICT with 8 bytes after the body limit: ignored",
           m, raw=add_trailing(encode(m), b"\x00" * 8))
@@ -341,6 +361,10 @@ def build():
           {"type": "ERROR", "stream_id": 0, "code": 1, "message": "malformed frame"})
     valid("error-unsupported-version", "ERROR UNSUPPORTED_VERSION (2) on stream 0",
           {"type": "ERROR", "stream_id": 0, "code": 2, "message": "version 2 not supported"})
+    m = {"type": "ERROR", "stream_id": 0, "code": 2, "message": "no common version"}
+    valid("error-trailing-bytes", "ERROR with 6 bytes after the message: ignored (ERROR "
+          "only grows by appending, C2 rule 8)", m,
+          raw=add_trailing(encode(m), b"\x00\x01\x02\x03\x04\x05"))
     valid("error-unknown-code", "ERROR with unknown code 999 and an empty message; "
           "treated as fatal for the stream",
           {"type": "ERROR", "stream_id": 5, "code": 999, "message": ""})
@@ -380,6 +404,40 @@ def build():
             "unknown_type")
     invalid("unknown-type-7e", "Type 0x7E, just below ERROR", header(0, 0x7E, 0, 0),
             "unknown_type")
+    for ty, near in [(0x03, "HELLO_ACK"), (0x12, "REQ_BODY"), (0x21, "VERDICT"),
+                     (0x32, "RESP_BODY"), (0x41, "ABORT"), (0x52, "PONG")]:
+        invalid(f"unknown-type-{ty:02x}", f"Type 0x{ty:02X}, next to {near}, is not "
+                "defined", header(0, ty, 0, 1), "unknown_type")
+
+    # Several defects in one frame: the first check in the order of C2 rule 2
+    # wins (length, reserved bytes, type, stream id, REQ_BODY length, payload).
+    invalid("order-length-before-reserved", "Length 1 MiB + 1 and reserved bytes not "
+            "zero", header(MIB + 1, ABORT, 0, 1, reserved=1), "payload_too_large")
+    invalid("order-reserved-before-type", "Reserved bytes not zero and type 0x30",
+            header(0, 0x30, 0, 1, reserved=1), "reserved_not_zero")
+    invalid("order-type-before-stream", "Type 0x60 on stream 0: the type is "
+            "rejected; stream rules exist only for defined types", header(0, 0x60, 0, 0), "unknown_type")
+    invalid("order-stream-before-body-length", "REQ_BODY on stream 0 declaring 64 KiB "
+            "+ 1 bytes", header(KIB64 + 1, REQ_BODY, 0, 0), "invalid_stream_id")
+    v = encode(verdict(action=1, status=403, score=100))
+    cut = 1 + 2 + 16 + 1  # action, status, id, score
+    payload = bytearray(v[16:16 + cut])
+    payload[-1] = 101
+    invalid("order-score-before-short", "VERDICT with score 101, cut short right after "
+            "the score: fields are checked in payload order",
+            frame(VERDICT, bytes(payload), 1), "score_out_of_range")
+
+    # Frames before an error are still delivered.
+    first = verdict(action=1, status=403, score=97, reason="ml.sqli")
+    invalid("frame-then-garbage", "A valid VERDICT, then a header with reserved bytes "
+            "not zero: the VERDICT decodes, then the error",
+            encode(first) + header(0, ABORT, 0, 1, reserved=7), "reserved_not_zero",
+            frames=[first])
+    ping = {"type": "PING", "stream_id": 0, "data": Hex(bytes(8))}
+    invalid("frames-then-truncated", "A PING and a VERDICT, then 9 bytes of a header. "
+            "In streaming mode: both frames, then incomplete",
+            encode(ping) + encode(first) + encode(first)[:9], "truncated",
+            frames=[ping, first])
     for name, ty, stream in [("hello", HELLO, 1), ("hello-ack", HELLO_ACK, 2),
                              ("req-headers", REQ_HEADERS, 0), ("req-body", REQ_BODY, 0),
                              ("verdict", VERDICT, 0), ("abort", ABORT, 0)]:
@@ -470,9 +528,9 @@ def encode_cut(m, n):
     return u32(len(payload)) + data[4:16] + payload
 
 
-def write(cases, sub):
-    d = HERE / sub
-    d.mkdir(exist_ok=True)
+def write(cases, base, sub):
+    d = base / sub
+    d.mkdir(parents=True, exist_ok=True)
     for f in d.glob("*.json"):
         f.unlink()
     names = set()
@@ -484,6 +542,7 @@ def write(cases, sub):
 
 if __name__ == "__main__":
     build()
-    write(VALID, "valid")
-    write(INVALID, "invalid")
+    out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE
+    write(VALID, out, "valid")
+    write(INVALID, out, "invalid")
     print(f"{len(VALID)} valid, {len(INVALID)} invalid")

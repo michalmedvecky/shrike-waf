@@ -1,0 +1,6 @@
+{
+  "name": "order-stream-before-body-length",
+  "description": "REQ_BODY on stream 0 declaring 64 KiB + 1 bytes",
+  "hex": "01000100110000000000000000000000",
+  "error": "invalid_stream_id"
+}

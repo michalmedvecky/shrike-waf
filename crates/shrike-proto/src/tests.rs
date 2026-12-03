@@ -351,6 +351,7 @@ fn errors_display_lowercase_without_period() {
         EncodeError::InvalidStreamId,
         EncodeError::InvalidExtensionType,
         EncodeError::NonCanonicalAction,
+        EncodeError::BadBlockStatus,
     ];
     let msgs = decode
         .iter()
@@ -369,4 +370,187 @@ fn errors_display_lowercase_without_period() {
     }
     let names: std::collections::BTreeSet<_> = decode.iter().map(|e| e.name()).collect();
     assert_eq!(names.len(), decode.len(), "names are unique");
+}
+
+#[test]
+fn block_status_is_checked_on_encode_only() {
+    for (action, status, ok) in [
+        (Action::Block, 403, true),
+        (Action::Block, 400, true),
+        (Action::Block, 599, true),
+        (Action::Block, 444, false),
+        (Action::Block, 399, false),
+        (Action::Block, 600, false),
+        (Action::Block, 0, false),
+        (Action::Deceive, 200, false),
+        (Action::Deceive, 403, true),
+        (Action::Allow, 0, true),
+        (Action::NeedBody, 0, true),
+        (Action::Unknown(9), 0, true),
+    ] {
+        let mut f = verdict(action, 1);
+        if let Payload::Verdict(v) = &mut f.payload {
+            v.status = status;
+        }
+        let r = f.encoded_len();
+        assert_eq!(r.is_ok(), ok, "{action:?} {status}");
+        if !ok {
+            assert_eq!(r, Err(EncodeError::BadBlockStatus));
+        }
+    }
+    // The decoder accepts any status; block_status() applies the fallback.
+    let mut wire = roundtrip(&verdict(Action::Block, 1));
+    wire[17..19].copy_from_slice(&444u16.to_le_bytes());
+    let Payload::Verdict(v) = decode_frame(&wire).unwrap().0.payload else {
+        panic!()
+    };
+    assert_eq!((v.status, v.block_status()), (444, 403));
+    let ok = verdict(Action::Block, 1);
+    let Payload::Verdict(v) = ok.payload else {
+        panic!()
+    };
+    assert_eq!(v.block_status(), 403);
+    assert!(!Verdict::is_block_status(444));
+}
+
+#[test]
+fn frame_header_encodes_raw_and_validated() {
+    let raw = FrameHeader {
+        payload_len: u32::MAX,
+        ty: 0x30,
+        flags: 0xAB,
+        stream_id: 0x0102_0304_0506_0708,
+    };
+    let bytes = raw.encode();
+    assert_eq!(bytes[..4], [0xFF; 4]);
+    assert_eq!(bytes[4..8], [0x30, 0xAB, 0, 0]);
+    assert_eq!(bytes[8..], 0x0102_0304_0506_0708u64.to_le_bytes());
+    assert_eq!(decode_header(&bytes), Err(DecodeError::PayloadTooLarge));
+
+    let body = Frame {
+        stream_id: 3,
+        payload: Payload::ReqBody(ReqBody {
+            last: true,
+            truncated: false,
+            data: b"hello",
+        }),
+    };
+    let h = body.header().unwrap();
+    assert_eq!(
+        h,
+        FrameHeader {
+            payload_len: 5,
+            ty: frame_type::REQ_BODY,
+            flags: flags::LAST,
+            stream_id: 3
+        }
+    );
+    // Vectored send: header bytes, then the body slice.
+    let mut vectored = h.encode().to_vec();
+    vectored.extend_from_slice(b"hello");
+    assert_eq!(vectored, roundtrip(&body));
+    assert_eq!(decode_header(&vectored), Ok(h));
+    assert_eq!(
+        verdict(Action::Block, 101).header(),
+        Err(EncodeError::ScoreOutOfRange)
+    );
+}
+
+#[test]
+fn req_headers_encoder_matches_from_pairs() {
+    let pairs: &[(&[u8], &[u8])] = &[(b"host", b"example.com"), (b"", b""), (b"x", b"yz")];
+    let whole = roundtrip(&req(Headers::from_pairs(pairs)));
+
+    let base = req(Headers::default());
+    let Payload::ReqHeaders(fixed) = base.payload else {
+        panic!()
+    };
+    let mut buf = vec![0u8; 512];
+    let mut enc = ReqHeadersEncoder::new(&mut buf, 1, &fixed).unwrap();
+    for (n, v) in pairs {
+        enc.push(n, v).unwrap();
+    }
+    assert_eq!(enc.header_count(), 3);
+    assert_eq!(enc.written(), whole.len());
+    let len = enc.finish();
+    assert_eq!(&buf[..len], &whole[..]);
+
+    // Headers already in the struct are written first.
+    let mut first = fixed;
+    first.headers = Headers::from_pairs(&pairs[..1]);
+    let mut buf2 = vec![0u8; 512];
+    let mut enc = ReqHeadersEncoder::new(&mut buf2, 1, &first).unwrap();
+    for (n, v) in &pairs[1..] {
+        enc.push(n, v).unwrap();
+    }
+    let len = enc.finish();
+    assert_eq!(&buf2[..len], &whole[..]);
+
+    // No headers at all.
+    let mut buf3 = vec![0u8; 512];
+    let len = ReqHeadersEncoder::new(&mut buf3, 1, &fixed)
+        .unwrap()
+        .finish();
+    assert_eq!(&buf3[..len], &roundtrip(&base)[..]);
+}
+
+#[test]
+fn req_headers_encoder_errors_leave_it_usable() {
+    let Payload::ReqHeaders(fixed) = req(Headers::default()).payload else {
+        panic!()
+    };
+    let base_len = req(Headers::default()).encoded_len().unwrap();
+
+    let mut tiny = vec![0u8; base_len - 1];
+    assert_eq!(
+        ReqHeadersEncoder::new(&mut tiny, 1, &fixed).unwrap_err(),
+        EncodeError::BufferTooSmall { needed: base_len }
+    );
+    let mut zero = vec![0u8; 64];
+    assert_eq!(
+        ReqHeadersEncoder::new(&mut zero, 0, &fixed).unwrap_err(),
+        EncodeError::InvalidStreamId
+    );
+
+    let mut buf = vec![0u8; base_len + 10];
+    let mut enc = ReqHeadersEncoder::new(&mut buf, 1, &fixed).unwrap();
+    enc.push(b"a", b"b").unwrap(); // 8 bytes
+    assert_eq!(
+        enc.push(b"a", b"b"),
+        Err(EncodeError::BufferTooSmall {
+            needed: base_len + 16
+        })
+    );
+    let long = vec![0u8; 70_000];
+    assert_eq!(enc.push(&long, b""), Err(EncodeError::StringTooLong));
+    assert_eq!(enc.header_count(), 1);
+    let len = enc.finish();
+    let Payload::ReqHeaders(h) = decode_frame(&buf[..len]).unwrap().0.payload else {
+        panic!()
+    };
+    assert_eq!(h.headers, Headers::from_pairs(&[(b"a", b"b")]));
+
+    // Past 1 MiB of payload.
+    let mut big = vec![0u8; MAX_FRAME_LEN + 100];
+    let mut enc = ReqHeadersEncoder::new(&mut big, 1, &fixed).unwrap();
+    let room = MAX_FRAME_LEN - enc.written() - 6;
+    let value = vec![b'v'; room];
+    assert_eq!(enc.push(b"", &value[..room]), Ok(()));
+    assert_eq!(enc.push(b"", b""), Err(EncodeError::PayloadTooLarge));
+    let len = enc.finish();
+    assert_eq!(len, MAX_FRAME_LEN);
+    assert!(decode_frame(&big[..len]).is_ok());
+
+    // 65535 headers, then no more.
+    let mut many = vec![0u8; base_len + 6 * 65_536];
+    let mut enc = ReqHeadersEncoder::new(&mut many, 1, &fixed).unwrap();
+    for _ in 0..u16::MAX {
+        enc.push(b"", b"").unwrap();
+    }
+    assert_eq!(enc.push(b"", b""), Err(EncodeError::TooManyHeaders));
+    let len = enc.finish();
+    let Payload::ReqHeaders(h) = decode_frame(&many[..len]).unwrap().0.payload else {
+        panic!()
+    };
+    assert_eq!(h.headers.len(), usize::from(u16::MAX));
 }

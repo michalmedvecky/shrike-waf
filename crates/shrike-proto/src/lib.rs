@@ -9,6 +9,9 @@
 //! - Decoded frames borrow from the input buffer ([`Frame`]); nothing is
 //!   copied and nothing is allocated.
 //! - [`Frame::encode`] writes a frame into a caller's `&mut [u8]`.
+//!   [`ReqHeadersEncoder`] writes a REQ_HEADERS frame one header at a time,
+//!   and [`Frame::header`] with [`FrameHeader::encode`] gives the 16 header
+//!   bytes alone, for vectored writes.
 //!
 //! The codec checks everything a single frame can get wrong: lengths, the
 //! reserved header bytes, frame types, field values, and which stream ids a
@@ -25,6 +28,11 @@
 //!   so re-encoding such a frame clears them.
 //! - VERDICT actions other than 0 to 3 decode to [`Action::Unknown`]; a
 //!   connector treats them as BLOCK (spec 5.3).
+//!
+//! The encoder is stricter than the decoder in one place: it refuses a
+//! BLOCK or DECEIVE verdict whose status is not 400 to 599 (or is 444),
+//! while the decoder accepts any status and [`Verdict::block_status`] gives
+//! the connector's fallback.
 //!
 //! The clarifications this codec implements where spec 5 is silent are
 //! recorded in `dev-docs/contracts/connector-protocol.md`.
@@ -49,6 +57,7 @@ mod error;
 mod frame;
 
 pub use decode::{Decoded, decode, decode_frame, decode_header};
+pub use encode::ReqHeadersEncoder;
 pub use error::{DecodeError, EncodeError};
 pub use frame::{
     Action, Address, ErrorCode, ErrorFrame, Frame, FrameHeader, HeaderIter, Headers, Hello,

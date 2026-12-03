@@ -11,6 +11,9 @@ The files are written by `generate.py` (Python 3, standard library only), a
 second implementation of spec 5 kept apart from the Rust codec so that the
 golden frames do not inherit its mistakes. Change or add cases in the script
 and run `python3 testdata/proto/generate.py`; do not edit the JSON by hand.
+`scripts/check golden`, part of `scripts/check all` and CI, regenerates the
+files into a temporary directory and fails if they differ from the
+committed ones.
 
 ## Valid cases: `valid/<name>.json`
 
@@ -29,12 +32,14 @@ and run `python3 testdata/proto/generate.py`; do not edit the JSON by hand.
 | `description` | What the case shows. |
 | `hex` | The whole frame, header included. See [Bytes](#bytes). |
 | `frame` | The decoded meaning, below. |
-| `canonical` | Optional, default `true`. `false` marks a tolerance case (trailing payload bytes, unknown flag bits): it decodes to `frame`, but encoding `frame` gives a shorter or different byte sequence. |
+| `canonical` | Optional, default `true`. `false` marks a tolerance case: it decodes to `frame`, but encoding `frame` gives a shorter or different byte sequence (trailing payload bytes, unknown flag bits), or an encoder refuses it (a BLOCK status a daemon must not send, C2 rule 17). |
 
 A test of a valid case checks that:
 
 1. Decoding `hex` succeeds, consumes all of it and gives `frame`.
-2. Unless `canonical` is `false`, encoding `frame` gives exactly `hex`.
+2. Unless `canonical` is `false`, encoding `frame` gives exactly `hex`. If
+   it is `false`, encoding `frame` either fails or gives other bytes that
+   decode to `frame`.
 3. In streaming mode, every prefix of `hex` is incomplete: before 16 bytes
    it needs the rest of the header, after that the rest of the frame.
 
@@ -49,7 +54,14 @@ A test of a valid case checks that:
 }
 ```
 
-Decoding `hex` as a complete buffer must fail with `error`. The errors with
+| Key | Meaning |
+| --- | --- |
+| `name`, `description`, `hex` | As for valid cases. `hex` may hold more than one frame. |
+| `frames` | Optional, default empty. Meanings of the valid frames at the start of `hex`, in order. |
+| `error` | The stable name of the error. |
+
+Decoding `hex` as a complete buffer must give the `frames`, one after the
+other, and then fail with `error` on the bytes that remain. The errors with
 their stable names:
 
 | `error` | Meaning |
@@ -72,11 +84,13 @@ Header errors are checked as soon as the 16 header bytes are present, in the
 order payload length, reserved bytes, type, stream id, REQ_BODY length, and
 before the payload is needed. A case whose `hex` is only a header (such as
 `payload-too-large`) therefore fails with the header's error, not with
-`truncated`.
+`truncated`. Payload fields are checked in payload order. The `order-*`
+cases have two defects each and pin this order: the first check wins.
 
 **Streaming mode.** A streaming decoder does not report `truncated`: for the
-`truncated` cases it reports that more bytes are needed. For every other case
-it reports the same error as the complete-buffer decoder.
+`truncated` cases it reports, after any `frames`, that more bytes are
+needed. For every other case it gives the same frames and then the same
+error as the complete-buffer decoder.
 
 ## Frame meaning
 

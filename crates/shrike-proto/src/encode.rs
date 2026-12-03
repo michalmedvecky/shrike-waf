@@ -8,7 +8,7 @@ use core::net::SocketAddr;
 
 use crate::decode::stream_id_allowed;
 use crate::error::EncodeError;
-use crate::frame::{Action, Address, Frame, Payload, ReqHeaders};
+use crate::frame::{Action, Address, Frame, FrameHeader, Headers, Payload, ReqHeaders, Verdict};
 use crate::{HEADER_LEN, MAGIC, MAX_BODY_LEN, MAX_PAYLOAD_LEN, MAX_SCORE, flags, frame_type as t};
 
 trait Sink {
@@ -61,6 +61,28 @@ impl Frame<'_> {
         Ok(HEADER_LEN.saturating_add(c.0))
     }
 
+    /// The validated header of this frame.
+    ///
+    /// With [`FrameHeader::encode`] this lets a sender write a frame with
+    /// vectored I/O instead of copying the payload: for REQ_BODY, send the
+    /// 16 header bytes followed by the body slice.
+    ///
+    /// # Errors
+    ///
+    /// The same validation errors as [`Frame::encode`], except
+    /// [`EncodeError::BufferTooSmall`].
+    pub fn header(&self) -> Result<FrameHeader, EncodeError> {
+        let len = self.encoded_len()?;
+        let payload_len = u32::try_from(len.saturating_sub(HEADER_LEN))
+            .map_err(|_| EncodeError::PayloadTooLarge)?;
+        Ok(FrameHeader {
+            payload_len,
+            ty: self.payload.frame_type(),
+            flags: self.flags(),
+            stream_id: self.stream_id,
+        })
+    }
+
     /// Encodes the frame into the front of `buf` and returns its length.
     ///
     /// The frame is validated first, so that everything this function
@@ -71,9 +93,8 @@ impl Frame<'_> {
     /// [`EncodeError::BufferTooSmall`] with the length needed if `buf` is too
     /// short, or a validation error if the frame breaks a protocol limit.
     pub fn encode(&self, buf: &mut [u8]) -> Result<usize, EncodeError> {
-        let len = self.encoded_len()?;
-        let payload_len = u32::try_from(len.saturating_sub(HEADER_LEN))
-            .map_err(|_| EncodeError::PayloadTooLarge)?;
+        let header = self.header()?;
+        let len = header.frame_len();
         let out = buf
             .get_mut(..len)
             .ok_or(EncodeError::BufferTooSmall { needed: len })?;
@@ -81,9 +102,7 @@ impl Frame<'_> {
             buf: out,
             overflow: false,
         };
-        w.put(&payload_len.to_le_bytes());
-        w.put(&[self.payload.frame_type(), self.flags(), 0, 0]);
-        w.put(&self.stream_id.to_le_bytes());
+        w.put(&header.encode());
         self.write_payload(&mut w)?;
         if w.overflow || !w.buf.is_empty() {
             // Unreachable: both passes run the same code.
@@ -142,6 +161,11 @@ impl Frame<'_> {
                 }
                 if v.score > MAX_SCORE {
                     return Err(EncodeError::ScoreOutOfRange);
+                }
+                if matches!(v.action, Action::Block | Action::Deceive)
+                    && !Verdict::is_block_status(v.status)
+                {
+                    return Err(EncodeError::BadBlockStatus);
                 }
                 s.put(&[v.action.to_u8()]);
                 s.put(&v.status.to_le_bytes());
@@ -211,5 +235,159 @@ fn address<S: Sink>(s: &mut S, a: Address) {
             s.put(&v6.ip().octets());
             s.put(&v6.port().to_le_bytes());
         }
+    }
+}
+
+/// Writes a REQ_HEADERS frame header by header, without first collecting
+/// the headers into a slice (for example straight from nginx's header
+/// list).
+///
+/// [`new`](Self::new) writes the frame header and the fixed fields, then
+/// [`push`](Self::push) appends one header at a time, and
+/// [`finish`](Self::finish) fills in the header count and the payload
+/// length. The bytes are a valid frame only after `finish`.
+///
+/// ```
+/// use shrike_proto::{Headers, HttpVersion, Payload, ReqHeaders, ReqHeadersEncoder, decode_frame};
+///
+/// let req = ReqHeaders {
+///     no_body: true,
+///     tls: false,
+///     site: b"default",
+///     peer: None,
+///     client: None,
+///     server_port: 80,
+///     http_version: HttpVersion::Http11,
+///     method: b"GET",
+///     target: b"/",
+///     content_length: None,
+///     headers: Headers::default(),
+/// };
+/// let mut buf = [0u8; 256];
+/// let mut enc = ReqHeadersEncoder::new(&mut buf, 1, &req)?;
+/// enc.push(b"host", b"example.com")?;
+/// enc.push(b"accept", b"*/*")?;
+/// let len = enc.finish();
+///
+/// let (frame, _) = decode_frame(&buf[..len]).unwrap();
+/// let Payload::ReqHeaders(h) = frame.payload else { panic!() };
+/// assert_eq!(h.headers.len(), 2);
+/// # Ok::<(), shrike_proto::EncodeError>(())
+/// ```
+#[derive(Debug)]
+pub struct ReqHeadersEncoder<'b> {
+    buf: &'b mut [u8],
+    len: usize,
+    count_at: usize,
+    count: u16,
+}
+
+impl<'b> ReqHeadersEncoder<'b> {
+    /// Starts a REQ_HEADERS frame in `buf`: the frame header, the fixed
+    /// fields of `req`, then the headers already in `req.headers` (usually
+    /// none).
+    ///
+    /// # Errors
+    ///
+    /// As [`Frame::encode`].
+    pub fn new(
+        buf: &'b mut [u8],
+        stream_id: u64,
+        req: &ReqHeaders<'_>,
+    ) -> Result<Self, EncodeError> {
+        let fixed = Frame {
+            stream_id,
+            payload: Payload::ReqHeaders(ReqHeaders {
+                headers: Headers::default(),
+                ..*req
+            }),
+        };
+        let len = fixed.encode(buf)?;
+        // The header count (u16) is the last fixed field.
+        let count_at = len.saturating_sub(2);
+        let mut enc = Self {
+            buf,
+            len,
+            count_at,
+            count: 0,
+        };
+        for (name, value) in &req.headers {
+            enc.push(name, value)?;
+        }
+        Ok(enc)
+    }
+
+    /// Appends one header. On error nothing is written and the encoder is
+    /// unchanged, so the caller can still [`finish`](Self::finish) with the
+    /// headers pushed so far.
+    ///
+    /// # Errors
+    ///
+    /// [`EncodeError::TooManyHeaders`] after 65535 headers,
+    /// [`EncodeError::StringTooLong`] for a name over 65535 bytes,
+    /// [`EncodeError::PayloadTooLarge`] past 1 MiB of payload, or
+    /// [`EncodeError::BufferTooSmall`] with the length the frame needs so
+    /// far.
+    pub fn push(&mut self, name: &[u8], value: &[u8]) -> Result<(), EncodeError> {
+        let count = self
+            .count
+            .checked_add(1)
+            .ok_or(EncodeError::TooManyHeaders)?;
+        let name_len = u16::try_from(name.len()).map_err(|_| EncodeError::StringTooLong)?;
+        let value_len = u32::try_from(value.len()).map_err(|_| EncodeError::StringTooLong)?;
+        let end = self
+            .len
+            .saturating_add(6)
+            .saturating_add(name.len())
+            .saturating_add(value.len());
+        if end.saturating_sub(HEADER_LEN) > MAX_PAYLOAD_LEN {
+            return Err(EncodeError::PayloadTooLarge);
+        }
+        let dst = self
+            .buf
+            .get_mut(self.len..end)
+            .ok_or(EncodeError::BufferTooSmall { needed: end })?;
+        let mut w = Writer {
+            buf: dst,
+            overflow: false,
+        };
+        w.put(&name_len.to_le_bytes());
+        w.put(name);
+        w.put(&value_len.to_le_bytes());
+        w.put(value);
+        self.len = end;
+        self.count = count;
+        Ok(())
+    }
+
+    /// Bytes written so far.
+    #[must_use]
+    pub const fn written(&self) -> usize {
+        self.len
+    }
+
+    /// Headers pushed so far.
+    #[must_use]
+    pub const fn header_count(&self) -> u16 {
+        self.count
+    }
+
+    /// Fills in the header count and the payload length, and returns the
+    /// length of the finished frame.
+    #[must_use]
+    pub fn finish(self) -> usize {
+        // `new` and `push` keep both fields inside the written bytes and
+        // the payload within 1 MiB, so these writes always happen.
+        if let Some(dst) = self
+            .buf
+            .get_mut(self.count_at..self.count_at.saturating_add(2))
+        {
+            dst.copy_from_slice(&self.count.to_le_bytes());
+        }
+        let payload_len = u32::try_from(self.len.saturating_sub(HEADER_LEN)).unwrap_or(u32::MAX);
+        if let Some(dst) = self.buf.get_mut(..4) {
+            dst.copy_from_slice(&payload_len.to_le_bytes());
+        }
+        self.len
     }
 }

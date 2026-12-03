@@ -1,0 +1,16 @@
+{
+  "name": "verdict-block-status-200",
+  "description": "BLOCK with status 200, which a daemon must not send (C2 rule 17). It decodes; the connector answers 403. An encoder refuses it",
+  "hex": "2100000020000000010000000000000001c80001938f4a6c7e7b2c9d1e5f60718293a45a07006d6c2e73716c6900000000",
+  "frame": {
+    "type": "VERDICT",
+    "stream_id": 1,
+    "action": 1,
+    "status": 200,
+    "id": "01938f4a6c7e7b2c9d1e5f60718293a4",
+    "score": 90,
+    "reason": "ml.sqli",
+    "body_limit": 0
+  },
+  "canonical": false
+}

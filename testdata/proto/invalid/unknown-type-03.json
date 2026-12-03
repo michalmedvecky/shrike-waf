@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-03",
+  "description": "Type 0x03, next to HELLO_ACK, is not defined",
+  "hex": "00000000030000000100000000000000",
+  "error": "unknown_type"
+}

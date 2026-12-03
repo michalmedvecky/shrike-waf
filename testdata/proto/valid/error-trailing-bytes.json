@@ -1,0 +1,12 @@
+{
+  "name": "error-trailing-bytes",
+  "description": "ERROR with 6 bytes after the message: ignored (ERROR only grows by appending, C2 rule 8)",
+  "hex": "1b0000007f0000000000000000000000020011006e6f20636f6d6d6f6e2076657273696f6e000102030405",
+  "frame": {
+    "type": "ERROR",
+    "stream_id": 0,
+    "code": 2,
+    "message": "no common version"
+  },
+  "canonical": false
+}

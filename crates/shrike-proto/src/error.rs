@@ -115,6 +115,8 @@ pub enum EncodeError {
     ScoreOutOfRange,
     /// A REQ_HEADERS content length is below -1.
     BadContentLength,
+    /// A BLOCK or DECEIVE verdict has a status outside 400 to 599, or 444.
+    BadBlockStatus,
     /// The stream id is not allowed for the frame type.
     InvalidStreamId,
     /// An extension frame type is below `0x80`.
@@ -136,6 +138,9 @@ impl fmt::Display for EncodeError {
             Self::BodyTooLarge => f.write_str("REQ_BODY payload exceeds 64 KiB"),
             Self::ScoreOutOfRange => f.write_str("VERDICT score exceeds 100"),
             Self::BadContentLength => f.write_str("content length is below -1"),
+            Self::BadBlockStatus => {
+                f.write_str("BLOCK status is not 400 to 599, or is 444; use 403")
+            }
             Self::InvalidStreamId => f.write_str("stream id not allowed for frame type"),
             Self::InvalidExtensionType => f.write_str("extension frame type is below 0x80"),
             Self::NonCanonicalAction => {

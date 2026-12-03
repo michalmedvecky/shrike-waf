@@ -209,30 +209,48 @@ fn valid_frames_decode_to_their_meaning_and_encode_back() {
 
         let canonical = case.get("canonical").is_none_or(|c| c.as_bool().unwrap());
         let mut buf = vec![0u8; wire.len() + 8];
-        let n = expected
-            .encode(&mut buf)
-            .unwrap_or_else(|e| panic!("{name}: encode failed: {e:?}"));
-        assert_eq!(expected.encoded_len(), Ok(n), "{name}: encoded_len");
-        if canonical {
-            assert_eq!(&buf[..n], &wire[..], "{name}: encoded bytes");
-        } else {
-            assert!(
-                n < wire.len() || buf[..n] != wire[..],
-                "{name}: not canonical"
-            );
-            assert_eq!(decode_frame(&buf[..n]).unwrap().0, expected, "{name}");
+        match expected.encode(&mut buf) {
+            Ok(n) => {
+                assert_eq!(expected.encoded_len(), Ok(n), "{name}: encoded_len");
+                if canonical {
+                    assert_eq!(&buf[..n], &wire[..], "{name}: encoded bytes");
+                } else {
+                    assert!(
+                        n < wire.len() || buf[..n] != wire[..],
+                        "{name}: marked non-canonical but encodes to the same bytes"
+                    );
+                    assert_eq!(decode_frame(&buf[..n]).unwrap().0, expected, "{name}");
+                }
+            }
+            // A non-canonical case may be one the encoder refuses to send.
+            Err(e) => assert!(!canonical, "{name}: encode failed: {e:?}"),
         }
     }
 }
 
+/// Decodes the frames an invalid case lists, then expects its error, in
+/// complete-buffer mode and in streaming mode.
 #[test]
 fn invalid_frames_fail_with_their_error() {
     for (name, case) in cases("invalid") {
         let wire = wire(&case["hex"]);
         let want = case["error"].as_str().unwrap();
-        let err = decode_frame(&wire).expect_err(&name);
+        let frames: Vec<Frame<'static>> = case
+            .get("frames")
+            .map(|f| f.as_array().unwrap().iter().map(meaning).collect())
+            .unwrap_or_default();
+
+        let mut rest = &wire[..];
+        for (i, expected) in frames.iter().enumerate() {
+            let (frame, len) =
+                decode_frame(rest).unwrap_or_else(|e| panic!("{name}: frame {i} failed: {e:?}"));
+            assert_eq!(&frame, expected, "{name}: frame {i}");
+            assert_eq!(decode(rest), Ok(Decoded::Complete { frame, len }), "{name}");
+            rest = &rest[len..];
+        }
+        let err = decode_frame(rest).expect_err(&name);
         assert_eq!(err.name(), want, "{name}: error");
-        match decode(&wire) {
+        match decode(rest) {
             Ok(Decoded::Incomplete { .. }) => {
                 assert_eq!(err, DecodeError::Truncated, "{name}: streaming")
             }

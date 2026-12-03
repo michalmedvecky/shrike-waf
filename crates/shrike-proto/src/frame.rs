@@ -26,6 +26,22 @@ impl FrameHeader {
         // and saturation keeps this total for unvalidated values too.
         crate::HEADER_LEN.saturating_add(self.payload_len as usize)
     }
+
+    /// The 16 header bytes, exactly as given: nothing is validated, so tests
+    /// can build malformed frames with it. Use [`Frame::header`] for a
+    /// validated header, for example to send a REQ_BODY with vectored I/O.
+    #[must_use]
+    pub fn encode(&self) -> [u8; crate::HEADER_LEN] {
+        let mut out = [0u8; crate::HEADER_LEN];
+        let (len, rest) = out.split_at_mut(4);
+        len.copy_from_slice(&self.payload_len.to_le_bytes());
+        if let [ty, flags, _, _, stream @ ..] = rest {
+            *ty = self.ty;
+            *flags = self.flags;
+            stream.copy_from_slice(&self.stream_id.to_le_bytes());
+        }
+        out
+    }
 }
 
 /// One frame: the stream it belongs to and its payload.
@@ -95,9 +111,10 @@ impl Payload<'_> {
 /// Byte strings are opaque: the codec does not require UTF-8.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Hello<'a> {
-    /// Protocol version the connector speaks. Any value decodes; the daemon
-    /// answers a version it does not support with ERROR
-    /// [`ErrorCode::UNSUPPORTED_VERSION`].
+    /// Highest protocol version the connector speaks. Any value decodes.
+    /// The daemon answers with HELLO_ACK carrying the lower of this and its
+    /// own highest version, or with ERROR
+    /// [`ErrorCode::UNSUPPORTED_VERSION`] if there is no common version.
     pub version: u16,
     /// Connector kind, such as `nginx`.
     pub connector_kind: &'a [u8],
@@ -112,13 +129,16 @@ pub struct Hello<'a> {
 /// HELLO_ACK: the daemon's answer to HELLO.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HelloAck<'a> {
-    /// Protocol version the daemon chose.
+    /// Protocol version both sides speak from now on: the lower of the
+    /// HELLO version and the daemon's highest. A connector closes the
+    /// connection if it does not speak it.
     pub version: u16,
     /// Daemon version.
     pub daemon_version: &'a [u8],
     /// Instance id of the daemon.
     pub instance_id: &'a [u8],
     /// Most streams the connector may have open at once on this connection.
+    /// The daemon sends at least 1; a connector treats 0 as 1.
     pub max_streams: u32,
 }
 
@@ -359,7 +379,8 @@ pub struct ReqBody<'a> {
 pub enum Action {
     /// 0: let the request through.
     Allow,
-    /// 1: block the request with the verdict's status.
+    /// 1: block the request with the verdict's status (see
+    /// [`Verdict::block_status`]).
     Block,
     /// 2: send the body up to the verdict's body limit.
     NeedBody,
@@ -367,7 +388,8 @@ pub enum Action {
     /// does not implement it treats it as [`Action::Block`].
     Deceive,
     /// Any other value. A connector MUST treat it as [`Action::Block`] with
-    /// the verdict's status (spec 5.3). Never holds 0 to 3 when decoded.
+    /// the verdict's status (spec 5.3), using [`Verdict::block_status`].
+    /// Never holds 0 to 3 when decoded.
     Unknown(u8),
 }
 
@@ -402,8 +424,10 @@ impl Action {
 pub struct Verdict<'a> {
     /// The action.
     pub action: Action,
-    /// HTTP status for BLOCK (and for actions treated as BLOCK). The sender
-    /// puts 0 for ALLOW and NEED_BODY; receivers ignore it there.
+    /// HTTP status for BLOCK (and for actions treated as BLOCK): 400 to 599
+    /// except 444. The sender puts 0 for ALLOW and NEED_BODY; receivers
+    /// ignore it there. Any value decodes; a connector blocks with
+    /// [`Verdict::block_status`], which falls back to 403.
     pub status: u16,
     /// Transaction id: the 16 bytes of the transaction's ULID, most
     /// significant byte first.
@@ -415,6 +439,33 @@ pub struct Verdict<'a> {
     /// Body limit in bytes for NEED_BODY. The sender puts 0 for other
     /// actions; receivers ignore it there.
     pub body_limit: u32,
+}
+
+impl Verdict<'_> {
+    /// Status a connector uses when it blocks without an explicit valid
+    /// status (C2).
+    pub const FALLBACK_BLOCK_STATUS: u16 = 403;
+
+    /// Whether `status` may be sent with BLOCK: 400 to 599, except 444,
+    /// which nginx treats as "close without a response". The encoder
+    /// refuses BLOCK and DECEIVE with any other status; the decoder accepts
+    /// it.
+    #[must_use]
+    pub const fn is_block_status(status: u16) -> bool {
+        matches!(status, 400..=599) && status != 444
+    }
+
+    /// The status a connector answers with when it blocks on this verdict
+    /// (BLOCK, or an action it treats as BLOCK): the verdict's status if it
+    /// is a valid block status, otherwise 403.
+    #[must_use]
+    pub const fn block_status(&self) -> u16 {
+        if Self::is_block_status(self.status) {
+            self.status
+        } else {
+            Self::FALLBACK_BLOCK_STATUS
+        }
+    }
 }
 
 /// An ERROR code (u16). Codes not listed here are treated like any error:
@@ -431,7 +482,9 @@ impl ErrorCode {
     pub const OVERLOADED: Self = Self(3);
     /// 4: the daemon failed internally while handling the stream.
     pub const INTERNAL: Self = Self(4);
-    /// 5: the daemon is shutting down and takes no new streams.
+    /// 5: the answer to a new stream while the daemon is stopping
+    /// gracefully. Per stream only; the daemon closes the connection once
+    /// the streams in flight have their verdicts.
     pub const SHUTTING_DOWN: Self = Self(5);
 
     /// The protocol name of a known code, such as `OVERLOADED`.

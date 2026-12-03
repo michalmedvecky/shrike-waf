@@ -11,8 +11,8 @@
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
 use shrike_proto::{
-    Action, Address, Decoded, ErrorCode, ErrorFrame, Frame, Headers, Hello, HelloAck, HttpVersion,
-    Payload, ReqBody, ReqHeaders, Verdict, decode,
+    Action, Address, Decoded, EncodeError, ErrorCode, ErrorFrame, Frame, Headers, Hello, HelloAck,
+    HttpVersion, Payload, ReqBody, ReqHeaders, Verdict, decode,
 };
 
 /// xorshift64*: small, fast, good enough to spread test inputs.
@@ -112,7 +112,8 @@ impl Rng {
             }),
             4 => Payload::Verdict(Verdict {
                 action: Action::from_u8(self.next() as u8),
-                status: self.next() as u16,
+                // Valid for every action, BLOCK included.
+                status: [403, 400, 451, 599][self.below(4) as usize],
                 id: (u128::from(self.next()) << 64 | u128::from(self.next())).to_be_bytes(),
                 score: self.below(101) as u8,
                 reason: self.leaked(300),
@@ -158,6 +159,11 @@ fn check_input(input: &[u8]) -> bool {
     let full = decode(input);
     if let Ok(Decoded::Complete { frame, len }) = full {
         assert!(len <= input.len());
+        // The one frame that decodes but does not re-encode: a BLOCK or
+        // DECEIVE with a status a daemon must not send (C2 rule 17).
+        if frame.encoded_len() == Err(EncodeError::BadBlockStatus) {
+            return true;
+        }
         // Re-encoding gives a frame that decodes equal, and is never longer
         // (trailing bytes and unknown flag bits are dropped).
         let again = encode(&frame);
