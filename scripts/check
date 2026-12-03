@@ -3,6 +3,8 @@
 #
 # Usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]
 #        scripts/check fuzz [seconds per target] [target...]
+#        scripts/check fuzz-cmin [target...]   (minimise fuzz/corpus/<target>)
+#        scripts/check deny-prep               (used by the CI deny job)
 #
 # CI calls the same steps, so a green run here means a green run there
 # (except the second architecture, which only CI covers). `fuzz` is not part
@@ -26,12 +28,32 @@ nostd() {
     rustup target add thumbv7em-none-eabihf >/dev/null
     RUSTFLAGS='-D warnings' cargo build -p shrike-proto --target thumbv7em-none-eabihf --locked
 }
+deny_prep() {
+    # libfuzzer-sys bundles LLVM's libFuzzer (NCSA). It is allowed for the
+    # fuzz targets only, which are never shipped: fail if it ever enters the
+    # shipped workspace's dependency graph.
+    mkdir -p target
+    cargo tree --locked --workspace -e all --target all --prefix none >target/deny-tree.txt
+    if grep -q '^libfuzzer-sys ' target/deny-tree.txt; then
+        echo "libfuzzer-sys reached the shipped workspace: it is licensed for fuzz/ only" >&2
+        exit 1
+    fi
+    # Config for fuzz/: deny.toml plus that one exception, so the exception
+    # never applies to the shipped workspace.
+    python3 - <<'EOF'
+import pathlib
+s = pathlib.Path("deny.toml").read_text()
+assert "\nexceptions" not in s, "deny.toml has exceptions: merge the fuzz one by hand"
+exc = '[licenses]\nexceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]\n'
+assert s.count("[licenses]\n") == 1
+pathlib.Path("target/fuzz-deny.toml").write_text(s.replace("[licenses]\n", exc))
+EOF
+}
 deny() {
-    # The licence exception for the fuzz-only libfuzzer-sys is unused in the
-    # root workspace; do not warn about it there.
-    cargo deny --locked check -A license-exception-not-encountered
+    deny_prep
+    cargo deny --locked check
     # fuzz/ is its own workspace: check its dependencies too.
-    cargo deny --manifest-path fuzz/Cargo.toml --locked check
+    cargo deny --manifest-path fuzz/Cargo.toml --config target/fuzz-deny.toml --locked check
 }
 golden() {
     # The golden frames must be exactly what generate.py writes
@@ -82,9 +104,25 @@ fuzz() {
     done
 }
 
+fuzz_cmin() {
+    # Keeps only the corpus entries that add coverage, so the corpus the
+    # nightly run saves does not grow without bound.
+    targets="${*:-decode roundtrip}"
+    cargo "+$FUZZ_TOOLCHAIN" fetch --locked --manifest-path fuzz/Cargo.toml
+    for t in $targets; do
+        before="$(find "fuzz/corpus/$t" -type f | wc -l | tr -d " ")"
+        CARGO_NET_OFFLINE=true cargo "+$FUZZ_TOOLCHAIN" fuzz cmin --fuzz-dir fuzz "$t" \
+            "fuzz/corpus/$t" -- -max_len=131072
+        after="$(find "fuzz/corpus/$t" -type f | wc -l | tr -d " ")"
+        echo "corpus $t: $before -> $after entries"
+    done
+}
+
 usage() {
     echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
+    echo "       scripts/check fuzz-cmin [target...]" >&2
+    echo "       scripts/check deny-prep" >&2
     exit 2
 }
 
@@ -97,5 +135,7 @@ case "${1:-all}" in
     golden) golden ;;
     all) fmt; lint; test_; nostd; deny; golden ;;
     fuzz) shift; fuzz "$@" ;;
+    fuzz-cmin) shift; fuzz_cmin "$@" ;;
+    deny-prep) deny_prep ;;
     *) usage ;;
 esac
