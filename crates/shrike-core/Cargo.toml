@@ -9,15 +9,20 @@ repository.workspace = true
 publish.workspace = true
 
 # Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
+# - async-trait: `Engine` keeps the exact spec signatures and stays usable as
+#   `Arc<dyn Engine>`.
 # - bytes: request data is shared zero-copy from the socket buffer.
 # - serde, serde_json: config `spec` values, JSON Schema, and the JSON shape of
 #   decisions that events and the local API carry.
+# - tracing: the logger handed to engines is a span scoped to their config.
 # - ulid: the transaction id type (generation is the daemon's job). Without
 #   default features, so it does not pull in a random number generator.
 [dependencies]
+async-trait = "0.1.92"
 bytes = "1.12.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 ulid = { version = "3.0.0", default-features = false }
 
 [lints]
