@@ -62,13 +62,15 @@ NEGATIVE = {
     "generator-http-origin": "GitHub origin of tool must use https",
     "generator-branch-pin": "pin of tool must be a full 40-digit commit SHA",
     "target-tag-pin": "pin of app must be a full 40-digit commit SHA",
-    # Rules 15 to 18: derived sources.
+    "generator-licence-url-unpinned": "licence_url of tool must point at its pinned commit",
+    # Rules 15 to 19: derived sources.
     "input-self": "inputs must not name the source itself",
     "input-unknown": "input example-missing is not a source in this manifest",
     "input-split-less-restrictive": "split auto is less restrictive than input example-download",
-    "input-not-public": "public_model true requires every input to have public_model true",
+    "input-not-public": "public_model true requires every input to have public_model true; example-corpus",
+    "input-live-not-live": "input example-live is live traffic, so this source must have live_traffic true",
     "inputs-on-public-source": "inputs applies only to local sources",
-    # Rule 19: volume.
+    # Rule 20: volume.
     "expected-requests-missing": "need expected_requests",
     "expected-requests-on-attack": "remove it from attack sources",
 }

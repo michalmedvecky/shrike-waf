@@ -252,6 +252,8 @@ def _rules_source(s, by_name, where, errors):
             add(f"GitHub origin of {p['name']} must use https")
         if _is_github(p["origin"]) and not COMMIT_RE.match(p["pin"]):
             add(f"pin of {p['name']} must be a full 40-digit commit SHA, not a branch or tag")
+        if _is_github(p["origin"]) and "licence_url" in p and p["pin"] not in p["licence_url"]:
+            add(f"licence_url of {p['name']} must point at its pinned commit")
 
     # Derived sources.
     for n in s.get("inputs", []):
@@ -266,6 +268,8 @@ def _rules_source(s, by_name, where, errors):
             add(f"split {split} is less restrictive than input {n} (split {other['split']})")
         if public and not other["public_model"]:
             add(f"public_model true requires every input to have public_model true; {n} has false")
+        if other["live_traffic"] and not live:
+            add(f"input {n} is live traffic, so this source must have live_traffic true and the live rules")
     if "inputs" in s and remote:
         add("inputs applies only to local sources built from other sources")
 

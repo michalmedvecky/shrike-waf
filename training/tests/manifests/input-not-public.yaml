@@ -49,7 +49,7 @@ sources:
     reviewed_at: '2026-12-03'
   split: auto
   live_traffic: false
-  public_model: true
+  public_model: false
   expected_requests: 5000
 - name: example-derived
   description: Recorded locally with a tool against an app.
@@ -71,7 +71,7 @@ sources:
     pin: 89abcdef0123456789abcdef0123456789abcdef
     licence: MIT
   inputs:
-  - example-live
+  - example-corpus
   licence_review:
     outcome: cleared
     notes: Example review.

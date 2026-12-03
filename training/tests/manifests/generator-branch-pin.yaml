@@ -64,7 +64,7 @@ sources:
     origin: https://github.com/example/tool
     pin: main
     licence: MIT
-    licence_url: https://github.com/example/tool/blob/0123456789abcdef0123456789abcdef01234567/LICENSE
+    licence_url: https://github.com/example/tool/blob/main/LICENSE
   targets:
   - name: app
     origin: https://github.com/example/app
