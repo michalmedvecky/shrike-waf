@@ -4,9 +4,10 @@
 //! package W3; until it lands, every view is empty.
 
 use std::fmt;
+use std::hash::{Hash, Hasher};
 
 use bytes::Bytes;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::transaction::{BodyState, Request};
 
@@ -20,9 +21,15 @@ pub const NORMALISER_VERSION: u32 = 0;
 
 /// Where in the request a field comes from (spec 3.2).
 ///
-/// Serialized as its lowercase name, such as `"query_name"`.
+/// Serialized as its lowercase name, such as `"query_name"`. Each kind also
+/// has a fixed numeric id ([`as_u8`](Self::as_u8)) shared with the model's
+/// location tokens and the Python bindings.
+///
+/// Non-exhaustive: later milestones may add kinds (spec 3.2 lists the MVP
+/// set).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum LocationKind {
     /// The request path, as one field with an empty name.
     Path,
@@ -31,7 +38,8 @@ pub enum LocationKind {
     /// A query parameter name, as a field of its own.
     QueryName,
     /// A header value, named by the header name; transport headers such as
-    /// `Host` and `Content-Length` are skipped.
+    /// `Host` and `Content-Length` are skipped. Header names compare without
+    /// regard to ASCII case (see [`FieldRef`]).
     Header,
     /// A cookie value, named by the cookie name.
     Cookie,
@@ -53,7 +61,7 @@ pub enum LocationKind {
 }
 
 impl LocationKind {
-    /// Every location kind, in the order of the spec's table.
+    /// Every location kind, in the order of their ids.
     pub const ALL: [LocationKind; 11] = [
         LocationKind::Path,
         LocationKind::Query,
@@ -84,6 +92,52 @@ impl LocationKind {
             LocationKind::BodyRaw => "body_raw",
         }
     }
+
+    /// The kind's fixed numeric id: `path` 0, `query` 1, `query_name` 2,
+    /// `header` 3, `cookie` 4, `form` 5, `form_name` 6, `json` 7,
+    /// `json_name` 8, `multipart` 9, `body_raw` 10.
+    ///
+    /// The ids are shared with the model's location tokens (spec 9.2) and the
+    /// Python bindings (spec 10.1). They are append-only: an id is never
+    /// reused or renumbered, and a new kind takes the next free id.
+    pub const fn as_u8(self) -> u8 {
+        match self {
+            LocationKind::Path => 0,
+            LocationKind::Query => 1,
+            LocationKind::QueryName => 2,
+            LocationKind::Header => 3,
+            LocationKind::Cookie => 4,
+            LocationKind::Form => 5,
+            LocationKind::FormName => 6,
+            LocationKind::Json => 7,
+            LocationKind::JsonName => 8,
+            LocationKind::Multipart => 9,
+            LocationKind::BodyRaw => 10,
+        }
+    }
+
+    /// The kind with numeric id `id`, if there is one.
+    pub const fn from_u8(id: u8) -> Option<Self> {
+        if (id as usize) < Self::ALL.len() {
+            Some(Self::ALL[id as usize])
+        } else {
+            None
+        }
+    }
+
+    /// Whether names of this kind compare without regard to ASCII case. True
+    /// for `header` only (RFC 9110 section 5.1).
+    pub const fn case_insensitive_names(self) -> bool {
+        matches!(self, LocationKind::Header)
+    }
+
+    fn names_equal(self, a: &[u8], b: &[u8]) -> bool {
+        if self.case_insensitive_names() {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    }
 }
 
 impl fmt::Display for LocationKind {
@@ -95,13 +149,15 @@ impl fmt::Display for LocationKind {
 /// One field of the normalised view.
 ///
 /// All values are bytes: the normaliser never case-folds, never
-/// Unicode-normalises and keeps invalid UTF-8 as it is.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+/// Unicode-normalises and keeps invalid UTF-8 as it is. `Debug` prints the
+/// kind, the name and the lengths of the values, never the values (spec
+/// 6.9).
+#[derive(Clone, PartialEq, Eq)]
 pub struct Field {
     /// Where the field comes from.
     pub kind: LocationKind,
-    /// The field's name, decoded like its value. Empty for `path` and
-    /// `body_raw`.
+    /// The field's name, decoded like its value, in its original case.
+    /// Empty for `path` and `body_raw`.
     pub name: Bytes,
     /// The value as it appeared in the request.
     pub raw: Bytes,
@@ -120,18 +176,45 @@ impl Field {
     }
 }
 
+impl fmt::Debug for Field {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Field")
+            .field("kind", &self.kind)
+            .field("name", &String::from_utf8_lossy(&self.name))
+            .field("raw", &ByteLen(self.raw.len()))
+            .field("decoded", &ByteLen(self.decoded.len()))
+            .finish()
+    }
+}
+
+/// Prints `<n bytes>` in place of a value that must not reach logs.
+pub(crate) struct ByteLen(pub(crate) usize);
+
+impl fmt::Debug for ByteLen {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "<{} bytes>", self.0)
+    }
+}
+
 /// Identifies a field by location kind and name, in exceptions
 /// (`exclude_field`) and findings.
 ///
-/// Serialized as `{"kind":"query","name":"id"}`. The name is a byte string
-/// and serializes as a JSON string with invalid UTF-8 replaced by U+FFFD, so
-/// a name that is not UTF-8 does not survive a round trip unchanged.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// **Matching.** Header names compare without regard to ASCII case (HTTP/2
+/// sends `user-agent` where HTTP/1.1 clients send `User-Agent`); every other
+/// name compares byte for byte. [`matches`](Self::matches), `PartialEq` and
+/// `Hash` all follow this rule, so a set of `FieldRef`s deduplicates headers
+/// correctly. The stored name keeps its original case.
+///
+/// **JSON.** `{"kind":"query","name":"id"}`. A name that is not valid UTF-8
+/// is written as `{"kind":"query","name_base64":"…"}` instead (standard
+/// base64 with padding), following the "Binary data" rule of
+/// `dev-docs/conventions.md`: exactly one of `name` and `name_base64` is
+/// present, and nothing is lost. Both forms are read.
+#[derive(Debug, Clone)]
 pub struct FieldRef {
     /// The location kind.
     pub kind: LocationKind,
     /// The field name; empty for `path` and `body_raw`.
-    #[serde(with = "crate::lossy")]
     pub name: Bytes,
 }
 
@@ -144,18 +227,88 @@ impl FieldRef {
         }
     }
 
-    /// Whether `field` is the field this reference names: same kind, and
-    /// byte-for-byte the same name.
+    /// Whether `field` is the field this reference names: same kind and the
+    /// same name, ignoring ASCII case for headers.
     pub fn matches(&self, field: &Field) -> bool {
-        self.kind == field.kind && self.name == field.name
+        self.kind == field.kind && self.kind.names_equal(&self.name, &field.name)
+    }
+}
+
+impl PartialEq for FieldRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.kind == other.kind && self.kind.names_equal(&self.name, &other.name)
+    }
+}
+
+impl Eq for FieldRef {}
+
+impl Hash for FieldRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.kind.hash(state);
+        state.write_usize(self.name.len());
+        if self.kind.case_insensitive_names() {
+            self.name
+                .iter()
+                .for_each(|b| state.write_u8(b.to_ascii_lowercase()));
+        } else {
+            state.write(&self.name);
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct FieldRefJson<'a> {
+    kind: LocationKind,
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    name: Option<std::borrow::Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name_base64: Option<String>,
+}
+
+impl Serialize for FieldRef {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let json = match std::str::from_utf8(&self.name) {
+            Ok(s) => FieldRefJson {
+                kind: self.kind,
+                name: Some(s.into()),
+                name_base64: None,
+            },
+            Err(_) => FieldRefJson {
+                kind: self.kind,
+                name: None,
+                name_base64: Some(crate::base64::encode(&self.name)),
+            },
+        };
+        json.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for FieldRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::Error;
+        let json = FieldRefJson::deserialize(deserializer)?;
+        let name = match (json.name, json.name_base64) {
+            (Some(name), None) => Bytes::from(name.into_owned()),
+            (None, Some(b64)) => crate::base64::decode(&b64)
+                .map(Bytes::from)
+                .ok_or_else(|| D::Error::custom("name_base64 is not valid padded base64"))?,
+            _ => {
+                return Err(D::Error::custom(
+                    "field reference needs exactly one of name and name_base64",
+                ));
+            }
+        };
+        Ok(FieldRef {
+            kind: json.kind,
+            name,
+        })
     }
 }
 
 /// The normalised view of a request: its fields in request order (spec 3.2).
 ///
-/// Built at most once per request content by
-/// [`Transaction::parsed`](crate::Transaction::parsed) and shared by all
-/// engines.
+/// Built by [`Transaction::parsed`](crate::Transaction::parsed) and shared by
+/// all engines. `Debug` prints fields as [`Field`] does, without values.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NormalisedView {
     fields: Vec<Field>,
@@ -185,15 +338,34 @@ impl NormalisedView {
     }
 }
 
-/// Builds the view of a request. Placeholder until work package W3: returns
-/// an empty view and does no normalisation.
-pub(crate) fn build(_request: &Request, _body: &Bytes, _body_state: BodyState) -> NormalisedView {
+/// Builds the view of a request. `headers_view` is the view built before the
+/// body arrived, if any; the result must start with its fields.
+///
+/// Placeholder until work package W3: returns an empty view and does no
+/// normalisation.
+pub(crate) fn build(
+    _request: &Request,
+    _body: &Bytes,
+    _body_state: BodyState,
+    _headers_view: Option<&NormalisedView>,
+) -> NormalisedView {
     NormalisedView::default()
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+
+    fn field(kind: LocationKind, name: &'static [u8]) -> Field {
+        Field {
+            kind,
+            name: Bytes::from_static(name),
+            raw: Bytes::from_static(b"1%27"),
+            decoded: Bytes::from_static(b"1'"),
+        }
+    }
 
     #[test]
     fn location_kind_names_match_serde() {
@@ -207,18 +379,48 @@ mod tests {
     }
 
     #[test]
+    fn location_kind_ids_are_fixed() {
+        for (i, k) in LocationKind::ALL.into_iter().enumerate() {
+            assert_eq!(usize::from(k.as_u8()), i);
+            assert_eq!(LocationKind::from_u8(k.as_u8()), Some(k));
+        }
+        assert_eq!(LocationKind::Header.as_u8(), 3);
+        assert_eq!(LocationKind::BodyRaw.as_u8(), 10);
+        assert_eq!(LocationKind::from_u8(11), None);
+        assert_eq!(LocationKind::from_u8(255), None);
+    }
+
+    #[test]
     fn field_ref_matches_kind_and_exact_name() {
-        let field = Field {
-            kind: LocationKind::Query,
-            name: Bytes::from_static(b"id"),
-            raw: Bytes::from_static(b"1%27"),
-            decoded: Bytes::from_static(b"1'"),
-        };
-        let r = field.field_ref();
+        let f = field(LocationKind::Query, b"id");
+        let r = f.field_ref();
         assert_eq!(r, FieldRef::new(LocationKind::Query, &b"id"[..]));
-        assert!(r.matches(&field));
-        assert!(!FieldRef::new(LocationKind::Query, &b"ID"[..]).matches(&field));
-        assert!(!FieldRef::new(LocationKind::Form, &b"id"[..]).matches(&field));
+        assert!(r.matches(&f));
+        assert!(!FieldRef::new(LocationKind::Query, &b"ID"[..]).matches(&f));
+        assert!(!FieldRef::new(LocationKind::Form, &b"id"[..]).matches(&f));
+        let cookie = field(LocationKind::Cookie, b"Session");
+        assert!(!FieldRef::new(LocationKind::Cookie, "session").matches(&cookie));
+    }
+
+    #[test]
+    fn header_names_match_without_case() {
+        let h2 = field(LocationKind::Header, b"user-agent");
+        let r = FieldRef::new(LocationKind::Header, "User-Agent");
+        assert!(r.matches(&h2));
+        assert_eq!(r, h2.field_ref());
+        assert!(!FieldRef::new(LocationKind::Header, "User-Agents").matches(&h2));
+        assert!(LocationKind::Header.case_insensitive_names());
+        assert!(!LocationKind::Cookie.case_insensitive_names());
+
+        let set: HashSet<FieldRef> = [
+            FieldRef::new(LocationKind::Header, "X-Token"),
+            FieldRef::new(LocationKind::Header, "x-token"),
+            FieldRef::new(LocationKind::Query, "a"),
+            FieldRef::new(LocationKind::Query, "A"),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(set.len(), 3, "headers deduplicate, query names do not");
     }
 
     #[test]
@@ -227,15 +429,45 @@ mod tests {
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(json, r#"{"kind":"json_name","name":"user.name"}"#);
         assert_eq!(serde_json::from_str::<FieldRef>(&json).unwrap(), r);
+        let path = FieldRef::new(LocationKind::Path, "");
+        assert_eq!(
+            serde_json::to_string(&path).unwrap(),
+            r#"{"kind":"path","name":""}"#
+        );
     }
 
     #[test]
-    fn field_ref_invalid_utf8_name_is_replaced() {
+    fn field_ref_invalid_utf8_name_uses_base64() {
         let r = FieldRef::new(LocationKind::Cookie, &b"a\xffb"[..]);
         let json = serde_json::to_string(&r).unwrap();
-        assert_eq!(json, "{\"kind\":\"cookie\",\"name\":\"a\u{fffd}b\"}");
+        assert_eq!(json, r#"{"kind":"cookie","name_base64":"Yf9i"}"#);
         let back: FieldRef = serde_json::from_str(&json).unwrap();
-        assert_eq!(&back.name[..], "a\u{fffd}b".as_bytes());
+        assert_eq!(&back.name[..], b"a\xffb");
+    }
+
+    #[test]
+    fn field_ref_needs_exactly_one_name() {
+        for bad in [
+            r#"{"kind":"query"}"#,
+            r#"{"kind":"query","name":"a","name_base64":"YQ=="}"#,
+            r#"{"kind":"query","name_base64":"not base64"}"#,
+        ] {
+            assert!(serde_json::from_str::<FieldRef>(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn debug_never_prints_values() {
+        let f = Field {
+            kind: LocationKind::Cookie,
+            name: Bytes::from_static(b"session"),
+            raw: Bytes::from_static(b"s3cr3t-raw"),
+            decoded: Bytes::from_static(b"s3cr3t"),
+        };
+        let view = NormalisedView::new(vec![f], false);
+        let s = format!("{view:?}");
+        assert!(!s.contains("s3cr3t"), "{s}");
+        assert!(s.contains("session") && s.contains("<10 bytes>") && s.contains("<6 bytes>"));
     }
 
     #[test]
@@ -244,12 +476,7 @@ mod tests {
         assert!(empty.fields().is_empty());
         assert!(!empty.partial_parse());
 
-        let f = Field {
-            kind: LocationKind::Path,
-            name: Bytes::new(),
-            raw: Bytes::from_static(b"/a"),
-            decoded: Bytes::from_static(b"/a"),
-        };
+        let f = field(LocationKind::Path, b"");
         let view = NormalisedView::new(vec![f.clone()], true);
         assert_eq!(view.fields(), [f]);
         assert!(view.partial_parse());

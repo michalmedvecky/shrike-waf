@@ -36,8 +36,11 @@ pub enum FailMode {
 
 /// The final outcome of a transaction (glossary: `action`). Not to be
 /// confused with an engine's [`Verdict`](crate::Verdict).
+///
+/// Non-exhaustive: deceptive responses (spec 15.9) will add an action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Action {
     /// The request was let through by the engines' verdicts.
     Allow,
@@ -50,8 +53,11 @@ pub enum Action {
 }
 
 /// Why a fail mode applied (spec 3.6, metric `shrike_failures_total`).
+///
+/// Non-exhaustive: new failure causes may be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FailureReason {
     /// The transaction deadline passed before the engines answered.
     Deadline,

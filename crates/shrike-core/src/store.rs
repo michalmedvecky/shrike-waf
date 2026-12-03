@@ -64,6 +64,10 @@ pub trait StateStore: Send + Sync {
 }
 
 /// A SHA-256 digest. Displays and parses as 64 lowercase hex digits.
+///
+/// The API and metric labels (such as the `digest` label of
+/// `shrike_ml_model_info`) use the prefixed form `sha256:<hex>`, which is how
+/// [`ArtifactRef::Sha256`] displays.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Sha256Digest(pub [u8; 32]);
 
@@ -218,7 +222,8 @@ pub struct Artifact {
 /// (spec 6.6).
 ///
 /// The store verifies the digest before it returns contents (spec 12.1), so
-/// an engine never sees a corrupt artifact. Synchronous; called in
+/// an engine never sees a corrupt artifact. For a `builtin:` artifact the
+/// expected digest comes from the list installed with the packages. Synchronous; called in
 /// [`EngineFactory::build`](crate::EngineFactory::build) only.
 pub trait ArtifactStore: Send + Sync {
     /// Opens the artifact `reference` names. Fails if it does not exist, or
@@ -288,12 +293,29 @@ pub trait Histogram: Send + Sync {
 ///
 /// - `name` is the full Prometheus name and starts with `shrike_<kind>_`,
 ///   where `<kind>` is the engine kind, such as `shrike_ml_fields_total`.
-/// - Label values come only from configuration or from a fixed set in the
-///   engine's code, never from request data, so cardinality stays bounded
-///   (spec 6.8).
+/// - Label values come only from configuration, from an artifact the config
+///   references (such as a model's name and version), or from a fixed set in
+///   the engine's code; never from request data, so cardinality stays
+///   bounded (spec 6.8).
 /// - Every series of one metric uses the same help text and label names.
+/// - Handles are kept inside the instance only (never in a `static` or a
+///   structure that outlives it), because they decide when a series goes
+///   away.
 ///
-/// Rules for implementations:
+/// Lifecycle (rules for implementations):
+///
+/// - The registry passed to a build is scoped to that build. Series it
+///   registers are staged: they appear in `/metrics` only once the instance
+///   is activated.
+/// - If the build is not activated (a dry run, a rejected change set, a
+///   failed build), its staged series are discarded.
+/// - When an activated instance is dropped (replaced or removed), its series
+///   are removed from `/metrics`, unless the instance that replaced it
+///   registered the same series, which then continues with its value. In
+///   practice: a series lives while a handle to it from an activated build
+///   exists.
+///
+/// Other rules for implementations:
 ///
 /// - The registry handed to an engine is scoped to its engine config: it adds
 ///   the label `config` with the config name to every series, so that two

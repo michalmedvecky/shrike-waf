@@ -2,13 +2,16 @@
 
 use std::fmt;
 
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 /// A point in a transaction at which engines are called (spec 3.3).
 ///
 /// Serialized as its lowercase name, such as `"request_headers"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+///
+/// Non-exhaustive: later milestones may add phases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Phase {
     /// The request line and headers are available.
     RequestHeaders,
@@ -88,12 +91,6 @@ impl PhaseSet {
         PhaseSet(self.0 | phase.bit())
     }
 
-    /// The union of two sets.
-    #[must_use]
-    pub const fn union(self, other: PhaseSet) -> Self {
-        PhaseSet(self.0 | other.0)
-    }
-
     /// Whether `phase` is in the set.
     pub const fn contains(self, phase: Phase) -> bool {
         self.0 & phase.bit() != 0
@@ -107,12 +104,6 @@ impl PhaseSet {
     /// The phases in the set, in the order of [`Phase::ALL`].
     pub fn iter(self) -> impl Iterator<Item = Phase> {
         Phase::ALL.into_iter().filter(move |p| self.contains(*p))
-    }
-}
-
-impl FromIterator<Phase> for PhaseSet {
-    fn from_iter<I: IntoIterator<Item = Phase>>(iter: I) -> Self {
-        iter.into_iter().fold(PhaseSet::EMPTY, PhaseSet::with)
     }
 }
 
@@ -148,20 +139,14 @@ mod tests {
     }
 
     #[test]
-    fn with_union_and_iter_agree() {
+    fn with_and_iter_agree() {
         let a = PhaseSet::single(Phase::Log).with(Phase::RequestHeaders);
-        let b = PhaseSet::single(Phase::RequestBody);
-        let all = a.union(b);
+        let all = a.with(Phase::RequestBody);
         assert_eq!(
             all.iter().collect::<Vec<_>>(),
             [Phase::RequestHeaders, Phase::RequestBody, Phase::Log]
         );
-        assert_eq!(all, all.iter().collect::<PhaseSet>());
         assert_eq!(a.with(Phase::Log), a, "adding twice is idempotent");
-        assert_eq!(
-            Phase::ALL.into_iter().collect::<PhaseSet>().iter().count(),
-            5
-        );
     }
 
     #[test]
@@ -176,7 +161,6 @@ mod tests {
             let json = serde_json::to_string(&p).unwrap();
             assert_eq!(json, format!("\"{}\"", p.as_str()));
             assert_eq!(p.to_string(), p.as_str());
-            assert_eq!(serde_json::from_str::<Phase>(&json).unwrap(), p);
         }
     }
 }

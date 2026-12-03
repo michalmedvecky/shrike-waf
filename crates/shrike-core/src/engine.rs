@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 
 use crate::decision::Decision;
 use crate::normalised::{Field, FieldRef};
@@ -37,8 +37,14 @@ pub trait EngineFactory: Send + Sync {
     ///
     /// MUST fail on any invalid config, including a missing or corrupt
     /// artifact (spec 4.1 rule 2). A failed build leaves the running instance
-    /// untouched. Runs off the request path; it may block, read artifacts and
-    /// state, and register metrics.
+    /// untouched.
+    ///
+    /// The daemon calls `build` off the request path, on a thread where
+    /// blocking is allowed: it may read artifacts and state, run golden
+    /// vectors and register metrics. A build is not necessarily activated
+    /// (dry runs, rejected change sets); see [`MetricsRegistry`] for what that
+    /// means for metrics. An instance is rebuilt only when its own
+    /// `EngineConfig` changes.
     fn build(
         &self,
         spec: &serde_json::Value,
@@ -70,11 +76,23 @@ pub trait Engine: Send + Sync {
         cx: &mut EngineCx<'_>,
     ) -> Result<Decision, EngineError>;
 
-    /// Called off the request path after the verdict was sent, if
-    /// [`Phase::Log`] is in [`phases`](Self::phases), with the final outcome.
+    /// Called after the verdict was sent, if [`Phase::Log`] is in
+    /// [`phases`](Self::phases), with the final outcome and the same
+    /// [`EngineCx`] that the `inspect` calls of this transaction used, so the
+    /// engine finds its scratch state and the excluded fields there.
+    ///
+    /// It runs off the request path, on a runtime or thread pool separate
+    /// from the one serving connectors and the API, where blocking calls
+    /// (such as [`StateStore`] calls) are allowed. It is called for every
+    /// engine of the policy that declared `log`, except one skipped by a
+    /// `skip_engine` exception: also when `inspect` failed or was never
+    /// called because an earlier engine ended the pipeline (scratch is then
+    /// whatever `inspect` left, possibly nothing). The deadline in `cx` has
+    /// no meaning here.
+    ///
     /// The default does nothing.
-    async fn observe(&self, tx: &Transaction, outcome: &Outcome) {
-        let _ = (tx, outcome);
+    async fn observe(&self, tx: &Transaction, outcome: &Outcome, cx: &mut EngineCx<'_>) {
+        let _ = (tx, outcome, cx);
     }
 
     /// Liveness and readiness of this instance. Called often; must be cheap.
@@ -112,9 +130,10 @@ impl fmt::Debug for EngineDeps {
 /// What the pipeline hands to one engine for one transaction (spec 4.1
 /// rule 5).
 ///
-/// The pipeline creates one per engine and transaction, and passes the same
-/// one to every [`Engine::inspect`] call for that transaction, so scratch
-/// state set in `request_headers` is there in `request_body`.
+/// The pipeline creates one per engine and transaction, passes the same one
+/// to every [`Engine::inspect`] call for that transaction and keeps it until
+/// [`Engine::observe`], so scratch state set in `request_headers` is there in
+/// `request_body` and in `observe`.
 pub struct EngineCx<'a> {
     deadline: Instant,
     excluded: &'a [FieldRef],
@@ -163,7 +182,8 @@ impl<'a> EngineCx<'a> {
     }
 
     /// Sets the scratch state, replacing any previous value. It lives until
-    /// the transaction's last phase and is dropped with the context.
+    /// `observe` returns (or the last phase, for engines without `log`) and
+    /// is dropped with the context.
     pub fn set_scratch<T: Any + Send>(&mut self, value: T) {
         self.scratch = Some(Box::new(value));
     }
@@ -180,7 +200,12 @@ impl fmt::Debug for EngineCx<'_> {
 }
 
 /// The final outcome of a transaction, passed to [`Engine::observe`].
+///
+/// Non-exhaustive, so that later milestones can add fields (such as the
+/// response status for learning, spec 15.1): build one with
+/// [`Outcome::new`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Outcome {
     /// What happened to the request.
     pub action: Action,
@@ -194,12 +219,35 @@ pub struct Outcome {
     pub failure: Option<FailureReason>,
 }
 
+impl Outcome {
+    /// An outcome with every field given. Fields added later get a neutral
+    /// default here.
+    pub fn new(
+        action: Action,
+        status: Option<u16>,
+        config: Option<Arc<str>>,
+        failure: Option<FailureReason>,
+    ) -> Self {
+        Outcome {
+            action,
+            status,
+            config,
+            failure,
+        }
+    }
+}
+
 /// The health of an engine instance (spec 4.1 rule 8).
 ///
-/// Serialized as `{"state":"ready"}` or
-/// `{"state":"degraded","reason":"…"}`, as `GET /v1/status` shows it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Serialized as `{"state":"ready"}`, `{"state":"degraded","reason":"…"}`
+/// or `{"state":"failed","reason":"…"}`: `reason` is present only when
+/// degraded or failed. `GET /v1/status` shows this per instance, together
+/// with the config name and engine kind the daemon adds.
+///
+/// Non-exhaustive: states may be added.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum Health {
     /// Working normally.
     Ready,
@@ -217,7 +265,10 @@ pub enum Health {
 }
 
 /// The kind of an [`EngineError`].
+///
+/// Non-exhaustive: kinds may be added.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum EngineErrorKind {
     /// The engine noticed that the deadline passed and stopped.
     Deadline,
@@ -279,7 +330,7 @@ impl std::error::Error for EngineError {}
 ///
 /// Serialized as `{"path":"/model","message":"…"}`; the local API returns
 /// these in its 422 problem details.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigIssue {
     /// JSON Pointer (RFC 6901) to the failing value, relative to the
     /// config's `spec`: `""` for the whole spec, `/thresholds/block` for a
@@ -437,7 +488,7 @@ mod tests {
     /// outcomes.
     struct Fake {
         calls: Arc<dyn Counter>,
-        observed: Mutex<Vec<Outcome>>,
+        observed: Mutex<Vec<(Outcome, Option<u32>)>>,
     }
 
     const FAKE_REASON: Reason = Reason::from_static("fake.watch");
@@ -486,18 +537,16 @@ mod tests {
                 Decision::new(Verdict::Pass, Score::ZERO, FAKE_REASON, "nothing to report")
             };
             if hit {
-                d.findings.push(Finding {
-                    field: watched.field_ref(),
-                    class: Cow::Borrowed("other_attack"),
-                    score: d.score,
-                    range: 0..0,
-                });
+                d.findings.push(
+                    Finding::new(watched.field_ref(), "other_attack", d.score, 0..0).unwrap(),
+                );
             }
             Ok(d)
         }
 
-        async fn observe(&self, _tx: &Transaction, outcome: &Outcome) {
-            self.observed.lock().unwrap().push(outcome.clone());
+        async fn observe(&self, _tx: &Transaction, outcome: &Outcome, cx: &mut EngineCx<'_>) {
+            let calls = cx.scratch::<u32>().copied();
+            self.observed.lock().unwrap().push((outcome.clone(), calls));
         }
 
         fn health(&self) -> Health {
@@ -583,13 +632,23 @@ mod tests {
         );
         assert_eq!(cx.scratch::<String>(), None, "wrong type reads as none");
 
-        let outcome = Outcome {
-            action: Action::Block,
-            status: Some(403),
-            config: Some(Arc::from("fake-default")),
-            failure: None,
+        let outcome = Outcome::new(
+            Action::Block,
+            Some(403),
+            Some(Arc::from("fake-default")),
+            None,
+        );
+        let fake = Fake {
+            calls: Arc::new(Nop),
+            observed: Mutex::new(Vec::new()),
         };
-        block_on(engine.observe(&tx, &outcome));
+        block_on(fake.observe(&tx, &outcome, &mut cx));
+        assert_eq!(
+            fake.observed.lock().unwrap()[0],
+            (outcome.clone(), Some(2)),
+            "observe sees the scratch state of inspect"
+        );
+        block_on(engine.observe(&tx, &outcome, &mut cx));
     }
 
     #[test]
@@ -643,14 +702,14 @@ mod tests {
         }
         let engine: Arc<dyn Engine> = Arc::new(Minimal);
         let tx = sample();
-        let outcome = Outcome {
-            action: Action::FailOpen,
-            status: None,
-            config: None,
-            failure: Some(FailureReason::EngineError),
-        };
-        block_on(engine.observe(&tx, &outcome));
+        let outcome = Outcome::new(
+            Action::FailOpen,
+            None,
+            None,
+            Some(FailureReason::EngineError),
+        );
         let mut cx = EngineCx::new(Instant::now(), &[]);
+        block_on(engine.observe(&tx, &outcome, &mut cx));
         let err = block_on(engine.inspect(Phase::RequestHeaders, &tx, &mut cx)).unwrap_err();
         assert_eq!(err.failure_reason(), FailureReason::EngineError);
         assert!(engine.phases().is_empty());
@@ -737,7 +796,6 @@ mod tests {
             json,
             r#"{"state":"failed","reason":"model file unreadable"}"#
         );
-        assert_eq!(serde_json::from_str::<Health>(&json).unwrap(), failed);
     }
 
     #[test]

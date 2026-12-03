@@ -90,7 +90,7 @@ pub mod policy;
 pub mod store;
 pub mod transaction;
 
-mod lossy;
+mod base64;
 
 /// Attribute macro for implementing [`Engine`], re-exported so that engine
 /// crates use the same version as this crate.
@@ -99,7 +99,10 @@ pub use async_trait::async_trait;
 /// engine crates.
 pub use bytes::Bytes;
 
-pub use decision::{Decision, Finding, InvalidReason, InvalidScore, Reason, Score, Verdict};
+pub use decision::{
+    Decision, Finding, InvalidFinding, InvalidReason, InvalidScore, InvalidTag, Reason, Score,
+    Verdict,
+};
 pub use engine::{
     ConfigError, ConfigIssue, Engine, EngineCx, EngineDeps, EngineError, EngineErrorKind,
     EngineFactory, Health, Outcome,
