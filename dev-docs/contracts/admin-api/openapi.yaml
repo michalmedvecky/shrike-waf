@@ -12,7 +12,8 @@ info:
     against it, and `shrikectl`, the OpenTofu provider, the control plane
     gateway and the contract test suite are generated from it. Read
     `README.md` in the same folder for versioning, approvals and the reasons
-    behind each choice.
+    behind each choice. From milestone M5 the control plane gateway forwards
+    this API unchanged (spec 15.5); its authentication is defined there.
 
     ## Transport and versioning
 
@@ -31,19 +32,27 @@ info:
     `/metrics` need no token while `api.metrics_public` is true (the
     default). The API never returns the token.
 
-    Failed authentication is rate limited to 10 attempts per second for the
-    whole API. Above that rate, requests that would fail authentication get
-    `429` with `Retry-After` instead of `401`; requests with a valid token
-    are never limited.
+    Failed authentication is rate limited for the whole API by one token
+    bucket that holds 10 and refills at 10 per second. A request that fails
+    authentication takes one token; when the bucket is empty it gets `429`
+    with `Retry-After: 1` instead of `401`. Requests with a valid token
+    never take a token and are never limited.
 
     ## Request forgery defence
 
-    The API rejects with `403` (`urn:shrike:problem:forbidden-origin`) every
-    request that carries an `Origin` header, and every request whose `Host`
-    header is not the daemon's listen address. For a loopback listen address
-    `localhost:<port>` is accepted as well. Browsers always send `Origin` on
-    cross-site requests, so a page the protected application serves cannot
-    drive the API. This check runs before authentication.
+    The API rejects with `403` (`urn:shrike:problem:forbidden-origin`):
+
+    - every request that carries an `Origin` header. Browsers send `Origin`
+      on cross-site requests, so a page the protected application serves
+      cannot drive the API.
+    - when `api.listen` is a loopback address, every request whose `Host`
+      is not one of: the literal listen address (such as `127.0.0.1:7480`),
+      `localhost:<port>` or `[::1]:<port>`, compared without regard to case,
+      port required. This defeats DNS rebinding.
+
+    When `api.listen` is not a loopback address there is no `Host` check:
+    the daemon then refuses to start without TLS and a token (spec 6.2),
+    and those defeat rebinding. These checks run before authentication.
 
     ## Resources and writes
 
@@ -84,6 +93,15 @@ info:
     response to `PUT` and `PATCH` carries the `ETag` of the stored resource,
     which equals what a following `GET` returns.
 
+    The `ETag` of a resource depends only on its stored content: it is the
+    same across daemon restarts and does not change on writes to other
+    resources or on new revisions. Resource-level defaults (`fail_mode`,
+    `deadline_ms`, `body`, `block`, `reason`, `spec`) are filled in when the
+    resource is stored. `EngineConfig.spec` is stored and returned exactly
+    as the client sent it; engine defaults are applied when the engine is
+    built and never written back. The no-op check of a write compares the
+    same stored content.
+
     ## Pagination
 
     List endpoints take an opaque `cursor` and a `limit` (default 100,
@@ -103,17 +121,6 @@ info:
 servers:
   - url: http://127.0.0.1:7480
     description: The daemon's default listen address (`api.listen` in `shriked.yaml`).
-  - url: https://{host}/v1/instances/{instance}/api
-    description: |
-      The control plane gateway (milestone M5, spec 15.5). It forwards every
-      call to the named instance's local API and returns the answer unchanged.
-    variables:
-      host:
-        default: shrike-cp.internal
-        description: Host and port of the control plane.
-      instance:
-        default: web-01
-        description: The instance id.
 security:
   - bearer: []
 tags:
@@ -303,6 +310,8 @@ paths:
                   sensitivity:
                     enum: [low, medium, high]
                     default: medium
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -373,6 +382,8 @@ paths:
                 policy: default
                 fail_mode: open
                 deadline_ms: 20
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -419,7 +430,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenOrigin'
         '409':
-          $ref: '#/components/responses/FileOrigin'
+          $ref: '#/components/responses/ReadOnly'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
         '413':
@@ -441,6 +452,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ResourceDeleted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -517,6 +530,8 @@ paths:
                 block: {status: 403}
                 engines:
                   - {config: ml-default, mode: detect}
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -565,7 +580,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenOrigin'
         '409':
-          $ref: '#/components/responses/FileOrigin'
+          $ref: '#/components/responses/ReadOnly'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
         '413':
@@ -588,6 +603,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ResourceDeleted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -640,7 +657,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          $ref: '#/components/responses/FileOrigin'
+          $ref: '#/components/responses/ReadOnly'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
         '413':
@@ -715,6 +732,8 @@ paths:
                 spec:
                   model: builtin:general
                   sensitivity: medium
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -763,7 +782,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenOrigin'
         '409':
-          $ref: '#/components/responses/FileOrigin'
+          $ref: '#/components/responses/ReadOnly'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
         '413':
@@ -786,6 +805,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ResourceDeleted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -869,6 +890,8 @@ paths:
                   method: GET
                 action: skip_engine
                 reason: load balancer probes
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -918,7 +941,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenOrigin'
         '409':
-          $ref: '#/components/responses/FileOrigin'
+          $ref: '#/components/responses/ReadOnly'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
         '413':
@@ -940,6 +963,8 @@ paths:
       responses:
         '200':
           $ref: '#/components/responses/ResourceDeleted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -947,7 +972,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          $ref: '#/components/responses/FileOrigin'
+          $ref: '#/components/responses/ReadOnly'
         '412':
           $ref: '#/components/responses/PreconditionFailed'
         '429':
@@ -1025,7 +1050,7 @@ paths:
         '403':
           $ref: '#/components/responses/ForbiddenOrigin'
         '409':
-          $ref: '#/components/responses/FileOrigin'
+          $ref: '#/components/responses/ReadOnly'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '415':
@@ -1124,9 +1149,6 @@ paths:
       responses:
         '200':
           description: The revision with its snapshot. A revision never changes.
-          headers:
-            ETag:
-              $ref: '#/components/headers/ETag'
           content:
             application/json:
               schema:
@@ -1159,6 +1181,8 @@ paths:
                     policy: default
                     fail_mode: open
                     deadline_ms: 20
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1200,6 +1224,8 @@ paths:
                 dry_run: false
                 changes:
                   - {kind: Policy, name: default, operation: updated}
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1321,9 +1347,6 @@ paths:
       responses:
         '200':
           description: The artifact's metadata.
-          headers:
-            ETag:
-              $ref: '#/components/headers/ETag'
           content:
             application/json:
               schema:
@@ -1353,10 +1376,14 @@ paths:
       description: |
         Refused with `409` while any kept revision references the artifact
         (`in-use`, naming the revisions) and for packaged artifacts
-        (`builtin-artifact`). Deleting creates no revision.
+        (`read-only`). Deleting creates no revision. An artifact stays
+        referenced until the last kept revision that used it expires (the
+        daemon keeps 50), so a client that stops using an artifact may get
+        `in-use` for a while; the OpenTofu provider treats that as a warning.
+        A revision references an artifact when an engine built for that
+        revision opened it; the daemon records this at activation and never
+        scans `spec` for strings.
       tags: [artifacts]
-      parameters:
-        - $ref: '#/components/parameters/IfMatch'
       responses:
         '204':
           description: The artifact was deleted.
@@ -1370,8 +1397,6 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/ArtifactConflict'
-        '412':
-          $ref: '#/components/responses/PreconditionFailed'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -1557,6 +1582,8 @@ paths:
                 revision: 7
                 flags: [would_block]
                 label: none
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1647,7 +1674,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          $ref: '#/components/responses/FileOrigin'
+          $ref: '#/components/responses/ReadOnly'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '415':
@@ -1671,6 +1698,7 @@ components:
   headers:
     ETag:
       description: Strong entity tag of the resource. Send it back in `If-Match`.
+      required: true
       schema:
         type: string
       example: '"5f2b1c9e"'
@@ -1917,9 +1945,11 @@ components:
               - {kind: Site, name: shop, operation: deleted}
     BadRequest:
       description: |
-        `urn:shrike:problem:bad-request`: the request is malformed (the body
-        is not JSON, a query or path parameter is invalid, the cursor does not
-        fit the query).
+        `urn:shrike:problem:bad-request`: the request is malformed: the body is
+        not JSON, a query parameter is invalid, the cursor does not fit the
+        query, or a path parameter does not match its schema (a name that is
+        not an RFC 1123 label, revision `0`, an id that is not a ULID). A
+        well-formed path parameter that names nothing is `404`.
       content:
         application/problem+json:
           schema:
@@ -1948,17 +1978,28 @@ components:
     ForbiddenOrigin:
       description: |
         `urn:shrike:problem:forbidden-origin`: the request carries an `Origin`
-        header, or its `Host` is not the daemon's listen address (request
-        forgery defence, spec 12.1).
+        header, or (only when `api.listen` is loopback) its `Host` is not the
+        listen address, `localhost:<port>` or `[::1]:<port>` (request forgery
+        defence, spec 12.1).
       content:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
-          example:
-            type: urn:shrike:problem:forbidden-origin
-            title: Cross-origin requests are refused
-            status: 403
-            detail: 'request has an Origin header: the admin API refuses browser cross-origin requests'
+          examples:
+            origin:
+              summary: An Origin header
+              value:
+                type: urn:shrike:problem:forbidden-origin
+                title: Cross-origin requests are refused
+                status: 403
+                detail: 'request has an Origin header: the admin API refuses browser cross-origin requests'
+            host:
+              summary: A Host that is not the listen address
+              value:
+                type: urn:shrike:problem:forbidden-origin
+                title: Cross-origin requests are refused
+                status: 403
+                detail: 'Host "waf-01:7480" is not the listen address 127.0.0.1:7480: connect to 127.0.0.1:7480 or localhost:7480'
     NotFound:
       description: '`urn:shrike:problem:not-found`: nothing exists at this path.'
       content:
@@ -1970,24 +2011,24 @@ components:
             title: The resource does not exist
             status: 404
             detail: Site "shop" does not exist
-    FileOrigin:
+    ReadOnly:
       description: |
-        `urn:shrike:problem:file-origin`: the target resource was loaded from
-        a file under `resources_dir` and is read-only through the API. `file`
-        names the file.
+        `urn:shrike:problem:read-only`: the target is managed outside the API
+        and cannot be changed through it: a resource loaded from a file under
+        `resources_dir` (`file` names the file) or a packaged artifact.
       content:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
           example:
-            type: urn:shrike:problem:file-origin
-            title: The resource is defined in a file
+            type: urn:shrike:problem:read-only
+            title: The resource is read-only through the API
             status: 409
             detail: Policy "edge" is defined in /etc/shrike/resources/edge.yaml; edit the file and reload
             file: /etc/shrike/resources/edge.yaml
     DeleteConflict:
       description: |
-        `urn:shrike:problem:file-origin` (the resource is defined in a file,
+        `urn:shrike:problem:read-only` (the resource is defined in a file,
         named in `file`) or `urn:shrike:problem:in-use` (other resources
         reference it, named in `referrers`).
       content:
@@ -2004,19 +2045,19 @@ components:
                 detail: 'cannot delete Policy "default": used by Site "default"'
                 referrers:
                   - {kind: Site, name: default}
-            file_origin:
+            read_only:
               summary: Defined in a file
               value:
-                type: urn:shrike:problem:file-origin
-                title: The resource is defined in a file
+                type: urn:shrike:problem:read-only
+                title: The resource is read-only through the API
                 status: 409
                 detail: Policy "edge" is defined in /etc/shrike/resources/edge.yaml; edit the file and reload
                 file: /etc/shrike/resources/edge.yaml
     ArtifactConflict:
       description: |
         `urn:shrike:problem:in-use` (kept revisions reference the artifact,
-        named in `revisions`) or `urn:shrike:problem:builtin-artifact` (a
-        packaged artifact cannot be deleted).
+        named in `revisions`) or `urn:shrike:problem:read-only` (a packaged
+        artifact cannot be deleted).
       content:
         application/problem+json:
           schema:
@@ -2033,8 +2074,8 @@ components:
             builtin:
               summary: A packaged artifact
               value:
-                type: urn:shrike:problem:builtin-artifact
-                title: Packaged artifacts cannot be deleted
+                type: urn:shrike:problem:read-only
+                title: The resource is read-only through the API
                 status: 409
                 detail: 'cannot delete builtin:general: it is installed by the shrike package'
     PreconditionFailed:
@@ -2046,11 +2087,21 @@ components:
         application/problem+json:
           schema:
             $ref: '#/components/schemas/Problem'
-          example:
-            type: urn:shrike:problem:precondition-failed
-            title: The resource has changed
-            status: 412
-            detail: Policy "default" has changed since it was read; read it again and retry
+          examples:
+            if_match:
+              summary: If-Match does not match
+              value:
+                type: urn:shrike:problem:precondition-failed
+                title: The resource has changed
+                status: 412
+                detail: Policy "default" has changed since it was read; read it again and retry
+            if_none_match:
+              summary: If-None-Match is * and the resource exists
+              value:
+                type: urn:shrike:problem:precondition-failed
+                title: The resource has changed
+                status: 412
+                detail: Site "shop" already exists; import it or choose another name
     PayloadTooLarge:
       description: |
         `urn:shrike:problem:payload-too-large`: the body is larger than the
@@ -3045,9 +3096,8 @@ components:
         | `urn:shrike:problem:forbidden-origin` | 403 | Cross-origin requests are refused |
         | `urn:shrike:problem:not-found` | 404 | The resource does not exist |
         | `urn:shrike:problem:method-not-allowed` | 405 | The method is not allowed here |
-        | `urn:shrike:problem:file-origin` | 409 | The resource is defined in a file |
+        | `urn:shrike:problem:read-only` | 409 | The resource is read-only through the API |
         | `urn:shrike:problem:in-use` | 409 | The resource is in use |
-        | `urn:shrike:problem:builtin-artifact` | 409 | Packaged artifacts cannot be deleted |
         | `urn:shrike:problem:precondition-failed` | 412 | The resource has changed |
         | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
         | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
@@ -3078,7 +3128,7 @@ components:
           items:
             $ref: '#/components/schemas/ValidationError'
         file:
-          description: '`file-origin`: the file under `resources_dir` that defines the resource.'
+          description: '`read-only`: the file under `resources_dir` that defines the resource, when there is one.'
           type: string
         referrers:
           description: '`in-use`: the resources that reference the target.'
