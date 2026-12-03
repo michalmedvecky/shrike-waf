@@ -52,7 +52,7 @@ them.
 | `attribution` | text or `null` | The notice the model card must carry (copyright line and licence). Required for public sources in split `auto`. Fill it in for test sources too where the source asks to be cited, so the evaluation report can cite it. |
 | `generators` | list, optional | The third-party tools that produced a local source (attack lab): `name`, `origin`, `pin`, `licence`, `licence_url` each. |
 | `targets` | list, optional | The applications a local source was recorded against: `name`, `origin`, `pin`, `licence` each. Target licences are informational: only requests are recorded, responses are discarded. |
-| `inputs` | list, optional | For local sources built from other sources (hard negatives, typed text in scripted traffic): the names of the sources whose content they contain. Restrictions flow from inputs to the derived source (rules 15 to 18). |
+| `inputs` | list, optional | For local sources built from other sources (hard negatives, typed text in scripted traffic): the names of the sources whose content they contain. Restrictions flow from inputs to the derived source (rules 15 to 19). |
 | `licence_review.outcome` | `cleared`, `eval_only`, `excluded` | The licence verdict. `cleared`: may be used for training. `eval_only`: may only be evaluated on. `excluded`: not used at all. |
 | `licence_review.notes` | text | Why: what the licence says, what was checked, what is uncertain. |
 | `licence_review.reviewed_at` | date | Day of the review, `YYYY-MM-DD`, quoted in YAML. |
@@ -98,7 +98,8 @@ Besides the schema (types, enums, required and unknown keys):
 9. GitHub origins (of sources, generators and targets) use `https`, matched
    case-insensitively on the host, and are pinned by a full commit SHA, not
    a branch or tag.
-10. The `licence_url` of a GitHub source contains its pin.
+10. The `licence_url` of a GitHub source, and of a GitHub generator,
+    contains its pin.
 11. Public sources in split `auto` have an `attribution`.
 12. Local sources have no `pin`; pin their generators or targets instead.
 13. `paths` only on commit-pinned sources.
@@ -111,7 +112,10 @@ Besides the schema (types, enums, required and unknown keys):
 18. A source with `public_model: true` has only inputs with
     `public_model: true`, so no live or eval-only content reaches the
     public model through a derived source.
-19. `benign` and `mixed` sources that are read have `expected_requests`;
+19. A source with a `live_traffic` input is itself `live_traffic: true`, so
+    rules 2 and 3 (storage, retention, private licence, never the public
+    model) carry over to anything derived from live traffic.
+20. `benign` and `mixed` sources that are read have `expected_requests`;
     `attack` sources do not.
 
 `training/tests/` holds one broken manifest per rule, each failing only
@@ -126,13 +130,21 @@ manifest:
   split `none`.
 - Put `test` sources in the test split only, and never use the test split
   for training, calibration or model selection (spec 10.4).
-- Train the public model only on sources with `public_model: true`, and
-  refuse to start such a run if any input is a `live_traffic` source or is
-  derived from one.
-- Remove from the test split every record that also occurs in training
-  (after normalisation): public lists copy from each other, and FuzzDB is
-  held out while its copies were excluded from SecLists and
-  PayloadsAllTheThings by `paths` (other copies may remain).
+- Train, validate, calibrate and select the public model only on sources
+  with `public_model: true`, and refuse to start such a run if any input is
+  a `live_traffic` source or is derived from one. Until the product owner
+  decides whether live traffic may calibrate the public model (see
+  [Volume](#volume)), no `live_traffic` source is used for any of these;
+  live traffic only evaluates the public model, through
+  `live-capture-eval`.
+- Remove from the test split every record that also occurs in training.
+  Normalise first: lowercase, decode, and replace random tokens that tools
+  fill in (numbers, short random aliases such as sqlmap's 4-letter table
+  names, sleep values, random identifiers) with placeholders, so that two
+  runs of similar templates count as the same record. Public lists copy
+  from each other heavily (about a quarter of the selected lines of
+  SecLists and PayloadsAllTheThings also occur in FuzzDB), and ghauri's
+  templates resemble sqlmap's.
 - Carry each record's source name and licence (spec 10.2, `ingest`), and
   write the `attribution` of every training source into the model card.
 - Fail `ingest` when a download's `sha256` does not match.
@@ -173,7 +185,7 @@ tool has one on each side:
 | `traversal` | nuclei | ZAP |
 | `ssti` | nuclei | tplmap, ZAP |
 | `xxe` | nuclei | ZAP |
-| `other_attack` | payload lists only (LDAP, SSI, NoSQL, format string, open redirect) | FuzzDB |
+| `other_attack` | payload lists only (LDAP, SSI, NoSQL, format string, open redirect) | none |
 
 Held-out tools also run against Mutillidae II, which no training tool
 attacks, so a model cannot score well by recognising the target's paths. The
@@ -183,12 +195,21 @@ report detection on Mutillidae separately: the gap between that number and
 the number on the training targets measures how much the model leans on
 target context.
 
-Held-out payloads come from FuzzDB, held out as a whole collection, and from
-the held-out tools' own payload generators. FuzzDB is partly copied by other
-lists, so it tests deduplication as much as generalisation. Family-level
-hold-outs inside a class (for example one database dialect or one encoding
-style) and the evasion subset of spec 10.4 are defined by W10 inside the
-sources; they do not need manifest entries.
+Two caveats on the table. ghauri's templates follow sqlmap's (see the
+`lab-ghauri` notes), so the sqlmap hold-out measures a different tool with
+similar templates; ZAP is the cleaner held-out sqli tool. The nuclei
+templates derived from ZAP (SSTI) and sqlmap (time-based SQL injection) are
+left out of `lab-nuclei` for the same reason.
+
+Held-out evaluation rests on four things: the held-out tools and their own
+payload generators, the held-out target (Mutillidae II), the evasion subset
+of spec 10.4 (obfuscations absent from the training augmentation), and
+W10's deduplication of test records against training after normalisation.
+No payload collection is held out: FuzzDB, the candidate, is a collection
+that other lists copy rather than a payload family, so it is used for
+training. Family-level hold-outs inside a class (for example one database
+dialect or one encoding style) are defined by W10 inside the sources; they
+do not need manifest entries.
 
 ## Volume
 
@@ -231,6 +252,9 @@ part of that can go to validation; calibrating `low` at 0.001% is not
 measurable on public data alone. Whether the public model's thresholds may
 be calibrated on live traffic is open: spec 10.5.6 forbids training on and
 distilling from live traffic, and does not say whether calibration counts.
+Until the product owner decides, the default is no: live traffic does not
+validate, calibrate or select the public model, and only evaluates it
+through `live-capture-eval`.
 
 ## Retention
 
@@ -265,7 +289,7 @@ owner.
    not count.
 2. For collections, list the files you read in `paths` and check each one
    for copies of other sources (file names often say where they came
-   from). Prefer an include list; exclude copies of held-out sources and of
+   from). Prefer an include list; exclude copies of held-out tools' data and of
    anything rule 3 or 4 of the procedure below excludes.
 3. Add an entry with every required field. Pin a public source by full
    commit SHA (Git) or by release label plus `sha256: null` (downloads).

@@ -29,6 +29,7 @@ sources:
       - "**/Intruder/*"
       - "**/Intruders/*"
       - "!**/FUZZDB_*"
+      - "!SQL Injection/Intruder/payloads-sql-blind-*"
       - "!**/port_swigger_*"
       - "!**/MarioXSSVectors.txt"
       - "!**/RSNAKE_XSS.txt"
@@ -45,8 +46,11 @@ sources:
       outcome: cleared
       notes: >-
         MIT. The repository collects payloads from many authors under its
-        own licence, so copies of other sources are excluded by name:
-        FUZZDB_* (FuzzDB is held out, see fuzzdb), PortSwigger's cheat sheet
+        own licence, so copies whose origin is known to be a problem are
+        excluded by name: payloads-sql-blind-* (FuzzDB copies of lists that
+        FuzzDB credits to a blog post without a licence, see fuzzdb),
+        FUZZDB_* (duplicates of the fuzzdb source, read directly),
+        PortSwigger's cheat sheet
         (its repository says no licence is granted), MarioXSSVectors (from
         the HTML5 Security Cheatsheet, MPL-2.0), RSNAKE_XSS (provenance and
         licence unclear) and dotdotpwn.txt (from the GPL-3.0 tool
@@ -56,8 +60,11 @@ sources:
         (actuator paths, header names, LDAP attribute names, JSONP
         endpoints, event handler names) are excluded so they are not
         labelled as attacks. The remaining lists (Jhaddix, BruteLogic and
-        others) were not traced one by one; the selection was checked
-        against the tree at the pin (52 files).
+        others) were not traced one by one, and other lists shared with
+        FuzzDB remain under their own names (about a quarter of the
+        selected lines also occur in FuzzDB); W10's deduplication handles
+        them. The selection was checked against the tree at the pin (47
+        files).
       reviewed_at: "2026-12-03"
     split: auto
     live_traffic: false
@@ -104,7 +111,7 @@ sources:
       outcome: cleared
       notes: >-
         MIT for the repository; every listed path exists at the pin. Left
-        out on purpose: *.fuzzdb.txt (FuzzDB is held out),
+        out on purpose: *.fuzzdb.txt (duplicates of the fuzzdb source),
         command-injection-commix.txt (a copy of commix's data file; copying
         a program's data file is excluded, decision 0006),
         Databases/SQLi/sqlmap-risk-classified/ (sqlmap's payload files,
@@ -125,33 +132,67 @@ sources:
 
   - name: fuzzdb
     description: >-
-      Attack pattern lists from FuzzDB (unmaintained since 2020), held out
-      as a whole collection for the test set.
+      Injection payload lists from FuzzDB (unmaintained since 2020), as an
+      explicit include list. Name lists (HTML tags, event attributes, bare
+      commands, log file locations) and files of third-party origin are not
+      read.
     kind: attack
     origin: https://github.com/fuzzdb-project/fuzzdb
     pin: 5656ab25dc6bb43bae32236fab775658a90d7380
     paths:
-      - "attack/**"
+      - "attack/sql-injection/detect/*.txt"
+      - "attack/sql-injection/exploit/*.txt"
+      - "attack/xss/all-encodings-of-lt.txt"
+      - "attack/xss/xss-other.txt"
+      - "attack/xss/xss-uri.txt"
+      - "attack/xss/JHADDIX_XSS_WITH_CONTEXT.doc.txt"
+      - "attack/html_js_fuzz/js_inject.txt"
+      - "attack/os-cmd-execution/OSCommandInject.Windows.txt"
+      - "attack/os-cmd-execution/command-execution-unix.txt"
+      - "attack/os-cmd-execution/command-injection-template.txt"
+      - "attack/os-cmd-execution/source-disc-cmd-exec-traversal.txt"
+      - "attack/path-traversal/path-traversal-windows.txt"
+      - "attack/path-traversal/traversals-8-deep-exotic-encoding.txt"
+      - "attack/lfi/JHADDIX_LFI.txt"
+      - "attack/ldap/ldap-injection.txt"
+      - "attack/no-sql-injection/mongodb.txt"
+      - "attack/xpath/xpath-injection.txt"
+      - "attack/xml/xml-attacks.txt"
+      - "attack/server-side-include/server-side-includes-generic.txt"
+      - "attack/format-strings/format-strings.txt"
+      - "attack/redirect/redirect-injection-template.txt"
+      - "attack/redirect/redirect-urls-template.txt"
     licence: BSD-3-Clause AND CC-BY-3.0
     licence_url: https://github.com/fuzzdb-project/fuzzdb/blob/5656ab25dc6bb43bae32236fab775658a90d7380/_copyright.txt
     attribution: >-
       FuzzDB, (c) Adam Muntner 2010-2019, New BSD and CC BY 3.0; the project
       asks to be cited
     licence_review:
-      outcome: eval_only
+      outcome: cleared
       notes: >-
         The README says New BSD and Creative Commons Attribution, and
-        _copyright.txt adds Apache-2.0 (Skipfish) and MIT parts. It also says
-        portions are copyrighted by others "as noted in commit comments and
-        README.md files", which was not reviewed file by file. Eval only
-        until that review is done. Its copies in SecLists and
-        PayloadsAllTheThings are excluded there, so the collection is absent
-        from training; W10 still removes any test record that also occurs
-        in training.
+        _copyright.txt adds Apache-2.0 (Skipfish, under discovery/) and MIT
+        (big-list-of-naughty-strings, under attack/unicode/) parts, all
+        permissive. Its note that portions are copyrighted by others "as
+        noted in commit comments and README.md files" was re-reviewed: all
+        563 commit messages up to the pin and every README under attack/.
+        The only commit naming an outside source concerns a DNS list under
+        discovery/, which is not read. The READMEs name these outside
+        origins, which are not read: attack/xss/XSSPolyglot.txt (0xsobky's
+        HackVault, no licence), attack/xss/xss-rsnake.txt and attack/rfi/
+        (RSnake's compilation "mostly from milw0rm osvdb.org", licence
+        unclear), attack/html_js_fuzz/HTML5sec_Injections.txt (HTML5
+        Security Cheatsheet, MPL-2.0) and attack/sql-injection/payloads-sql-blind/
+        (credited to a 2010 blog post that states no licence).
+        attack/no-sql-injection/ credits cr0hn/nosqlinjection_wordlists,
+        which is MIT. No longer held out: FuzzDB is a collection that other
+        lists copy, not a payload family (spec 10.4). The clearance holds
+        for the 33 files listed in paths, checked against the tree at the
+        pin.
       reviewed_at: "2026-12-03"
-    split: test
+    split: auto
     live_traffic: false
-    public_model: false
+    public_model: true
 
   - name: crs-regression-tests
     description: >-
@@ -272,8 +313,15 @@ sources:
     licence_review:
       outcome: cleared
       notes: >-
-        MIT tool. Whether any of its payload strings were copied from
-        sqlmap was not checked; if they were, the sqlmap note applies.
+        MIT tool, but its payload templates (ghauri/common/payloads.py at
+        the pin) follow sqlmap's: they use sqlmap's placeholders
+        ([RANDNUM], [SLEEPTIME], [ORIGVALUE]) and closely mirror sqlmap's
+        boolean and time-based templates, without being verbatim copies in
+        what was read. Recording its runtime requests is allowed under
+        decision 0006 rule 4, but whether lab-ghauri stays in training is
+        part of the product owner's decision on tool recordings. It also
+        means the sqlmap hold-out measures a different tool with similar
+        templates; ZAP is the cleaner held-out sqli tool.
       reviewed_at: "2026-12-03"
     split: auto
     live_traffic: false
@@ -308,8 +356,10 @@ sources:
     description: >-
       Requests nuclei sends with the DAST templates in
       dast/vulnerabilities/{cmdi,lfi,sqli,ssti,xss,xxe} against the
-      training targets. The training tool for ssti, traversal and xxe, and a
-      second one for cmdi.
+      training targets, except ssti/reflection-ssti.yaml and
+      sqli/time-based-sqli.yaml (see notes; the W10 lab configuration
+      must leave them out). The training tool for ssti, traversal and xxe,
+      and a second one for cmdi and xss.
     kind: attack
     origin: local
     pin: null
@@ -331,8 +381,21 @@ sources:
     licence_review:
       outcome: cleared
       notes: >-
-        MIT engine and MIT templates. The templates' payloads were not
-        traced to their origins.
+        MIT engine and MIT templates. The cmdi, lfi, sqli, ssti and xxe
+        templates were traced through their references and payloads at the
+        pin. Excluded: ssti/reflection-ssti.yaml cites ZAP's SstiScanRule
+        and uses its delimiter list, and sqli/time-based-sqli.yaml contains
+        strings sqlmap generated (its time_blind template with random
+        fill-ins); ZAP and sqlmap are held out, and copying sqlmap's
+        templates is excluded (decision 0006 rule 4). Kept, with origins
+        named for the product owner: xxe/generic-xxe.yaml cites w3af's
+        xxe.py (GPL-2.0) and uses the same three-part entity probe with
+        random names; it is a short, generic probe, not a copy of a data
+        file, so rule 4 keeps it. The cmdi and lfi templates cite
+        PayloadsAllTheThings (MIT); the other ssti templates cite
+        PayloadsAllTheThings and a YesWeHack article; sqli-error-based
+        sends only a quote, a double quote and a semicolon. Not traced: the
+        two XSS templates and the 192 csp-bypass templates under xss/.
       reviewed_at: "2026-12-03"
     split: auto
     live_traffic: false

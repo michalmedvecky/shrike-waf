@@ -43,9 +43,17 @@ review procedure in `training/data/README.md` spells them out.
    no live, eval-only or excluded content reaches the public model through
    generated or scripted data.
 6. Evaluation-only sources go to the test split only, so they influence
-   neither the weights nor the calibrated thresholds.
-7. FuzzDB is held out as a whole collection, and its copies are removed
-   from the training collections.
+   neither the weights nor the calibrated thresholds. Until the product
+   owner decides otherwise, live traffic does not train, validate,
+   calibrate or select the public model; it only evaluates it.
+7. No payload collection is held out. FuzzDB is cleared for training (its
+   licence holds for the selected files after a review of its third-party
+   portions) because it is a collection that other lists copy, not a
+   payload family. Held-out evaluation rests on held-out tools, a held-out
+   target application, the evasion subset and W10's deduplication of test
+   records against training. Templates of a training tool that derive from
+   a held-out tool (two nuclei templates, from ZAP and sqlmap) are left
+   out.
 8. Live traffic is retained on the Spark's encrypted volume for 180 days
    from each record's capture time, and everything derived from a record
    expires with it (`max_age_days`; arithmetic in the data README). 365
@@ -54,13 +62,19 @@ review procedure in `training/data/README.md` spells them out.
 ## Consequences
 
 - SQL injection training data from the lab comes from ghauri (MIT) and
-  nuclei (MIT), not sqlmap; sqlmap becomes a held-out SQL injection tool of
-  the test set, which spec 10.4 needs anyway.
-- CSIC 2010, ECML/PKDD 2007, FuzzDB and the Stack Exchange dump are used
-  for evaluation only, until their terms are confirmed or this policy
-  changes.
-- If the product owner rejects rule 4's allowance for recordings,
-  `lab-commix` and `lab-xsstrike` become evaluation only (`lab-tplmap` is
-  test-only already); training attack data then comes from payload lists,
-  CRS tests, ghauri and nuclei, which narrows tool diversity.
+  nuclei (MIT) without its sqlmap-derived template; sqlmap becomes a
+  held-out SQL injection tool of the test set, which spec 10.4 needs
+  anyway. ghauri's templates follow sqlmap's structure (not verbatim), so
+  ZAP is the cleaner held-out SQL injection tool.
+- CSIC 2010, ECML/PKDD 2007 and the Stack Exchange dump are used for
+  evaluation only, until their terms are confirmed or this policy changes.
+- The product owner's decision on rule 4 covers these recordings and
+  templates, whose origins are named in the manifest: lab-commix,
+  lab-xsstrike and lab-tplmap (GPL tools); lab-ghauri (MIT, but
+  sqlmap-style templates); and lab-nuclei's XXE template, which cites
+  w3af (GPL-2.0) and is kept as a short generic probe. If the allowance is
+  rejected, lab-commix and lab-xsstrike become evaluation only, and the
+  product owner also decides whether lab-ghauri stays in training; training
+  attack data then comes from payload lists, CRS tests and nuclei, which
+  narrows tool diversity.
 - Changing the retention in rule 8 is a one-line manifest change.
