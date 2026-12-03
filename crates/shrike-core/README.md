@@ -40,8 +40,10 @@ Everything is also re-exported at the crate root.
 2. Implement `Engine` with `#[shrike_core::async_trait]`. `phases()` says
    when to call it. `inspect` reads `tx.parsed().fields()`, skips fields for
    which `cx.is_excluded(field)` is true, watches `cx.deadline()`, may keep
-   per-transaction state with `cx.set_scratch`, and returns a `Decision`.
-   `observe` runs after the verdict if `phases()` contains `Phase::Log`.
+   per-transaction state with `cx.set_scratch`, and returns a `Decision`
+   with a `Finding` (`Finding::new`) for every field at or above its detect
+   threshold. `observe` runs after the verdict, off the request path, if
+   `phases()` contains `Phase::Log`; it gets the same `EngineCx`.
 3. Reasons are `<kind>.<code>`; declare fixed ones as constants with
    `Reason::from_static`, which checks them at compile time.
 4. Never block in `inspect`, never put request data in messages, reasons or

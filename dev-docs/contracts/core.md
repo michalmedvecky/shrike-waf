@@ -7,8 +7,9 @@ Work package W1, spec sections 3 and 4.
 
 The rustdoc of the `shrike-core` crate is the contract
 (`cargo doc -p shrike-core --open`). This page lists what it contains, the
-JSON shape other teams rely on, the compatibility rule, and every point where
-the spec had to be interpreted or completed.
+JSON shapes other teams rely on, the compatibility rule, the rules the
+pipeline and the normaliser must follow, and every point where the spec had
+to be interpreted or completed.
 
 ## Public types and traits
 
@@ -17,7 +18,7 @@ the spec had to be interpreted or completed.
 | `transaction` | `Transaction`, `TransactionId`, `ParseTransactionIdError`, `Client`, `Request`, `Header`, `HttpVersion`, `BodyState` |
 | `normalised` | `NormalisedView`, `Field`, `FieldRef`, `LocationKind`, `NORMALISER_VERSION` |
 | `phase` | `Phase`, `PhaseSet` |
-| `decision` | `Decision`, `Verdict`, `Score`, `InvalidScore`, `Reason`, `InvalidReason`, `Finding` |
+| `decision` | `Decision`, `Verdict`, `Score`, `InvalidScore`, `Reason`, `InvalidReason`, `Finding`, `InvalidFinding`, `InvalidTag` |
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason` |
 | `engine` | traits `EngineFactory`, `Engine`; `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `EngineErrorKind`, `ConfigError`, `ConfigIssue` |
 | `store` | traits `StateStore`, `ArtifactStore`, `MetricsRegistry`, `Counter`, `Gauge`, `Histogram`; `ArtifactRef`, `Sha256Digest`, `Artifact`, `InvalidArtifactRef`, `StoreError`, `MetricsError` |
@@ -37,21 +38,30 @@ local API carry it, is exactly:
  "tags":["partial_inspection"]}
 ```
 
-- `score` is a number from 0.0 to 1.0; anything else is rejected.
-- `reason` is always present (see below) and matches `<engine>.<code>`.
+- `score` is a number from 0.0 to 1.0, held as a double; anything else is
+  rejected.
+- `reason` is always present and matches `^[a-z][a-z0-9_]*\.[a-z0-9_]+$`, at
+  most 64 bytes.
+- `message` is at most 512 bytes; longer messages are truncated at a
+  character boundary, when built and when read.
+- `tags` holds at most 16 entries of 1 to 64 bytes; more, empty or longer
+  tags are rejected, when built and when read.
 - `findings` and `tags` are always written, empty if there are none, and
   default to empty when read.
-- `range` is a byte range into the field's decoded value, `end` exclusive.
-- Field names are byte strings. They serialize as JSON strings with invalid
-  UTF-8 replaced by U+FFFD, so such a name does not round-trip unchanged.
-  The name of a `path` or `body_raw` field is `""`.
+- A finding's `class` is not empty, and its `range` is a byte range into the
+  field's decoded value with `start <= end`, `end` exclusive. Consumers clamp
+  it to the value they hold.
+- A field name is written as `name` when it is valid UTF-8 and as
+  `name_base64` (standard base64 with padding) when it is not; exactly one of
+  the two is present (conventions, "Binary data"). The name of a `path` or
+  `body_raw` field is `""`.
 
 Other shapes:
 
 | Type | JSON |
 | --- | --- |
-| `FieldRef` | `{"kind":"query","name":"id"}` |
-| `Health` | `{"state":"ready"}`, `{"state":"degraded","reason":"…"}`, `{"state":"failed","reason":"…"}` |
+| `FieldRef` | `{"kind":"query","name":"id"}` or `{"kind":"cookie","name_base64":"Yf9i"}` |
+| `Health` | `{"state":"ready"}`, `{"state":"degraded","reason":"…"}`, `{"state":"failed","reason":"…"}`; the API adds `config` and `engine` per instance |
 | `ConfigIssue` | `{"path":"/thresholds/block","message":"…"}`, path relative to the config `spec` |
 | `TransactionId` | `"01JF3Q8Z6V2K9X4T7R5N1M0B8C"` (canonical ULID, uppercase) |
 | `ArtifactRef` | `"builtin:general"` or `"sha256:<64 lowercase hex>"` |
@@ -64,6 +74,66 @@ of teams 2 and 3, and of the product owner when it changes a public interface
 sections 3 and 4 also need the architect (spec 14.4). Additions that do not
 break existing engines or JSON readers still need the team 2 and 3 leads'
 review.
+
+Types expected to grow are `#[non_exhaustive]`, so that an addition does not
+break other crates: `Request` (build with `Request::new`), `Outcome`
+(`Outcome::new`), `Health`, `EngineErrorKind`, `FailureReason`, `Action`,
+`Verdict`, `LocationKind` and `Phase`. `Action` and `Verdict` are included
+because spec 15.9 reserves a deceptive response. Plain data with a fixed
+meaning (`Client`, `Header`, `Field`, `ConfigIssue`, `Mode`, `FailMode`,
+`HttpVersion`, `BodyState`) is not marked, because that would only add
+noise. `Decision` and `Finding` have private fields where they hold
+invariants, so they can grow anyway.
+
+## Rules for the pipeline (W4) and the daemon (W5, W6)
+
+- **Detections.** A decision is a detection, worth an event (spec 6.7), when
+  its verdict is not `pass` or it has at least one finding
+  (`Decision::is_detection`). Engines add a finding for every field at or
+  above their detect threshold. The ML engine's `ml.budget` decision (spec
+  9.1) carries one finding on the first field it could not score, class
+  `budget`, so the rule holds without a new field.
+- **Observe.** The pipeline keeps each engine's `EngineCx` from the first
+  `inspect` until `observe` returns, and runs `observe` after the verdict was
+  sent, on a runtime or thread pool separate from the request path, where
+  blocking calls such as `StateStore` are allowed. `observe` is called for
+  every engine of the policy that declared `log`, except one skipped by a
+  `skip_engine` exception; also when its `inspect` failed or never ran.
+- **Build.** `build` runs on a thread where blocking is allowed. An instance
+  is rebuilt only when its own `EngineConfig` changes.
+- **Metrics lifecycle.** A build registers into a registry scoped to that
+  build. Its series appear in `/metrics` only when the instance is
+  activated, and are removed when the instance is dropped, or at once if the
+  build is not activated (dry run, rejected change set). A series registered
+  again by the replacing instance continues. The daemon adds the label
+  `config` to every engine series; names start with `shrike_<kind>_`.
+- **Header names** compare without regard to ASCII case wherever field
+  references are matched or deduplicated (`FieldRef`'s `matches`,
+  `PartialEq` and `Hash` already do); all other names compare exactly.
+- **Site.** `Transaction::site` is the name the connector sent. The pipeline
+  resolves it (falling back to `default`, spec 6.3 rule 4), and events carry
+  the resolved Site.
+- **Logs.** `Debug` of `Header`, `Request`, `Transaction`, `Field` and
+  `NormalisedView` prints names and lengths only, never header values, the
+  query, field values or the body (spec 6.9). `Decision::message` and
+  engine error messages never contain request data.
+
+## Rules for the normaliser (W3)
+
+- The view built after the body arrives MUST start with exactly the fields
+  of the headers-only view, in the same order, then the body's fields.
+  `Transaction` passes the earlier view to the builder so it can reuse those
+  fields instead of decoding them again.
+- The normaliser, the prefilter and the windowing all live in `shrike-core`
+  (spec 10.1), each with its own version constant next to
+  `NORMALISER_VERSION` (`PREFILTER_VERSION` and the window parameters come
+  with W3 or W12).
+- W3 adds public functions usable without a `Transaction` (to normalise a
+  request from its parts, and to decode one value of a location kind), for
+  the Python bindings and the training `extract` stage.
+- `LocationKind` ids (`as_u8`, `from_u8`) are shared with the model's
+  location tokens and the Python bindings, and are append-only. The
+  normaliser golden vectors include them.
 
 ## Interpretations and gaps
 
@@ -78,68 +148,83 @@ marked **spec** should be written back into the spec by the architect.
 2. **Body arrives after the view is built (spec).** Spec 3.1 says the view is
    built at most once per transaction, but engines may read it in
    `request_headers`, before the body exists. `Transaction::set_body`
-   (needs `&mut`, so only the pipeline calls it between phases) drops the
-   cached view; it is then built once more with the body. In effect, at most
-   once per phase input. The body sits on `Transaction`, not on `Request`,
-   because it arrives in separate frames.
+   (needs `&mut`, so only the pipeline calls it between phases) keeps the
+   headers-only view aside; the next view is built once more and starts with
+   its fields (see the W3 rules). The body sits on `Transaction`, not on
+   `Request`, because it arrives in separate frames.
 3. **Every decision has a reason.** Spec 3.4 does not say whether a `pass`
    has one. It is required, so events can always be filtered by reason; a
    pass names why (for example `ml.benign`).
 4. **Reason format.** "Stable machine-readable code such as `ml.sqli`" is
    pinned as: engine kind (lowercase letter, then lowercase letters, digits,
    `_`), exactly one dot, a code of lowercase letters, digits and `_`, at
-   most 64 bytes. Stricter than needed on purpose: loosening later is
-   compatible, tightening is not.
+   most 64 bytes. The API adopts the same pattern and limit.
 5. **`partial_inspection` is a tag** (spec 9.1 says the decision is
    "flagged"). The constant is `Decision::PARTIAL_INSPECTION`. Tags are the
    place for such conditions; no new decision field.
-6. **Engine error kinds.** Spec 3.6 and 9.2 name the failure reasons
+6. **Detection rule (spec).** Spec 6.7 writes an event when an engine
+   "reported a score at or above its detect threshold", but the threshold is
+   internal to the engine. The rule above (verdict not `pass`, or at least
+   one finding) makes it visible without a new field.
+7. **Engine error kinds.** Spec 3.6 and 9.2 name the failure reasons
    `deadline`, `engine_error` and `overloaded`. `EngineErrorKind` has
    `Deadline` (the engine saw the deadline pass and stopped), `Overloaded`
    and `Internal`; `EngineError::failure_reason()` maps them to the reason
    the pipeline records. A panic is the pipeline's to turn into
    `engine_error`.
-7. **`failed` health carries a reason.** Spec 4.1 rule 8 gives a reason only
+8. **`failed` health carries a reason.** Spec 4.1 rule 8 gives a reason only
    to `degraded`. An operator needs to know why an engine failed too.
-8. **Metrics registry shape.** Spec 4.1 says only "a metrics registry scoped
+9. **Metrics registry shape.** Spec 4.1 says only "a metrics registry scoped
    to the engine". The trait registers one series (name, help, fixed label
    pairs) per call and returns a handle with no label lookup on the request
-   path. Because label values come only from config (spec 6.8), they are
-   known at build time. Rules: names start with `shrike_<kind>_`; the daemon
-   adds a `config` label to every engine series so that two configs of one
-   kind do not collide (this adds a label to the spec 9.6 metrics);
-   registering an existing series returns it, because every config change
-   rebuilds the instance. W6 implements it.
-9. **State store.** Synchronous get, put and delete on byte keys, scoped to
-   the config name; allowed in `build` and `observe`, never in `inspect`
-   (spec 4.1 rule 6). No listing or transactions until an engine needs them
-   (M2 learning).
-10. **Artifact names.** `builtin:<name>` names are RFC 1123 labels, like every
+   path. Label values come from config or from artifacts the config
+   references (spec 6.8), so they are known at build time. The lifecycle
+   rule above keeps dry runs and replaced models out of `/metrics`. The
+   `config` label is an addition to the spec 9.6 metrics.
+10. **State store.** Synchronous get, put and delete on byte keys, scoped to
+    the config name; allowed in `build` and `observe`, never in `inspect`
+    (spec 4.1 rule 6). No listing or transactions until an engine needs them
+    (M2 learning).
+11. **Artifact names.** `builtin:<name>` names are RFC 1123 labels, like every
     operator-visible name (`dev-docs/conventions.md`). The store verifies the
-    digest before returning contents (spec 12.1).
-11. **`observe` cannot see scratch state (spec).** Spec 4 passes no `EngineCx`
-    to `observe`, so an engine that wants its own `inspect` result in the
-    `log` phase must keep it itself. Fine for the MVP (no MVP engine uses
-    `log`); M2 learning may want the signature changed. Not changed here.
-12. **What `phases()` means for `log`.** `Phase::Log` in `phases()` means
+    digest before returning contents (spec 12.1); a builtin's expected digest
+    comes from the list installed with the packages. The API and metric
+    labels spell digests `sha256:<hex>`.
+12. **`observe` gets the engine's context (spec).** Spec 4 passes no
+    `EngineCx` to `observe`. It now takes `cx: &mut EngineCx<'_>`, the same
+    context `inspect` used, so a learning engine (spec 15.1) finds its own
+    field scores and the excluded fields without scoring again. `Outcome` is
+    non-exhaustive so M2 can add the response status.
+13. **What `phases()` means for `log`.** `Phase::Log` in `phases()` means
     `observe` calls; `inspect` is never called with `Phase::Log`. The
     reserved response phases are never called in the MVP.
-13. **Transaction fields beyond spec 3.1.** The protocol's REQ_HEADERS frame
-    also carries the server port and the content length. They are not in
-    spec 3.1 and are left out until something needs them.
-14. **Client addresses.** Both `peer` and `address` are socket addresses with
-    a port, as the protocol encodes them. `address` equals `peer` when the
-    web server does no real-IP handling.
-15. **HTTP version values** serialize as `http10`, `http11`, `http20`,
+14. **Request fields beyond spec 3.1.** `Request` carries `has_body` (the
+    protocol's no-body flag, for pipeline rule 2 of spec 3.5) and
+    `content_length` (`None` when the protocol sends -1). The server port of
+    REQ_HEADERS is left out until something needs it.
+15. **Client addresses.** `peer` and `address` are `Option<SocketAddr>`:
+    `None` when the protocol sends address family 0 (the web server listens
+    on a Unix socket); the API shows `address` and `port` both `null` then.
+    `address` equals `peer` when the web server does no real-IP handling.
+16. **HTTP version values** serialize as `http10`, `http11`, `http20`,
     `http30`, mirroring the protocol's 10, 11, 20, 30.
-16. **Transaction id parsing** accepts only the canonical 26-character form
+17. **Transaction id parsing** accepts only the canonical 26-character form
     (case-insensitive). The `ulid` crate alone would also accept values that
     overflow 128 bits and display differently.
-17. **Config issue paths** are JSON Pointers relative to the engine config's
+18. **Config issue paths** are JSON Pointers relative to the engine config's
     `spec`; the daemon prefixes them with the resource path for the API's 422
     response. `ConfigError` always holds at least one issue.
-18. **Final outcome.** `Outcome` holds the action, the status sent when
+19. **Final outcome.** `Outcome` holds the action, the status sent when
     blocked, the config that enforced the verdict (glossary name `config`),
     and the failure reason when a fail mode applied.
-19. **Scores are `f32`.** Enough for a probability; `-0.0` is stored as
-    `0.0` so that equality and ordering agree.
+20. **Scores are `f64`,** so a score compares exactly with `f64` thresholds,
+    API filters (`min_score=0.7`) and SQLite `REAL` columns. `-0.0` is stored
+    as `0.0` so that equality and ordering agree.
+21. **Header names are case-insensitive** (RFC 9110 section 5.1) in field
+    references; the spec does not say. Names keep their original case.
+22. **Decision size limits.** Spec 3.4 sets none. `message` (512 bytes) and
+    `tags` (16 of at most 64 bytes) are capped so event pages stay
+    memory-bounded. A long message is truncated rather than rejected, so an
+    engine's decision is never lost for its wording; a bad tag is rejected
+    (`add_tag` returns an error), because silently dropping a filter value
+    would hide it.
