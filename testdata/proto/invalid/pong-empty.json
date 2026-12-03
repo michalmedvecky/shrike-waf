@@ -1,0 +1,6 @@
+{
+  "name": "pong-empty",
+  "description": "PONG with no payload",
+  "hex": "00000000510000000000000000000000",
+  "error": "short_payload"
+}

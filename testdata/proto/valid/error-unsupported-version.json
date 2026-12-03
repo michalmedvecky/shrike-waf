@@ -1,0 +1,11 @@
+{
+  "name": "error-unsupported-version",
+  "description": "ERROR UNSUPPORTED_VERSION (2) on stream 0",
+  "hex": "1b0000007f00000000000000000000000200170076657273696f6e2032206e6f7420737570706f72746564",
+  "frame": {
+    "type": "ERROR",
+    "stream_id": 0,
+    "code": 2,
+    "message": "version 2 not supported"
+  }
+}

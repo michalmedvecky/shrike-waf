@@ -1,11 +1,27 @@
 #!/bin/sh
-# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all]
+# Runs the checks CI runs.
+#
+# Usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]
+#        scripts/check openapi    (admin API lint; needs Node.js and npm)
+#        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
+#        scripts/check fuzz [seconds per target] [target...]
+#        scripts/check fuzz-cmin [target...]   (minimise fuzz/corpus/<target>)
+#        scripts/check deny-prep               (used by the CI deny job)
+#
 # CI calls the same steps, so a green run here means a green run there
-# (except the second architecture, which only CI covers).
+# (except the second architecture, which only CI covers). `fuzz` is not part
+# of `all`: it needs the nightly toolchain below and cargo-fuzz
+# (`cargo install cargo-fuzz --version 0.13.2 --locked`).
 set -eu
 cd "$(dirname "$0")/.."
 
-fmt()   { cargo fmt --all --check; }
+# Pinned nightly for fuzzing; CI installs the same one.
+FUZZ_TOOLCHAIN=nightly-2026-12-03
+
+fmt() {
+    cargo fmt --all --check
+    cargo fmt --manifest-path fuzz/Cargo.toml --check
+}
 lint()  { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 test_() { cargo test --workspace --locked; }
 nostd() {
@@ -14,7 +30,120 @@ nostd() {
     rustup target add thumbv7em-none-eabihf >/dev/null
     RUSTFLAGS='-D warnings' cargo build -p shrike-proto --target thumbv7em-none-eabihf --locked
 }
-deny()  { cargo deny --locked check; }
+deny_prep() {
+    # libfuzzer-sys bundles LLVM's libFuzzer (NCSA). It is allowed for the
+    # fuzz targets only, which are never shipped: fail if it ever enters the
+    # shipped workspace's dependency graph.
+    mkdir -p target
+    cargo tree --locked --workspace -e all --target all --prefix none >target/deny-tree.txt
+    if grep -q '^libfuzzer-sys ' target/deny-tree.txt; then
+        echo "libfuzzer-sys reached the shipped workspace: it is licensed for fuzz/ only" >&2
+        exit 1
+    fi
+    # Config for fuzz/: deny.toml plus that one exception, so the exception
+    # never applies to the shipped workspace.
+    python3 - <<'EOF'
+import pathlib
+s = pathlib.Path("deny.toml").read_text()
+assert "\nexceptions" not in s, "deny.toml has exceptions: merge the fuzz one by hand"
+exc = '[licenses]\nexceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]\n'
+assert s.count("[licenses]\n") == 1
+pathlib.Path("target/fuzz-deny.toml").write_text(s.replace("[licenses]\n", exc))
+EOF
+}
+deny() {
+    deny_prep
+    cargo deny --locked check
+    # fuzz/ is its own workspace: check its dependencies too.
+    cargo deny --manifest-path fuzz/Cargo.toml --config target/fuzz-deny.toml --locked check
+}
+golden() {
+    # The golden frames must be exactly what generate.py writes
+    # (testdata/proto/README.md).
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    python3 testdata/proto/generate.py "$tmp" >/dev/null
+    if ! diff -r "$tmp/valid" testdata/proto/valid >/dev/null ||
+       ! diff -r "$tmp/invalid" testdata/proto/invalid >/dev/null; then
+        echo "testdata/proto differs from generate.py output: run python3 testdata/proto/generate.py" >&2
+        diff -r "$tmp" testdata/proto | grep -v '^Only in testdata/proto: ' >&2 || true
+        exit 1
+    fi
+}
+
+manifest() {
+    python3 -I -B training/scripts/check_manifest.py
+    python3 -I -B -m unittest discover -s training/tests -t training/tests
+}
+openapi() {
+    # Lints the admin API contract (C3). Needs Node.js and npm, so it is not
+    # part of `all`, which covers the Rust workspace. The whole dependency
+    # tree is pinned in tools/openapi/package-lock.json; install scripts are
+    # not run.
+    npm ci --prefix tools/openapi --ignore-scripts --no-audit --no-fund --silent
+    REDOCLY_TELEMETRY=off REDOCLY_SUPPRESS_UPDATE_NOTICE=true \
+        tools/openapi/node_modules/.bin/redocly lint \
+        --config dev-docs/contracts/admin-api/redocly.yaml \
+        dev-docs/contracts/admin-api/openapi.yaml
+}
+
+fuzz_seeds() {
+    # Seed corpus: the golden valid frames as raw bytes (testdata/proto/README.md).
+    python3 - <<'EOF'
+import json, pathlib
+out = pathlib.Path("fuzz/seeds")
+out.mkdir(exist_ok=True)
+def wire(v):
+    if isinstance(v, str):
+        return bytes.fromhex(v)
+    if isinstance(v, list):
+        return b"".join(wire(s) for s in v)
+    return bytes.fromhex(v["repeat"]) * v["count"]
+for f in sorted(pathlib.Path("testdata/proto/valid").glob("*.json")):
+    (out / (f.stem + ".bin")).write_bytes(wire(json.loads(f.read_text())["hex"]))
+EOF
+}
+
+fuzz() {
+    secs="${1:-300}"
+    [ "$#" -gt 0 ] && shift
+    targets="${*:-decode roundtrip}"
+    fuzz_seeds
+    # cargo-fuzz has no --locked: fail here if fuzz/Cargo.lock is stale,
+    # then build offline so nothing is re-resolved.
+    cargo "+$FUZZ_TOOLCHAIN" fetch --locked --manifest-path fuzz/Cargo.toml
+    for t in $targets; do
+        echo "fuzzing $t for ${secs}s"
+        mkdir -p "fuzz/corpus/$t"
+        # 128 KiB covers the largest REQ_BODY frame and keeps runs fast.
+        CARGO_NET_OFFLINE=true cargo "+$FUZZ_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$t" \
+            "fuzz/corpus/$t" fuzz/seeds -- \
+            -max_total_time="$secs" -max_len=131072 -print_final_stats=1
+    done
+}
+
+fuzz_cmin() {
+    # Keeps only the corpus entries that add coverage, so the corpus the
+    # nightly run saves does not grow without bound.
+    targets="${*:-decode roundtrip}"
+    cargo "+$FUZZ_TOOLCHAIN" fetch --locked --manifest-path fuzz/Cargo.toml
+    for t in $targets; do
+        before="$(find "fuzz/corpus/$t" -type f | wc -l | tr -d " ")"
+        CARGO_NET_OFFLINE=true cargo "+$FUZZ_TOOLCHAIN" fuzz cmin --fuzz-dir fuzz "$t" \
+            "fuzz/corpus/$t" -- -max_len=131072
+        after="$(find "fuzz/corpus/$t" -type f | wc -l | tr -d " ")"
+        echo "corpus $t: $before -> $after entries"
+    done
+}
+
+usage() {
+    echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]" >&2
+    echo "       scripts/check openapi|manifest" >&2
+    echo "       scripts/check fuzz [seconds per target] [target...]" >&2
+    echo "       scripts/check fuzz-cmin [target...]" >&2
+    echo "       scripts/check deny-prep" >&2
+    exit 2
+}
 
 case "${1:-all}" in
     fmt) fmt ;;
@@ -22,6 +151,12 @@ case "${1:-all}" in
     test) test_ ;;
     nostd) nostd ;;
     deny) deny ;;
-    all) fmt; lint; test_; nostd; deny ;;
-    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all]" >&2; exit 2 ;;
+    golden) golden ;;
+    all) fmt; lint; test_; nostd; deny; golden ;;
+    fuzz) shift; fuzz "$@" ;;
+    fuzz-cmin) shift; fuzz_cmin "$@" ;;
+    deny-prep) deny_prep ;;
+    openapi) openapi ;;
+    manifest) manifest ;;
+    *) usage ;;
 esac

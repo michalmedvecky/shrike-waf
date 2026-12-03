@@ -1,0 +1,6 @@
+{
+  "name": "truncated-header",
+  "description": "Only 10 of the 16 header bytes. In streaming mode: incomplete, 6 more bytes needed",
+  "hex": "20000000010000000000",
+  "error": "truncated"
+}

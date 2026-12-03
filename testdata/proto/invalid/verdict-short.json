@@ -1,0 +1,6 @@
+{
+  "name": "verdict-short",
+  "description": "VERDICT without the body limit",
+  "hex": "1600000020000000010000000000000000000001938f4a6c7e7b2c9d1e5f60718293a4030000",
+  "error": "short_payload"
+}

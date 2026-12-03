@@ -1,0 +1,6 @@
+{
+  "name": "body-too-large-header-only",
+  "description": "REQ_BODY header declaring 64 KiB + 1 bytes; rejected from the header alone",
+  "hex": "01000100110000000100000000000000",
+  "error": "body_too_large"
+}

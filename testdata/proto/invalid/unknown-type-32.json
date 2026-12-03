@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-32",
+  "description": "Type 0x32, next to RESP_BODY, is not defined",
+  "hex": "00000000320000000100000000000000",
+  "error": "unknown_type"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-41",
+  "description": "Type 0x41, next to ABORT, is not defined",
+  "hex": "00000000410000000100000000000000",
+  "error": "unknown_type"
+}

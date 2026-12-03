@@ -1,0 +1,15 @@
+{
+  "name": "verdict-need-body",
+  "description": "NEED_BODY with a 64 KiB body limit",
+  "hex": "1a00000020000000010000000000000002000001938f4a6c7e7b2c9d1e5f60718293a428000000000100",
+  "frame": {
+    "type": "VERDICT",
+    "stream_id": 1,
+    "action": 2,
+    "status": 0,
+    "id": "01938f4a6c7e7b2c9d1e5f60718293a4",
+    "score": 40,
+    "reason": "",
+    "body_limit": 65536
+  }
+}

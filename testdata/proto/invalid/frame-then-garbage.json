@@ -1,0 +1,18 @@
+{
+  "name": "frame-then-garbage",
+  "description": "A valid VERDICT, then a header with reserved bytes not zero: the VERDICT decodes, then the error",
+  "hex": "2100000020000000010000000000000001930101938f4a6c7e7b2c9d1e5f60718293a46107006d6c2e73716c690000000000000000400007000100000000000000",
+  "frames": [
+    {
+      "type": "VERDICT",
+      "stream_id": 1,
+      "action": 1,
+      "status": 403,
+      "id": "01938f4a6c7e7b2c9d1e5f60718293a4",
+      "score": 97,
+      "reason": "ml.sqli",
+      "body_limit": 0
+    }
+  ],
+  "error": "reserved_not_zero"
+}

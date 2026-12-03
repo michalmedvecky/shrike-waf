@@ -1,0 +1,6 @@
+{
+  "name": "error-short",
+  "description": "ERROR with a message length past the payload end",
+  "hex": "070000007f000000010000000000000003000a00616263",
+  "error": "short_payload"
+}

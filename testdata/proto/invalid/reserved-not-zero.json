@@ -1,0 +1,6 @@
+{
+  "name": "reserved-not-zero",
+  "description": "Reserved header bytes 0x0001",
+  "hex": "00000000400001000100000000000000",
+  "error": "reserved_not_zero"
+}

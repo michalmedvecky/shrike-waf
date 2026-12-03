@@ -1,0 +1,12 @@
+{
+  "name": "extension-empty",
+  "description": "Extension type 0x80 with no payload",
+  "hex": "00000000800000000000000000000000",
+  "frame": {
+    "type": "EXTENSION",
+    "stream_id": 0,
+    "ext_type": 128,
+    "flags": 0,
+    "payload": ""
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "ping-short",
+  "description": "PING with 7 bytes",
+  "hex": "0700000050000000000000000000000000000000000000",
+  "error": "short_payload"
+}

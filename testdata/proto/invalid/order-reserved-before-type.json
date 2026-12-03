@@ -1,0 +1,6 @@
+{
+  "name": "order-reserved-before-type",
+  "description": "Reserved bytes not zero and type 0x30",
+  "hex": "00000000300001000100000000000000",
+  "error": "reserved_not_zero"
+}

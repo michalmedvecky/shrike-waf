@@ -1,0 +1,6 @@
+{
+  "name": "hello-short",
+  "description": "HELLO payload of 3 bytes",
+  "hex": "03000000010000000000000000000000535741",
+  "error": "short_payload"
+}

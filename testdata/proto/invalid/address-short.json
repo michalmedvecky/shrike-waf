@@ -1,0 +1,6 @@
+{
+  "name": "address-short",
+  "description": "IPv6 peer address cut off by the payload end",
+  "hex": "14000000100000000100000000000000070064656661756c740600000000000000000000",
+  "error": "short_payload"
+}

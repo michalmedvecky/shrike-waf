@@ -1,0 +1,12 @@
+{
+  "name": "ping-on-stream",
+  "description": "PING on a non-zero stream is allowed",
+  "hex": "08000000500000004d00000000000000ffffffffffffffff",
+  "frame": {
+    "type": "PING",
+    "stream_id": 77,
+    "data": {
+      "hex": "ffffffffffffffff"
+    }
+  }
+}

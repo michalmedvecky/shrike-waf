@@ -1,0 +1,12 @@
+{
+  "name": "req-body-last-truncated",
+  "description": "Last body frame, connector stopped at the body limit with more body left (both flags)",
+  "hex": "0c0000001103000001000000000000006e616d653d736872696b6526",
+  "frame": {
+    "type": "REQ_BODY",
+    "stream_id": 1,
+    "last": true,
+    "truncated": true,
+    "data": "name=shrike&"
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "order-type-before-stream",
+  "description": "Type 0x60 on stream 0: the type is rejected; stream rules exist only for defined types",
+  "hex": "00000000600000000000000000000000",
+  "error": "unknown_type"
+}

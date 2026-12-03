@@ -1,0 +1,6 @@
+{
+  "name": "order-length-before-reserved",
+  "description": "Length 1 MiB + 1 and reserved bytes not zero",
+  "hex": "01001000400001000100000000000000",
+  "error": "payload_too_large"
+}

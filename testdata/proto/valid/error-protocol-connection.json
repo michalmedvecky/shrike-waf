@@ -1,0 +1,11 @@
+{
+  "name": "error-protocol-connection",
+  "description": "ERROR PROTOCOL_ERROR (1) on stream 0: fatal for the connection",
+  "hex": "130000007f000000000000000000000001000f006d616c666f726d6564206672616d65",
+  "frame": {
+    "type": "ERROR",
+    "stream_id": 0,
+    "code": 1,
+    "message": "malformed frame"
+  }
+}

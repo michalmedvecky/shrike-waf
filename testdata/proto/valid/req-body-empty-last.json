@@ -1,0 +1,12 @@
+{
+  "name": "req-body-empty-last",
+  "description": "Empty last body frame",
+  "hex": "00000000110100000100000000000000",
+  "frame": {
+    "type": "REQ_BODY",
+    "stream_id": 1,
+    "last": true,
+    "truncated": false,
+    "data": ""
+  }
+}

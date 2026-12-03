@@ -1,0 +1,20 @@
+{
+  "name": "req-headers-unix-socket",
+  "description": "HTTP/1.0 request on a Unix socket: both addresses use family 0 (no address), unknown content length, no headers",
+  "hex": "31000000100000000300000000000000070064656661756c74000000000a0300474554100000002f7365617263683f713d736872696b65ffffffffffffffff0000",
+  "frame": {
+    "type": "REQ_HEADERS",
+    "stream_id": 3,
+    "no_body": false,
+    "tls": false,
+    "site": "default",
+    "peer": null,
+    "client": null,
+    "server_port": 0,
+    "http_version": 10,
+    "method": "GET",
+    "target": "/search?q=shrike",
+    "content_length": -1,
+    "headers": []
+  }
+}
