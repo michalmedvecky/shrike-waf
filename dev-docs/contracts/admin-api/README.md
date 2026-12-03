@@ -151,7 +151,9 @@ the product owner and the architect.
     one revision. Names are `event-<id>-<kind>-<hash of name>`, so a relabel
     updates rather than renumbers. Every label call replaces the exceptions
     earlier labels of that event created (labelling `none` or `attack`
-    removes them); label accepts `If-Match` on the event's `ETag`.
+    removes them), but only those still unmodified since creation (`ETag`
+    unchanged); exceptions the operator edited are kept and listed in
+    `kept_exceptions`. Label accepts `If-Match` on the event's `ETag`.
 12. **Event decisions are per engine entry and phase.** Spec 3.4 has one
     decision per phase, so each entry carries `phase`, wraps the core
     `Decision` and has `failure_reason` when the engine produced none.

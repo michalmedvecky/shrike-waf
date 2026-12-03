@@ -1642,12 +1642,15 @@ paths:
         headers). The name depends only on the event and the field, so
         labelling again updates rather than renumbers.
 
-        Every label call replaces the set of exceptions created by earlier
-        labels of this event (api-origin exceptions whose `source_event` is
-        this id): with `legit` and `create_exception: true` by the newly
-        derived set, otherwise by nothing, so labelling `none` or `attack`
-        (or `legit` without `create_exception`) removes them. An operator's
-        edits to such an exception are replaced too. All exception changes
+        Every label call replaces the exceptions earlier labels of this
+        event created, but only those still unmodified: the daemon records
+        each exception's `ETag` when a label creates it, and an exception
+        whose `ETag` is unchanged since then is replaced (with `legit` and
+        `create_exception: true`) or removed (any other label, including
+        `legit` without `create_exception`). An exception the operator has
+        edited since is kept unchanged and listed in `kept_exceptions`; a
+        newly derived exception with the same name is then not created.
+        All exception changes
         are activated as one change set (one revision) before the label is
         stored; if storing the label then fails the response is `500` and
         the exceptions stay.
@@ -1698,6 +1701,7 @@ paths:
                         action: exclude_field
                         reason: labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
                         source_event: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
+                    kept_exceptions: []
                 no_findings:
                   summary: The event had no findings
                   value:
@@ -1706,6 +1710,7 @@ paths:
                     changes: []
                     exception_outcome: no_findings
                     exceptions: []
+                    kept_exceptions: []
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -2777,7 +2782,7 @@ components:
       allOf:
         - $ref: '#/components/schemas/WriteResult'
         - type: object
-          required: [exception_outcome, exceptions]
+          required: [exception_outcome, exceptions, kept_exceptions]
           properties:
             exception_outcome:
               type: string
@@ -2787,6 +2792,13 @@ components:
               type: array
               items:
                 $ref: '#/components/schemas/Exception'
+            kept_exceptions:
+              description: |
+                Names of exceptions earlier labels of this event created that
+                the operator has edited since; the label left them unchanged.
+              type: array
+              items:
+                $ref: '#/components/schemas/Name'
 
     # --- Status and engines --------------------------------------------------
     Status:
