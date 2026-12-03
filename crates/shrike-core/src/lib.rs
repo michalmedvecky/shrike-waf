@@ -107,7 +107,9 @@ pub use engine::{
     ConfigError, ConfigIssue, Engine, EngineCx, EngineDeps, EngineError, EngineErrorKind,
     EngineFactory, Health, Outcome,
 };
-pub use normalised::{Field, FieldRef, LocationKind, NORMALISER_VERSION, NormalisedView};
+pub use normalised::{
+    Field, FieldRef, InvalidFieldRef, LocationKind, NORMALISER_VERSION, NormalisedView,
+};
 pub use phase::{Phase, PhaseSet};
 pub use policy::{Action, FailMode, FailureReason, Mode};
 pub use store::{

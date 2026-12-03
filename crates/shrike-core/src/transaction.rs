@@ -128,8 +128,8 @@ pub enum HttpVersion {
 
 /// One request header, exactly as received: original case, raw bytes.
 ///
-/// `Debug` prints the name and the value's length, never the value (spec
-/// 6.9).
+/// `Debug` prints the lengths of the name and the value, never their bytes
+/// (spec 6.9).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Header {
     /// The header name in its original case.
@@ -141,7 +141,7 @@ pub struct Header {
 impl fmt::Debug for Header {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Header")
-            .field("name", &String::from_utf8_lossy(&self.name))
+            .field("name", &ByteLen(self.name.len()))
             .field("value", &ByteLen(self.value.len()))
             .finish()
     }
@@ -153,9 +153,9 @@ impl fmt::Debug for Header {
 /// Non-exhaustive, so that fields can be added without breaking the daemon:
 /// build one with [`Request::new`] and set the other fields on it.
 ///
-/// `Debug` prints the method, the path part of the target, the length of
-/// the query and the headers as [`Header`] does; never the query or header
-/// values (spec 6.9).
+/// `Debug` prints the lengths of the method and the target, the headers as
+/// [`Header`] does, and the other fields; never request bytes, because the
+/// path and even the method can carry payloads (spec 6.9).
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Request {
@@ -197,14 +197,9 @@ impl Request {
 
 impl fmt::Debug for Request {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (path, query_len) = match self.target.iter().position(|&b| b == b'?') {
-            Some(i) => (&self.target[..i], Some(self.target.len() - i - 1)),
-            None => (&self.target[..], None),
-        };
         f.debug_struct("Request")
-            .field("method", &String::from_utf8_lossy(&self.method))
-            .field("path", &String::from_utf8_lossy(path))
-            .field("query", &query_len.map(ByteLen))
+            .field("method", &ByteLen(self.method.len()))
+            .field("target", &ByteLen(self.target.len()))
             .field("version", &self.version)
             .field("tls", &self.tls)
             .field("headers", &self.headers)
@@ -234,8 +229,8 @@ pub enum BodyState {
 /// with [`Transaction::set_body`] before phase `request_body`. Engines only
 /// ever see `&Transaction`.
 ///
-/// `Debug` prints no payload: see [`Request`]; the body is shown as its
-/// length.
+/// `Debug` prints no request bytes: see [`Request`]; the body is shown as
+/// its length.
 pub struct Transaction {
     id: TransactionId,
     site: Arc<str>,
@@ -453,16 +448,20 @@ pub(crate) mod tests {
         for secret in ["s3cr3t", "t0ken", "hunter2"] {
             assert!(!s.contains(secret), "{secret} leaked: {s}");
         }
-        assert!(s.contains("\"/search\""), "{s}");
-        assert!(s.contains("Authorization"), "{s}");
-        assert!(s.contains("<8 bytes>") && s.contains("<16 bytes>"), "{s}");
-
-        let no_query = Request::new(
-            Bytes::from_static(b"POST"),
-            Bytes::from_static(b"/login"),
-            HttpVersion::Http20,
+        for leak in ["/search", "Authorization", "GET"] {
+            assert!(!s.contains(leak), "{leak} leaked: {s}");
+        }
+        for len in [
+            "method: <3 bytes>",
+            "target: <16 bytes>",
+            "name: <13 bytes>",
+        ] {
+            assert!(s.contains(len), "{len} missing: {s}");
+        }
+        assert!(
+            s.contains("value: <12 bytes>") && s.contains("body: <16 bytes>"),
+            "{s}"
         );
-        assert!(format!("{no_query:?}").contains("query: None"));
     }
 
     #[test]

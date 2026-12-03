@@ -150,7 +150,7 @@ impl fmt::Display for LocationKind {
 ///
 /// All values are bytes: the normaliser never case-folds, never
 /// Unicode-normalises and keeps invalid UTF-8 as it is. `Debug` prints the
-/// kind, the name and the lengths of the values, never the values (spec
+/// kind and the lengths of the name and values, never their bytes (spec
 /// 6.9).
 #[derive(Clone, PartialEq, Eq)]
 pub struct Field {
@@ -168,10 +168,14 @@ pub struct Field {
 
 impl Field {
     /// The reference that identifies this field.
+    ///
+    /// The normaliser keeps names within [`FieldRef::MAX_NAME_BYTES`]; a
+    /// longer name in a field built by hand is cut to that length here.
     pub fn field_ref(&self) -> FieldRef {
+        let len = self.name.len().min(FieldRef::MAX_NAME_BYTES);
         FieldRef {
             kind: self.kind,
-            name: self.name.clone(),
+            name: self.name.slice(..len),
         }
     }
 }
@@ -180,7 +184,7 @@ impl fmt::Debug for Field {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Field")
             .field("kind", &self.kind)
-            .field("name", &String::from_utf8_lossy(&self.name))
+            .field("name", &ByteLen(self.name.len()))
             .field("raw", &ByteLen(self.raw.len()))
             .field("decoded", &ByteLen(self.decoded.len()))
             .finish()
@@ -210,27 +214,57 @@ impl fmt::Debug for ByteLen {
 /// base64 with padding), following the "Binary data" rule of
 /// `dev-docs/conventions.md`: exactly one of `name` and `name_base64` is
 /// present, and nothing is lost. Both forms are read.
-#[derive(Debug, Clone)]
+///
+/// **Length.** A name is at most [`MAX_NAME_BYTES`](Self::MAX_NAME_BYTES)
+/// bytes, the API's limit; [`new`](Self::new) and deserializing reject
+/// longer ones.
+///
+/// `Debug` prints the kind and the name's length only, because names come
+/// from requests too (spec 6.9).
+#[derive(Clone)]
 pub struct FieldRef {
-    /// The location kind.
-    pub kind: LocationKind,
-    /// The field name; empty for `path` and `body_raw`.
-    pub name: Bytes,
+    kind: LocationKind,
+    name: Bytes,
 }
 
 impl FieldRef {
-    /// A reference to the field of `kind` named `name`.
-    pub fn new(kind: LocationKind, name: impl Into<Bytes>) -> Self {
-        FieldRef {
-            kind,
-            name: name.into(),
+    /// The longest field name, in bytes (the API's `maxLength`). The
+    /// normaliser truncates longer names to it and sets `partial_parse`.
+    pub const MAX_NAME_BYTES: usize = 1024;
+
+    /// A reference to the field of `kind` named `name`, if the name is at
+    /// most [`MAX_NAME_BYTES`](Self::MAX_NAME_BYTES) long.
+    pub fn new(kind: LocationKind, name: impl Into<Bytes>) -> Result<Self, InvalidFieldRef> {
+        let name = name.into();
+        if name.len() > Self::MAX_NAME_BYTES {
+            return Err(InvalidFieldRef(name.len()));
         }
+        Ok(FieldRef { kind, name })
+    }
+
+    /// The location kind.
+    pub fn kind(&self) -> LocationKind {
+        self.kind
+    }
+
+    /// The field name in its original case; empty for `path` and `body_raw`.
+    pub fn name(&self) -> &Bytes {
+        &self.name
     }
 
     /// Whether `field` is the field this reference names: same kind and the
     /// same name, ignoring ASCII case for headers.
     pub fn matches(&self, field: &Field) -> bool {
         self.kind == field.kind && self.kind.names_equal(&self.name, &field.name)
+    }
+}
+
+impl fmt::Debug for FieldRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FieldRef")
+            .field("kind", &self.kind)
+            .field("name", &ByteLen(self.name.len()))
+            .finish()
     }
 }
 
@@ -298,17 +332,32 @@ impl<'de> Deserialize<'de> for FieldRef {
                 ));
             }
         };
-        Ok(FieldRef {
-            kind: json.kind,
-            name,
-        })
+        FieldRef::new(json.kind, name).map_err(D::Error::custom)
     }
 }
+
+/// The error returned for a field name longer than
+/// [`FieldRef::MAX_NAME_BYTES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidFieldRef(usize);
+
+impl fmt::Display for InvalidFieldRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid field reference: name is {} bytes, at most {} allowed",
+            self.0,
+            FieldRef::MAX_NAME_BYTES
+        )
+    }
+}
+
+impl std::error::Error for InvalidFieldRef {}
 
 /// The normalised view of a request: its fields in request order (spec 3.2).
 ///
 /// Built by [`Transaction::parsed`](crate::Transaction::parsed) and shared by
-/// all engines. `Debug` prints fields as [`Field`] does, without values.
+/// all engines. `Debug` prints fields as [`Field`] does, lengths only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NormalisedView {
     fields: Vec<Field>,
@@ -394,29 +443,45 @@ mod tests {
     fn field_ref_matches_kind_and_exact_name() {
         let f = field(LocationKind::Query, b"id");
         let r = f.field_ref();
-        assert_eq!(r, FieldRef::new(LocationKind::Query, &b"id"[..]));
+        assert_eq!(r, FieldRef::new(LocationKind::Query, &b"id"[..]).unwrap());
         assert!(r.matches(&f));
-        assert!(!FieldRef::new(LocationKind::Query, &b"ID"[..]).matches(&f));
-        assert!(!FieldRef::new(LocationKind::Form, &b"id"[..]).matches(&f));
+        assert!(
+            !FieldRef::new(LocationKind::Query, &b"ID"[..])
+                .unwrap()
+                .matches(&f)
+        );
+        assert!(
+            !FieldRef::new(LocationKind::Form, &b"id"[..])
+                .unwrap()
+                .matches(&f)
+        );
         let cookie = field(LocationKind::Cookie, b"Session");
-        assert!(!FieldRef::new(LocationKind::Cookie, "session").matches(&cookie));
+        assert!(
+            !FieldRef::new(LocationKind::Cookie, "session")
+                .unwrap()
+                .matches(&cookie)
+        );
     }
 
     #[test]
     fn header_names_match_without_case() {
         let h2 = field(LocationKind::Header, b"user-agent");
-        let r = FieldRef::new(LocationKind::Header, "User-Agent");
+        let r = FieldRef::new(LocationKind::Header, "User-Agent").unwrap();
         assert!(r.matches(&h2));
         assert_eq!(r, h2.field_ref());
-        assert!(!FieldRef::new(LocationKind::Header, "User-Agents").matches(&h2));
+        assert!(
+            !FieldRef::new(LocationKind::Header, "User-Agents")
+                .unwrap()
+                .matches(&h2)
+        );
         assert!(LocationKind::Header.case_insensitive_names());
         assert!(!LocationKind::Cookie.case_insensitive_names());
 
         let set: HashSet<FieldRef> = [
-            FieldRef::new(LocationKind::Header, "X-Token"),
-            FieldRef::new(LocationKind::Header, "x-token"),
-            FieldRef::new(LocationKind::Query, "a"),
-            FieldRef::new(LocationKind::Query, "A"),
+            FieldRef::new(LocationKind::Header, "X-Token").unwrap(),
+            FieldRef::new(LocationKind::Header, "x-token").unwrap(),
+            FieldRef::new(LocationKind::Query, "a").unwrap(),
+            FieldRef::new(LocationKind::Query, "A").unwrap(),
         ]
         .into_iter()
         .collect();
@@ -425,11 +490,11 @@ mod tests {
 
     #[test]
     fn field_ref_json_shape() {
-        let r = FieldRef::new(LocationKind::JsonName, "user.name");
+        let r = FieldRef::new(LocationKind::JsonName, "user.name").unwrap();
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(json, r#"{"kind":"json_name","name":"user.name"}"#);
         assert_eq!(serde_json::from_str::<FieldRef>(&json).unwrap(), r);
-        let path = FieldRef::new(LocationKind::Path, "");
+        let path = FieldRef::new(LocationKind::Path, "").unwrap();
         assert_eq!(
             serde_json::to_string(&path).unwrap(),
             r#"{"kind":"path","name":""}"#
@@ -438,7 +503,7 @@ mod tests {
 
     #[test]
     fn field_ref_invalid_utf8_name_uses_base64() {
-        let r = FieldRef::new(LocationKind::Cookie, &b"a\xffb"[..]);
+        let r = FieldRef::new(LocationKind::Cookie, &b"a\xffb"[..]).unwrap();
         let json = serde_json::to_string(&r).unwrap();
         assert_eq!(json, r#"{"kind":"cookie","name_base64":"Yf9i"}"#);
         let back: FieldRef = serde_json::from_str(&json).unwrap();
@@ -457,6 +522,31 @@ mod tests {
     }
 
     #[test]
+    fn field_names_are_capped() {
+        let max = vec![b'a'; FieldRef::MAX_NAME_BYTES];
+        let r = FieldRef::new(LocationKind::Json, max.clone()).unwrap();
+        assert_eq!(r.kind(), LocationKind::Json);
+        assert_eq!(r.name().len(), 1024);
+        let mut long = max.clone();
+        long.push(b'a');
+        let err = FieldRef::new(LocationKind::Json, long.clone()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid field reference: name is 1025 bytes, at most 1024 allowed"
+        );
+        let json = format!(r#"{{"kind":"json","name":"{}"}}"#, "a".repeat(1025));
+        assert!(serde_json::from_str::<FieldRef>(&json).is_err());
+
+        let f = Field {
+            kind: LocationKind::Json,
+            name: Bytes::from(long),
+            raw: Bytes::new(),
+            decoded: Bytes::new(),
+        };
+        assert_eq!(f.field_ref().name().len(), 1024, "cut, not rejected");
+    }
+
+    #[test]
     fn debug_never_prints_values() {
         let f = Field {
             kind: LocationKind::Cookie,
@@ -464,10 +554,13 @@ mod tests {
             raw: Bytes::from_static(b"s3cr3t-raw"),
             decoded: Bytes::from_static(b"s3cr3t"),
         };
+        let r = format!("{:?}", f.field_ref());
+        assert_eq!(r, "FieldRef { kind: Cookie, name: <7 bytes> }");
         let view = NormalisedView::new(vec![f], false);
         let s = format!("{view:?}");
         assert!(!s.contains("s3cr3t"), "{s}");
-        assert!(s.contains("session") && s.contains("<10 bytes>") && s.contains("<6 bytes>"));
+        assert!(!s.contains("session"), "{s}");
+        assert!(s.contains("<7 bytes>") && s.contains("<10 bytes>") && s.contains("<6 bytes>"));
     }
 
     #[test]

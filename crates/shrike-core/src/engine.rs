@@ -69,6 +69,19 @@ pub trait Engine: Send + Sync {
     /// CPU work up to the deadline is allowed, and engines that batch await
     /// a channel (spec 4.1 rule 6). Fields in [`EngineCx::excluded`] MUST be
     /// skipped.
+    ///
+    /// **Deadline and cancellation.** When the deadline passes, the pipeline
+    /// drops the returned future and applies the fail mode with reason
+    /// `deadline`. Engines MUST be cancel-safe: no shared state may be left
+    /// broken if the future is dropped at any `.await`. Work already handed to
+    /// a worker pool may finish and its result is discarded; a pool worker
+    /// should check the deadline before it starts a job. An engine that sees
+    /// the deadline pass itself may return [`EngineErrorKind::Deadline`].
+    ///
+    /// **Runtime.** The daemon runs `inspect` on a multi-threaded tokio
+    /// runtime, but `inspect` uses only runtime-agnostic async code: no
+    /// tokio timers, spawning or I/O. The one exception is channels to the
+    /// engine's own worker pool; tokio's `sync` channels are fine.
     async fn inspect(
         &self,
         phase: Phase,
@@ -656,7 +669,7 @@ mod tests {
         let engine = FakeFactory.build(&serde_json::json!({}), &deps()).unwrap();
         let mut tx = sample();
         tx.set_body(Bytes::new(), crate::BodyState::Complete);
-        let excluded = [FieldRef::new(LocationKind::Query, "q")];
+        let excluded = [FieldRef::new(LocationKind::Query, "q").unwrap()];
         let mut cx = EngineCx::new(Instant::now() + Duration::from_secs(60), &excluded);
         assert_eq!(cx.excluded(), excluded);
         let d = block_on(engine.inspect(Phase::RequestBody, &tx, &mut cx)).unwrap();

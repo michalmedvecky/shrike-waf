@@ -16,7 +16,7 @@ to be interpreted or completed.
 | Module | Items |
 | --- | --- |
 | `transaction` | `Transaction`, `TransactionId`, `ParseTransactionIdError`, `Client`, `Request`, `Header`, `HttpVersion`, `BodyState` |
-| `normalised` | `NormalisedView`, `Field`, `FieldRef`, `LocationKind`, `NORMALISER_VERSION` |
+| `normalised` | `NormalisedView`, `Field`, `FieldRef`, `InvalidFieldRef`, `LocationKind`, `NORMALISER_VERSION` |
 | `phase` | `Phase`, `PhaseSet` |
 | `decision` | `Decision`, `Verdict`, `Score`, `InvalidScore`, `Reason`, `InvalidReason`, `Finding`, `InvalidFinding`, `InvalidTag` |
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason` |
@@ -53,8 +53,9 @@ local API carry it, is exactly:
   it to the value they hold.
 - A field name is written as `name` when it is valid UTF-8 and as
   `name_base64` (standard base64 with padding) when it is not; exactly one of
-  the two is present (conventions, "Binary data"). The name of a `path` or
-  `body_raw` field is `""`.
+  the two is present (conventions, "Binary data"). A name is at most 1024
+  bytes; longer ones are rejected when built and when read. The name of a
+  `path` or `body_raw` field is `""`.
 
 Other shapes:
 
@@ -113,10 +114,20 @@ invariants, so they can grow anyway.
 - **Site.** `Transaction::site` is the name the connector sent. The pipeline
   resolves it (falling back to `default`, spec 6.3 rule 4), and events carry
   the resolved Site.
-- **Logs.** `Debug` of `Header`, `Request`, `Transaction`, `Field` and
-  `NormalisedView` prints names and lengths only, never header values, the
-  query, field values or the body (spec 6.9). `Decision::message` and
-  engine error messages never contain request data.
+- **Logs.** `Debug` of `Header`, `Request`, `Transaction`, `Field`,
+  `FieldRef` and `NormalisedView` prints lengths only, never request bytes:
+  not the method, target or path, header names or values, field names or
+  values, or the body (spec 6.9). `Decision::message` and engine error
+  messages never contain request data.
+- **Deadline.** When the deadline passes, the pipeline drops the `inspect`
+  future and applies the fail mode with reason `deadline`. Engines MUST be
+  cancel-safe: dropping the future at any `.await` leaves no broken state;
+  work already handed to a worker pool may finish and is discarded (workers
+  check the deadline before starting a job).
+- **Runtime.** `inspect` runs on a multi-threaded tokio runtime but uses only
+  runtime-agnostic async code (no tokio timers, spawning or I/O), except
+  channels to the engine's own worker pool, for which tokio's `sync`
+  channels are fine.
 
 ## Rules for the normaliser (W3)
 
@@ -131,6 +142,9 @@ invariants, so they can grow anyway.
 - W3 adds public functions usable without a `Transaction` (to normalise a
   request from its parts, and to decode one value of a location kind), for
   the Python bindings and the training `extract` stage.
+- Field names are at most 1024 bytes (`FieldRef::MAX_NAME_BYTES`, the API's
+  `maxLength`). The normaliser truncates a longer name to that length and
+  sets `partial_parse`.
 - `LocationKind` ids (`as_u8`, `from_u8`) are shared with the model's
   location tokens and the Python bindings, and are append-only. The
   normaliser golden vectors include them.
@@ -204,7 +218,8 @@ marked **spec** should be written back into the spec by the architect.
     REQ_HEADERS is left out until something needs it.
 15. **Client addresses.** `peer` and `address` are `Option<SocketAddr>`:
     `None` when the protocol sends address family 0 (the web server listens
-    on a Unix socket); the API shows `address` and `port` both `null` then.
+    on a Unix socket; family 0 is defined in contract C2, PR #48); the API
+    shows `address` and `port` both `null` then.
     `address` equals `peer` when the web server does no real-IP handling.
 16. **HTTP version values** serialize as `http10`, `http11`, `http20`,
     `http30`, mirroring the protocol's 10, 11, 20, 30.
@@ -228,3 +243,9 @@ marked **spec** should be written back into the spec by the architect.
     engine's decision is never lost for its wording; a bad tag is rejected
     (`add_tag` returns an error), because silently dropping a filter value
     would hide it.
+23. **Field name length.** Spec 3.2 sets no limit. Names are capped at 1024
+    bytes, the API's limit, so an exception created from a finding (spec
+    7.3.4) always passes validation.
+24. **Cancellation (spec).** Spec 3.6 says the daemon "stops waiting" at the
+    deadline. That is pinned as dropping the `inspect` future, which makes
+    cancel safety part of the engine contract.

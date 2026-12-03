@@ -665,7 +665,7 @@ mod tests {
 
     #[test]
     fn finding_validates() {
-        let f = FieldRef::new(LocationKind::Query, "id");
+        let f = FieldRef::new(LocationKind::Query, "id").unwrap();
         let ok = Finding::new(f.clone(), "sqli", Score::ONE, 3..3).unwrap();
         assert_eq!(ok.field(), &f);
         assert_eq!(ok.class(), "sqli");
@@ -696,7 +696,7 @@ mod tests {
         );
         d.findings.push(
             Finding::new(
-                FieldRef::new(LocationKind::Query, "id"),
+                FieldRef::new(LocationKind::Query, "id").unwrap(),
                 "sqli",
                 score,
                 0..12,
@@ -767,7 +767,7 @@ mod tests {
         );
         budget.findings.push(
             Finding::new(
-                FieldRef::new(LocationKind::Json, "items[40]"),
+                FieldRef::new(LocationKind::Json, "items[40]").unwrap(),
                 "budget",
                 Score::new(0.62).unwrap(),
                 0..0,
