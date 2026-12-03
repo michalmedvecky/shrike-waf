@@ -1,0 +1,9 @@
+{
+  "name": "shrike-openapi-tools",
+  "private": true,
+  "description": "Pinned tools that lint the admin API contract (dev-docs/contracts/admin-api).",
+  "license": "Apache-2.0",
+  "devDependencies": {
+    "@redocly/cli": "2.87.0"
+  }
+}

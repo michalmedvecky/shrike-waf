@@ -16,11 +16,13 @@ nostd() {
 }
 deny()  { cargo deny --locked check; }
 openapi() {
-    # Lints the admin API contract (C3). Needs Node.js, so it is not part of
-    # `all`, which covers the Rust workspace. Redocly CLI is pinned to an
-    # exact version so that a new release cannot change the result.
+    # Lints the admin API contract (C3). Needs Node.js and npm, so it is not
+    # part of `all`, which covers the Rust workspace. The whole dependency
+    # tree is pinned in tools/openapi/package-lock.json; install scripts are
+    # not run.
+    npm ci --prefix tools/openapi --ignore-scripts --no-audit --no-fund --silent
     REDOCLY_TELEMETRY=off REDOCLY_SUPPRESS_UPDATE_NOTICE=true \
-        npx --yes @redocly/cli@2.87.0 lint \
+        tools/openapi/node_modules/.bin/redocly lint \
         --config dev-docs/contracts/admin-api/redocly.yaml \
         dev-docs/contracts/admin-api/openapi.yaml
 }
