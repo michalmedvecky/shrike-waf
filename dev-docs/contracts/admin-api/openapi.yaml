@@ -232,14 +232,14 @@ paths:
                 revision: 7
                 connectors:
                   - kind: unix
-                    peer: nginx pid 4123
+                    pid: 4123
                     connected_at: '2026-12-03T08:00:01.250Z'
                     streams_in_flight: 3
                 engines:
                   - config: ml-default
                     engine: ml
                     state: ready
-                    reason: null
+                    phases: [request_headers, request_body]
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -268,10 +268,8 @@ paths:
                 items:
                   - kind: ml
                     version: 0.1.0
-                    phases: [request_headers, request_body]
                   - kind: noop
                     version: 0.1.0
-                    phases: [request_headers, request_body, log]
                 next_cursor: null
         '400':
           $ref: '#/components/responses/BadRequest'
@@ -409,6 +407,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/DryRun'
       requestBody:
         required: true
         content:
@@ -452,6 +451,7 @@ paths:
       tags: [sites]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/DryRun'
       responses:
         '200':
           $ref: '#/components/responses/ResourceDeleted'
@@ -558,6 +558,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/DryRun'
       requestBody:
         required: true
         content:
@@ -603,6 +604,7 @@ paths:
       tags: [policies]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/DryRun'
       responses:
         '200':
           $ref: '#/components/responses/ResourceDeleted'
@@ -636,10 +638,12 @@ paths:
         that switches an engine between `detect` and `block` (spec 14.3
         step 5). `If-Match` takes the policy's `ETag`, and the response
         carries the policy's new `ETag`. `404` when the policy has no entry
-        for that config.
+        for that config; `detail` then lists the entries, such as
+        `Policy "default" has no entry for config "ml-x"; entries: ml-default`.
       tags: [policies]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/DryRun'
       requestBody:
         required: true
         content:
@@ -760,6 +764,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/DryRun'
       requestBody:
         required: true
         content:
@@ -801,10 +806,11 @@ paths:
     delete:
       operationId: deleteEngineConfig
       summary: Delete an engine config
-      description: Refused with `409` while a policy or an exception references the config.
+      description: Refused with `409` while a policy or an exception (`configs`) references the config.
       tags: [engine-configs]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/DryRun'
       responses:
         '200':
           $ref: '#/components/responses/ResourceDeleted'
@@ -843,10 +849,10 @@ paths:
               example:
                 items:
                   - kind: Exception
-                    name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-1
+                    name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-query-8e35c2cd
                     origin: api
                     site: default
-                    engines: [ml-default]
+                    configs: [ml-default]
                     match:
                       path: {kind: exact, value: /search}
                       field: {kind: query, name: q}
@@ -887,7 +893,7 @@ paths:
                 name: health-check
                 origin: api
                 site: default
-                engines: [ml-default]
+                configs: [ml-default]
                 match:
                   path: {kind: prefix, value: /health/}
                   method: GET
@@ -916,6 +922,7 @@ paths:
       parameters:
         - $ref: '#/components/parameters/IfMatch'
         - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/DryRun'
       requestBody:
         required: true
         content:
@@ -926,7 +933,7 @@ paths:
               kind: Exception
               name: health-check
               site: default
-              engines: [ml-default]
+              configs: [ml-default]
               match:
                 path: {kind: prefix, value: /health/}
                 method: GET
@@ -963,6 +970,7 @@ paths:
       tags: [exceptions]
       parameters:
         - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/DryRun'
       responses:
         '200':
           $ref: '#/components/responses/ResourceDeleted'
@@ -1076,6 +1084,8 @@ paths:
         the call returns `422` naming the file and line, and the running
         configuration stays. No body.
       tags: [config]
+      parameters:
+        - $ref: '#/components/parameters/DryRun'
       responses:
         '200':
           description: The files were re-read. A new revision exists only if something changed.
@@ -1215,6 +1225,8 @@ paths:
         1 restores the three defaults as installed.
         `404` if the revision is no longer kept. No body.
       tags: [config]
+      parameters:
+        - $ref: '#/components/parameters/DryRun'
       responses:
         '200':
           description: The snapshot was activated.
@@ -1287,7 +1299,10 @@ paths:
         `sha256:<digest>`. The contents are verified when an engine config
         that references the artifact is validated, not at upload. Uploading
         bytes that are already stored returns `200` with the existing
-        artifact; a new artifact returns `201`. Uploading creates no
+        artifact; a new artifact returns `201`. The body is streamed to a
+        temporary file under `state_dir` and hashed while it streams, never
+        held in memory; past the daemon limit of 256 MiB (268435456 bytes)
+        the upload is refused with `413`. Uploading creates no
         revision, because artifacts are not part of the configuration until
         a resource references them.
       tags: [artifacts]
@@ -1614,17 +1629,38 @@ paths:
         Sets `label`. With `label: legit` and `create_exception: true`, the
         daemon derives exceptions with origin `api` from the event (spec
         7.3.4): for each distinct field named by a finding, one Exception
-        with the event's `site`, `match.path` exact on the event's path,
-        `match.field` that field, `action: exclude_field`, `engines` the
-        configs whose findings named the field, and `source_event` the
-        event id. They are named `event-<id in lowercase>-<n>`, `n` counting
-        from 1 in the order the fields first appear in `decisions`, and are
-        activated as one change set (one revision). Labelling the same
-        event again replaces them. If the event has no findings, no
-        exception is created and `exception_outcome` is `no_findings`.
-        `create_exception: true` with any label other than `legit` is a
-        `422`.
+        with the event's `site`, `match.path` exact on the event's decoded
+        path, `match.field` that field, `action: exclude_field`, `configs`
+        the configs whose findings named the field (that is what "scoped to
+        the engine that produced it" means when two configs flag the same
+        field), and `source_event` the event id. Header names are folded to
+        lower case to find distinct fields.
+
+        Each is named `event-<id in lowercase>-<kind>-<hash>`: `kind` is the
+        location kind with `_` replaced by `-`, and `hash` the first 8 hex
+        digits of the SHA-256 of the field name's bytes (lower-cased for
+        headers). The name depends only on the event and the field, so
+        labelling again updates rather than renumbers.
+
+        Every label call replaces the set of exceptions created by earlier
+        labels of this event (api-origin exceptions whose `source_event` is
+        this id): with `legit` and `create_exception: true` by the newly
+        derived set, otherwise by nothing, so labelling `none` or `attack`
+        (or `legit` without `create_exception`) removes them. An operator's
+        edits to such an exception are replaced too. All exception changes
+        are activated as one change set (one revision) before the label is
+        stored; if storing the label then fails the response is `500` and
+        the exceptions stay.
+
+        If the event has no findings, no exception is created and
+        `exception_outcome` is `no_findings`. `create_exception: true` with
+        any label other than `legit` is a `422`. `If-Match` takes the
+        event's `ETag`. With `dry_run=true` nothing is stored, and the
+        response shows the exceptions that would be created.
       tags: [events]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/DryRun'
       requestBody:
         required: true
         content:
@@ -1648,16 +1684,14 @@ paths:
                     revision: 9
                     dry_run: false
                     changes:
-                      - {kind: Exception, name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-1, operation: created}
-                    id: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
-                    label: legit
+                      - {kind: Exception, name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-query-8e35c2cd, operation: created}
                     exception_outcome: created
                     exceptions:
                       - kind: Exception
-                        name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-1
+                        name: event-01jdz3k7q4r8s6t2v9w5x1y0ab-query-8e35c2cd
                         origin: api
                         site: default
-                        engines: [ml-default]
+                        configs: [ml-default]
                         match:
                           path: {kind: exact, value: /search}
                           field: {kind: query, name: q}
@@ -1670,8 +1704,6 @@ paths:
                     revision: 8
                     dry_run: false
                     changes: []
-                    id: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
-                    label: legit
                     exception_outcome: no_findings
                     exceptions: []
         '400':
@@ -1684,6 +1716,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/ReadOnly'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '415':
@@ -1815,7 +1849,10 @@ components:
       name: dry_run
       in: query
       required: false
-      description: Validate only; activate nothing.
+      description: |
+        Validate only: the response shows what would change, nothing is
+        activated or stored, and no revision is created. `shrikectl` and the
+        AI skill use it to preview a change before asking for confirmation.
       schema:
         type: boolean
         default: false
@@ -2130,7 +2167,8 @@ components:
     PayloadTooLarge:
       description: |
         `urn:shrike:problem:payload-too-large`: the body is larger than the
-        limit, which `detail` states (1 MiB for JSON bodies).
+        limit, which `detail` states (1 MiB for JSON bodies, 256 MiB for an
+        artifact upload).
       content:
         application/problem+json:
           schema:
@@ -2170,8 +2208,12 @@ components:
             detail: 2 errors in the change set; nothing was changed
             errors:
               - path: /resources/1/engines/0/config
+                kind: Policy
+                name: strict
                 message: EngineConfig "ml-strct" does not exist (did you mean ml-strict?)
               - path: /resources/2/fail_mode
+                kind: Site
+                name: shop
                 message: 'invalid value "half": expected open or closed'
     RateLimited:
       description: |
@@ -2347,9 +2389,10 @@ components:
           default: open
           $ref: '#/components/schemas/FailMode'
         deadline_ms:
-          description: Time from receipt of the headers after which the daemon stops waiting for engines.
-          type: number
-          exclusiveMinimum: 0
+          description: Time from receipt of the headers after which the daemon stops waiting for engines. Daemon limit 1 to 1000.
+          type: integer
+          minimum: 1
+          maximum: 1000
           default: 20
     Policy:
       description: An ordered list of engine entries and the request handling around them.
@@ -2381,9 +2424,10 @@ components:
           type: boolean
           default: true
         max_bytes:
-          description: Largest body prefix that is inspected.
+          description: Largest body prefix that is inspected. Daemon limit 16 MiB.
           type: integer
           minimum: 0
+          maximum: 16777216
           default: 131072
     PolicyBlock:
       description: The response sent when a request is blocked.
@@ -2428,11 +2472,12 @@ components:
           default: {}
     Exception:
       description: |
-        A scoped exemption (spec 6.4). `engines` holds EngineConfig names,
-        the same names as `Policy.engines[].config`. An exception without
-        `match.field` must use `action: skip_engine`.
+        A scoped exemption (spec 6.4). `configs` holds EngineConfig names,
+        the same names as `Policy.engines[].config` (spec 6.3 calls the
+        field `engines`; renamed because `engine` means a kind). An
+        exception without `match.field` must use `action: skip_engine`.
       type: object
-      required: [kind, name, site, engines, match, action]
+      required: [kind, name, site, configs, match, action]
       properties:
         kind:
           type: string
@@ -2444,7 +2489,7 @@ components:
         site:
           description: Name of the Site the exception applies to.
           $ref: '#/components/schemas/Name'
-        engines:
+        configs:
           description: Names of the EngineConfigs the exception applies to.
           type: array
           minItems: 1
@@ -2454,7 +2499,7 @@ components:
         match:
           $ref: '#/components/schemas/ExceptionMatch'
         action:
-          description: '`skip_engine`: the engines are not called for matching requests. `exclude_field`: the matching field is hidden from the engines.'
+          description: '`skip_engine`: the configs are not called for matching requests. `exclude_field`: the matching field is hidden from the configs.'
           type: string
           enum: [skip_engine, exclude_field]
         reason:
@@ -2488,7 +2533,10 @@ components:
           action:
             const: skip_engine
     ExceptionMatch:
-      description: Which requests (and fields) an exception matches. All given conditions must hold; at least one is required.
+      description: |
+        Which requests (and fields) an exception matches. All given
+        conditions must hold; at least one is required. `path` compares the
+        decoded path (see `PathMatch`), never the raw target.
       type: object
       minProperties: 1
       properties:
@@ -2503,9 +2551,13 @@ components:
           $ref: '#/components/schemas/FieldRef'
     PathMatch:
       description: |
-        Matches the request path (the target without its query). `exact`
-        compares the whole path, `prefix` its beginning, `pattern` the whole
-        path where `*` matches any run of characters, `/` included.
+        Matches the normalised `path` field (spec 3.2): the decoded path the
+        engines see, never the raw target. `exact` compares the whole path,
+        `prefix` its beginning, `pattern` the whole path where `*` matches
+        any run of characters, `/` included. A path that contains a `.` or
+        `..` segment never matches an exception, so such a request is always
+        inspected (otherwise `/health/../admin` would match prefix
+        `/health/`).
       type: object
       required: [kind, value]
       properties:
@@ -2665,7 +2717,7 @@ components:
         revision:
           $ref: '#/components/schemas/RevisionNumber'
         dry_run:
-          description: True when nothing was activated because `dry_run=true` was given.
+          description: True when nothing was activated because `dry_run=true` was given (accepted by every write).
           type: boolean
         changes:
           description: The resources that changed (or would change, for a dry run), in no particular order.
@@ -2717,24 +2769,21 @@ components:
           default: false
     LabelResult:
       description: |
-        A `WriteResult` plus the event's new label and the exceptions it
-        created. `exception_outcome` is `created` (see `exceptions`),
-        `no_findings` (the event had no findings, so none was created) or
-        `not_requested` (`create_exception` was false).
+        A `WriteResult` plus the exceptions the label created.
+        `exception_outcome` is `created` (see `exceptions`), `no_findings`
+        (the event had no findings, so none was created) or `not_requested`
+        (`create_exception` was false). Exceptions removed by the label
+        appear in `changes` as `deleted`.
       allOf:
         - $ref: '#/components/schemas/WriteResult'
         - type: object
-          required: [id, label, exception_outcome, exceptions]
+          required: [exception_outcome, exceptions]
           properties:
-            id:
-              $ref: '#/components/schemas/Ulid'
-            label:
-              $ref: '#/components/schemas/Label'
             exception_outcome:
               type: string
               enum: [created, no_findings, not_requested]
             exceptions:
-              description: The exceptions created or replaced, as stored.
+              description: The exceptions created or replaced, as stored (or as they would be, for a dry run).
               type: array
               items:
                 $ref: '#/components/schemas/Exception'
@@ -2783,24 +2832,30 @@ components:
     Connector:
       description: One connector connection.
       type: object
-      required: [kind, peer, connected_at, streams_in_flight]
+      required: [kind, connected_at, streams_in_flight]
       properties:
         kind:
           description: The transport.
           type: string
           enum: [unix, tcp]
-        peer:
-          description: The peer, for people (a process id for unix sockets, address and port for TCP).
-          type: string
+        pid:
+          description: The connector's process id, for `unix` when the socket reports it.
+          type: integer
+          minimum: 1
+        address:
+          description: The connector's address, for `tcp`.
+          $ref: '#/components/schemas/SocketAddress'
         connected_at:
           $ref: '#/components/schemas/Timestamp'
         streams_in_flight:
           type: integer
           minimum: 0
     EngineHealth:
-      description: Health of one engine instance.
+      description: |
+        Health of one engine instance (the core `Health`, with the `config`
+        and `engine` it belongs to and the phases it declared).
       type: object
-      required: [config, engine, state, reason]
+      required: [config, engine, state, phases]
       properties:
         config:
           $ref: '#/components/schemas/Name'
@@ -2810,23 +2865,23 @@ components:
           type: string
           enum: [ready, degraded, failed]
         reason:
-          description: Why the state is not `ready`; `null` when it is.
-          type: [string, 'null']
+          description: Why the state is `degraded` or `failed`; present only then.
+          type: string
+        phases:
+          description: The phases this instance declared.
+          type: array
+          items:
+            type: string
+            enum: [request_headers, request_body, log]
     Engine:
-      description: A registered engine kind.
+      description: A registered engine kind. The phases an engine uses belong to each built instance; see `EngineHealth.phases` in `GET /v1/status`.
       type: object
-      required: [kind, version, phases]
+      required: [kind, version]
       properties:
         kind:
           $ref: '#/components/schemas/EngineKind'
         version:
           type: string
-        phases:
-          description: The phases the engine declared.
-          type: array
-          items:
-            type: string
-            enum: [request_headers, request_body, log]
     EngineSchema:
       description: A JSON Schema (draft 2020-12) document.
       type: object
@@ -3231,10 +3286,16 @@ components:
         request body, such as `/resources/1/engines/0/config`; it is empty
         for a failure not tied to one place. For file-origin resources
         (reload) `file` and `line` say where the problem is and `path`
-        points into that resource.
+        points into that resource. `kind` and `name` name the resource the
+        failure is in, which matters for reload, rollback and references
+        into resources the caller did not send.
       type: object
       required: [path, message]
       properties:
+        kind:
+          $ref: '#/components/schemas/ResourceKind'
+        name:
+          $ref: '#/components/schemas/Name'
         path:
           type: string
         message:
