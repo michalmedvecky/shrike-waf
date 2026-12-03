@@ -1,0 +1,19 @@
+# Public source without licence_url.
+version: 1
+sources:
+  - name: example-public
+    description: A public payload list.
+    kind: attack
+    origin: https://github.com/example/payloads
+    pin: 0123456789abcdef0123456789abcdef01234567
+    sha256: null
+    licence: MIT
+    licence_url: null
+    attribution: Example payloads, MIT License
+    licence_review:
+      outcome: cleared
+      notes: Example review.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: false
+    public_model: true

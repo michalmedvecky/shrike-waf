@@ -1,0 +1,21 @@
+# Live traffic marked for the public model.
+version: 1
+sources:
+  - name: example-live
+    description: Live capture from the operator's own sites.
+    kind: mixed
+    origin: local
+    pin: null
+    sha256: null
+    licence: private
+    licence_url: null
+    attribution: null
+    licence_review:
+      outcome: cleared
+      notes: Own traffic, private model only.
+      reviewed_at: "2026-12-03"
+    use: train
+    live_traffic: true
+    public_model: true
+    storage: Encrypted volume
+    max_age_days: 365
