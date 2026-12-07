@@ -45,9 +45,12 @@ wait_for() {
 stop_pid() {
     [ -f "$1" ] || return 0
     pid="$(cat "$1")"
+    # nginx removes its own pid file on exit; removing it first makes it
+    # log an alert.
+    if kill -"$2" "$pid" 2>/dev/null; then
+        wait_for "! kill -0 $pid" 100 || { kill -KILL "$pid" 2>/dev/null || true; }
+    fi
     rm -f "$1"
-    kill -"$2" "$pid" 2>/dev/null || return 0
-    wait_for "! kill -0 $pid" 100 || { kill -KILL "$pid" 2>/dev/null || true; }
 }
 
 server_stop() {
@@ -61,8 +64,8 @@ write_resources() {
     # P3: the no-op engine declares the body phase, so the daemon asks the
     # module for the body (NEED_BODY) up to the policy's limit.
     case "$1" in
-        P2) phases="[request_headers]"; body="" ;;
-        P3) phases="[request_headers, request_body]"; body="body: {inspect: true, max_bytes: 131072}" ;;
+        P2) phases="[request_headers]"; policy_body="" ;;
+        P3) phases="[request_headers, request_body]"; policy_body="body: {inspect: true, max_bytes: 131072}" ;;
         *) die "no resources for scenario $1" ;;
     esac
     cat >"$2" <<EOF
@@ -73,7 +76,7 @@ spec: {verdict: allow, phases: $phases}
 ---
 kind: Policy
 name: default
-$body
+$policy_body
 engines:
   - {config: noop, mode: detect}
 ---
@@ -222,13 +225,14 @@ smoke() {
     done
     "$BIN" report --out "$tmp/report.json" --markdown "$tmp/report.md" "$tmp"/P?.json
     cat "$tmp/report.md"
+    rm -rf "$tmp"
     echo "bench smoke: ok"
 }
 
 # --- ref: the two-host run, from a workstation -----------------------------
 
 ref() {
-    out="${1:-bench-results/shrike-ref-pair/$(date -u +%Y-%m-%d)}"
+    out="${1:-$root/dev-docs/bench-results/shrike-ref-pair/$(date -u +%Y-%m-%d)}"
     key="${BENCH_SSH_KEY:-$HOME/.ssh/shrike_agents_ed25519}"
     jump="${BENCH_SSH_JUMP:-coppenhagen}"
     build="${BENCH_BUILD_HOST:-shrike@192.168.122.33}"
@@ -246,15 +250,17 @@ ref() {
     mkdir -p "$out"
 
     echo "== build $sha on $build"
-    git -C "$root" archive HEAD | s "$build" 'mkdir -p ~/w9/src && tar -x -C ~/w9/src'
-    s "$build" 'cd ~/w9/src && . ~/.cargo/env &&
+    git -C "$root" archive HEAD | s "$build" 'mkdir -p ~/bench-build && tar -x -C ~/bench-build'
+    # BENCH_BUILD_ENV: shell assignments for the build host, such as
+    # NGINX_CC_OPT where the -dev packages are not installed.
+    s "$build" "cd ~/bench-build && . ~/.cargo/env && ${BENCH_BUILD_ENV:-:} &&
         cargo build --release --locked -j 2 -p shriked -p shrike-bench &&
-        scripts/check nginx-release'
+        CARGO_BUILD_JOBS=2 scripts/check nginx-release"
     files="scripts/bench target/release/shriked target/release/shrike-bench target/nginx/module/release/libngx_http_shrike_module.so"
     for h in "$host_a" "$host_b"; do
         echo "== deploy to $h"
         # shellcheck disable=SC2086 # a word list
-        s "$build" "cd ~/w9/src && tar -c $files" | s "shrike@$h" 'mkdir -p ~/bench && tar -x -C ~/bench'
+        s "$build" "cd ~/bench-build && tar -c $files" | s "shrike@$h" 'mkdir -p ~/bench && tar -x -C ~/bench'
     done
 
     a '~/bench/scripts/bench machine' >"$out/machine-ref-a.txt"
