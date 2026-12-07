@@ -27,3 +27,9 @@ ulid = { version = "3.0.0", default-features = false }
 
 [lints]
 workspace = true
+
+# The normaliser benchmark (hot path): `cargo bench -p shrike-core --bench
+# normaliser`. Its own small harness, so it needs no dependency.
+[[bench]]
+name = "normaliser"
+harness = false

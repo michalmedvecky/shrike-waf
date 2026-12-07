@@ -1,0 +1,19 @@
+{
+ "name": "headers-name-decoded",
+ "description": "header names are decoded like values",
+ "normaliser_version": 1,
+ "request": {
+  "method": "GET",
+  "target": "/",
+  "headers": [
+   ["X-A%41", "v"]
+  ],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "header", "kind_id": 3, "name": "X-AA", "raw": "v", "decoded": "v"}
+ ]
+}

@@ -23,7 +23,9 @@ to be interpreted or completed.
 | `engine` | traits `EngineFactory`, `Engine`; `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `EngineErrorKind`, `ConfigError`, `ConfigIssue` |
 | `store` | traits `StateStore`, `ArtifactStore`, `MetricsRegistry`, `Counter`, `Gauge`, `Histogram`; `ArtifactRef`, `Sha256Digest`, `Artifact`, `InvalidArtifactRef`, `StoreError`, `MetricsError` |
 
-The crate root re-exports all of them, plus `async_trait` and `Bytes`.
+The crate root re-exports all of them, plus `async_trait` and `Bytes`. The
+`normaliser` module (W3) holds the normaliser's functions and limits; what
+it produces is contract C5, [normaliser.md](normaliser.md).
 
 ## JSON shapes
 
@@ -139,6 +141,9 @@ invariants, so they can grow anyway.
   channels are fine.
 
 ## Rules for the normaliser (W3)
+
+W3 implements these; the full output rules are contract C5
+([normaliser.md](normaliser.md)), and `NORMALISER_VERSION` is now 1.
 
 - The view built after the body arrives MUST start with exactly the fields
   of the headers-only view, in the same order, then the body's fields.

@@ -1,0 +1,21 @@
+{
+ "name": "multipart-basic",
+ "description": "a text part gives its content, a file part its filename; file contents are not inspected",
+ "normaliser_version": 1,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data; boundary=XyZ"]
+  ],
+  "body": "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n1%27 OR 1=1\r\n--XyZ\r\nContent-Disposition: form-data; name=\"file\"; filename=\"shell%2ephp\"\r\nContent-Type: application/x-php\r\n\r\n<?php system($_GET['c']); ?>\r\n--XyZ--\r\n",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
+  {"kind": "multipart", "kind_id": 9, "name": "title", "raw": "1%27 OR 1=1", "decoded": "1' OR 1=1"},
+  {"kind": "multipart", "kind_id": 9, "name": "file", "raw": "shell%2ephp", "decoded": "shell.php"}
+ ]
+}

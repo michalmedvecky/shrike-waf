@@ -1,0 +1,16 @@
+{
+ "name": "path-invalid-utf8",
+ "description": "invalid UTF-8, raw or percent-encoded, is kept as bytes",
+ "normaliser_version": 1,
+ "request": {
+  "method": "GET",
+  "target": {"hex": "2ffffe256333253238"},
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": {"hex": "2ffffe256333253238"}, "decoded": {"hex": "2ffffec328"}}
+ ]
+}

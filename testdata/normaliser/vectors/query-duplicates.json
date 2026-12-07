@@ -1,0 +1,22 @@
+{
+ "name": "query-duplicates",
+ "description": "repeated parameters are all kept, in order, without partial_parse",
+ "normaliser_version": 1,
+ "request": {
+  "method": "GET",
+  "target": "/?a=1&a=2&A=3",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "query_name", "kind_id": 2, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "query", "kind_id": 1, "name": "a", "raw": "1", "decoded": "1"},
+  {"kind": "query_name", "kind_id": 2, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "query", "kind_id": 1, "name": "a", "raw": "2", "decoded": "2"},
+  {"kind": "query_name", "kind_id": 2, "name": "A", "raw": "A", "decoded": "A"},
+  {"kind": "query", "kind_id": 1, "name": "A", "raw": "3", "decoded": "3"}
+ ]
+}

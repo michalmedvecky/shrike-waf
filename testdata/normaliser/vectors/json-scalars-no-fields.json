@@ -1,0 +1,25 @@
+{
+ "name": "json-scalars-no-fields",
+ "description": "valid numbers, booleans, null and empty containers give no field",
+ "normaliser_version": 1,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"n\":-1.5e+3,\"t\":true,\"f\":false,\"z\":null,\"e\":[],\"o\":{}}",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json_name", "kind_id": 8, "name": "n", "raw": "n", "decoded": "n"},
+  {"kind": "json_name", "kind_id": 8, "name": "t", "raw": "t", "decoded": "t"},
+  {"kind": "json_name", "kind_id": 8, "name": "f", "raw": "f", "decoded": "f"},
+  {"kind": "json_name", "kind_id": 8, "name": "z", "raw": "z", "decoded": "z"},
+  {"kind": "json_name", "kind_id": 8, "name": "e", "raw": "e", "decoded": "e"},
+  {"kind": "json_name", "kind_id": 8, "name": "o", "raw": "o", "decoded": "o"}
+ ]
+}

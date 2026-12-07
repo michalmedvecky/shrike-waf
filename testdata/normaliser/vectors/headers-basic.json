@@ -1,0 +1,40 @@
+{
+ "name": "headers-basic",
+ "description": "transport headers are skipped, the rest keep order, case and repeats, and values are percent-decoded",
+ "normaliser_version": 1,
+ "request": {
+  "method": "GET",
+  "target": "/",
+  "headers": [
+   ["Host", "example.com"],
+   ["User-Agent", "Mozilla/5.0"],
+   ["Accept", "*/*"],
+   ["Content-Length", "0"],
+   ["Connection", "keep-alive"],
+   ["Accept-Encoding", "gzip"],
+   ["Transfer-Encoding", "chunked"],
+   ["Keep-Alive", "300"],
+   ["TE", "trailers"],
+   ["Trailer", "X"],
+   ["Upgrade", "h2c"],
+   ["Proxy-Connection", "close"],
+   ["Referer", "http://x/?q=%27"],
+   ["x-custom", "a+b"],
+   ["X-Dup", "1"],
+   ["X-Dup", "2"],
+   ["HOST", "again"]
+  ],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "header", "kind_id": 3, "name": "User-Agent", "raw": "Mozilla/5.0", "decoded": "Mozilla/5.0"},
+  {"kind": "header", "kind_id": 3, "name": "Accept", "raw": "*/*", "decoded": "*/*"},
+  {"kind": "header", "kind_id": 3, "name": "Referer", "raw": "http://x/?q=%27", "decoded": "http://x/?q='"},
+  {"kind": "header", "kind_id": 3, "name": "x-custom", "raw": "a+b", "decoded": "a+b"},
+  {"kind": "header", "kind_id": 3, "name": "X-Dup", "raw": "1", "decoded": "1"},
+  {"kind": "header", "kind_id": 3, "name": "X-Dup", "raw": "2", "decoded": "2"}
+ ]
+}

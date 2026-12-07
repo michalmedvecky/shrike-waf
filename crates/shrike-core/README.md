@@ -1,6 +1,7 @@
 # shrike-core
 
-Transaction model and engine interface shared by the daemon and all engines.
+Transaction model, engine interface and normaliser shared by the daemon and
+all engines.
 
 Owner: team 1. Specified in sections 3 and 4 of the
 [spec](../../dev-docs/spec/spec.md). This crate is contract C1; see
@@ -18,13 +19,41 @@ Owner: team 1. Specified in sections 3 and 4 of the
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason`. |
 | `engine` | `EngineFactory`, `Engine`, `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `ConfigError`. |
 | `store` | `StateStore`, `ArtifactStore`, `ArtifactRef`, `MetricsRegistry` and its series handles. |
+| `normaliser` | `normalise`, `decode` and the limits: builds the normalised view (spec 3.2). Contract C5, [dev-docs/contracts/normaliser.md](../../dev-docs/contracts/normaliser.md). |
 
-Everything is also re-exported at the crate root.
+Everything except `normaliser` is also re-exported at the crate root.
+
+## Normaliser
+
+`Transaction::parsed()` calls the normaliser; `normaliser::normalise` does
+the same from a request's parts, for the Python bindings
+([bindings/python](../../bindings/python/README.md)) and tests. Its behaviour
+is pinned by the golden vectors in
+[testdata/normaliser](../../testdata/normaliser/README.md)
+(`tests/normaliser.rs`), and fuzzed by the `normalise_*` targets in `fuzz/`
+(`scripts/check fuzz`).
+
+It is on the request path, so every change needs the benchmark:
+
+```sh
+cargo bench -p shrike-core --bench normaliser [case name filter]
+```
+
+It prints the median and 99th percentile time per request for typical
+requests and for hostile ones at the default 128 KiB body limit. Indicative
+numbers (Apple M2, one core, `cargo bench`, 2026-12-07; quote your own with
+the machine, spec 14.4):
+
+| Case | Size | Median |
+| --- | --- | --- |
+| `get_typical` (query, 9 headers, cookies) | 469 B | 0.7 µs |
+| `form_login` | 512 B | 0.8 µs |
+| `json_4k` (217 fields) | 2.7 KB | 18 µs |
+| `multipart_16k_file` | 17 KB | 16 µs |
+| worst hostile case (`hostile_multipart_lookalikes`) | 128 KiB | 0.31 ms |
 
 ## What is not in it yet
 
-- The normaliser (work package W3). Until it lands, `Transaction::parsed()`
-  returns an empty view and `NORMALISER_VERSION` is 0.
 - The pipeline (W4): policy order, modes, exceptions, deadlines, fail modes,
   panic isolation.
 - Implementations of the store and metrics traits: they belong to the daemon

@@ -1,0 +1,23 @@
+{
+ "name": "json-root-array",
+ "description": "array elements are named by index",
+ "normaliser_version": 1,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "[\"a\",[\"b\"],{\"c\":\"d\"}]",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json", "kind_id": 7, "name": "[0]", "raw": "a", "decoded": "a"},
+  {"kind": "json", "kind_id": 7, "name": "[1][0]", "raw": "b", "decoded": "b"},
+  {"kind": "json_name", "kind_id": 8, "name": "[2].c", "raw": "c", "decoded": "c"},
+  {"kind": "json", "kind_id": 7, "name": "[2].c", "raw": "d", "decoded": "d"}
+ ]
+}

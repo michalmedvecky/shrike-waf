@@ -1,7 +1,7 @@
 //! The normalised view: the flat list of fields engines inspect (spec 3.2).
 //!
-//! This module defines the types only. The normaliser that fills them is work
-//! package W3; until it lands, every view is empty.
+//! This module defines the types. The normaliser that fills them is in
+//! [`normaliser`](crate::normaliser) (contract C5).
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -15,9 +15,9 @@ use crate::transaction::{BodyState, Request};
 ///
 /// Raised on any change to the fields the normaliser produces. Model bundles
 /// record the version they were trained with, and an engine refuses a bundle
-/// whose version differs (spec 9.3). 0 means "no normaliser yet": the views
-/// are empty.
-pub const NORMALISER_VERSION: u32 = 0;
+/// whose version differs (spec 9.3). 0 meant "no normaliser yet" (empty
+/// views); 1 is the first normaliser (work package W3, contract C5).
+pub const NORMALISER_VERSION: u32 = 1;
 
 /// Where in the request a field comes from (spec 3.2).
 ///
@@ -407,17 +407,14 @@ impl NormalisedView {
 }
 
 /// Builds the view of a request. `headers_view` is the view built before the
-/// body arrived, if any; the result must start with its fields.
-///
-/// Placeholder until work package W3: returns an empty view and does no
-/// normalisation.
+/// body arrived, if any; the result starts with its fields.
 pub(crate) fn build(
-    _request: &Request,
-    _body: &Bytes,
-    _body_state: BodyState,
-    _headers_view: Option<&NormalisedView>,
+    request: &Request,
+    body: &Bytes,
+    body_state: BodyState,
+    headers_view: Option<&NormalisedView>,
 ) -> NormalisedView {
-    NormalisedView::default()
+    crate::normaliser::build(request, body, body_state, headers_view)
 }
 
 #[cfg(test)]
@@ -604,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn no_normaliser_yet() {
-        assert_eq!(NORMALISER_VERSION, 0);
+    fn normaliser_version() {
+        assert_eq!(NORMALISER_VERSION, 1);
     }
 }

@@ -1,0 +1,26 @@
+{
+ "name": "query-edge-pairs",
+ "description": "empty pairs are skipped, a pair without = has an empty value, only the first = splits, and ; is not a separator",
+ "normaliser_version": 1,
+ "request": {
+  "method": "GET",
+  "target": "/?flag&&a=&=v&b=1=2&c=1;d=2&",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "query_name", "kind_id": 2, "name": "flag", "raw": "flag", "decoded": "flag"},
+  {"kind": "query", "kind_id": 1, "name": "flag", "raw": "", "decoded": ""},
+  {"kind": "query_name", "kind_id": 2, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "query", "kind_id": 1, "name": "a", "raw": "", "decoded": ""},
+  {"kind": "query_name", "kind_id": 2, "name": "", "raw": "", "decoded": ""},
+  {"kind": "query", "kind_id": 1, "name": "", "raw": "v", "decoded": "v"},
+  {"kind": "query_name", "kind_id": 2, "name": "b", "raw": "b", "decoded": "b"},
+  {"kind": "query", "kind_id": 1, "name": "b", "raw": "1=2", "decoded": "1=2"},
+  {"kind": "query_name", "kind_id": 2, "name": "c", "raw": "c", "decoded": "c"},
+  {"kind": "query", "kind_id": 1, "name": "c", "raw": "1;d=2", "decoded": "1;d=2"}
+ ]
+}

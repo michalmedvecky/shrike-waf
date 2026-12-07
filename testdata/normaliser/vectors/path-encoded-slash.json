@@ -1,0 +1,16 @@
+{
+ "name": "path-encoded-slash",
+ "description": "an encoded slash decodes to a slash, which can form dot segments",
+ "normaliser_version": 1,
+ "request": {
+  "method": "GET",
+  "target": "/a%2f..%2fb",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/a%2f..%2fb", "decoded": "/a/../b"}
+ ]
+}

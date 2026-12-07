@@ -1,0 +1,31 @@
+{
+ "name": "json-nested",
+ "description": "every key is a json_name field and every string leaf a json field, named by its path; numbers, booleans and null give no field",
+ "normaliser_version": 1,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"user\":{\"name\":\"O'Brien\",\"tags\":[\"a\",\"b\"],\"age\":3,\"ok\":true,\"n\":null,\"address\":[{\"city\":\"X\"}]}}",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json_name", "kind_id": 8, "name": "user", "raw": "user", "decoded": "user"},
+  {"kind": "json_name", "kind_id": 8, "name": "user.name", "raw": "name", "decoded": "name"},
+  {"kind": "json", "kind_id": 7, "name": "user.name", "raw": "O'Brien", "decoded": "O'Brien"},
+  {"kind": "json_name", "kind_id": 8, "name": "user.tags", "raw": "tags", "decoded": "tags"},
+  {"kind": "json", "kind_id": 7, "name": "user.tags[0]", "raw": "a", "decoded": "a"},
+  {"kind": "json", "kind_id": 7, "name": "user.tags[1]", "raw": "b", "decoded": "b"},
+  {"kind": "json_name", "kind_id": 8, "name": "user.age", "raw": "age", "decoded": "age"},
+  {"kind": "json_name", "kind_id": 8, "name": "user.ok", "raw": "ok", "decoded": "ok"},
+  {"kind": "json_name", "kind_id": 8, "name": "user.n", "raw": "n", "decoded": "n"},
+  {"kind": "json_name", "kind_id": 8, "name": "user.address", "raw": "address", "decoded": "address"},
+  {"kind": "json_name", "kind_id": 8, "name": "user.address[0].city", "raw": "city", "decoded": "city"},
+  {"kind": "json", "kind_id": 7, "name": "user.address[0].city", "raw": "X", "decoded": "X"}
+ ]
+}

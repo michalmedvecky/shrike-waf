@@ -1,0 +1,20 @@
+{
+ "name": "multipart-filename-star",
+ "description": "filename* counts as a filename, kept undecoded, and sets partial_parse",
+ "normaliser_version": 1,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data; boundary=XyZ"]
+  ],
+  "body": "--XyZ\r\nContent-Disposition: form-data; name=f; filename*=UTF-8''x.php\r\n\r\ndata\r\n--XyZ--",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
+  {"kind": "multipart", "kind_id": 9, "name": "f", "raw": "UTF-8''x.php", "decoded": "UTF-8''x.php"}
+ ]
+}

@@ -1,0 +1,20 @@
+{
+ "name": "json-root-string",
+ "description": "a string at the root has an empty name",
+ "normaliser_version": 1,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": " \"abc\" ",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json", "kind_id": 7, "name": "", "raw": "abc", "decoded": "abc"}
+ ]
+}

@@ -1,17 +1,20 @@
 #!/bin/sh
 # Runs the checks CI runs.
 #
-# Usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]
+# Usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]
 #        scripts/check openapi    (admin API lint; needs Node.js and npm)
 #        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
 #        scripts/check fuzz [seconds per target] [target...]
+#                          (targets: decode roundtrip normalise_request
+#                          normalise_json normalise_multipart; default all)
 #        scripts/check fuzz-cmin [target...]   (minimise fuzz/corpus/<target>)
 #        scripts/check deny-prep               (used by the CI deny job)
 #
 # CI calls the same steps, so a green run here means a green run there
 # (except the second architecture, which only CI covers). `fuzz` is not part
 # of `all`: it needs the nightly toolchain below and cargo-fuzz
-# (`cargo install cargo-fuzz --version 0.13.2 --locked`).
+# (`cargo install cargo-fuzz --version 0.13.2 --locked`). `golden` and
+# `python` need Python 3 (3.10 or later for `python`).
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -21,6 +24,7 @@ FUZZ_TOOLCHAIN=nightly-2026-12-03
 fmt() {
     cargo fmt --all --check
     cargo fmt --manifest-path fuzz/Cargo.toml --check
+    cargo fmt --manifest-path bindings/python/Cargo.toml --check
 }
 lint()  { cargo clippy --workspace --all-targets --locked -- -D warnings; }
 test_() { cargo test --workspace --locked; }
@@ -56,6 +60,21 @@ deny() {
     cargo deny --locked check
     # fuzz/ is its own workspace: check its dependencies too.
     cargo deny --manifest-path fuzz/Cargo.toml --config target/fuzz-deny.toml --locked check
+    # So is bindings/python/ (the Python module of contract C5).
+    cargo deny --manifest-path bindings/python/Cargo.toml --locked check
+}
+python_() {
+    # Python bindings (contract C5): lint, build the extension module, and
+    # check it against every golden vector of testdata/normaliser/ (the Rust
+    # normaliser runs the same vectors in `test`). Needs Python 3.10 or later.
+    m=bindings/python/Cargo.toml
+    cargo clippy --manifest-path "$m" --all-targets --locked --features extension-module -- -D warnings
+    cargo build --manifest-path "$m" --release --locked --features extension-module
+    pytmp="$(mktemp -d)"
+    trap 'rm -rf "${tmp:-}" "$pytmp"' EXIT
+    lib=bindings/python/target/release/libshrike_core_py
+    if [ -f "$lib.so" ]; then cp "$lib.so" "$pytmp/shrike_core.abi3.so"; else cp "$lib.dylib" "$pytmp/shrike_core.abi3.so"; fi
+    PYTHONPATH="$pytmp" python3 -B -m unittest discover -s bindings/python/tests -t bindings/python/tests
 }
 golden() {
     # The golden frames must be exactly what generate.py writes
@@ -67,6 +86,12 @@ golden() {
        ! diff -r "$tmp/invalid" testdata/proto/invalid >/dev/null; then
         echo "testdata/proto differs from generate.py output: run python3 testdata/proto/generate.py" >&2
         diff -r "$tmp" testdata/proto | grep -v '^Only in testdata/proto: ' >&2 || true
+        exit 1
+    fi
+    # The same for the normaliser vectors (testdata/normaliser/README.md).
+    python3 testdata/normaliser/generate.py "$tmp/normaliser" >/dev/null
+    if ! diff -r "$tmp/normaliser/vectors" testdata/normaliser/vectors >&2; then
+        echo "testdata/normaliser differs from generate.py output: run python3 testdata/normaliser/generate.py" >&2
         exit 1
     fi
 }
@@ -87,27 +112,62 @@ openapi() {
         dev-docs/contracts/admin-api/openapi.yaml
 }
 
+FUZZ_TARGETS="decode roundtrip normalise_request normalise_json normalise_multipart"
+
 fuzz_seeds() {
-    # Seed corpus: the golden valid frames as raw bytes (testdata/proto/README.md).
+    # Seed corpora, one directory per input format: the golden valid frames
+    # as raw bytes for the protocol targets (testdata/proto/README.md), and
+    # the golden normaliser vectors in the input format of each normaliser
+    # target (described at the top of fuzz/fuzz_targets/normalise_*.rs).
     python3 - <<'EOF'
-import json, pathlib
-out = pathlib.Path("fuzz/seeds")
-out.mkdir(exist_ok=True)
+import json, pathlib, shutil
+root = pathlib.Path("fuzz/seeds")
+shutil.rmtree(root, ignore_errors=True)
 def wire(v):
     if isinstance(v, str):
         return bytes.fromhex(v)
     if isinstance(v, list):
         return b"".join(wire(s) for s in v)
     return bytes.fromhex(v["repeat"]) * v["count"]
+(root / "proto").mkdir(parents=True)
 for f in sorted(pathlib.Path("testdata/proto/valid").glob("*.json")):
-    (out / (f.stem + ".bin")).write_bytes(wire(json.loads(f.read_text())["hex"]))
+    (root / "proto" / (f.stem + ".bin")).write_bytes(wire(json.loads(f.read_text())["hex"]))
+def val(v):
+    if isinstance(v, str):
+        return v.encode()
+    if "hex" in v:
+        return bytes.fromhex(v["hex"])
+    return v["repeat"].encode() * v["count"]
+for t in ("normalise_request", "normalise_json", "normalise_multipart"):
+    (root / t).mkdir()
+for f in sorted(pathlib.Path("testdata/normaliser/vectors").glob("*.json")):
+    r = json.loads(f.read_text())["request"]
+    headers = [(val(n), val(v)) for n, v in r["headers"]]
+    body = val(r["body"])
+    lines = b"".join(n + b":" + v + b"\n" for n, v in headers)
+    (root / "normalise_request" / (f.stem + ".bin")).write_bytes(
+        val(r["target"]) + b"\n" + lines + b"\n" + body)
+    ct = [v for n, v in headers if n.lower() == b"content-type"][:1]
+    media = ct[0].split(b";")[0].strip().lower() if ct else b""
+    if media.endswith(b"json"):
+        (root / "normalise_json" / (f.stem + ".bin")).write_bytes(body)
+    if media == b"multipart/form-data":
+        params = ct[0].split(b";", 1)[1].strip() if b";" in ct[0] else b""
+        (root / "normalise_multipart" / (f.stem + ".bin")).write_bytes(params + b"\n" + body)
 EOF
+}
+
+fuzz_seed_dir() {
+    case "$1" in
+        decode|roundtrip) echo fuzz/seeds/proto ;;
+        *) echo "fuzz/seeds/$1" ;;
+    esac
 }
 
 fuzz() {
     secs="${1:-300}"
     [ "$#" -gt 0 ] && shift
-    targets="${*:-decode roundtrip}"
+    targets="${*:-$FUZZ_TARGETS}"
     fuzz_seeds
     # cargo-fuzz has no --locked: fail here if fuzz/Cargo.lock is stale,
     # then build offline so nothing is re-resolved.
@@ -115,9 +175,10 @@ fuzz() {
     for t in $targets; do
         echo "fuzzing $t for ${secs}s"
         mkdir -p "fuzz/corpus/$t"
-        # 128 KiB covers the largest REQ_BODY frame and keeps runs fast.
+        # 128 KiB covers the largest REQ_BODY frame and the default body
+        # limit (spec 6.3), and keeps runs fast.
         CARGO_NET_OFFLINE=true cargo "+$FUZZ_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$t" \
-            "fuzz/corpus/$t" fuzz/seeds -- \
+            "fuzz/corpus/$t" "$(fuzz_seed_dir "$t")" -- \
             -max_total_time="$secs" -max_len=131072 -print_final_stats=1
     done
 }
@@ -125,7 +186,7 @@ fuzz() {
 fuzz_cmin() {
     # Keeps only the corpus entries that add coverage, so the corpus the
     # nightly run saves does not grow without bound.
-    targets="${*:-decode roundtrip}"
+    targets="${*:-$FUZZ_TARGETS}"
     cargo "+$FUZZ_TOOLCHAIN" fetch --locked --manifest-path fuzz/Cargo.toml
     for t in $targets; do
         before="$(find "fuzz/corpus/$t" -type f | wc -l | tr -d " ")"
@@ -137,7 +198,7 @@ fuzz_cmin() {
 }
 
 usage() {
-    echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|all]" >&2
+    echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]" >&2
     echo "       scripts/check openapi|manifest" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
@@ -152,7 +213,8 @@ case "${1:-all}" in
     nostd) nostd ;;
     deny) deny ;;
     golden) golden ;;
-    all) fmt; lint; test_; nostd; deny; golden ;;
+    python) python_ ;;
+    all) fmt; lint; test_; nostd; deny; golden; python_ ;;
     fuzz) shift; fuzz "$@" ;;
     fuzz-cmin) shift; fuzz_cmin "$@" ;;
     deny-prep) deny_prep ;;

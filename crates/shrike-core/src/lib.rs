@@ -15,9 +15,11 @@
 //!   pipeline hands to them.
 //! - [`store`]: the services an engine gets in [`EngineDeps`]: state,
 //!   artifacts and metrics.
+//! - [`normaliser`]: builds the normalised view (spec 3.2, contract C5,
+//!   `dev-docs/contracts/normaliser.md`); also usable without a
+//!   [`Transaction`], for the Python bindings and the training pipeline.
 //!
-//! The normaliser (work package W3) and the pipeline (W4) are not here yet.
-//! Until W3 lands, [`Transaction::parsed`] returns an empty view.
+//! The pipeline (work package W4) is not here yet.
 //!
 //! # Writing an engine
 //!
@@ -85,6 +87,7 @@
 pub mod decision;
 pub mod engine;
 pub mod normalised;
+pub mod normaliser;
 pub mod phase;
 pub mod policy;
 pub mod store;

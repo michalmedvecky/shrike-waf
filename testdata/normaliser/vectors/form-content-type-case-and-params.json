@@ -1,0 +1,21 @@
+{
+ "name": "form-content-type-case-and-params",
+ "description": "the media type compares without case; parameters are ignored",
+ "normaliser_version": 1,
+ "request": {
+  "method": "POST",
+  "target": "/",
+  "headers": [
+   ["content-type", "Application/X-WWW-Form-Urlencoded ; charset=UTF-8"]
+  ],
+  "body": "a=1",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "header", "kind_id": 3, "name": "content-type", "raw": "Application/X-WWW-Form-Urlencoded ; charset=UTF-8", "decoded": "Application/X-WWW-Form-Urlencoded ; charset=UTF-8"},
+  {"kind": "form_name", "kind_id": 6, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "form", "kind_id": 5, "name": "a", "raw": "1", "decoded": "1"}
+ ]
+}

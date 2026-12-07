@@ -1,0 +1,29 @@
+{
+ "name": "cookies",
+ "description": "Cookie headers become cookie fields in their place: pairs split on ;, spaces trimmed, a pair without = has an empty name, no plus rule",
+ "normaliser_version": 1,
+ "request": {
+  "method": "GET",
+  "target": "/",
+  "headers": [
+   ["Cookie", "a=1; b=%27x; c ;=d; e=\"q\" ;; f = g ;p=a+b"],
+   ["X-Mid", "m"],
+   ["cookie", "h=2"]
+  ],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "cookie", "kind_id": 4, "name": "a", "raw": "1", "decoded": "1"},
+  {"kind": "cookie", "kind_id": 4, "name": "b", "raw": "%27x", "decoded": "'x"},
+  {"kind": "cookie", "kind_id": 4, "name": "", "raw": "c", "decoded": "c"},
+  {"kind": "cookie", "kind_id": 4, "name": "", "raw": "d", "decoded": "d"},
+  {"kind": "cookie", "kind_id": 4, "name": "e", "raw": "\"q\"", "decoded": "\"q\""},
+  {"kind": "cookie", "kind_id": 4, "name": "f", "raw": "g", "decoded": "g"},
+  {"kind": "cookie", "kind_id": 4, "name": "p", "raw": "a+b", "decoded": "a+b"},
+  {"kind": "header", "kind_id": 3, "name": "X-Mid", "raw": "m", "decoded": "m"},
+  {"kind": "cookie", "kind_id": 4, "name": "h", "raw": "2", "decoded": "2"}
+ ]
+}

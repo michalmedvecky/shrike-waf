@@ -1,0 +1,17 @@
+{
+ "name": "body-raw-no-content-type",
+ "description": "a body without a content type is one body_raw field",
+ "normaliser_version": 1,
+ "request": {
+  "method": "POST",
+  "target": "/",
+  "headers": [],
+  "body": "a=1",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "a=1", "decoded": "a=1"}
+ ]
+}
