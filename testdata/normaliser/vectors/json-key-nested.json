@@ -1,0 +1,27 @@
+{
+ "name": "json-key-nested",
+ "description": "plain keys are joined with dots: {\"a\":{\"b\":..}} is a.b, and {\"a.b\":..} is [\"a.b\"]",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"a\":{\"b\":\"1\"},\"a.b\":\"2\",\"x\":[{\"y.z\":\"3\"}]}",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json_name", "kind_id": 8, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "json_name", "kind_id": 8, "name": "a.b", "raw": "b", "decoded": "b"},
+  {"kind": "json", "kind_id": 7, "name": "a.b", "raw": "1", "decoded": "1"},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"a.b\"]", "raw": "a.b", "decoded": "a.b"},
+  {"kind": "json", "kind_id": 7, "name": "[\"a.b\"]", "raw": "2", "decoded": "2"},
+  {"kind": "json_name", "kind_id": 8, "name": "x", "raw": "x", "decoded": "x"},
+  {"kind": "json_name", "kind_id": 8, "name": "x[0][\"y.z\"]", "raw": "y.z", "decoded": "y.z"},
+  {"kind": "json", "kind_id": 7, "name": "x[0][\"y.z\"]", "raw": "3", "decoded": "3"}
+ ]
+}

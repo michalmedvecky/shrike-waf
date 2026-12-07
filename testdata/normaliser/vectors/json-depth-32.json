@@ -1,7 +1,7 @@
 {
  "name": "json-depth-32",
  "description": "32 nested containers are split into fields",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/api",

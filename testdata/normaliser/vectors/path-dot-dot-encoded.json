@@ -1,7 +1,7 @@
 {
  "name": "path-dot-dot-encoded",
  "description": "encoded dot segments decode to visible dot segments (issue #49)",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/a/%2e%2e/b",

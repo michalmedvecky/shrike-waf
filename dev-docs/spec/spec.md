@@ -126,11 +126,13 @@ The normaliser turns a request into a flat list of fields. A field has a locatio
 | `path` | The request path as one field. |
 | `query` | Each query parameter value. The parameter name is a separate field with kind `query_name`. |
 | `header` | Each header value, except those on the fixed skip list (`Host`, `Content-Length`, `Connection`, `Accept-Encoding`, and similar transport headers). |
-| `cookie` | Each cookie value. |
+| `cookie` | Each cookie value. The cookie name is a separate field with kind `cookie_name`. |
 | `form` | Each parameter of an `application/x-www-form-urlencoded` body, names as `form_name`. |
 | `json` | Each string leaf of a JSON body, named by its path, such as `user.address[0].city`. Keys as `json_name`. |
-| `multipart` | Each text part of a `multipart/form-data` body, plus each file part's filename. File contents are not inspected in the MVP. |
+| `multipart` | Each text part of a `multipart/form-data` body. The part name is a separate field with kind `multipart_name`, and a file part's filename has kind `multipart_filename`. File contents are not inspected in the MVP, except where parsers could disagree on whether a part is a file. |
 | `body_raw` | The body as one field when its content type is none of the above. |
+
+Each kind has a numeric id, shared with the model's location tokens and the training data: `path` 0, `query` 1, `query_name` 2, `header` 3, `cookie` 4, `form` 5, `form_name` 6, `json` 7, `json_name` 8, `multipart` 9, `body_raw` 10, `cookie_name` 11, `multipart_name` 12, `multipart_filename` 13. Ids are append-only and never reused.
 
 Decoding rules. There is exactly one implementation, in Rust; the training code calls it through bindings (section 10.1):
 

@@ -40,17 +40,20 @@ cargo bench -p shrike-core --bench normaliser [case name filter]
 ```
 
 It prints the median and 99th percentile time per request for typical
-requests and for hostile ones at the default 128 KiB body limit. Indicative
-numbers (Apple M2, one core, `cargo bench`, 2026-12-07; quote your own with
-the machine, spec 14.4):
+requests and for hostile ones at the default 128 KiB body limit. It is a
+small harness on the standard library, to keep criterion out of the
+dependency tree, so its numbers are **indicative**: they catch regressions
+on one machine. The reference figures for the spec 14.4 targets come from
+`shrike-bench`. Numbers from an Apple M2, one core, `cargo bench`,
+2026-12-07 (quote your own with the machine):
 
 | Case | Size | Median |
 | --- | --- | --- |
-| `get_typical` (query, 9 headers, cookies) | 469 B | 0.7 µs |
-| `form_login` | 512 B | 0.8 µs |
-| `json_4k` (217 fields) | 2.7 KB | 18 µs |
-| `multipart_16k_file` | 17 KB | 16 µs |
-| worst hostile case (`hostile_multipart_lookalikes`) | 128 KiB | 0.31 ms |
+| `get_typical` (query, 9 headers, cookies) | 469 B | 0.9 µs |
+| `form_login` | 512 B | 1.0 µs |
+| `json_4k` (221 fields) | 2.7 KB | 19 µs |
+| `multipart_16k_file` | 17 KB | 23 µs |
+| worst hostile case (`hostile_multipart_lookalikes`) | 128 KiB | 0.49 ms |
 
 ## What is not in it yet
 

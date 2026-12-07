@@ -1,7 +1,7 @@
 {
  "name": "path-encoded-slash",
  "description": "an encoded slash decodes to a slash, which can form dot segments",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/a%2f..%2fb",

@@ -1,7 +1,7 @@
 {
  "name": "query-edge-pairs",
  "description": "empty pairs are skipped, a pair without = has an empty value, only the first = splits, and ; is not a separator",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/?flag&&a=&=v&b=1=2&c=1;d=2&",

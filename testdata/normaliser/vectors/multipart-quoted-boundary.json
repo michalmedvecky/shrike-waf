@@ -1,20 +1,21 @@
 {
- "name": "multipart-preamble-epilogue",
- "description": "a quoted boundary works; the preamble and the epilogue are ignored",
- "normaliser_version": 1,
+ "name": "multipart-quoted-boundary",
+ "description": "a quoted boundary works; a blank preamble and epilogue are fine",
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/upload",
   "headers": [
    ["Content-Type", "multipart/form-data; boundary=\"a=b\""]
   ],
-  "body": "ignored preamble\r\n--a=b\r\ncontent-disposition: form-data; name=x\r\n\r\nv\r\n--a=b--\r\nignored epilogue",
+  "body": "\r\n--a=b\r\ncontent-disposition: form-data; name=x\r\n\r\nv\r\n--a=b--\r\n\r\n",
   "body_state": "complete"
  },
  "partial_parse": false,
  "fields": [
   {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
   {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=\"a=b\"", "decoded": "multipart/form-data; boundary=\"a=b\""},
+  {"kind": "multipart_name", "kind_id": 12, "name": "x", "raw": "x", "decoded": "x"},
   {"kind": "multipart", "kind_id": 9, "name": "x", "raw": "v", "decoded": "v"}
  ]
 }

@@ -1,17 +1,26 @@
 //! `multipart/form-data` bodies (RFC 7578, RFC 2046 section 5.1).
 //!
-//! Each text part gives one `multipart` field named by the part's `name`
-//! parameter with the part's content as its value. Each file part (one with
-//! a `filename` parameter) gives one `multipart` field whose value is the
-//! filename; file contents are not inspected (spec 3.2).
+//! Each part gives a `multipart_name` field (the part's `name` parameter),
+//! then a `multipart` field with the content of a text part, or a
+//! `multipart_filename` field with the filename of a file part. File
+//! contents are not inspected (spec 3.2), but only when every parser reads
+//! the part as a file: exactly one `Content-Disposition`, of type
+//! `form-data`, with a `name` and a plain `filename` parameter, and nothing
+//! else odd. Any other part with a filename gives all three fields.
 //!
 //! Strict on structure, so that what is split into fields is what the RFC
 //! means: lines end in CRLF, a delimiter is `--boundary` at the start of the
 //! body or after CRLF, followed by `--` or optional spaces and CRLF. A
 //! `--boundary` followed by anything else is content, and sets
-//! `partial_parse` because parsers disagree on it. The preamble and the
-//! epilogue are ignored, as RFC 2046 requires. When the structure is broken
-//! (no delimiter at all, a header line without a colon, headers that never
+//! `partial_parse` because parsers disagree on it.
+//!
+//! Where common parsers split the body differently, the whole body becomes
+//! one `body_raw` field and `partial_parse` is set, so that nothing they
+//! read as a field escapes inspection: a preamble or an epilogue that is not
+//! blank (PHP reads parts after the close delimiter), and `--boundary` at a
+//! line start after a bare LF or CR, or followed by a bare LF or CR (PHP and
+//! Werkzeug accept those line ends). When the structure is broken (no
+//! delimiter at all, a header line without a colon, headers that never
 //! end), the data from the start of the broken part to the end of the body
 //! becomes one `body_raw` field.
 //!
@@ -22,7 +31,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::{Out, is_ows};
+use super::{Out, Seen, charset_known, is_ows, trim};
 use crate::normalised::LocationKind;
 
 /// A parameter of a header value such as `form-data; name="a"`: the ranges
@@ -174,11 +183,63 @@ fn after(b: &[u8], at: usize) -> After {
     }
 }
 
+/// Whether the body holds `--boundary` where some parser sees a delimiter
+/// and the strict parser does not: at a line start after a bare LF or a bare
+/// CR (PHP splits lines at LF with an optional CR; Werkzeug also at CR
+/// alone), or followed by optional spaces and a bare LF or CR.
+///
+/// Linear: a candidate is checked only at the start of the body and after
+/// each CR or LF, and the bytes a failed check reads up to its mismatch hold
+/// no CR or LF (the boundary has none), so no byte is read twice by checks
+/// that end before the next candidate.
+fn loose_delimiter(b: &[u8], boundary: &[u8]) -> bool {
+    let dash = boundary.len() + 2;
+    let is_delimiter = |i: usize| b[i..].starts_with(b"--") && b[i + 2..].starts_with(boundary);
+    let mut i = 0;
+    loop {
+        if i + dash <= b.len() && is_delimiter(i) {
+            if i > 0 && (b[i - 1] == b'\r' || i < 2 || b[i - 2] != b'\r') {
+                return true;
+            }
+            let mut j = i + dash;
+            if !b[j..].starts_with(b"--") {
+                while j < b.len() && is_ows(b[j]) {
+                    j += 1;
+                }
+                match &b[j..] {
+                    [b'\n', ..] => return true,
+                    [b'\r', next, ..] if *next != b'\n' => return true,
+                    _ => {}
+                }
+            }
+        }
+        match b[i..].iter().position(|&c| c == b'\n' || c == b'\r') {
+            Some(k) => i += k + 1,
+            None => return false,
+        }
+    }
+}
+
+/// Whether `s` holds only spaces, tabs, CRs and LFs.
+fn blank(s: &[u8]) -> bool {
+    s.iter().all(|&c| matches!(c, b' ' | b'\t' | b'\r' | b'\n'))
+}
+
 /// Splits a multipart body. `complete` is false when the body was cut at the
 /// size limit; a missing close delimiter is then expected and does not set
 /// `partial_parse`.
 pub(super) fn parse(body: &Bytes, boundary: &[u8], complete: bool, out: &mut Out) {
     let b: &[u8] = body;
+    let start_len = out.fields.len();
+    // The whole body as one `body_raw` field, dropping any part fields.
+    let whole = |out: &mut Out| {
+        out.fields.truncate(start_len);
+        out.overflow(body.clone());
+    };
+    if loose_delimiter(b, boundary) {
+        whole(out);
+        return;
+    }
     let mut needle = b"\r\n--".to_vec();
     needle.extend_from_slice(boundary);
     let finder = Finder::new(needle);
@@ -214,9 +275,22 @@ pub(super) fn parse(body: &Bytes, boundary: &[u8], complete: bool, out: &mut Out
     } else {
         next(0, out).map(|(at, a)| (at + 2, a))
     };
+    // A preamble is legal (RFC 2046) but no client sends one, and PHP looks
+    // for the first delimiter line anywhere in it.
+    if let Some((at, _)) = first
+        && !blank(&b[..at])
+    {
+        whole(out);
+        return;
+    }
     let (mut part_start, mut p) = match first {
         Some((at, After::Open(p))) => (at, p),
-        Some((_, After::Close)) => return,
+        Some((at, After::Close)) => {
+            if !blank(&b[at + dash_len + 2..]) {
+                whole(out);
+            }
+            return;
+        }
         Some((_, _)) => {
             if complete {
                 out.set_partial();
@@ -229,34 +303,50 @@ pub(super) fn parse(body: &Bytes, boundary: &[u8], complete: bool, out: &mut Out
         }
     };
 
+    let mut names = Seen::default();
     loop {
         let Some(part) = headers(b, p) else {
             out.overflow(body.slice(part_start..));
             return;
         };
-        if part.malformed {
+        if part.malformed || part.encoded {
             out.set_partial();
         }
         let (end, following) = match next(part.content, out) {
             Some((at, a)) => (at, Some(a)),
             None => (b.len(), None),
         };
-        if out.room() == 0 {
+        // Only a part that every parser reads as a file is not inspected.
+        let file_only = part.filename.is_some() && !part.malformed;
+        let need = match (&part.filename, file_only) {
+            (Some(_), false) => 3,
+            _ => 2,
+        };
+        if out.room() < need {
             out.overflow(body.slice(part_start..));
             return;
         }
-        let name = part.name.map_or_else(Bytes::new, |r| body.slice(r));
-        let raw = match part.filename {
-            Some(r) => body.slice(r),
-            None => body.slice(part.content..end),
-        };
-        out.push_named(LocationKind::Multipart, LocationKind::Multipart, &name, raw);
+        let raw_name = part.name.map_or_else(Bytes::new, |r| body.slice(r));
+        let name = out.push_name(LocationKind::MultipartName, raw_name, &mut names);
+        if let Some(r) = part.filename {
+            out.push(LocationKind::MultipartFilename, name.clone(), body.slice(r));
+        }
+        if !file_only {
+            out.push(LocationKind::Multipart, name, body.slice(part.content..end));
+        }
         match following {
             Some(After::Open(n)) => {
                 part_start = end + 2;
                 p = n;
             }
-            Some(After::Close) => return,
+            Some(After::Close) => {
+                // An epilogue is legal (RFC 2046), but PHP keeps reading
+                // parts after the close delimiter.
+                if !blank(&b[end + 2 + dash_len + 2..]) {
+                    whole(out);
+                }
+                return;
+            }
             Some(After::End | After::Not) | None => {
                 if complete {
                     out.set_partial();
@@ -275,9 +365,15 @@ struct Part {
     filename: Option<Range<usize>>,
     /// Where the content starts.
     content: usize,
-    /// Something was off (no `Content-Disposition`, no `name`, a repeated
-    /// parameter, `filename*`, a backslash in a quoted value).
+    /// Parsers may disagree on the part's name or on whether it is a file:
+    /// no `Content-Disposition` or more than one, a type other than
+    /// `form-data`, no `name`, a repeated parameter, `filename*`, a
+    /// backslash in a quoted value.
     malformed: bool,
+    /// The content is not the bytes the backend reads: a `charset` other
+    /// than the known ones, or a `Content-Transfer-Encoding` other than
+    /// `7bit`, `8bit` or `binary`.
+    encoded: bool,
 }
 
 /// Reads part headers from `p` up to and including the empty line. `None`
@@ -288,6 +384,7 @@ fn headers(b: &[u8], mut p: usize) -> Option<Part> {
         filename: None,
         content: 0,
         malformed: false,
+        encoded: false,
     };
     let mut disposition = false;
     loop {
@@ -305,13 +402,22 @@ fn headers(b: &[u8], mut p: usize) -> Option<Part> {
         let colon = line.iter().position(|&c| c == b':')?;
         let name = &line[..colon];
         let name_end = name.iter().rposition(|&c| !is_ows(c)).map_or(0, |i| i + 1);
-        if name[..name_end].eq_ignore_ascii_case(b"content-disposition") {
+        let name = &name[..name_end];
+        let (vs, ve) = trim(b, p + colon + 1, eol);
+        if name.eq_ignore_ascii_case(b"content-disposition") {
             if disposition {
                 part.malformed = true;
             } else {
                 disposition = true;
                 disposition_params(b, p + colon + 1, eol, &mut part);
             }
+        } else if name.eq_ignore_ascii_case(b"content-type") {
+            part.encoded |= !charset_known(&b[vs..ve]);
+        } else if name.eq_ignore_ascii_case(b"content-transfer-encoding") {
+            let v = &b[vs..ve];
+            part.encoded |= ![&b"7bit"[..], b"8bit", b"binary"]
+                .iter()
+                .any(|e| v.eq_ignore_ascii_case(e));
         }
         p = eol + 2;
     }

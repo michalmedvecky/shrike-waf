@@ -71,7 +71,8 @@ class Interface(unittest.TestCase):
         self.assertEqual(
             shrike_core.LOCATION_KINDS,
             ("path", "query", "query_name", "header", "cookie", "form",
-             "form_name", "json", "json_name", "multipart", "body_raw"),
+             "form_name", "json", "json_name", "multipart", "body_raw",
+             "cookie_name", "multipart_name", "multipart_filename"),
         )
         self.assertEqual(shrike_core.MAX_FIELDS, 512)
         self.assertEqual(shrike_core.MAX_JSON_DEPTH, 32)

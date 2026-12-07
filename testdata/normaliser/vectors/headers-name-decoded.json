@@ -1,7 +1,7 @@
 {
  "name": "headers-name-decoded",
  "description": "header names are decoded like values",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/",

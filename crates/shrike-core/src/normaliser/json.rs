@@ -194,11 +194,7 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
                     out.set_partial();
                 }
                 path.reset(top);
-                if !path.bytes.is_empty() {
-                    path.bytes.push(b'.');
-                }
-                path.bytes.extend_from_slice(&key);
-                path.utf8 &= std::str::from_utf8(&key).is_ok();
+                path.push_key(&key);
                 let name = path.name(out);
                 out.push_decoded(LocationKind::JsonName, name, raw, key);
                 pos = skip_ws(b, end);
@@ -263,6 +259,33 @@ impl Default for Path {
 }
 
 impl Path {
+    /// Appends an object key: `.key` (no `.` at the start of the path), or
+    /// `["key"]` with `"` and `\` escaped by a backslash when the key is
+    /// empty or holds `.`, `[`, `]`, `"` or `\`, so that `{"a.b":1}` and
+    /// `{"a":{"b":1}}` get different names.
+    fn push_key(&mut self, key: &[u8]) {
+        if !key.is_empty()
+            && !key
+                .iter()
+                .any(|b| matches!(b, b'.' | b'[' | b']' | b'"' | b'\\'))
+        {
+            if !self.bytes.is_empty() {
+                self.bytes.push(b'.');
+            }
+            self.bytes.extend_from_slice(key);
+        } else {
+            self.bytes.extend_from_slice(b"[\"");
+            for &b in key {
+                if matches!(b, b'"' | b'\\') {
+                    self.bytes.push(b'\\');
+                }
+                self.bytes.push(b);
+            }
+            self.bytes.extend_from_slice(b"\"]");
+        }
+        self.utf8 &= std::str::from_utf8(key).is_ok();
+    }
+
     /// Back to the path of container `c`.
     fn reset(&mut self, c: &Container) {
         self.bytes.truncate(c.path_len);

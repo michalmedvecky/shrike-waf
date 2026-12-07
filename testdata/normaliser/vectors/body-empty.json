@@ -1,7 +1,7 @@
 {
  "name": "body-empty",
  "description": "an empty body gives no field",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/",

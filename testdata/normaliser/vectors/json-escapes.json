@@ -1,7 +1,7 @@
 {
  "name": "json-escapes",
  "description": "JSON escapes are resolved, surrogate pairs become UTF-8, then percent-decoding applies",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/api",

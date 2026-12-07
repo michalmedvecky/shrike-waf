@@ -1,7 +1,7 @@
 {
  "name": "decode-plus-once",
  "description": "in query values plus becomes a space once, before percent-decoding; a decoded plus stays a plus",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/?q=a+b%2Bc+%252B",

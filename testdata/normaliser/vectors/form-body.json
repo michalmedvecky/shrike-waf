@@ -1,7 +1,7 @@
 {
  "name": "form-body",
  "description": "a urlencoded body gives form_name and form fields",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/login",

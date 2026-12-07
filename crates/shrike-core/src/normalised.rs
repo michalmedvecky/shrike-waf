@@ -16,8 +16,9 @@ use crate::transaction::{BodyState, Request};
 /// Raised on any change to the fields the normaliser produces. Model bundles
 /// record the version they were trained with, and an engine refuses a bundle
 /// whose version differs (spec 9.3). 0 meant "no normaliser yet" (empty
-/// views); 1 is the first normaliser (work package W3, contract C5).
-pub const NORMALISER_VERSION: u32 = 1;
+/// views); 2 is the first normaliser that shipped (work package W3, contract
+/// C5; 1 was its first review round, never used to train a model).
+pub const NORMALISER_VERSION: u32 = 2;
 
 /// Where in the request a field comes from (spec 3.2).
 ///
@@ -52,17 +53,26 @@ pub enum LocationKind {
     Json,
     /// A key of a JSON body.
     JsonName,
-    /// A text part of a `multipart/form-data` body, or a file part's
-    /// filename. File contents are not inspected in the MVP.
+    /// The content of a text part of a `multipart/form-data` body, named by
+    /// the part's name. File contents are not inspected in the MVP, unless
+    /// the part is not unambiguously a file (contract C5).
     Multipart,
     /// The body as one field with an empty name, when its content type is
     /// none of the above, or the rest of the request once a limit was hit.
     BodyRaw,
+    /// A cookie name, as a field of its own (like `query_name`).
+    CookieName,
+    /// The name of a `multipart/form-data` part, as a field of its own (like
+    /// `form_name`).
+    MultipartName,
+    /// The filename of a `multipart/form-data` file part, named by the part's
+    /// name.
+    MultipartFilename,
 }
 
 impl LocationKind {
     /// Every location kind, in the order of their ids.
-    pub const ALL: [LocationKind; 11] = [
+    pub const ALL: [LocationKind; 14] = [
         LocationKind::Path,
         LocationKind::Query,
         LocationKind::QueryName,
@@ -74,6 +84,9 @@ impl LocationKind {
         LocationKind::JsonName,
         LocationKind::Multipart,
         LocationKind::BodyRaw,
+        LocationKind::CookieName,
+        LocationKind::MultipartName,
+        LocationKind::MultipartFilename,
     ];
 
     /// The name used in config, API and events.
@@ -90,12 +103,16 @@ impl LocationKind {
             LocationKind::JsonName => "json_name",
             LocationKind::Multipart => "multipart",
             LocationKind::BodyRaw => "body_raw",
+            LocationKind::CookieName => "cookie_name",
+            LocationKind::MultipartName => "multipart_name",
+            LocationKind::MultipartFilename => "multipart_filename",
         }
     }
 
     /// The kind's fixed numeric id: `path` 0, `query` 1, `query_name` 2,
     /// `header` 3, `cookie` 4, `form` 5, `form_name` 6, `json` 7,
-    /// `json_name` 8, `multipart` 9, `body_raw` 10.
+    /// `json_name` 8, `multipart` 9, `body_raw` 10, `cookie_name` 11,
+    /// `multipart_name` 12, `multipart_filename` 13.
     ///
     /// The ids are shared with the model's location tokens (spec 9.2) and the
     /// Python bindings (spec 10.1). They are append-only: an id is never
@@ -113,6 +130,9 @@ impl LocationKind {
             LocationKind::JsonName => 8,
             LocationKind::Multipart => 9,
             LocationKind::BodyRaw => 10,
+            LocationKind::CookieName => 11,
+            LocationKind::MultipartName => 12,
+            LocationKind::MultipartFilename => 13,
         }
     }
 
@@ -451,7 +471,9 @@ mod tests {
         }
         assert_eq!(LocationKind::Header.as_u8(), 3);
         assert_eq!(LocationKind::BodyRaw.as_u8(), 10);
-        assert_eq!(LocationKind::from_u8(11), None);
+        assert_eq!(LocationKind::from_u8(11), Some(LocationKind::CookieName));
+        assert_eq!(LocationKind::MultipartFilename.as_u8(), 13);
+        assert_eq!(LocationKind::from_u8(14), None);
         assert_eq!(LocationKind::from_u8(255), None);
     }
 
@@ -602,6 +624,6 @@ mod tests {
 
     #[test]
     fn normaliser_version() {
-        assert_eq!(NORMALISER_VERSION, 1);
+        assert_eq!(NORMALISER_VERSION, 2);
     }
 }

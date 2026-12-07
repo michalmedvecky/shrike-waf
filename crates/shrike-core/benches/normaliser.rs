@@ -130,7 +130,7 @@ Content-Type: image/png\r\n\r\n",
     let json_h = browser_headers("application/json");
     let form_h = browser_headers("application/x-www-form-urlencoded");
     let mp_h = browser_headers("multipart/form-data; boundary=B");
-    let hostile: [(&'static str, &Headers, Vec<u8>); 7] = [
+    let hostile: [(&'static str, &Headers, Vec<u8>); 9] = [
         ("hostile_json_deep", &json_h, b"[".repeat(BODY_LIMIT)),
         (
             "hostile_json_many_leaves",
@@ -153,6 +153,11 @@ Content-Type: image/png\r\n\r\n",
             b"%25".repeat(BODY_LIMIT / 3),
         ),
         (
+            "hostile_form_lone_percent",
+            &form_h,
+            b"%".repeat(BODY_LIMIT),
+        ),
+        (
             "hostile_form_pairs",
             &form_h,
             b"a=1&".repeat(BODY_LIMIT / 4),
@@ -161,6 +166,11 @@ Content-Type: image/png\r\n\r\n",
             "hostile_multipart_lookalikes",
             &mp_h,
             b"\r\n--Bx".repeat(BODY_LIMIT / 6),
+        ),
+        (
+            "hostile_multipart_bare_lf",
+            &mp_h,
+            b"\n--Bx".repeat(BODY_LIMIT / 5),
         ),
         (
             "hostile_multipart_tiny_parts",

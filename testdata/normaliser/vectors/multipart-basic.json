@@ -1,7 +1,7 @@
 {
  "name": "multipart-basic",
- "description": "a text part gives its content, a file part its filename; file contents are not inspected",
- "normaliser_version": 1,
+ "description": "every part gives multipart_name; a text part then its content, a file part its filename; file contents are not inspected",
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/upload",
@@ -15,7 +15,9 @@
  "fields": [
   {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
   {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
+  {"kind": "multipart_name", "kind_id": 12, "name": "title", "raw": "title", "decoded": "title"},
   {"kind": "multipart", "kind_id": 9, "name": "title", "raw": "1%27 OR 1=1", "decoded": "1' OR 1=1"},
-  {"kind": "multipart", "kind_id": 9, "name": "file", "raw": "shell%2ephp", "decoded": "shell.php"}
+  {"kind": "multipart_name", "kind_id": 12, "name": "file", "raw": "file", "decoded": "file"},
+  {"kind": "multipart_filename", "kind_id": 13, "name": "file", "raw": "shell%2ephp", "decoded": "shell.php"}
  ]
 }

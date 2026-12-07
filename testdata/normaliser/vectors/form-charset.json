@@ -1,0 +1,21 @@
+{
+ "name": "form-charset",
+ "description": "a charset other than utf-8, us-ascii or iso-8859-1 sets partial_parse: ASP.NET decodes ibm037 (EBCDIC) bodies",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/",
+  "headers": [
+   ["Content-Type", "application/x-www-form-urlencoded; charset=ibm037"]
+  ],
+  "body": {"hex": "813df1"},
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded; charset=ibm037", "decoded": "application/x-www-form-urlencoded; charset=ibm037"},
+  {"kind": "form_name", "kind_id": 6, "name": {"hex": "81"}, "raw": {"hex": "81"}, "decoded": {"hex": "81"}},
+  {"kind": "form", "kind_id": 5, "name": {"hex": "81"}, "raw": {"hex": "f1"}, "decoded": {"hex": "f1"}}
+ ]
+}

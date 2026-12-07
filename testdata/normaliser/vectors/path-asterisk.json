@@ -1,7 +1,7 @@
 {
  "name": "path-asterisk",
  "description": "an asterisk-form target is the path",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "*",

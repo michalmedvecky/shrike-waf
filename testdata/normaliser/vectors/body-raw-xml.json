@@ -1,7 +1,7 @@
 {
  "name": "body-raw-xml",
  "description": "any other content type gives one body_raw field",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/",

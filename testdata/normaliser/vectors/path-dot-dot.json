@@ -1,7 +1,7 @@
 {
  "name": "path-dot-dot",
  "description": "dot segments are never resolved (issue #49)",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/a/../b",

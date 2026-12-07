@@ -176,10 +176,13 @@ fuzz() {
         echo "fuzzing $t for ${secs}s"
         mkdir -p "fuzz/corpus/$t"
         # 128 KiB covers the largest REQ_BODY frame and the default body
-        # limit (spec 6.3), and keeps runs fast.
+        # limit (spec 6.3), and keeps runs fast. Every target is linear, so
+        # one input taking 2 s (about a thousand times the slowest known
+        # input, under ASan) is a regression, and so is 2 GB of memory.
         CARGO_NET_OFFLINE=true cargo "+$FUZZ_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$t" \
             "fuzz/corpus/$t" "$(fuzz_seed_dir "$t")" -- \
-            -max_total_time="$secs" -max_len=131072 -print_final_stats=1
+            -max_total_time="$secs" -max_len=131072 -timeout=2 -rss_limit_mb=2048 \
+            -print_final_stats=1
     done
 }
 

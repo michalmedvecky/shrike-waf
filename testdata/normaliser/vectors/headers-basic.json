@@ -1,7 +1,7 @@
 {
  "name": "headers-basic",
  "description": "transport headers are skipped, the rest keep order, case and repeats, and values are percent-decoded",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/",

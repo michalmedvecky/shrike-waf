@@ -1,0 +1,20 @@
+{
+ "name": "multipart-boundary-comma",
+ "description": "an unquoted boundary holding a comma is ambiguous: PHP ends it at the comma",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data; boundary=a,b"]
+  ],
+  "body": "--a\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--a--\r\n--b\r\nContent-Disposition: form-data; name=x\r\n\r\nok\r\n--b--",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=a,b", "decoded": "multipart/form-data; boundary=a,b"},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "--a\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--a--\r\n--b\r\nContent-Disposition: form-data; name=x\r\n\r\nok\r\n--b--", "decoded": "--a\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--a--\r\n--b\r\nContent-Disposition: form-data; name=x\r\n\r\nok\r\n--b--"}
+ ]
+}

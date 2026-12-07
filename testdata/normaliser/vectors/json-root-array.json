@@ -1,7 +1,7 @@
 {
  "name": "json-root-array",
  "description": "array elements are named by index",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/api",

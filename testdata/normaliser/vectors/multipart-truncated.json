@@ -1,7 +1,7 @@
 {
  "name": "multipart-truncated",
  "description": "a truncated body without a close delimiter does not set partial_parse",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/upload",
@@ -15,6 +15,7 @@
  "fields": [
   {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
   {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
+  {"kind": "multipart_name", "kind_id": 12, "name": "a", "raw": "a", "decoded": "a"},
   {"kind": "multipart", "kind_id": 9, "name": "a", "raw": "val", "decoded": "val"}
  ]
 }

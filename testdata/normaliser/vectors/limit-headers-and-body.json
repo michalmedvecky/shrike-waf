@@ -1,7 +1,7 @@
 {
  "name": "limit-headers-and-body",
  "description": "when the fields before the body are full, the whole body is the last body_raw field",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/",

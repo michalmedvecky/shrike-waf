@@ -1,7 +1,7 @@
 {
  "name": "json-malformed",
  "description": "on a syntax error the data from the bad token on is one body_raw field and partial_parse is set",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/api",

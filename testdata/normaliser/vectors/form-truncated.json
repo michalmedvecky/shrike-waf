@@ -1,7 +1,7 @@
 {
  "name": "form-truncated",
  "description": "a truncated form body is split as far as it goes, without partial_parse",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/",

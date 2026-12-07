@@ -90,7 +90,9 @@ fn simple_get() {
             row(QueryName, "lang", "lang", "lang"),
             row(Query, "lang", "en", "en"),
             row(Header, "User-Agent", "curl/8", "curl/8"),
+            row(CookieName, "sid", "sid", "sid"),
             row(Cookie, "sid", "x%20y", "x y"),
+            row(CookieName, "theme", "theme", "theme"),
             row(Cookie, "theme", "dark", "dark"),
         ]
     );
@@ -260,29 +262,31 @@ fn json_long_paths_are_cut_without_copying_them() {
 #[test]
 fn multipart() {
     let ct: &[(&[u8], &[u8])] = &[(b"Content-Type", b"multipart/form-data; boundary=XX")];
-    let body = b"preamble\r\n--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1%27\r\n\
+    let body = b"--XX\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\n1%27\r\n\
 --XX  \r\ncontent-disposition: form-data; name=\"f\"; filename=\"x%2ephp\"\r\n\
-Content-Type: text/plain\r\n\r\n<?php\r\n--XXY\r\n--XX--\r\nepilogue";
+Content-Type: text/plain\r\n\r\n<?php\r\n--XXY\r\n--XX--\r\n";
     let v = view(b"/", ct, body);
     assert_eq!(
         rows(&v)[2..],
         [
+            row(MultipartName, "a", "a", "a"),
             row(Multipart, "a", "1%27", "1'"),
-            row(Multipart, "f", "x%2ephp", "x.php"),
+            row(MultipartName, "f", "f", "f"),
+            row(MultipartFilename, "f", "x%2ephp", "x.php"),
         ]
     );
     assert!(v.partial_parse(), "--XXY inside content");
 
-    let clean = b"--XX\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--XX--";
+    let clean = b"\r\n--XX\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n--XX--\r\n\r\n";
     let v = view(b"/", ct, clean);
-    assert_eq!(rows(&v)[2..], [row(Multipart, "a", "v", "v")]);
-    assert!(!v.partial_parse());
-
-    let lf = b"--XX\nContent-Disposition: form-data; name=a\n\nv\n--XX--";
-    let v = view(b"/", ct, lf);
-    assert_eq!(v.fields()[2].kind, BodyRaw);
-    assert_eq!(&v.fields()[2].raw[..], lf);
-    assert!(v.partial_parse());
+    assert_eq!(
+        rows(&v)[2..],
+        [
+            row(MultipartName, "a", "a", "a"),
+            row(Multipart, "a", "v", "v")
+        ]
+    );
+    assert!(!v.partial_parse(), "a blank preamble and epilogue are fine");
 
     let broken = b"--XX\r\nno colon here\r\n\r\nv\r\n--XX--";
     let v = view(b"/", ct, broken);
@@ -299,8 +303,122 @@ Content-Type: text/plain\r\n\r\n<?php\r\n--XXY\r\n--XX--\r\nepilogue";
     assert!(!truncated.partial_parse());
     assert_eq!(
         rows(&truncated)[2..],
-        [row(Multipart, "a", "value", "value")]
+        [
+            row(MultipartName, "a", "a", "a"),
+            row(Multipart, "a", "value", "value")
+        ]
     );
+
+    let dup = b"--XX\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n\
+--XX\r\nContent-Disposition: form-data; name=a\r\n\r\n2\r\n--XX--";
+    assert!(view(b"/", ct, dup).partial_parse(), "a repeated name");
+}
+
+/// Bodies that PHP, Werkzeug or Go split differently: the whole body becomes
+/// one `body_raw` field, so nothing they read as a field escapes inspection.
+#[test]
+fn multipart_whole_body_when_parsers_disagree() {
+    let ct: &[(&[u8], &[u8])] = &[(b"Content-Type", b"multipart/form-data; boundary=b")];
+    let part = "Content-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--";
+    let file = "Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\n";
+    for body in [
+        format!("\n--b\r\n{part}\r\n--b--\r\n"),
+        format!("junk\n--b\r\n{part}\r\n--b--"),
+        format!("junk\r\n--b\r\n{part}\r\n--b--"),
+        format!("--b\r\n{file}hello\n--b\r\n{part}\r\n--b--"),
+        format!("--b\r\n{file}hello\r--b\r\n{part}\r\n--b--"),
+        format!("--b\r\n{file}hello\r\n--b\n{part}\r\n--b--"),
+        format!("--b\r\n{part}\r\n--b--\r\n--b\r\n{part}\r\n--b--"),
+        format!("--b\r\n{part}\r\n--b--\r\nepilogue"),
+    ] {
+        let v = view(b"/", ct, body.as_bytes());
+        assert!(v.partial_parse(), "{body:?}");
+        assert_eq!(rows(&v)[2..], [row(BodyRaw, "", &body, &body)], "{body:?}");
+    }
+    // `--b` inside a line is content for every parser.
+    let inline = format!("--b\r\n{part} x--b\r\n--b--");
+    assert!(!view(b"/", ct, inline.as_bytes()).partial_parse());
+}
+
+#[test]
+fn multipart_file_parts_are_skipped_only_when_unambiguous() {
+    let ct: &[(&[u8], &[u8])] = &[(b"Content-Type", b"multipart/form-data; boundary=b")];
+    let body = b"--b\r\nContent-Disposition: form-data; name=\"q\"; filename*=utf-8''x\r\n\r\npay\r\n--b--";
+    let v = view(b"/", ct, body);
+    assert_eq!(
+        rows(&v)[2..],
+        [
+            row(MultipartName, "q", "q", "q"),
+            row(MultipartFilename, "q", "utf-8''x", "utf-8''x"),
+            row(Multipart, "q", "pay", "pay"),
+        ]
+    );
+    assert!(v.partial_parse());
+    let body = b"--b\r\nContent-Disposition: form-data; name=\"q\"; filename=\"x\"\r\n\
+Content-Disposition: form-data; name=\"q\"\r\n\r\npay\r\n--b--";
+    let v = view(b"/", ct, body);
+    assert_eq!(v.fields().len(), 5);
+    assert_eq!(&v.fields()[4].raw[..], b"pay");
+    let body = b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\
+Content-Transfer-Encoding: base64\r\n\r\ncGF5\r\n--b--";
+    assert!(view(b"/", ct, body).partial_parse(), "a transfer encoding");
+    let body = b"--b\r\nContent-Disposition: form-data; name=\"q\"\r\n\
+Content-Type: text/plain; charset=utf-7\r\n\r\n+ACc-\r\n--b--";
+    assert!(view(b"/", ct, body).partial_parse(), "a part charset");
+}
+
+#[test]
+fn content_type_ambiguities() {
+    let body = b"--a\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\npay\r\n--a--";
+    for ct in [
+        &b"multipart/form-data; xboundary=a; boundary=b"[..],
+        b"multipart/form-data, boundary=a",
+        b"multipart/form-data; boundary=a,b",
+        b"multipart/form-data; boundary=a; x=\"boundary\"",
+        b"application/x-www-form-urlencoded,x",
+        b"application/json text",
+    ] {
+        let v = view(b"/", &[(b"Content-Type", ct)], body);
+        assert!(v.partial_parse(), "{ct:?}");
+        let whole = (BodyRaw, vec![], body.to_vec(), body.to_vec());
+        assert_eq!(rows(&v)[2..], [whole], "{ct:?}");
+    }
+    // Chrome's boundary holds the word, inside the value.
+    let chrome = b"multipart/form-data; boundary=----WebKitFormBoundaryAbC";
+    let body = b"------WebKitFormBoundaryAbC\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv\r\n------WebKitFormBoundaryAbC--\r\n";
+    assert!(!view(b"/", &[(b"Content-Type", chrome)], body).partial_parse());
+    let quoted = b"multipart/form-data; boundary=\"a,b\"";
+    let body = b"--a,b\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\nv\r\n--a,b--";
+    assert!(!view(b"/", &[(b"Content-Type", quoted)], body).partial_parse());
+}
+
+#[test]
+fn charsets_and_codings() {
+    let form = |ct: &'static [u8], extra: Option<(&'static [u8], &'static [u8])>| {
+        let mut h: Vec<(&[u8], &[u8])> = vec![(b"Content-Type", ct)];
+        h.extend(extra);
+        view(b"/", &h, b"a=1").partial_parse()
+    };
+    let f = b"application/x-www-form-urlencoded";
+    assert!(!form(f, None));
+    assert!(!form(
+        b"application/x-www-form-urlencoded; charset=UTF-8",
+        None
+    ));
+    assert!(!form(
+        b"application/x-www-form-urlencoded; charset=\"iso-8859-1\"",
+        None
+    ));
+    assert!(form(
+        b"application/x-www-form-urlencoded; charset=ibm037",
+        None
+    ));
+    assert!(form(
+        b"application/x-www-form-urlencoded; charset=utf-8; charset=utf-8",
+        None
+    ));
+    assert!(form(f, Some((b"Content-Encoding", b"gzip"))));
+    assert!(!form(f, Some((b"Content-Encoding", b"identity"))));
 }
 
 #[test]
@@ -344,9 +462,10 @@ fn field_limit_in_cookies() {
         .collect();
     let req = request(b"/", &[(b"Cookie", &cookie), (b"X-After", b"1")]);
     let v = check_invariants(&req, &Bytes::new(), BodyState::None);
-    assert_eq!(v.fields().len(), MAX_FIELDS - 1);
+    // A name and value pair needs two slots: path + 254 pairs + overflow.
+    assert_eq!(v.fields().len(), MAX_FIELDS - 2);
     let last = v.fields().last().unwrap();
-    assert!(last.raw.starts_with(b"Cookie: c509=v; c510=v"));
+    assert!(last.raw.starts_with(b"Cookie: c254=v; c255=v"));
     assert!(last.raw.ends_with(b"\r\nX-After: 1"));
 }
 
@@ -402,6 +521,8 @@ fn random_requests_keep_the_invariants() {
         b"\r\n",
         b"--B",
         b"\r\n--B",
+        b"\n--B",
+        b"\r--B",
         b"--",
         b"\xff",
         b"\xc3\xa9",
@@ -419,6 +540,8 @@ fn random_requests_keep_the_invariants() {
         b"application/json",
         b"application/x-www-form-urlencoded",
         b"multipart/form-data; boundary=B",
+        b"multipart/form-data; boundary=B; charset=utf-16",
+        b"multipart/form-data, boundary=B",
         b"text/plain",
     ];
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
@@ -469,6 +592,11 @@ fn hostile_inputs_are_bounded() {
         (
             b"multipart/form-data; boundary=B",
             b"--B\r\n".repeat(big / 5),
+        ),
+        (b"multipart/form-data; boundary=B", b"\n--B".repeat(big / 4)),
+        (
+            b"multipart/form-data; boundary=B",
+            b"--B \t".repeat(big / 5),
         ),
     ];
     for (ct, body) in cases {

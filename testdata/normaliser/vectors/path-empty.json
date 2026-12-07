@@ -1,7 +1,7 @@
 {
  "name": "path-empty",
  "description": "the path field is always present, even when empty",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "",

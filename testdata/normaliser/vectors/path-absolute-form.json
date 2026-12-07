@@ -1,7 +1,7 @@
 {
  "name": "path-absolute-form",
  "description": "an absolute-form target is taken as it is: scheme and authority stay in the path, so a path exception can never match it",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "http://example.com/a?b=1",

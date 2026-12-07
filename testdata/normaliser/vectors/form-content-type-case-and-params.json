@@ -1,7 +1,7 @@
 {
  "name": "form-content-type-case-and-params",
  "description": "the media type compares without case; parameters are ignored",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/",

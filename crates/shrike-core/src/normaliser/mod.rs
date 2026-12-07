@@ -6,20 +6,25 @@
 //! - **Order.** The `path` field first (always present, even when empty),
 //!   then `query_name` and `query` for each query parameter, then one
 //!   `header` field per header not on [`SKIPPED_HEADERS`], with `Cookie`
-//!   headers split into `cookie` fields in their place, then the body's
-//!   fields.
+//!   headers split into `cookie_name` and `cookie` fields in their place,
+//!   then the body's fields.
 //! - **Decoding** is [`decode()`]. The path keeps its dot segments: `/a/../b`
 //!   and `/a/%2e%2e/b` both decode to `/a/../b`, never to `/b`, so that the
 //!   pipeline can refuse exceptions for such paths (issue #49).
 //! - **Body** fields come from the `Content-Type` header:
 //!   `application/x-www-form-urlencoded` gives `form_name` and `form`,
 //!   `application/json` and `*/*+json` give `json_name` and `json`,
-//!   `multipart/form-data` gives `multipart`, anything else one `body_raw`.
+//!   `multipart/form-data` gives `multipart_name` and `multipart` or
+//!   `multipart_filename`, anything else one `body_raw`.
 //! - **Limits.** At most [`MAX_FIELDS`] fields and JSON depth
 //!   [`MAX_JSON_DEPTH`]. When a limit is hit, or the body is malformed, the
 //!   data that was not split into fields becomes one `body_raw` field and
 //!   `partial_parse` is set. One slot is always kept for the body, so the
 //!   fields before the body never take more than `MAX_FIELDS - 1`.
+//! - **Ambiguity.** Where common backends could read the request
+//!   differently (duplicate names, an unknown charset, a content coding,
+//!   loose multipart framing), `partial_parse` is set; where they could find
+//!   fields the normaliser does not, the data is also kept as `body_raw`.
 //!
 //! Work is linear in the size of the request and memory is bounded by a
 //! small multiple of it: there is no recursion and no backtracking.
@@ -27,6 +32,8 @@
 mod decode;
 mod json;
 mod multipart;
+
+use std::collections::HashSet;
 
 use bytes::Bytes;
 
@@ -154,18 +161,18 @@ impl Out {
         });
     }
 
-    /// Adds a field named by bytes that are decoded with the field's kind,
-    /// and returns the decoded name.
-    fn push_named(
-        &mut self,
-        name_kind: LocationKind,
-        kind: LocationKind,
-        name: &Bytes,
-        raw: Bytes,
-    ) {
-        let (decoded_name, ambiguous) = decode_bytes(name_kind, name);
+    /// Adds a name field (`query_name`, `form_name`, `cookie_name` or
+    /// `multipart_name`) from its raw bytes: named by its decoded value, which
+    /// is returned. A name already in `seen` sets `partial_parse`: duplicate
+    /// parameters are ambiguous input (spec 12.1).
+    pub(super) fn push_name(&mut self, kind: LocationKind, raw: Bytes, seen: &mut Seen) -> Bytes {
+        let (decoded, ambiguous) = decode_bytes(kind, &raw);
         self.partial |= ambiguous;
-        self.push(kind, decoded_name, raw);
+        if !seen.insert(decoded.clone()) {
+            self.partial = true;
+        }
+        self.push_decoded(kind, decoded.clone(), raw, decoded.clone());
+        decoded
     }
 
     /// Adds the `body_raw` field for data that was not split into fields
@@ -178,6 +185,33 @@ impl Out {
     }
 }
 
+/// The names seen so far in one scope, to find duplicates: a linear scan
+/// while there are few (most requests), a hash set after.
+#[derive(Default)]
+pub(super) struct Seen {
+    few: Vec<Bytes>,
+    many: HashSet<Bytes>,
+}
+
+impl Seen {
+    const FEW: usize = 16;
+
+    /// Records `name`; false when it was seen before.
+    fn insert(&mut self, name: Bytes) -> bool {
+        if self.many.is_empty() {
+            if self.few.contains(&name) {
+                return false;
+            }
+            if self.few.len() < Self::FEW {
+                self.few.push(name);
+                return true;
+            }
+            self.many.extend(self.few.drain(..));
+        }
+        self.many.insert(name)
+    }
+}
+
 fn is_skipped(name: &[u8]) -> bool {
     SKIPPED_HEADERS
         .iter()
@@ -186,7 +220,6 @@ fn is_skipped(name: &[u8]) -> bool {
 
 /// The path, query and header fields.
 fn header_part(request: &Request, out: &mut Out) {
-    out.limit = MAX_FIELDS - 2;
     let target = &request.target;
     let q = target.iter().position(|&b| b == b'?');
     out.push(
@@ -200,10 +233,13 @@ fn header_part(request: &Request, out: &mut Out) {
     let mut rest: Option<Vec<u8>> = None;
     if let Some(q) = q {
         let query = target.slice(q + 1..);
-        if let Some(at) = parameters(&query, LocationKind::QueryName, LocationKind::Query, out) {
+        let kinds = (LocationKind::QueryName, LocationKind::Query);
+        if let Some(at) = parameters(&query, kinds, out) {
             rest = Some(query[at..].to_vec());
         }
     }
+    // Cookie names seen in every `Cookie` header.
+    let mut cookie_names = Seen::default();
     for header in &request.headers {
         if is_skipped(&header.name) {
             continue;
@@ -213,7 +249,7 @@ fn header_part(request: &Request, out: &mut Out) {
             continue;
         }
         if header.name.eq_ignore_ascii_case(b"cookie") {
-            if let Some(at) = cookies(&header.value, out) {
+            if let Some(at) = cookies(&header.value, &mut cookie_names, out) {
                 let mut buf = Vec::new();
                 append_header(&mut buf, &header.name, &header.value[at..]);
                 rest = Some(buf);
@@ -224,12 +260,9 @@ fn header_part(request: &Request, out: &mut Out) {
             rest = Some(buf);
         } else {
             let Header { name, value } = header;
-            out.push_named(
-                LocationKind::Header,
-                LocationKind::Header,
-                name,
-                value.clone(),
-            );
+            let (decoded_name, ambiguous) = decode_bytes(LocationKind::Header, name);
+            out.partial |= ambiguous;
+            out.push(LocationKind::Header, decoded_name, value.clone());
         }
     }
     if let Some(buf) = rest {
@@ -251,14 +284,14 @@ fn append_header(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 /// Splits `name=value&...` (a query string or a form body) into fields.
 /// Pairs are separated by `&` only; empty pairs are skipped; a pair without
 /// `=` has an empty value. Each pair gives a name field and a value field,
-/// both named by the decoded name. Returns the offset of the first pair that
-/// did not fit, if any.
+/// both named by the decoded name; a repeated name sets `partial_parse`.
+/// Returns the offset of the first pair that did not fit, if any.
 fn parameters(
     src: &Bytes,
-    name_kind: LocationKind,
-    value_kind: LocationKind,
+    (name_kind, value_kind): (LocationKind, LocationKind),
     out: &mut Out,
 ) -> Option<usize> {
+    let mut seen = Seen::default();
     let mut start = 0;
     while start < src.len() {
         let end = src[start..]
@@ -273,9 +306,7 @@ fn parameters(
                 Some(eq) => (src.slice(start..start + eq), src.slice(start + eq + 1..end)),
                 None => (src.slice(start..end), Bytes::new()),
             };
-            let (decoded_name, ambiguous) = decode_bytes(name_kind, &name);
-            out.partial |= ambiguous;
-            out.push_decoded(name_kind, decoded_name.clone(), name, decoded_name.clone());
+            let decoded_name = out.push_name(name_kind, name, &mut seen);
             out.push(value_kind, decoded_name, value);
         }
         start = end + 1;
@@ -299,11 +330,12 @@ fn trim(s: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
     (start, end)
 }
 
-/// Splits a `Cookie` header value into `cookie` fields: pairs separated by
-/// `;`, spaces and tabs around names and values trimmed, a pair without `=`
-/// is a value with an empty name (RFC 6265bis). Returns the offset of the
-/// first pair that did not fit, if any.
-fn cookies(value: &Bytes, out: &mut Out) -> Option<usize> {
+/// Splits a `Cookie` header value into `cookie_name` and `cookie` fields:
+/// pairs separated by `;`, spaces and tabs around names and values trimmed,
+/// a pair without `=` is a value with an empty name (RFC 6265bis). A name in
+/// `seen` (from this or an earlier `Cookie` header) sets `partial_parse`.
+/// Returns the offset of the first pair that did not fit, if any.
+fn cookies(value: &Bytes, seen: &mut Seen, out: &mut Out) -> Option<usize> {
     let mut start = 0;
     while start < value.len() {
         let end = value[start..]
@@ -312,7 +344,7 @@ fn cookies(value: &Bytes, out: &mut Out) -> Option<usize> {
             .map_or(value.len(), |i| start + i);
         let (s, e) = trim(value, start, end);
         if e > s {
-            if out.room() == 0 {
+            if out.room() < 2 {
                 return Some(s);
             }
             let (name, val) = match value[s..e].iter().position(|&b| b == b'=') {
@@ -323,7 +355,8 @@ fn cookies(value: &Bytes, out: &mut Out) -> Option<usize> {
                 }
                 None => (Bytes::new(), value.slice(s..e)),
             };
-            out.push_named(LocationKind::Cookie, LocationKind::Cookie, &name, val);
+            let decoded_name = out.push_name(LocationKind::CookieName, name, seen);
+            out.push(LocationKind::Cookie, decoded_name, val);
         }
         start = end + 1;
     }
@@ -337,9 +370,46 @@ enum BodyKind {
     /// The boundary.
     Multipart(Bytes),
     Raw,
-    /// More than one `Content-Type` header, or `multipart/form-data` without
-    /// a usable boundary: one `body_raw` field and `partial_parse`.
+    /// More than one `Content-Type` header, a media type that parsers cut
+    /// differently, or `multipart/form-data` without one clear boundary: one
+    /// `body_raw` field and `partial_parse`.
     Ambiguous,
+}
+
+/// The charsets whose bytes the normaliser reads as they are.
+const KNOWN_CHARSETS: [&str; 3] = ["utf-8", "us-ascii", "iso-8859-1"];
+
+/// Whether a `Content-Type` value (of the request or of a multipart part)
+/// has parameters that parse and at most one `charset`, which is one of
+/// [`KNOWN_CHARSETS`]. Any other charset (`ibm037`, `utf-16`, `utf-7`)
+/// means the bytes do not say what the backend reads, so the caller sets
+/// `partial_parse`.
+pub(super) fn charset_known(value: &[u8]) -> bool {
+    let semi = value.iter().position(|&b| b == b';').unwrap_or(value.len());
+    let Ok(params) = multipart::parameters(value, semi) else {
+        return false;
+    };
+    let mut charsets = params
+        .iter()
+        .filter(|p| value[p.name.clone()].eq_ignore_ascii_case(b"charset"));
+    match (charsets.next(), charsets.next()) {
+        (None, _) => true,
+        (Some(p), None) => {
+            let v = &value[p.value.clone()];
+            !p.backslash
+                && KNOWN_CHARSETS
+                    .iter()
+                    .any(|c| v.eq_ignore_ascii_case(c.as_bytes()))
+        }
+        _ => false,
+    }
+}
+
+/// Whether `needle` (lowercase ASCII) occurs in `hay` at `at`, without regard
+/// to ASCII case.
+fn at_ignore_case(hay: &[u8], at: usize, needle: &[u8]) -> bool {
+    hay.get(at..at + needle.len())
+        .is_some_and(|s| s.eq_ignore_ascii_case(needle))
 }
 
 fn body_kind(request: &Request) -> BodyKind {
@@ -357,6 +427,15 @@ fn body_kind(request: &Request) -> BodyKind {
     let semi = value.iter().position(|&b| b == b';').unwrap_or(value.len());
     let (s, e) = trim(value, 0, semi);
     let media = &value[s..e];
+    // PHP (`main/SAPI.c`) cuts the media type at `;`, `,` or a space, so
+    // `multipart/form-data, boundary=x` is multipart there and not here.
+    let php_end = value[s..]
+        .iter()
+        .position(|&b| matches!(b, b';' | b',' | b' ' | b'\t'))
+        .map_or(value.len(), |i| s + i);
+    if value[s..php_end] != *media {
+        return BodyKind::Ambiguous;
+    }
     if media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded") {
         BodyKind::Form
     } else if media.eq_ignore_ascii_case(b"application/json")
@@ -366,29 +445,68 @@ fn body_kind(request: &Request) -> BodyKind {
     {
         BodyKind::Json
     } else if media.eq_ignore_ascii_case(b"multipart/form-data") {
-        let Ok(params) = multipart::parameters(value, semi) else {
-            return BodyKind::Ambiguous;
-        };
-        let mut boundaries = params
-            .iter()
-            .filter(|p| value[p.name.clone()].eq_ignore_ascii_case(b"boundary"));
-        match (boundaries.next(), boundaries.next()) {
-            (Some(p), None) if (1..=70).contains(&p.value.len()) && !p.backslash => {
-                BodyKind::Multipart(value.slice(p.value.clone()))
-            }
-            _ => BodyKind::Ambiguous,
-        }
+        multipart_boundary(value, semi)
     } else {
         BodyKind::Raw
     }
 }
 
+/// The boundary of a `multipart/form-data` content type, when there is
+/// exactly one usable `boundary` parameter and the word `boundary` occurs
+/// nowhere else: PHP takes the first `boundary` anywhere in the value
+/// (`xboundary=a; boundary=b` gives `a`) and ends an unquoted value at `,`.
+fn multipart_boundary(value: &Bytes, semi: usize) -> BodyKind {
+    let Ok(params) = multipart::parameters(value, semi) else {
+        return BodyKind::Ambiguous;
+    };
+    let mut boundaries = params
+        .iter()
+        .filter(|p| value[p.name.clone()].eq_ignore_ascii_case(b"boundary"));
+    let (Some(p), None) = (boundaries.next(), boundaries.next()) else {
+        return BodyKind::Ambiguous;
+    };
+    let v = &value[p.value.clone()];
+    let quoted = value[p.value.start - 1] == b'"';
+    // RFC 2046 boundaries hold no CR or LF; the multipart parser relies on
+    // that to stay linear.
+    if !(1..=70).contains(&v.len())
+        || p.backslash
+        || (!quoted && v.contains(&b','))
+        || v.iter().any(|&c| c == b'\r' || c == b'\n')
+    {
+        return BodyKind::Ambiguous;
+    }
+    let stray = (0..value.len()).any(|i| {
+        at_ignore_case(value, i, b"boundary")
+            && i != p.name.start
+            && !(p.value.start <= i && i + 8 <= p.value.end)
+    });
+    if stray {
+        return BodyKind::Ambiguous;
+    }
+    BodyKind::Multipart(value.slice(p.value.clone()))
+}
+
 /// The body's fields.
 fn body_part(request: &Request, body: &Bytes, state: BodyState, out: &mut Out) {
     out.limit = MAX_FIELDS - 1;
+    for h in &request.headers {
+        // Fields are split from the bytes as sent: a body sent with any
+        // content coding (`gzip`, `br`) or an unknown charset is not what the
+        // backend reads.
+        if h.name.eq_ignore_ascii_case(b"content-encoding") {
+            let (s, e) = trim(&h.value, 0, h.value.len());
+            if !h.value[s..e].eq_ignore_ascii_case(b"identity") {
+                out.set_partial();
+            }
+        } else if h.name.eq_ignore_ascii_case(b"content-type") && !charset_known(&h.value) {
+            out.set_partial();
+        }
+    }
     match body_kind(request) {
         BodyKind::Form => {
-            if let Some(at) = parameters(body, LocationKind::FormName, LocationKind::Form, out) {
+            let kinds = (LocationKind::FormName, LocationKind::Form);
+            if let Some(at) = parameters(body, kinds, out) {
                 out.overflow(body.slice(at..));
             }
         }

@@ -1,7 +1,7 @@
 {
  "name": "json-depth-33",
  "description": "the 33rd nested container and everything after it is one body_raw field",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/api",

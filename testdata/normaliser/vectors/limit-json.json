@@ -1,7 +1,7 @@
 {
  "name": "limit-json",
  "description": "past the field limit the rest of a JSON body, from the value that did not fit, is one body_raw field",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/",

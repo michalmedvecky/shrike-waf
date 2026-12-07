@@ -1,7 +1,7 @@
 {
  "name": "json-nested",
  "description": "every key is a json_name field and every string leaf a json field, named by its path; numbers, booleans and null give no field",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/api",

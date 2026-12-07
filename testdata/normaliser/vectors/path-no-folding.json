@@ -1,7 +1,7 @@
 {
  "name": "path-no-folding",
  "description": "no case folding and no Unicode normalisation",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/%41%61/e%CC%81/%C3%A9",

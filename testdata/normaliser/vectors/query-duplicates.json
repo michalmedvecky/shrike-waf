@@ -1,7 +1,7 @@
 {
  "name": "query-duplicates",
- "description": "repeated parameters are all kept, in order, without partial_parse",
- "normaliser_version": 1,
+ "description": "repeated parameters are all kept, in order, and set partial_parse (spec 12.1); names compare as decoded bytes, with case",
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/?a=1&a=2&A=3",
@@ -9,7 +9,7 @@
   "body": "",
   "body_state": "none"
  },
- "partial_parse": false,
+ "partial_parse": true,
  "fields": [
   {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
   {"kind": "query_name", "kind_id": 2, "name": "a", "raw": "a", "decoded": "a"},

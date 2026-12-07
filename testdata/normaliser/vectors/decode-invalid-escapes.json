@@ -1,7 +1,7 @@
 {
  "name": "decode-invalid-escapes",
  "description": "invalid escapes are kept literally",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "GET",
   "target": "/?x=%zz%4%%41&y=%",

@@ -1,0 +1,26 @@
+{
+ "name": "json-key-quoted",
+ "description": "a key holding . [ ] \" or \\, or an empty key, is written as [\"key\"] with \" and \\ escaped, so it cannot be mistaken for a nested path",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"a.b\":{\"c\":\"1\"},\"\":\"2\",\"q\\\"[\":\"3\"}",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"a.b\"]", "raw": "a.b", "decoded": "a.b"},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"a.b\"].c", "raw": "c", "decoded": "c"},
+  {"kind": "json", "kind_id": 7, "name": "[\"a.b\"].c", "raw": "1", "decoded": "1"},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"\"]", "raw": "", "decoded": ""},
+  {"kind": "json", "kind_id": 7, "name": "[\"\"]", "raw": "2", "decoded": "2"},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"q\\\"[\"]", "raw": "q\\\"[", "decoded": "q\"["},
+  {"kind": "json", "kind_id": 7, "name": "[\"q\\\"[\"]", "raw": "3", "decoded": "3"}
+ ]
+}

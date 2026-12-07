@@ -1,7 +1,7 @@
 {
  "name": "body-two-content-types",
  "description": "two Content-Type headers are ambiguous: one body_raw field and partial_parse",
- "normaliser_version": 1,
+ "normaliser_version": 2,
  "request": {
   "method": "POST",
   "target": "/",

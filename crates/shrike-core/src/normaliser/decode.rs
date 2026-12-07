@@ -54,8 +54,10 @@ pub fn decode(kind: LocationKind, value: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes a raw value held in `Bytes`. Returns the decoded bytes (a cheap
-/// clone of `raw` when nothing changed) and whether the value held a lone
-/// surrogate escape, which parsers disagree on (`json` kinds only).
+/// clone of `raw` when nothing changed) and whether the value is ambiguous:
+/// it held a lone surrogate escape, which parsers disagree on (`json` kinds
+/// only), or a percent escape is left after [`MAX_DECODE_ROUNDS`] rounds,
+/// which a backend that decodes once more would read differently.
 pub(super) fn decode_bytes(kind: LocationKind, raw: &Bytes) -> (Bytes, bool) {
     match decode_inner(scheme(kind), raw) {
         (Some(v), ambiguous) => (Bytes::from(v), ambiguous),
@@ -80,6 +82,7 @@ fn decode_inner(scheme: Scheme, input: &[u8]) -> (Option<Vec<u8>>, bool) {
         }
         _ => None,
     };
+    let mut rounds = 0;
     for _ in 0..MAX_DECODE_ROUNDS {
         if !buf.as_deref().unwrap_or(input).contains(&b'%') {
             break;
@@ -88,6 +91,12 @@ fn decode_inner(scheme: Scheme, input: &[u8]) -> (Option<Vec<u8>>, bool) {
         if !percent_round(v) {
             break;
         }
+        rounds += 1;
+    }
+    // A round that decodes nothing leaves no escape, so one can be left only
+    // when every round decoded something.
+    if rounds == MAX_DECODE_ROUNDS && buf.as_deref().is_some_and(has_escape) {
+        ambiguous = true;
     }
     (buf, ambiguous)
 }
@@ -99,6 +108,12 @@ fn hex(b: u8) -> Option<u8> {
         b'A'..=b'F' => Some(b - b'A' + 10),
         _ => None,
     }
+}
+
+/// Whether `s` holds a `%` followed by two hex digits.
+fn has_escape(s: &[u8]) -> bool {
+    s.windows(3)
+        .any(|w| w[0] == b'%' && hex(w[1]).is_some() && hex(w[2]).is_some())
 }
 
 /// One round of percent-decoding, in place. Returns whether an escape was
@@ -266,6 +281,15 @@ mod tests {
         let raw = Bytes::from_static(b"plain value");
         let (out, _) = decode_bytes(LocationKind::Header, &raw);
         assert_eq!(out.as_ptr(), raw.as_ptr());
+    }
+
+    #[test]
+    fn escape_left_after_three_rounds_is_ambiguous() {
+        let amb = |s: &'static [u8]| decode_bytes(LocationKind::Path, &Bytes::from_static(s)).1;
+        assert!(amb(b"%25252527"), "%27 left");
+        assert!(!amb(b"%252527"), "decoded in three rounds");
+        assert!(!amb(b"%252525zz"), "%zz is no escape");
+        assert!(!amb(b"%41%42"));
     }
 
     #[test]

@@ -23,12 +23,13 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 # Keep in step with NORMALISER_VERSION in crates/shrike-core. Raising it means
 # every model bundle must be retrained (spec 3.2, 9.3).
-NORMALISER_VERSION = 1
+NORMALISER_VERSION = 2
 
 KIND_IDS = {
     "path": 0, "query": 1, "query_name": 2, "header": 3, "cookie": 4,
     "form": 5, "form_name": 6, "json": 7, "json_name": 8, "multipart": 9,
-    "body_raw": 10,
+    "body_raw": 10, "cookie_name": 11, "multipart_name": 12,
+    "multipart_filename": 13,
 }
 
 MAX_FIELDS = 512
@@ -138,6 +139,12 @@ case("path-plus-kept", "plus is a space only in query and form values",
 case("path-invalid-utf8",
      "invalid UTF-8, raw or percent-encoded, is kept as bytes",
      b"/\xff\xfe%c3%28", [f("path", "", b"/\xff\xfe%c3%28", b"/\xff\xfe\xc3\x28")])
+case("path-escape-left",
+     "an escape left after three decoding rounds sets partial_parse: a "
+     "backend that decodes once more sees a dot segment",
+     "/health/%2525252e%2525252e/admin",
+     [f("path", "", "/health/%2525252e%2525252e/admin", "/health/%2e%2e/admin")],
+     partial=True)
 case("path-no-folding",
      "no case folding and no Unicode normalisation", "/%41%61/e%CC%81/%C3%A9",
      [f("path", "", "/%41%61/e%CC%81/%C3%A9", "/Aa/e\u0301/\u00e9")])
@@ -146,9 +153,14 @@ case("path-no-folding",
 
 case("decode-three-rounds",
      "percent-decoding repeats until nothing changes, at most three rounds",
-     "/?a=%252527&b=%25252527",
+     "/?a=%252527&b=%252525zz",
      [PATH_ROOT, f("query_name", "a", "a"), f("query", "a", "%252527", "'"),
-      f("query_name", "b", "b"), f("query", "b", "%25252527", "%27")])
+      f("query_name", "b", "b"), f("query", "b", "%252525zz", "%zz")])
+case("decode-escape-left",
+     "an escape left after three rounds stays and sets partial_parse",
+     "/?b=%25252527",
+     [PATH_ROOT, f("query_name", "b", "b"), f("query", "b", "%25252527", "%27")],
+     partial=True)
 case("decode-invalid-escapes", "invalid escapes are kept literally",
      "/?x=%zz%4%%41&y=%",
      [PATH_ROOT, f("query_name", "x", "x"), f("query", "x", "%zz%4%%41", "%zz%4%A"),
@@ -174,11 +186,13 @@ case("query-edge-pairs",
 case("query-empty", "a lone ? or only separators give no query fields",
      "/?&&", [PATH_ROOT])
 case("query-duplicates",
-     "repeated parameters are all kept, in order, without partial_parse",
+     "repeated parameters are all kept, in order, and set partial_parse "
+     "(spec 12.1); names compare as decoded bytes, with case",
      "/?a=1&a=2&A=3",
      [PATH_ROOT, f("query_name", "a", "a"), f("query", "a", "1"),
       f("query_name", "a", "a"), f("query", "a", "2"),
-      f("query_name", "A", "A"), f("query", "A", "3")])
+      f("query_name", "A", "A"), f("query", "A", "3")],
+     partial=True)
 case("query-names-decoded",
      "parameter names are decoded like values and name both fields",
      "/?a%5B%5D=1&b+c=2",
@@ -205,15 +219,28 @@ case("headers-basic",
 case("headers-name-decoded", "header names are decoded like values", "/",
      [PATH_ROOT, header("X-AA", "v")], headers=[("X-A%41", "v")])
 case("cookies",
-     "Cookie headers become cookie fields in their place: pairs split on ;, "
-     "spaces trimmed, a pair without = has an empty name, no plus rule",
+     "Cookie headers become cookie_name and cookie fields in their place: "
+     "pairs split on ;, spaces trimmed, a pair without = has an empty name, "
+     "no plus rule",
      "/",
-     [PATH_ROOT, f("cookie", "a", "1"), f("cookie", "b", "%27x", "'x"),
-      f("cookie", "", "c"), f("cookie", "", "d"), f("cookie", "e", '"q"'),
-      f("cookie", "f", "g"), f("cookie", "p", "a+b"), header("X-Mid", "m"),
-      f("cookie", "h", "2")],
-     headers=[("Cookie", 'a=1; b=%27x; c ;=d; e="q" ;; f = g ;p=a+b'),
-              ("X-Mid", "m"), ("cookie", "h=2")])
+     [PATH_ROOT, f("cookie_name", "a", "a"), f("cookie", "a", "1"),
+      f("cookie_name", "b", "b"), f("cookie", "b", "%27x", "'x"),
+      f("cookie_name", "", ""), f("cookie", "", "c"),
+      f("cookie_name", "e", "e"), f("cookie", "e", '"q"'),
+      f("cookie_name", "f", "f"), f("cookie", "f", "g"),
+      f("cookie_name", "p", "p"), f("cookie", "p", "a+b"),
+      header("X-Mid", "m"),
+      f("cookie_name", "h1", "h%31", "h1"), f("cookie", "h1", "2")],
+     headers=[("Cookie", 'a=1; b=%27x; c ;e="q" ;; f = g ;p=a+b'),
+              ("X-Mid", "m"), ("cookie", "h%31=2")])
+case("cookies-duplicates",
+     "a cookie name repeated, in one Cookie header or across several, sets "
+     "partial_parse (spec 12.1)",
+     "/",
+     [PATH_ROOT, f("cookie_name", "a", "a"), f("cookie", "a", "1"),
+      f("cookie_name", "b", "b"), f("cookie", "b", "2"),
+      f("cookie_name", "a", "a"), f("cookie", "a", "3")],
+     headers=[("Cookie", "a=1"), ("Cookie", "b=2; a=3")], partial=True)
 
 # --- form bodies ------------------------------------------------------------
 
@@ -234,6 +261,34 @@ case("form-content-type-case-and-params",
       f("form_name", "a", "a"), f("form", "a", "1")],
      headers=[("content-type", "Application/X-WWW-Form-Urlencoded ; charset=UTF-8")],
      body="a=1")
+case("form-charset",
+     "a charset other than utf-8, us-ascii or iso-8859-1 sets partial_parse: "
+     "ASP.NET decodes ibm037 (EBCDIC) bodies",
+     "/",
+     [PATH_ROOT,
+      header("Content-Type", "application/x-www-form-urlencoded; charset=ibm037"),
+      f("form_name", b"\x81", b"\x81"), f("form", b"\x81", b"\xf1")],
+     headers=[("Content-Type", "application/x-www-form-urlencoded; charset=ibm037")],
+     body=b"\x81=\xf1", partial=True)
+case("form-content-encoding",
+     "any Content-Encoding other than identity sets partial_parse: the fields "
+     "are split from the coded bytes",
+     "/",
+     [PATH_ROOT, FORM_H, header("Content-Encoding", "gzip"),
+      f("form_name", "a", "a"), f("form", "a", "1")],
+     headers=[FORM, ("Content-Encoding", "gzip")], body="a=1", partial=True)
+case("form-duplicates", "a repeated form name sets partial_parse", "/",
+     [PATH_ROOT, FORM_H, f("form_name", "a", "a"), f("form", "a", "1"),
+      f("form_name", "a", "a"), f("form", "a", "2")],
+     headers=[FORM], body="a=1&a=2", partial=True)
+case("form-media-type-comma",
+     "PHP cuts the media type at ; , or a space, so a type followed by , or "
+     "a space is ambiguous: one body_raw field and partial_parse",
+     "/",
+     [PATH_ROOT, header("Content-Type", "application/x-www-form-urlencoded,x"),
+      f("body_raw", "", "a=1")],
+     headers=[("Content-Type", "application/x-www-form-urlencoded,x")],
+     body="a=1", partial=True)
 case("form-truncated",
      "a truncated form body is split as far as it goes, without partial_parse",
      "/",
@@ -298,12 +353,25 @@ json_case("json-root-array", "array elements are named by index",
           '["a",["b"],{"c":"d"}]',
           [f("json", "[0]", "a"), f("json", "[1][0]", "b"),
            f("json_name", "[2].c", "c"), f("json", "[2].c", "d")])
-json_case("json-key-with-dot",
-          "keys are joined with dots as they are; a key holding a dot is "
-          "ambiguous in the path and not escaped",
-          '{"a.b":{"c":"1"}}',
-          [f("json_name", "a.b", "a.b"), f("json_name", "a.b.c", "c"),
-           f("json", "a.b.c", "1")])
+json_case("json-key-quoted",
+          "a key holding . [ ] \" or \\, or an empty key, is written as "
+          "[\"key\"] with \" and \\ escaped, so it cannot be mistaken for a "
+          "nested path",
+          '{"a.b":{"c":"1"},"":"2","q\\"[":"3"}',
+          [f("json_name", '["a.b"]', "a.b"), f("json_name", '["a.b"].c', "c"),
+           f("json", '["a.b"].c', "1"),
+           f("json_name", '[""]', ""), f("json", '[""]', "2"),
+           f("json_name", '["q\\"["]', 'q\\"[', 'q"['),
+           f("json", '["q\\"["]', "3")])
+json_case("json-key-nested",
+          "plain keys are joined with dots: {\"a\":{\"b\":..}} is a.b, and "
+          "{\"a.b\":..} is [\"a.b\"]",
+          '{"a":{"b":"1"},"a.b":"2","x":[{"y.z":"3"}]}',
+          [f("json_name", "a", "a"), f("json_name", "a.b", "b"),
+           f("json", "a.b", "1"),
+           f("json_name", '["a.b"]', "a.b"), f("json", '["a.b"]', "2"),
+           f("json_name", "x", "x"), f("json_name", 'x[0]["y.z"]', "y.z"),
+           f("json", 'x[0]["y.z"]', "3")])
 json_case("json-scalars-no-fields",
           "valid numbers, booleans, null and empty containers give no field",
           '{"n":-1.5e+3,"t":true,"f":false,"z":null,"e":[],"o":{}}',
@@ -354,61 +422,149 @@ def mp_case(name, description, body, fields, partial=False, body_state=None,
          headers=[ct], body=body, body_state=body_state, partial=partial)
 
 
+def mp_name(name, raw=None):
+    return f("multipart_name", name, name if raw is None else raw, name)
+
+
 mp_case("multipart-basic",
-        "a text part gives its content, a file part its filename; file "
-        "contents are not inspected",
+        "every part gives multipart_name; a text part then its content, a "
+        "file part its filename; file contents are not inspected",
         "--XyZ\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\n"
         "1%27 OR 1=1\r\n"
         "--XyZ\r\nContent-Disposition: form-data; name=\"file\"; "
         "filename=\"shell%2ephp\"\r\nContent-Type: application/x-php\r\n\r\n"
         "<?php system($_GET['c']); ?>\r\n--XyZ--\r\n",
-        [f("multipart", "title", "1%27 OR 1=1", "1' OR 1=1"),
-         f("multipart", "file", "shell%2ephp", "shell.php")])
-mp_case("multipart-preamble-epilogue",
-        "a quoted boundary works; the preamble and the epilogue are ignored",
-        "ignored preamble\r\n--a=b\r\ncontent-disposition: form-data; name=x\r\n"
-        "\r\nv\r\n--a=b--\r\nignored epilogue",
-        [f("multipart", "x", "v")],
+        [mp_name("title"), f("multipart", "title", "1%27 OR 1=1", "1' OR 1=1"),
+         mp_name("file"),
+         f("multipart_filename", "file", "shell%2ephp", "shell.php")])
+mp_case("multipart-quoted-boundary",
+        "a quoted boundary works; a blank preamble and epilogue are fine",
+        "\r\n--a=b\r\ncontent-disposition: form-data; name=x\r\n"
+        "\r\nv\r\n--a=b--\r\n\r\n",
+        [mp_name("x"), f("multipart", "x", "v")],
         content_type='multipart/form-data; boundary="a=b"')
+mp_case("multipart-chrome-boundary",
+        "the word boundary inside the boundary value is not ambiguous",
+        "------WebKitFormBoundaryx7\r\nContent-Disposition: form-data; "
+        "name=a\r\n\r\nv\r\n------WebKitFormBoundaryx7--\r\n",
+        [mp_name("a"), f("multipart", "a", "v")],
+        content_type="multipart/form-data; boundary=----WebKitFormBoundaryx7")
+MP_Q = "Content-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--"
+MP_FILE = ("Content-Disposition: form-data; name=\"f\"; filename=\"a.txt\""
+           "\r\n\r\n")
+for name, description, body in [
+    ("multipart-preamble",
+     "a preamble that is not blank makes the whole body one body_raw field: "
+     "PHP looks for the first delimiter line anywhere in it",
+     "ignored?\r\n--XyZ\r\n" + MP_Q + "\r\n--XyZ--"),
+    ("multipart-epilogue",
+     "an epilogue that is not blank makes the whole body one body_raw field",
+     "--XyZ\r\n" + MP_Q + "\r\n--XyZ--\r\nignored?"),
+    ("multipart-part-after-close",
+     "PHP keeps reading parts after the close delimiter: the whole body is "
+     "one body_raw field",
+     "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nok\r\n--XyZ--"
+     "\r\n--XyZ\r\n" + MP_Q + "\r\n--XyZ--"),
+    ("multipart-lf-only",
+     "delimiters need CRLF; PHP, Werkzeug and Go also accept bare LF, so a "
+     "delimiter after a bare LF makes the whole body one body_raw field",
+     "--XyZ\nContent-Disposition: form-data; name=a\n\nv\n--XyZ--\n"),
+    ("multipart-bare-lf-start",
+     "a body starting with LF and a delimiter is one body_raw field",
+     "\n--XyZ\r\n" + MP_Q + "\r\n--XyZ--\r\n"),
+    ("multipart-junk-then-lf",
+     "junk, a bare LF and a delimiter: one body_raw field",
+     "junk\n--XyZ\r\n" + MP_Q + "\r\n--XyZ--"),
+    ("multipart-hidden-part-lf",
+     "a part hidden in file content after a bare LF, which other parsers "
+     "split as a text field: the whole body is one body_raw field",
+     "--XyZ\r\n" + MP_FILE + "hello\n--XyZ\r\n" + MP_Q + "\r\n--XyZ--"),
+    ("multipart-hidden-part-cr",
+     "a delimiter after a bare CR (Werkzeug splits lines at CR): one body_raw "
+     "field",
+     "--XyZ\r\n" + MP_FILE + "hello\r--XyZ\r\n" + MP_Q + "\r\n--XyZ--"),
+    ("multipart-delimiter-bare-lf",
+     "a delimiter line ended by a bare LF: one body_raw field",
+     "--XyZ\r\n" + MP_FILE + "hello\r\n--XyZ \n" + MP_Q + "\r\n--XyZ--"),
+]:
+    mp_case(name, description, body, [f("body_raw", "", body)], partial=True)
+X_BODY = ("--a\r\n" + MP_Q + "\r\n--a--\r\n--b\r\nContent-Disposition: "
+          "form-data; name=x\r\n\r\nok\r\n--b--")
+mp_case("multipart-stray-boundary",
+        "boundary anywhere else in the content type is ambiguous: PHP takes "
+        "the first match, here inside xboundary",
+        X_BODY, [f("body_raw", "", X_BODY)], partial=True,
+        content_type="multipart/form-data; xboundary=a; boundary=b")
+mp_case("multipart-boundary-comma",
+        "an unquoted boundary holding a comma is ambiguous: PHP ends it at the "
+        "comma",
+        X_BODY, [f("body_raw", "", X_BODY)], partial=True,
+        content_type="multipart/form-data; boundary=a,b")
+mp_case("multipart-media-type-comma",
+        "multipart/form-data followed by a comma is ambiguous: PHP reads it "
+        "as multipart",
+        X_BODY, [f("body_raw", "", X_BODY)], partial=True,
+        content_type="multipart/form-data, boundary=a")
 mp_case("multipart-no-boundary",
         "multipart without a boundary is one body_raw field",
         "--XyZ\r\n\r\n", [f("body_raw", "", "--XyZ\r\n\r\n")], partial=True,
         content_type="multipart/form-data")
-mp_case("multipart-lf-only",
-        "delimiters need CRLF: a body with bare LF has no delimiter and is one "
-        "body_raw field",
-        "--XyZ\nContent-Disposition: form-data; name=a\n\nv\n--XyZ--\n",
-        [f("body_raw", "",
-           "--XyZ\nContent-Disposition: form-data; name=a\n\nv\n--XyZ--\n")],
-        partial=True)
 mp_case("multipart-unterminated",
         "a complete body without a close delimiter sets partial_parse",
         "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nvalue",
-        [f("multipart", "a", "value")], partial=True)
+        [mp_name("a"), f("multipart", "a", "value")], partial=True)
 mp_case("multipart-truncated",
         "a truncated body without a close delimiter does not set partial_parse",
         "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\nval",
-        [f("multipart", "a", "val")], body_state="truncated")
+        [mp_name("a"), f("multipart", "a", "val")], body_state="truncated")
 mp_case("multipart-filename-star",
-        "filename* counts as a filename, kept undecoded, and sets partial_parse",
+        "filename* fills the filename, kept undecoded, and sets partial_parse; "
+        "PHP ignores filename* and reads a text field, so the content is "
+        "inspected too",
         "--XyZ\r\nContent-Disposition: form-data; name=f; "
-        "filename*=UTF-8''x.php\r\n\r\ndata\r\n--XyZ--",
-        [f("multipart", "f", "UTF-8''x.php")], partial=True)
+        "filename*=UTF-8''x.php\r\n\r\n' OR 1=1--\r\n--XyZ--",
+        [mp_name("f"), f("multipart_filename", "f", "UTF-8''x.php"),
+         f("multipart", "f", "' OR 1=1--")], partial=True)
+mp_case("multipart-two-dispositions",
+        "two Content-Disposition headers: the first gives name and filename, "
+        "the content is inspected too, and partial_parse is set",
+        "--XyZ\r\nContent-Disposition: form-data; name=q; filename=x\r\n"
+        "Content-Disposition: form-data; name=q\r\n\r\n' OR 1=1--\r\n--XyZ--",
+        [mp_name("q"), f("multipart_filename", "q", "x"),
+         f("multipart", "q", "' OR 1=1--")], partial=True)
+mp_case("multipart-duplicate-names",
+        "a repeated part name sets partial_parse (spec 12.1)",
+        "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n"
+        "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n2\r\n--XyZ--",
+        [mp_name("a"), f("multipart", "a", "1"), mp_name("a"),
+         f("multipart", "a", "2")], partial=True)
+mp_case("multipart-part-charset",
+        "a part charset other than utf-8, us-ascii or iso-8859-1 sets "
+        "partial_parse",
+        "--XyZ\r\nContent-Disposition: form-data; name=a\r\n"
+        "Content-Type: text/plain; charset=utf-7\r\n\r\n+ACc-\r\n--XyZ--",
+        [mp_name("a"), f("multipart", "a", "+ACc-")], partial=True)
+mp_case("multipart-transfer-encoding",
+        "a Content-Transfer-Encoding other than 7bit, 8bit or binary sets "
+        "partial_parse",
+        "--XyZ\r\nContent-Disposition: form-data; name=a\r\n"
+        "Content-Transfer-Encoding: base64\r\n\r\nJyBPUiAxPTEtLQ==\r\n--XyZ--",
+        [mp_name("a"), f("multipart", "a", "JyBPUiAxPTEtLQ==")], partial=True)
 mp_case("multipart-boundary-lookalike",
         "--boundary followed by anything but -- or CRLF is content, and sets "
         "partial_parse",
         "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n"
         "1\r\n--XyZz\r\n2\r\n--XyZ--",
-        [f("multipart", "a", "1\r\n--XyZz\r\n2")], partial=True)
+        [mp_name("a"), f("multipart", "a", "1\r\n--XyZz\r\n2")], partial=True)
 mp_case("multipart-no-name",
         "a part without a name has an empty name and sets partial_parse",
         "--XyZ\r\nContent-Type: text/plain\r\n\r\nv\r\n--XyZ--",
-        [f("multipart", "", "v")], partial=True)
+        [mp_name(""), f("multipart", "", "v")], partial=True)
 mp_case("multipart-broken-headers",
         "a part header line without a colon makes the rest one body_raw field",
         "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n"
         "--XyZ\r\nbroken line\r\n\r\n2\r\n--XyZ--",
-        [f("multipart", "a", "1"),
+        [mp_name("a"), f("multipart", "a", "1"),
          f("body_raw", "", "--XyZ\r\nbroken line\r\n\r\n2\r\n--XyZ--")],
         partial=True)
 
@@ -504,10 +660,13 @@ part = "--B\r\nContent-Disposition: form-data; name=p{}\r\n\r\nv\r\n"
 body = "".join(part.format(i) for i in range(parts)) + "--B--"
 ct = ("Content-Type", "multipart/form-data; boundary=B")
 fields = [PATH_ROOT, header(*ct)]
-fields += [f("multipart", f"p{i}", "v") for i in range(509)]
-fields.append(f("body_raw", "",
-                "".join(part.format(i) for i in range(509, parts)) + "--B--"))
-assert len(fields) == MAX_FIELDS
+for i in range(parts):
+    if MAX_FIELDS - 1 - len(fields) < 2:
+        rest = "".join(part.format(k) for k in range(i, parts)) + "--B--"
+        break
+    fields += [f("multipart_name", f"p{i}", f"p{i}"), f("multipart", f"p{i}", "v")]
+fields.append(f("body_raw", "", rest))
+assert len(fields) == MAX_FIELDS - 1
 case("limit-multipart",
      "past the field limit the rest of a multipart body, from the delimiter of "
      "the part that did not fit, is one body_raw field",

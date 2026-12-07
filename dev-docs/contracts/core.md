@@ -143,7 +143,7 @@ invariants, so they can grow anyway.
 ## Rules for the normaliser (W3)
 
 W3 implements these; the full output rules are contract C5
-([normaliser.md](normaliser.md)), and `NORMALISER_VERSION` is now 1.
+([normaliser.md](normaliser.md)), and `NORMALISER_VERSION` is now 2.
 
 - The view built after the body arrives MUST start with exactly the fields
   of the headers-only view, in the same order, then the body's fields.
@@ -162,8 +162,11 @@ W3 implements these; the full output rules are contract C5
   bytes when the name is valid UTF-8 (so it stays text, not `name_base64`),
   at 1024 bytes otherwise (`FieldRef::truncated_name_len`).
 - `LocationKind` ids (`as_u8`, `from_u8`) are shared with the model's
-  location tokens and the Python bindings, and are append-only. The
-  normaliser golden vectors include them.
+  location tokens and the Python bindings, and are append-only: an id is
+  never reused or renumbered. The normaliser golden vectors include them.
+  The review of W3 (PR #56) added `cookie_name` (11), `multipart_name` (12)
+  and `multipart_filename` (13), approved by team 2 as the consumer; the
+  spec 3.2 table and the admin API's `LocationKind` enum list them.
 
 ## Interpretations and gaps
 
