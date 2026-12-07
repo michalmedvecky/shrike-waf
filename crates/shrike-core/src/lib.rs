@@ -17,7 +17,8 @@
 //! - [`store`]: the services an engine gets in [`EngineDeps`]: state,
 //!   artifacts and metrics.
 //! - [`pipeline`]: runs a transaction through a site's engines (spec 3.5,
-//!   3.6, 6.4). Used by the daemon; engines do not need it.
+//!   3.6, 6.4). Used by the daemon; engines do not need it. Behind the
+//!   default-on cargo feature `pipeline`, which pulls in tokio.
 //!
 //! The normaliser (work package W3) is not here yet.
 //! Until W3 lands, [`Transaction::parsed`] returns an empty view.
@@ -89,6 +90,7 @@ pub mod decision;
 pub mod engine;
 pub mod normalised;
 pub mod phase;
+#[cfg(feature = "pipeline")]
 pub mod pipeline;
 pub mod policy;
 pub mod store;

@@ -10,8 +10,9 @@
 //!
 //! A transaction then goes through a [`Run`]:
 //!
-//! 1. [`Site::start`] applies the exceptions that depend only on the method
-//!    and path, and fixes the deadline.
+//! 1. [`Sites::start`] resolves the site, records the configuration's
+//!    revision, applies the exceptions that depend only on the method and
+//!    path, and fixes the deadline.
 //! 2. [`Run::request_headers`] runs phase `request_headers` and answers
 //!    either [`Step::Done`] with the outcome, or [`Step::NeedBody`].
 //! 3. On `NeedBody`, the daemon fetches the body and calls
@@ -29,13 +30,17 @@
 //!   [`Report::would_block`] and an `allow` changes nothing.
 //! - Every engine call is bounded by the transaction deadline: at the
 //!   deadline the pipeline drops the engine's future and applies the site's
-//!   fail mode with reason `deadline` at once.
+//!   fail mode with reason `deadline` at once. An answer that arrives after
+//!   the deadline (an engine that did not yield) is discarded the same way.
 //! - An engine that returns an error, panics or reports `failed` health is
 //!   recorded with its failure reason, and the chain goes on, so that a
 //!   later engine can still enforce a verdict. If none does, the fail mode
-//!   applies with the first failure's reason when the pipeline ends.
+//!   applies with the first failure's reason when the pipeline ends
+//!   (decision 0007).
 //! - A panic in an engine never leaves the pipeline: it is caught and
-//!   recorded as `engine_error`.
+//!   recorded as `engine_error`, and the engine's scratch state is dropped.
+//! - A run whose phase future was dropped mid-engine ends in the fail mode,
+//!   never in `allow` (see [`Run`]).
 //!
 //! The pipeline needs a tokio runtime with the time driver enabled: it uses
 //! a tokio timer for the deadline. Engines themselves stay runtime-agnostic
@@ -171,8 +176,8 @@ impl Policy {
         }
     }
 
-    /// Sets `body.inspect` and `body.max_bytes`. A `max_bytes` of 0 turns
-    /// body inspection off.
+    /// Sets `body.inspect` and `body.max_bytes`. `inspect: false` turns body
+    /// inspection off; the daemon rejects a `max_bytes` of 0 (C3 schema).
     #[must_use]
     pub fn with_body(mut self, inspect: bool, max_bytes: u64) -> Self {
         self.body_inspect = inspect;
@@ -199,7 +204,7 @@ impl Policy {
 
     /// The largest body prefix requested, if body inspection is on.
     pub fn body_max_bytes(&self) -> Option<u64> {
-        (self.body_inspect && self.body_max_bytes > 0).then_some(self.body_max_bytes)
+        self.body_inspect.then_some(self.body_max_bytes)
     }
 }
 
@@ -296,7 +301,14 @@ impl Site {
     /// `skip_engine` without a field skips its configs now; with a field it
     /// skips them from the first phase whose view has that field;
     /// `exclude_field` lists the field in the configs' excluded fields.
+    ///
+    /// The run's revision is 0; the daemon uses [`Sites::start`], which
+    /// records the configuration's revision.
     pub fn start(self: &Arc<Self>, tx: &Transaction, received: Instant) -> Run {
+        self.start_at(tx, received, 0)
+    }
+
+    fn start_at(self: &Arc<Self>, tx: &Transaction, received: Instant, revision: u64) -> Run {
         let mut entries: Vec<EntryState> = (0..self.policy.entries.len())
             .map(|_| EntryState::default())
             .collect();
@@ -336,7 +348,9 @@ impl Site {
         }
         Run {
             site: Arc::clone(self),
+            revision,
             received,
+            current: None,
             deadline: received + self.deadline,
             entries,
             field_skips,
@@ -352,14 +366,21 @@ impl Site {
 /// The sites of one configuration, by name.
 #[derive(Debug, Clone, Default)]
 pub struct Sites {
+    revision: u64,
     sites: HashMap<Arc<str>, Arc<Site>>,
 }
 
 impl Sites {
-    /// The sites `sites`. Names are unique (the daemon checks); a later site
-    /// with the same name replaces an earlier one.
-    pub fn new(sites: impl IntoIterator<Item = Arc<Site>>) -> Self {
+    /// The sites `sites` of configuration revision `revision` (spec 6.5).
+    /// Names are unique (the daemon checks); a later site with the same name
+    /// replaces an earlier one.
+    ///
+    /// The revision travels with the sites, so one pointer swap changes
+    /// both, and every [`Report`] carries exactly the revision its sites
+    /// came from (spec 11.2 case 4).
+    pub fn new(revision: u64, sites: impl IntoIterator<Item = Arc<Site>>) -> Self {
         Sites {
+            revision,
             sites: sites
                 .into_iter()
                 .map(|s| (Arc::clone(&s.name), s))
@@ -376,9 +397,19 @@ impl Sites {
             .or_else(|| self.sites.get(DEFAULT_SITE))
     }
 
-    /// The site named `name`, without the fallback.
-    pub fn get(&self, name: &str) -> Option<&Arc<Site>> {
-        self.sites.get(name)
+    /// The configuration revision.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Resolves the site for the name a connector sent ([`resolve`]) and
+    /// starts the pipeline there ([`Site::start`]), recording this
+    /// configuration's revision in the run. `None` when no site resolves.
+    ///
+    /// [`resolve`]: Self::resolve
+    pub fn start(&self, name: &str, tx: &Transaction, received: Instant) -> Option<Run> {
+        let site = self.resolve(name)?;
+        Some(site.start_at(tx, received, self.revision))
     }
 }
 
@@ -422,10 +453,28 @@ pub enum Step {
     },
 }
 
-/// The pipeline of one transaction. Built by [`Site::start`].
+/// The pipeline of one transaction. Built by [`Sites::start`] (or
+/// [`Site::start`]).
+///
+/// **Cancellation.** Dropping the future of [`request_headers`] or
+/// [`request_body`] while an engine runs (the connector went away, an outer
+/// `select!`) leaves the run interrupted: the engine's future is dropped
+/// with it, and the next call to [`request_body`], [`expire`] or
+/// [`finish`] records that engine with reason `deadline` (if the deadline
+/// has passed) or `engine_error`, and applies the fail mode. An interrupted
+/// run never reports `allow`.
+///
+/// [`request_headers`]: Self::request_headers
+/// [`request_body`]: Self::request_body
+/// [`expire`]: Self::expire
+/// [`finish`]: Self::finish
 pub struct Run {
     site: Arc<Site>,
+    revision: u64,
     received: Instant,
+    /// The engine call in progress: entry index, phase, start. Still set
+    /// after the call only if its future was dropped mid-call.
+    current: Option<(usize, Phase, Instant)>,
     deadline: Instant,
     entries: Vec<EntryState>,
     /// Indices into `site.exceptions` of matched `skip_engine` exceptions
@@ -456,6 +505,12 @@ impl Run {
         &self.site
     }
 
+    /// The configuration revision the run belongs to (0 when started with
+    /// [`Site::start`]).
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
     /// When the transaction's deadline passes.
     pub fn deadline(&self) -> Instant {
         self.deadline
@@ -476,6 +531,9 @@ impl Run {
     /// Answers [`Step::NeedBody`] only if the request has a body, the policy
     /// inspects bodies, and an entry that is not `off` or skipped declared
     /// `request_body` (spec 3.5 rule 2); otherwise the pipeline ends.
+    ///
+    /// Needs a tokio runtime with the time driver enabled (the deadline
+    /// timer). See [`Run`] for what happens if the future is dropped.
     pub async fn request_headers(&mut self, tx: &Transaction) -> Step {
         self.run_phase(Phase::RequestHeaders, tx).await;
         if let Some(outcome) = &self.outcome {
@@ -492,6 +550,10 @@ impl Run {
 
     /// Sets the body on `tx` and runs phase `request_body`. Returns the
     /// outcome; the pipeline has ended.
+    ///
+    /// Needs a tokio runtime with the time driver enabled. Bound the wait
+    /// for the body with [`deadline`](Self::deadline) and call
+    /// [`expire`](Self::expire) instead when it passes.
     pub async fn request_body(
         &mut self,
         tx: &mut Transaction,
@@ -510,6 +572,7 @@ impl Run {
     /// applies with reason `deadline`. Returns the outcome; does nothing if
     /// the pipeline had already ended.
     pub fn expire(&mut self) -> Outcome {
+        self.settle_interrupted();
         if self.outcome.is_none() {
             self.fail(FailureReason::Deadline);
         }
@@ -532,6 +595,7 @@ impl Run {
             .collect();
         let report = Report {
             site: Arc::clone(&site.name),
+            revision: self.revision,
             outcome: outcome.clone(),
             records: self.records,
             would_block: self.would_block,
@@ -561,6 +625,7 @@ impl Run {
     /// already stored; otherwise the fail mode applies if an engine failed,
     /// and the request is allowed if none did (spec 3.5 rule 3).
     fn end(&mut self) -> &Outcome {
+        self.settle_interrupted();
         let failure = self.failure;
         let fail_mode = self.site.fail_mode;
         self.outcome.get_or_insert_with(|| match failure {
@@ -579,7 +644,36 @@ impl Run {
         self.failure.get_or_insert(reason);
     }
 
+    /// Ends an interrupted run (see [`Run`]): records the engine whose call
+    /// was dropped and applies the fail mode.
+    fn settle_interrupted(&mut self) {
+        let Some((i, phase, start)) = self.current.take() else {
+            return;
+        };
+        if self.outcome.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let reason = if now >= self.deadline {
+            FailureReason::Deadline
+        } else {
+            FailureReason::EngineError
+        };
+        let entry = &self.site.policy.entries[i];
+        self.records.push(EngineRecord {
+            config: Arc::clone(&entry.config),
+            engine: entry.kind,
+            mode: entry.mode,
+            phase,
+            duration: now.saturating_duration_since(start),
+            decision: None,
+            failure: Some(reason),
+        });
+        self.fail(reason);
+    }
+
     async fn run_phase(&mut self, phase: Phase, tx: &Transaction) {
+        self.settle_interrupted();
         if self.outcome.is_some() {
             return;
         }
@@ -607,19 +701,35 @@ impl Run {
             }
             let result = match guard::call(|| entry.engine.health()) {
                 Ok(Health::Failed { .. }) | Err(guard::Panicked) => Err(engine_error()),
-                Ok(_) => self.inspect(i, entry, phase, tx).await,
+                Ok(_) => {
+                    self.current = Some((i, phase, start));
+                    let result = self.inspect(i, entry, phase, tx).await;
+                    self.current = None;
+                    result
+                }
             };
-            record.duration = start.elapsed();
+            let end = Instant::now();
+            record.duration = end.saturating_duration_since(start);
             match result {
                 Err(err) => {
                     let reason = err.failure_reason();
                     record.failure = Some(reason);
                     self.records.push(record);
-                    if reason == FailureReason::Deadline || Instant::now() >= self.deadline {
+                    if reason == FailureReason::Deadline || end >= self.deadline {
                         self.fail(FailureReason::Deadline);
                         return;
                     }
                     self.note_failure(reason);
+                }
+                // An answer that came after the deadline (an engine that did
+                // not yield) is dropped: the deadline wins, whatever the
+                // verdict, and the record keeps `decision == null` iff
+                // `failure_reason != null` (C3 `EngineDecision`).
+                Ok(_) if end >= self.deadline => {
+                    record.failure = Some(FailureReason::Deadline);
+                    self.records.push(record);
+                    self.fail(FailureReason::Deadline);
+                    return;
                 }
                 Ok(decision) => {
                     if decision.reason.engine() != entry.kind {
@@ -663,7 +773,9 @@ impl Run {
     }
 
     /// Calls one engine's `inspect`, bounded by the deadline, with panics
-    /// caught. Keeps the engine's scratch state for the next call.
+    /// caught. Keeps the engine's scratch state for the next call, unless
+    /// the engine panicked: its scratch may be half-written, so it is
+    /// dropped.
     async fn inspect(
         &mut self,
         i: usize,
@@ -674,22 +786,29 @@ impl Run {
         let state = &mut self.entries[i];
         let mut cx = EngineCx::with_scratch(self.deadline, &state.excluded, state.scratch.take());
         let cx_ref = &mut cx;
+        let mut panicked = false;
         let result = match guard::call(move || entry.engine.inspect(phase, tx, cx_ref)) {
-            Err(guard::Panicked) => Err(engine_error()),
+            Err(guard::Panicked) => {
+                panicked = true;
+                Err(engine_error())
+            }
             Ok(fut) => {
                 let deadline = tokio::time::Instant::from_std(self.deadline);
-                match tokio::time::timeout_at(deadline, guard::CatchUnwind(fut)).await {
+                match tokio::time::timeout_at(deadline, guard::CatchUnwind::new(fut)).await {
                     Err(_elapsed) => Err(EngineError::new(
                         EngineErrorKind::Deadline,
                         "deadline passed",
                     )),
-                    Ok(Err(guard::Panicked)) => Err(engine_error()),
+                    Ok(Err(guard::Panicked)) => {
+                        panicked = true;
+                        Err(engine_error())
+                    }
                     Ok(Ok(result)) => result,
                 }
             }
         };
         let scratch = cx.into_scratch();
-        self.entries[i].scratch = scratch;
+        self.entries[i].scratch = if panicked { None } else { scratch };
         result
     }
 
@@ -736,10 +855,13 @@ fn fail_outcome(fail_mode: FailMode, reason: FailureReason) -> Outcome {
 pub struct Report {
     /// The site that handled it (after the `default` fallback).
     pub site: Arc<str>,
+    /// The configuration revision that handled it (spec 6.5, C3
+    /// `EventListItem.revision`).
+    pub revision: u64,
     /// The final outcome.
     pub outcome: Outcome,
-    /// One record per engine entry and phase that ran or was due when the
-    /// deadline passed, in order.
+    /// One record per engine entry and phase that ran, or was due and could
+    /// not run (deadline passed, `failed` health, interrupted), in order.
     pub records: Vec<EngineRecord>,
     /// Whether an engine in mode `detect` returned `block` (event flag
     /// `would_block`).
@@ -799,7 +921,7 @@ impl Observer {
             let mut cx = EngineCx::with_scratch(self.deadline, &state.excluded, state.scratch);
             let (outcome, cx_ref) = (&self.outcome, &mut cx);
             let ok = match guard::call(move || entry.engine.observe(tx, outcome, cx_ref)) {
-                Ok(fut) => guard::CatchUnwind(fut).await.is_ok(),
+                Ok(fut) => guard::CatchUnwind::new(fut).await.is_ok(),
                 Err(guard::Panicked) => false,
             };
             if !ok {

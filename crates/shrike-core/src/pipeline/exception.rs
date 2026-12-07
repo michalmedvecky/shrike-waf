@@ -44,6 +44,11 @@ impl fmt::Display for ExceptionAction {
 /// A path that contains a `.` or `..` segment never matches, whatever the
 /// kind, so such a request is always inspected: otherwise
 /// `/health/../admin` would match the prefix `/health/` (C3, issue #49).
+/// Segments are split at `/` and at `\` (Windows backends), and each is cut
+/// at its first `;` (path parameters, which Tomcat and Spring drop before
+/// they resolve dots), so `/health/..;/admin` and `/health/..\admin` never
+/// match either. The rule is applied conservatively: it only ever makes
+/// more requests inspected.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PathMatch {
     kind: PathMatchKind,
@@ -78,7 +83,8 @@ impl PathMatchKind {
 
 impl PathMatch {
     /// A path condition. The value starts with `/` and is 1 to
-    /// [`MAX_PATH_MATCH_BYTES`] bytes long, as C3 requires.
+    /// [`MAX_PATH_MATCH_BYTES`] bytes long, as C3 requires. The limit counts
+    /// bytes, not characters.
     pub fn new(kind: PathMatchKind, value: impl Into<Bytes>) -> Result<Self, InvalidException> {
         let value = value.into();
         if value.first() != Some(&b'/') {
@@ -140,10 +146,13 @@ impl fmt::Debug for PathMatch {
     }
 }
 
-/// Whether `path` has a segment that is exactly `.` or `..`.
+/// Whether `path` has a dot segment: a segment, split at `/` or `\` and
+/// cut at its first `;`, that is `.` or `..`.
 pub(crate) fn has_dot_segment(path: &[u8]) -> bool {
-    path.split(|b| *b == b'/')
-        .any(|seg| seg == b"." || seg == b"..")
+    path.split(|b| *b == b'/' || *b == b'\\').any(|seg| {
+        let seg = seg.split(|b| *b == b';').next().unwrap_or(seg);
+        seg == b"." || seg == b".."
+    })
 }
 
 /// Matches `s` against a pattern split at its `*`s (`parts.len()` is the
@@ -227,6 +236,11 @@ impl Exception {
     ///
     /// Fails when `configs` is empty, `matcher` has no condition, or the
     /// exception has no field but uses `exclude_field` (spec 6.4).
+    ///
+    /// It does not enforce the rest of the C3 schema (the `method` pattern,
+    /// unique `configs`, the name): the daemon validates resources against
+    /// the schema first, and turns an [`InvalidException`] into a 422 that
+    /// names the resource.
     pub fn new(
         name: impl Into<Arc<str>>,
         configs: Vec<Arc<str>>,
@@ -330,10 +344,26 @@ mod tests {
         let any = pm(PathMatchKind::Pattern, "/*");
         assert!(!any.matches(b"/a/../b"));
         assert!(!pm(PathMatchKind::Exact, "/a/../b").matches(b"/a/../b"));
+        // Path parameters and backslashes (C3, issue #49).
+        for path in [
+            &b"/health/..;/admin"[..],
+            b"/health/..;x=1/admin",
+            b"/health/.;/x",
+            b"/health/..\\admin",
+            b"/health/x\\..\\..\\admin",
+            b"/health/..;",
+        ] {
+            assert!(!p.matches(path), "{}", String::from_utf8_lossy(path));
+        }
         // Dots inside a segment are ordinary characters.
         assert!(p.matches(b"/health/.well-known"));
         assert!(p.matches(b"/health/a..b"));
         assert!(p.matches(b"/health/..."));
+        assert!(
+            p.matches(b"/health/a;..;b"),
+            "dots after the first ; are a parameter"
+        );
+        assert!(p.matches(b"/health/;.."));
     }
 
     #[test]
@@ -344,6 +374,10 @@ mod tests {
         assert!(!has_dot_segment(b"/"));
         assert!(!has_dot_segment(b"/.a/b./..c"));
         assert!(!has_dot_segment(b""));
+        assert!(has_dot_segment(b"/a/..;/b"));
+        assert!(has_dot_segment(b"\\..\\b"));
+        assert!(has_dot_segment(b"/a/.;x/b"));
+        assert!(!has_dot_segment(b"/a/..x;/b"));
     }
 
     #[test]

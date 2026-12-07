@@ -15,7 +15,7 @@
 //! | `panic_rate` | 0.0 | Fraction of calls that panic (failure case 7 of spec 11.2). |
 //! | `health` | `ready` | Reported health: `ready`, `degraded` or `failed`. |
 //! | `marker` | none | Adds a finding for every field whose decoded value contains this string (issue #47). |
-//! | `seed` | 0 | Seed of the random choices, so runs are repeatable. |
+//! | `seed` | 0 | Seed of the random choices (jitter, error and panic rates). One sequence per instance, shared by all its transactions: a single-threaded run is repeatable call by call, a parallel one only in aggregate. |
 //!
 //! Reasons are `noop.pass`, `noop.block` and `noop.allow`. A finding has the
 //! class `noop`, the configured score and the byte range of the marker's

@@ -262,7 +262,7 @@ impl Transaction {
 
     /// Replaces the normalised view with `view`, for tests in this crate that
     /// need fields before the normaliser (W3) exists.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "pipeline"))]
     pub(crate) fn set_parsed(&mut self, view: NormalisedView) {
         self.parsed = OnceLock::from(view);
     }

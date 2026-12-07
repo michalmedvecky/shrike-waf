@@ -230,6 +230,7 @@ impl<'a> EngineCx<'a> {
     /// A context that carries over the scratch state of an earlier phase.
     /// The pipeline keeps the scratch between phases, because the context
     /// itself borrows the excluded fields and cannot outlive one call.
+    #[cfg(feature = "pipeline")]
     pub(crate) fn with_scratch(
         deadline: Instant,
         excluded: &'a [FieldRef],
@@ -243,6 +244,7 @@ impl<'a> EngineCx<'a> {
     }
 
     /// The scratch state, for the next phase or `observe`.
+    #[cfg(feature = "pipeline")]
     pub(crate) fn into_scratch(self) -> Option<Box<dyn Any + Send>> {
         self.scratch
     }

@@ -18,7 +18,7 @@ Owner: team 1. Specified in sections 3 and 4 of the
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason`. |
 | `engine` | `EngineFactory`, `Engine`, `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `ConfigError`. |
 | `store` | `StateStore`, `ArtifactStore`, `ArtifactRef`, `MetricsRegistry` and its series handles. |
-| `pipeline` | `Site`, `Sites`, `Policy`, `EngineEntry`, `Exception`, `Run`, `Report`, `Observer`: runs a transaction through a site's engines. Used by the daemon; see [dev-docs/pipeline.md](../../dev-docs/pipeline.md). |
+| `pipeline` | `Site`, `Sites`, `Policy`, `EngineEntry`, `Exception`, `Run`, `Report`, `Observer`: runs a transaction through a site's engines. Used by the daemon; see [dev-docs/pipeline.md](../../dev-docs/pipeline.md). Behind the default-on cargo feature `pipeline`, the only part that needs tokio: crates that use only the types and the normaliser (Python bindings, training) build with `default-features = false`. |
 
 Everything except `pipeline` is also re-exported at the crate root.
 

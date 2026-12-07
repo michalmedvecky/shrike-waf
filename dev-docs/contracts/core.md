@@ -22,7 +22,7 @@ to be interpreted or completed.
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason` |
 | `engine` | traits `EngineFactory`, `Engine`; `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `EngineErrorKind`, `ConfigError`, `ConfigIssue` |
 | `store` | traits `StateStore`, `ArtifactStore`, `MetricsRegistry`, `Counter`, `Gauge`, `Histogram`; `ArtifactRef`, `Sha256Digest`, `Artifact`, `InvalidArtifactRef`, `StoreError`, `MetricsError` |
-| `pipeline` | `EngineEntry`, `Policy`, `Site`, `Sites`, `Exception`, `ExceptionMatch`, `ExceptionAction`, `PathMatch`, `PathMatchKind`, `InvalidException`, `Run`, `Step`, `EngineRecord`, `Report`, `Observer` and the default constants (W4). Used by the daemon; engines never need it. Not re-exported at the root. Behaviour: [pipeline.md](../pipeline.md). |
+| `pipeline` (default-on feature `pipeline`) | `EngineEntry`, `Policy`, `Site`, `Sites`, `Exception`, `ExceptionMatch`, `ExceptionAction`, `PathMatch`, `PathMatchKind`, `InvalidException`, `Run`, `Step`, `EngineRecord`, `Report`, `Observer` and the default constants (W4). Used by the daemon; engines never need it. Not re-exported at the root. Behaviour: [pipeline.md](../pipeline.md). |
 
 The crate root re-exports all of them except `pipeline`, plus `async_trait`
 and `Bytes`.
@@ -135,6 +135,11 @@ invariants, so they can grow anyway.
   cancel-safe: dropping the future at any `.await` leaves no broken state;
   work already handed to a worker pool may finish and is discarded (workers
   check the deadline before starting a job).
+- **Budget, not deadline.** `cx.deadline()` is the transaction deadline,
+  shared by all engines in order. An engine that runs short of time but can
+  still answer returns a decision (for example `ml.budget`), not an
+  `EngineErrorKind::Deadline` error: that error, like an answer after the
+  deadline, ends the whole pipeline with the fail mode (decision 0007).
 - **Runtime.** `inspect` runs on a multi-threaded tokio runtime but uses only
   runtime-agnostic async code (no tokio timers, spawning or I/O), except
   channels to the engine's own worker pool, for which tokio's `sync`

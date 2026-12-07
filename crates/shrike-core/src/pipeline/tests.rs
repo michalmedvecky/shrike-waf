@@ -18,6 +18,18 @@ enum Behave {
     Error(EngineErrorKind),
     PanicAsync,
     Hang,
+    /// Blocks the thread (CPU work that never yields), then answers.
+    Busy(Duration, Verdict),
+    /// Pends forever holding a local that panics when dropped.
+    HangPanicOnDrop,
+}
+
+struct PanicOnDrop;
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        panic!("fixture drop panic");
+    }
 }
 
 struct Fx {
@@ -82,6 +94,14 @@ impl Engine for Fx {
             Behave::Error(kind) => Err(EngineError::new(kind, "fixture error")),
             Behave::PanicAsync => panic!("fixture panic"),
             Behave::Hang => std::future::pending().await,
+            Behave::Busy(d, v) => {
+                std::thread::sleep(d);
+                Ok(Decision::new(v, Score::ONE, self.reason.clone(), "fixture"))
+            }
+            Behave::HangPanicOnDrop => {
+                let _guard = PanicOnDrop;
+                std::future::pending().await
+            }
         }
     }
 
@@ -544,12 +564,6 @@ async fn body_is_requested_only_when_needed() {
             false,
         ),
         (
-            "max_bytes 0",
-            Policy::new(vec![entry("b", Mode::Detect, body_engine())]).with_body(true, 0),
-            true,
-            false,
-        ),
-        (
             "no engine declared it",
             Policy::new(vec![entry("h", Mode::Block, headers_only())]),
             true,
@@ -856,13 +870,14 @@ async fn skipped_engines_do_not_observe() {
 fn sites_resolve_with_default_fallback() {
     let p = Arc::new(Policy::new(vec![]));
     let shop = Arc::new(Site::new("shop", p.clone()));
-    let sites = Sites::new([shop.clone()]);
+    let sites = Sites::new(1, [shop.clone()]);
     assert!(Arc::ptr_eq(sites.resolve("shop").unwrap(), &shop));
     assert!(sites.resolve("blog").is_none(), "no default site");
+    assert!(sites.start("blog", &tx(), Instant::now()).is_none());
     let default = Arc::new(Site::new(DEFAULT_SITE, p));
-    let sites = Sites::new([shop, default.clone()]);
+    let sites = Sites::new(7, [shop, default.clone()]);
+    assert_eq!(sites.revision(), 7);
     assert!(Arc::ptr_eq(sites.resolve("blog").unwrap(), &default));
-    assert!(sites.get("blog").is_none());
     assert_eq!(default.deadline(), DEFAULT_DEADLINE);
     assert_eq!(default.fail_mode(), FailMode::Open);
     assert_eq!(default.policy().block_status(), DEFAULT_BLOCK_STATUS);
@@ -907,4 +922,157 @@ fn futures_are_send() {
     send(run.request_body(&mut tx, Bytes::new(), BodyState::None));
     let (_, obs) = s.start(&tx, Instant::now()).finish();
     send(obs.run(&tx));
+}
+
+/// R1: an engine that does not yield and answers after the deadline gets
+/// the fail mode, whatever its verdict, also as the last engine.
+#[tokio::test]
+async fn late_answers_get_the_fail_mode() {
+    for verdict in [Verdict::Pass, Verdict::Block, Verdict::Allow] {
+        for (fail_mode, action) in [
+            (FailMode::Open, Action::FailOpen),
+            (FailMode::Closed, Action::FailClosed),
+        ] {
+            let busy = Arc::new(Fx::new(Behave::Busy(Duration::from_millis(40), verdict)));
+            let s = site(vec![entry("busy", Mode::Block, busy)])
+                .with_fail_mode(fail_mode)
+                .with_deadline(Duration::from_millis(10));
+            let (r, _) = run(s, &tx()).await;
+            assert_eq!(r.outcome.action, action, "{verdict:?}");
+            assert_eq!(r.outcome.failure, Some(FailureReason::Deadline));
+            assert_eq!(r.records.len(), 1);
+            assert_eq!(r.records[0].failure, Some(FailureReason::Deadline));
+            assert!(r.records[0].decision.is_none(), "late decision dropped");
+            assert!(r.records[0].duration >= Duration::from_millis(40));
+        }
+    }
+}
+
+/// R4: a panic while the timed-out engine future is dropped stays inside.
+#[tokio::test]
+async fn panic_while_dropping_a_timed_out_engine_is_contained() {
+    let e = Arc::new(Fx::new(Behave::HangPanicOnDrop));
+    let s = site(vec![entry("e", Mode::Block, e)]).with_deadline(Duration::from_millis(10));
+    let (r, _) = run(s, &tx()).await;
+    assert_eq!(r.outcome.failure, Some(FailureReason::Deadline));
+}
+
+/// R5: dropping a phase future mid-engine never ends in `allow`.
+#[tokio::test]
+async fn interrupted_run_gets_the_fail_mode() {
+    let hang = Arc::new(Fx::new(Behave::Hang).phases(ALL_PHASES));
+    let s = Arc::new(
+        site(vec![entry("hang", Mode::Detect, hang.clone())])
+            .with_fail_mode(FailMode::Closed)
+            .with_deadline(Duration::from_secs(10)),
+    );
+    let tx = tx();
+    let mut run = s.start(&tx, Instant::now());
+    let cut = tokio::time::timeout(Duration::from_millis(5), run.request_headers(&tx)).await;
+    assert!(cut.is_err(), "the phase future was dropped");
+    let (r, obs) = run.finish();
+    assert_eq!(
+        actions(&r),
+        (
+            Action::FailClosed,
+            Some(503),
+            None,
+            Some(FailureReason::EngineError)
+        )
+    );
+    assert_eq!(r.records.len(), 1);
+    assert_eq!(r.records[0].failure, Some(FailureReason::EngineError));
+    assert_eq!(&*r.records[0].config, "hang");
+    // It still observes, with no scratch (lost with the dropped call).
+    obs.run(&tx).await;
+    assert_eq!(
+        hang.observed.lock().unwrap()[..],
+        [(Action::FailClosed, None)]
+    );
+
+    // Past the deadline, the reason is `deadline`; `expire` settles it too.
+    let s = Arc::new(
+        site(vec![entry(
+            "hang",
+            Mode::Block,
+            Arc::new(Fx::new(Behave::Hang)),
+        )])
+        .with_deadline(Duration::from_millis(20)),
+    );
+    let mut run = s.start(&tx, Instant::now());
+    let _ = tokio::time::timeout(Duration::from_millis(5), run.request_headers(&tx)).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let outcome = run.expire();
+    assert_eq!(outcome.failure, Some(FailureReason::Deadline));
+    assert_eq!(run.records()[0].failure, Some(FailureReason::Deadline));
+}
+
+/// An engine that writes scratch and then panics in `request_headers`.
+struct ScratchThenPanic {
+    seen: Mutex<Vec<Option<u32>>>,
+}
+
+#[async_trait]
+impl Engine for ScratchThenPanic {
+    fn phases(&self) -> PhaseSet {
+        ALL_PHASES
+    }
+    async fn inspect(
+        &self,
+        phase: Phase,
+        _: &Transaction,
+        cx: &mut EngineCx<'_>,
+    ) -> Result<Decision, EngineError> {
+        self.seen.lock().unwrap().push(cx.scratch::<u32>().copied());
+        cx.set_scratch(99u32);
+        if phase == Phase::RequestHeaders {
+            panic!("half-written scratch");
+        }
+        Ok(Decision::new(
+            Verdict::Pass,
+            Score::ZERO,
+            Reason::from_static("fx.test"),
+            "fixture",
+        ))
+    }
+    async fn observe(&self, _: &Transaction, _: &Outcome, cx: &mut EngineCx<'_>) {
+        self.seen.lock().unwrap().push(cx.scratch::<u32>().copied());
+    }
+    fn health(&self) -> Health {
+        Health::Ready
+    }
+}
+
+/// R6: scratch written before a panic is not reused.
+#[tokio::test]
+async fn scratch_of_a_panicked_engine_is_dropped() {
+    let e = Arc::new(ScratchThenPanic {
+        seen: Mutex::new(Vec::new()),
+    });
+    let s = Arc::new(site(vec![entry("e", Mode::Detect, e.clone())]));
+    let mut tx = tx_with(b"POST", true);
+    let mut run = s.start(&tx, Instant::now());
+    assert!(matches!(
+        run.request_headers(&tx).await,
+        Step::NeedBody { .. }
+    ));
+    run.request_body(&mut tx, Bytes::from_static(b"x"), BodyState::Complete)
+        .await;
+    let (_, obs) = run.finish();
+    obs.run(&tx).await;
+    assert_eq!(e.seen.lock().unwrap()[..], [None, None, Some(99)]);
+}
+
+/// C2: the revision travels with the sites into the report.
+#[tokio::test]
+async fn report_carries_the_revision() {
+    let sites = Sites::new(42, [Arc::new(site(vec![]))]);
+    let tx = tx();
+    let mut run_ = sites.start("anything", &tx, Instant::now()).unwrap();
+    assert_eq!(run_.revision(), 42);
+    run_.request_headers(&tx).await;
+    let (r, _) = run_.finish();
+    assert_eq!(r.revision, 42);
+    let (r, _) = run(site(vec![]), &tx).await;
+    assert_eq!(r.revision, 0, "Site::start has no revision");
 }

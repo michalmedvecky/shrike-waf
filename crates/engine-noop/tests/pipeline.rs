@@ -21,7 +21,7 @@ use shrike_core::{
     Action, Artifact, ArtifactRef, ArtifactStore, BodyState, Bytes, Client, Counter, EngineDeps,
     EngineFactory, FailMode, FailureReason, Gauge, Histogram, HttpVersion, MetricsError,
     MetricsRegistry, Mode, Outcome, Phase, Request, StateStore, StoreError, Transaction,
-    TransactionId, Verdict,
+    TransactionId,
 };
 
 struct Stub;
@@ -374,62 +374,95 @@ async fn case_5_invalid_config_is_rejected_and_the_running_site_serves() {
     assert_eq!(outcome.action, Action::Block);
 }
 
-/// Spec 11.2 case 4 at the pipeline's level: configuration snapshots are
-/// immutable and swapped by pointer, so under load every transaction runs
-/// entirely on the old or entirely on the new configuration.
+/// Spec 11.2 case 4 at the pipeline's level: a run keeps the configuration
+/// it started on, across the wait for the body, so every report carries
+/// exactly the old or the new revision and only that revision's configs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn case_4_config_change_under_load() {
-    let make = |verdict: &str| {
-        Arc::new(Sites::new([Arc::new(
-            site(vec![
-                noop(
-                    "first",
-                    Mode::Detect,
-                    json!({"verdict": verdict, "jitter_ms": 2}),
-                ),
-                noop(
-                    "second",
-                    Mode::Block,
-                    json!({"verdict": verdict, "jitter_ms": 2}),
-                ),
-            ])
-            .with_deadline(Duration::from_secs(5)),
-        )]))
+    // Both entries run in both phases; config names carry the revision.
+    let make = |rev: u64| {
+        let entry = |n: &str| {
+            noop(
+                &format!("v{rev}-{n}"),
+                Mode::Detect,
+                json!({"phases": ["request_headers", "request_body"], "jitter_ms": 1}),
+            )
+        };
+        Arc::new(Sites::new(
+            rev,
+            [Arc::new(
+                site(vec![entry("a"), entry("b")]).with_deadline(Duration::from_secs(5)),
+            )],
+        ))
     };
-    let current = Arc::new(RwLock::new(make("allow")));
-    let mut tasks = Vec::new();
-    for i in 0..400 {
-        if i == 200 {
-            *current.write().unwrap() = make("block");
+    let check = |report: &shrike_core::pipeline::Report| {
+        let prefix = format!("v{}-", report.revision);
+        assert_eq!(report.records.len(), 4, "both entries, both phases");
+        for r in &report.records {
+            assert!(
+                r.config.starts_with(&prefix),
+                "{} in a revision {} run",
+                r.config,
+                report.revision
+            );
         }
+    };
+    let current = Arc::new(RwLock::new(make(1)));
+
+    // Deterministic: the swap happens between NeedBody and the body.
+    let mut waiting = Vec::new();
+    for _ in 0..20 {
+        let t = tx(b"POST", true);
         let sites = Arc::clone(&current.read().unwrap());
-        tasks.push(tokio::spawn(async move {
-            let s = Arc::clone(sites.resolve("any-site").unwrap());
-            let (outcome, report) = run(&s, &mut tx(b"GET", false)).await;
-            let verdicts: Vec<Verdict> = report
-                .records
-                .iter()
-                .map(|r| r.decision.as_ref().unwrap().verdict)
-                .collect();
-            (outcome.action, verdicts)
-        }));
+        let mut run = sites.start("any-site", &t, Instant::now()).unwrap();
+        assert!(matches!(
+            run.request_headers(&t).await,
+            Step::NeedBody { .. }
+        ));
+        waiting.push((t, run));
     }
-    let (mut old, mut new) = (0, 0);
+    *current.write().unwrap() = make(2);
+    for (mut t, mut run) in waiting {
+        run.request_body(&mut t, Bytes::from_static(b"a=1"), BodyState::Complete)
+            .await;
+        let (report, _) = run.finish();
+        assert_eq!(report.revision, 1);
+        check(&report);
+    }
+
+    // Under load: tasks resolve from the shared holder themselves, wait a
+    // little for the "body", while the holder is swapped several times.
+    let tasks: Vec<_> = (0..400)
+        .map(|i| {
+            let current = Arc::clone(&current);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_micros(i * 25)).await;
+                let sites = Arc::clone(&current.read().unwrap());
+                let mut t = tx(b"POST", true);
+                let mut run = sites.start("any-site", &t, Instant::now()).unwrap();
+                drop(sites);
+                assert!(matches!(
+                    run.request_headers(&t).await,
+                    Step::NeedBody { .. }
+                ));
+                tokio::time::sleep(Duration::from_millis(2)).await;
+                run.request_body(&mut t, Bytes::from_static(b"a=1"), BodyState::Complete)
+                    .await;
+                run.finish().0
+            })
+        })
+        .collect();
+    for rev in 3..=6 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        *current.write().unwrap() = make(rev);
+    }
+    let mut seen = std::collections::BTreeSet::new();
     for t in tasks {
-        let (action, verdicts) = t.await.unwrap();
-        match action {
-            Action::Allow => {
-                old += 1;
-                assert_eq!(verdicts, [Verdict::Allow, Verdict::Allow]);
-            }
-            Action::Block => {
-                new += 1;
-                assert_eq!(verdicts, [Verdict::Block, Verdict::Block]);
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        let report = t.await.unwrap();
+        check(&report);
+        seen.insert(report.revision);
     }
-    assert_eq!((old, new), (200, 200));
+    assert!(seen.len() >= 2, "the load spanned a swap: {seen:?}");
 }
 
 /// Failures under load: many transactions in parallel with injected errors
