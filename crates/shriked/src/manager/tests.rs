@@ -360,7 +360,10 @@ fn reload_validates_files_with_lines_and_keeps_running_config() {
         "kind: Site\nname: shop\npolicy: default\nfail_mod: open\n",
     );
     let e = m.reload(false).unwrap_err().to_string();
-    assert!(e.contains("a.yaml line 4: unknown field `fail_mod`"), "{e}");
+    assert!(
+        e.contains("a.yaml line 4: unknown key fail_mod (did you mean fail_mode?)"),
+        "{e}"
+    );
     env.write(
         "a.yaml",
         "kind: Site\nname: shop\npolicy: default\nfail_mode: closed\n",

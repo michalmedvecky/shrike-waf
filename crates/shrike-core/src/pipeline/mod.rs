@@ -18,7 +18,7 @@
 //! 3. On `NeedBody`, the daemon fetches the body and calls
 //!    [`Run::request_body`], which runs phase `request_body` and returns the
 //!    outcome. The deadline is paused while the daemon waits for the body;
-//!    if the body does not arrive within [`BODY_WAIT`], the daemon calls
+//!    if no body frame arrives for [`BODY_WAIT`], the daemon calls
 //!    [`Run::expire`] instead.
 //! 4. [`Run::finish`] hands over the [`Report`] (for the event and metrics)
 //!    and an [`Observer`] that runs phase `log` off the request path.
@@ -72,10 +72,11 @@ pub use exception::{
 
 /// The default transaction deadline (spec 3.6, `Site.deadline_ms`).
 pub const DEFAULT_DEADLINE: Duration = Duration::from_millis(20);
-/// The longest wait for the request body after [`Step::NeedBody`] (spec
-/// 3.6). The deadline is paused during that wait; past this limit the
-/// daemon calls [`Run::expire`]. It matches nginx's default
-/// `client_body_timeout`.
+/// The idle limit while waiting for the request body after
+/// [`Step::NeedBody`] (spec 3.6): the longest gap before the first body
+/// frame and between two body frames, like nginx's `client_body_timeout`.
+/// The deadline is paused during the wait; past this limit the daemon calls
+/// [`Run::expire`].
 pub const BODY_WAIT: Duration = Duration::from_secs(60);
 /// The default largest body prefix inspected (`Policy.body.max_bytes`).
 pub const DEFAULT_BODY_MAX_BYTES: u64 = 131_072;
@@ -578,7 +579,7 @@ impl Run {
     ///
     /// The deadline is paused from [`Step::NeedBody`] until this call, so
     /// the engines get the budget that was left when the body was asked
-    /// for. Bound the wait for the body with [`BODY_WAIT`] and call
+    /// for. Bound the wait for each body frame with [`BODY_WAIT`] and call
     /// [`expire`](Self::expire) instead when it passes.
     ///
     /// Needs a tokio runtime with the time driver enabled.

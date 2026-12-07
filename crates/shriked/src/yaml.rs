@@ -43,20 +43,91 @@ pub fn from_str<T: DeserializeOwned>(text: &str, first_line: usize) -> Result<T,
     })
 }
 
-/// Strips the `error: line N column M: ` prefix and anything after the
-/// first line, so the caller can put the file and line in front.
+/// Strips the `error: line N column M: ` prefix, a trailing
+/// ` at line N, column M` and anything after the first line, so the caller
+/// can put the file and line in front. Rewrites serde's wording into the
+/// message conventions where it is cheap to do so.
 fn clean_message(s: &str) -> String {
     let first = s.lines().next().unwrap_or("").trim();
-    let first = first.strip_prefix("error: ").unwrap_or(first);
-    if let Some(rest) = first.strip_prefix("line ")
+    let mut msg = first.strip_prefix("error: ").unwrap_or(first);
+    if let Some(rest) = msg.strip_prefix("line ")
         && let Some(i) = rest.find(": ")
         && rest[..i]
             .chars()
             .all(|c| c.is_ascii_digit() || c == ' ' || c.is_ascii_alphabetic())
     {
-        return rest[i + 2..].to_owned();
+        msg = &rest[i + 2..];
     }
-    first.to_owned()
+    if let Some(i) = msg.rfind(" at line ")
+        && msg[i + 9..]
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == ',' || c == ' ' || c.is_ascii_lowercase())
+    {
+        msg = &msg[..i];
+    }
+    rewrite(msg)
+}
+
+/// `unknown field `listn`, expected one of `listen`, ...` becomes
+/// `unknown key listn (did you mean listen?)`; Rust type names become
+/// plain words.
+fn rewrite(msg: &str) -> String {
+    if let Some(rest) = msg.strip_prefix("unknown field `")
+        && let Some(end) = rest.find('`')
+    {
+        let key = &rest[..end];
+        // rest[end..] is "`, expected one of `a`, `b`": the names are every
+        // other piece between backquotes.
+        let known: Vec<&str> = rest[end..]
+            .split('`')
+            .skip(2)
+            .step_by(2)
+            .filter(|k| !k.is_empty())
+            .collect();
+        return match closest(key, &known) {
+            Some(k) => format!("unknown key {key} (did you mean {k}?)"),
+            None if known.is_empty() => format!("unknown key {key}"),
+            None => format!("unknown key {key} (known keys: {})", known.join(", ")),
+        };
+    }
+    for (rust, plain) in [
+        ("invalid u8", "expected a whole number"),
+        ("invalid u16", "expected a whole number"),
+        ("invalid u32", "expected a whole number"),
+        ("invalid u64", "expected a whole number"),
+        ("invalid usize", "expected a whole number"),
+        ("invalid f64", "expected a number"),
+    ] {
+        if let Some(rest) = msg.strip_prefix(rust) {
+            return format!("{plain}{rest}");
+        }
+    }
+    msg.to_owned()
+}
+
+/// The known key nearest to `key`, if it is a likely typo (edit distance at
+/// most 2, and less than the key's length).
+fn closest<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
+    known
+        .iter()
+        .map(|k| (edit_distance(key, k), *k))
+        .filter(|(d, _)| *d <= 2 && *d < key.len())
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, k)| k)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = usize::from(ca != *cb);
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
 }
 
 /// One document of a multi-document file.
@@ -137,7 +208,32 @@ mod tests {
     fn errors_carry_file_lines() {
         let e = from_str::<T>("a: x\nb: y\n", 10).unwrap_err();
         assert_eq!(e.line, Some(11));
-        assert!(e.message.starts_with("unknown field `b`"), "{}", e.message);
+        assert_eq!(e.message, "unknown key b (known keys: a, mode)");
+        let e = from_str::<T>("mdoe: x\n", 1).unwrap_err();
+        assert_eq!(e.message, "unknown key mdoe (did you mean mode?)");
+        let e = from_str::<T>("zzzzzz: x\n", 1).unwrap_err();
+        assert_eq!(e.message, "unknown key zzzzzz (known keys: a, mode)");
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[allow(dead_code)]
+    struct N {
+        n: u32,
+    }
+
+    #[test]
+    fn messages_have_no_position_or_rust_types() {
+        let e = from_str::<N>("n: \"4096\"\n", 1).unwrap_err();
+        assert_eq!(e.line, Some(1));
+        assert!(!e.message.contains("at line"), "{}", e.message);
+        assert!(!e.message.contains("u32"), "{}", e.message);
+    }
+
+    #[test]
+    fn edit_distance_counts_edits() {
+        assert_eq!(edit_distance("listn", "listen"), 1);
+        assert_eq!(edit_distance("", "ab"), 2);
+        assert_eq!(edit_distance("abc", "abc"), 0);
     }
 
     #[test]

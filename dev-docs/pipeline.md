@@ -45,9 +45,10 @@ let outcome = match run.request_headers(&tx).await {
     Step::Done(outcome) => outcome,
     Step::NeedBody { max_bytes } => {
         // The deadline is paused until request_body (spec 3.6).
-        match timeout(BODY_WAIT, read_body(max_bytes)).await {
+        // read_body waits at most BODY_WAIT for each body frame.
+        match read_body(max_bytes, BODY_WAIT).await {
             Ok((body, state)) => run.request_body(&mut tx, body, state).await,
-            Err(_) => run.expire(),              // no body in 60 s: deadline
+            Err(_) => run.expire(),              // idle for 60 s: deadline
         }
     }
 };
@@ -119,9 +120,10 @@ an entry that is not `off` and not skipped by an exception declared
   `Step::NeedBody` until `Run::request_body` the clock is paused: the body
   phase gets the budget that was left when the body was asked for, however
   long the upload took. The wait for the body is bounded separately by
-  `BODY_WAIT` (60 s, fixed, nginx's default `client_body_timeout`); past
-  it the daemon calls `Run::expire` and the fail mode applies with reason
-  `deadline`. While paused, `Run::deadline()` answers the deadline as if
+  `BODY_WAIT` (60 s, fixed), an idle limit: the longest gap before the
+  first body frame and between two body frames, like nginx's
+  `client_body_timeout`. Past it the daemon calls `Run::expire` and the
+  fail mode applies with reason `deadline`. While paused, `Run::deadline()` answers the deadline as if
   the body arrived now.
 - **An answer that arrives after the deadline is discarded.** The pipeline
   can only stop waiting at an `.await`, so an engine that does long CPU work

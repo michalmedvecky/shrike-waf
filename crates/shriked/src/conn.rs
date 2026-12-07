@@ -47,8 +47,8 @@ pub struct Limits {
     pub max_connections: usize,
     /// How long a graceful stop waits for streams in flight (spec 6.1).
     pub drain_timeout: Duration,
-    /// The longest wait for the request body after NEED_BODY (spec 3.6);
-    /// the transaction deadline is paused meanwhile.
+    /// After NEED_BODY, the longest wait for the next REQ_BODY frame (an
+    /// idle limit, spec 3.6); the transaction deadline is paused meanwhile.
     pub body_wait: Duration,
 }
 
@@ -112,17 +112,20 @@ enum End {
     PeerError,
     /// Graceful stop, after the streams in flight were answered.
     Drained,
+    /// The connector stopped reading: a write made no progress for the
+    /// frame timeout.
+    Stalled,
 }
 
 /// Serves one connection until it ends.
-pub(crate) async fn serve<S>(io: S, shared: Arc<Shared>, peer: &'static str)
+pub(crate) async fn serve<S>(io: S, shared: Arc<Shared>, listener: &'static str)
 where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
     shared.stats.connections.fetch_add(1, Ordering::Relaxed);
     let (rd, wr) = tokio::io::split(io);
     let (out, out_rx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
-    let writer = tokio::spawn(write_loop(wr, out_rx));
+    let writer = tokio::spawn(write_loop(wr, out_rx, shared.limits.frame_timeout));
     let mut conn = Conn {
         shared: Arc::clone(&shared),
         out,
@@ -142,7 +145,7 @@ where
         End::Protocol(what) => {
             shared.stats.protocol_errors.fetch_add(1, Ordering::Relaxed);
             tracing::warn!(
-                peer,
+                listener,
                 connector = conn.hello.as_deref().unwrap_or(""),
                 error = what,
                 "connector connection closed: protocol error"
@@ -151,10 +154,18 @@ where
             conn.send_error(0, ErrorCode::PROTOCOL_ERROR, msg.as_bytes())
                 .await;
         }
+        End::Stalled => {
+            shared.stats.protocol_errors.fetch_add(1, Ordering::Relaxed);
+            tracing::warn!(
+                listener,
+                connector = conn.hello.as_deref().unwrap_or(""),
+                "connector connection closed: the connector stopped reading"
+            );
+        }
         End::PeerError | End::Closed | End::Drained => {
             if conn.hello.is_some() {
                 tracing::info!(
-                    peer,
+                    listener,
                     connector = conn.hello.as_deref().unwrap_or(""),
                     reason = match end {
                         End::PeerError => "connector sent ERROR",
@@ -180,23 +191,32 @@ where
     shared.stats.connections.fetch_sub(1, Ordering::Relaxed);
 }
 
-async fn write_loop<W: AsyncWrite>(wr: W, mut rx: mpsc::Receiver<Vec<u8>>) {
+/// Writes queued frames. A write that makes no progress for `stall` (the
+/// connector stopped reading) ends the writer; the reader sees the closed
+/// queue and ends the connection, so a stuck peer cannot pin it.
+async fn write_loop<W: AsyncWrite>(wr: W, mut rx: mpsc::Receiver<Vec<u8>>, stall: Duration) {
     let mut wr = std::pin::pin!(wr);
     while let Some(frame) = rx.recv().await {
-        if wr.write_all(&frame).await.is_err() {
+        if !matches!(
+            tokio::time::timeout(stall, wr.write_all(&frame)).await,
+            Ok(Ok(()))
+        ) {
             return;
         }
         // Write what else is queued before flushing.
         while let Ok(frame) = rx.try_recv() {
-            if wr.write_all(&frame).await.is_err() {
+            if !matches!(
+                tokio::time::timeout(stall, wr.write_all(&frame)).await,
+                Ok(Ok(()))
+            ) {
                 return;
             }
         }
-        if wr.flush().await.is_err() {
+        if !matches!(tokio::time::timeout(stall, wr.flush()).await, Ok(Ok(()))) {
             return;
         }
     }
-    let _ = wr.shutdown().await;
+    let _ = tokio::time::timeout(stall, wr.shutdown()).await;
 }
 
 struct Conn {
@@ -255,6 +275,7 @@ impl Conn {
         let mut frame_started: Option<Instant> = None;
         loop {
             // Dispatch every complete frame in the buffer.
+            let mut dispatched = false;
             loop {
                 if buf.len() < HEADER_LEN {
                     break;
@@ -273,13 +294,20 @@ impl Conn {
                     Ok((f, _)) => f,
                     Err(e) => return End::Protocol(e.name()),
                 };
+                dispatched = true;
                 if let Some(end) = self.dispatch(frame, &bytes, stopping).await {
                     return end;
                 }
             }
+            // The frame timeout runs from the start of the frame now
+            // incomplete in the buffer: a frame completed in this pass
+            // restarts it (C2: each frame must complete within 5 s).
+            if self.out.is_closed() {
+                return End::Stalled;
+            }
             if buf.is_empty() {
                 frame_started = None;
-            } else if frame_started.is_none() {
+            } else if dispatched || frame_started.is_none() {
                 frame_started = Some(Instant::now());
             }
             if stopping && lock(&self.streams).is_empty() {
@@ -317,6 +345,8 @@ impl Conn {
                     stopping = true;
                 }
                 _ = self.done.notified(), if stopping => {}
+                // The writer gave up (the connector stopped reading).
+                _ = self.out.closed() => return End::Stalled,
             }
         }
     }
@@ -635,13 +665,13 @@ impl StreamCtx {
                 })
                 .await;
                 // The pipeline pauses the deadline until the body arrives
-                // (spec 3.6); the wait itself is bounded by `body_wait`.
-                let wait = self.shared.limits.body_wait;
-                match tokio::time::timeout(wait, collect_body(&mut body_rx, max_bytes)).await {
-                    Ok(Some((body, state))) => run.request_body(&mut tx, body, state).await,
+                // (spec 3.6); `body_wait` bounds the gap between frames.
+                let idle = self.shared.limits.body_wait;
+                match collect_body(&mut body_rx, max_bytes, idle).await {
+                    Body::Done(body, state) => run.request_body(&mut tx, body, state).await,
                     // The connection is gone; nobody waits for a verdict.
-                    Ok(None) => return,
-                    Err(_) => run.expire(),
+                    Body::Gone => return,
+                    Body::Idle => run.expire(),
                 }
             }
         };
@@ -661,24 +691,36 @@ impl StreamCtx {
     }
 }
 
-/// Collects body frames up to `max_bytes`. Returns `None` if the
-/// connection went away first.
-async fn collect_body(
-    rx: &mut mpsc::Receiver<BodyChunk>,
-    max_bytes: u64,
-) -> Option<(Bytes, BodyState)> {
+/// How the wait for a body ended.
+#[derive(Debug, PartialEq)]
+enum Body {
+    Done(Bytes, BodyState),
+    /// The connection went away first.
+    Gone,
+    /// No body frame arrived for the idle limit.
+    Idle,
+}
+
+/// Collects body frames up to `max_bytes`, waiting at most `idle` for each
+/// frame (an idle limit, like nginx's `client_body_timeout`, not a limit
+/// on the whole upload).
+async fn collect_body(rx: &mut mpsc::Receiver<BodyChunk>, max_bytes: u64, idle: Duration) -> Body {
     let max = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let mut body = BytesMut::new();
     loop {
-        let chunk = rx.recv().await?;
+        let chunk = match tokio::time::timeout(idle, rx.recv()).await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => return Body::Gone,
+            Err(_) => return Body::Idle,
+        };
         let room = max - body.len();
         let over = chunk.data.len() > room;
         body.extend_from_slice(&chunk.data[..chunk.data.len().min(room)]);
         if over || chunk.truncated {
-            return Some((body.freeze(), BodyState::Truncated));
+            return Body::Done(body.freeze(), BodyState::Truncated);
         }
         if chunk.last {
-            return Some((body.freeze(), BodyState::Complete));
+            return Body::Done(body.freeze(), BodyState::Complete);
         }
     }
 }
@@ -751,15 +793,47 @@ mod tests {
             last,
             truncated: false,
         };
+        let idle = Duration::from_secs(5);
         tx.send(chunk(b"abc", false)).await.unwrap();
         tx.send(chunk(b"def", true)).await.unwrap();
-        let (b, s) = collect_body(&mut rx, 4).await.unwrap();
-        assert_eq!((&b[..], s), (&b"abcd"[..], BodyState::Truncated));
+        assert_eq!(
+            collect_body(&mut rx, 4, idle).await,
+            Body::Done(Bytes::from_static(b"abcd"), BodyState::Truncated)
+        );
         tx.send(chunk(b"ab", false)).await.unwrap();
         tx.send(chunk(b"", true)).await.unwrap();
-        let (b, s) = collect_body(&mut rx, 4).await.unwrap();
-        assert_eq!((&b[..], s), (&b"ab"[..], BodyState::Complete));
+        assert_eq!(
+            collect_body(&mut rx, 4, idle).await,
+            Body::Done(Bytes::from_static(b"ab"), BodyState::Complete)
+        );
         drop(tx);
-        assert!(collect_body(&mut rx, 4).await.is_none());
+        assert_eq!(collect_body(&mut rx, 4, idle).await, Body::Gone);
+    }
+
+    /// Review R2: the body wait is an idle limit; each frame restarts it.
+    #[tokio::test]
+    async fn body_wait_is_an_idle_limit() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let idle = Duration::from_millis(200);
+        let sender = tokio::spawn(async move {
+            // Ten frames, 60 ms apart: 600 ms in all, never 200 ms idle.
+            for i in 0..10 {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                let chunk = BodyChunk {
+                    data: Bytes::from_static(b"x"),
+                    last: i == 9,
+                    truncated: false,
+                };
+                tx.send(chunk).await.unwrap();
+            }
+            tx
+        });
+        assert_eq!(
+            collect_body(&mut rx, 100, idle).await,
+            Body::Done(Bytes::from_static(b"xxxxxxxxxx"), BodyState::Complete)
+        );
+        let _tx = sender.await.unwrap();
+        // Nothing for 200 ms: idle.
+        assert_eq!(collect_body(&mut rx, 100, idle).await, Body::Idle);
     }
 }

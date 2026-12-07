@@ -202,7 +202,7 @@ pub struct Events {
     /// Body prefix stored per event.
     pub capture_body_bytes: u32,
     /// Fraction of clean requests stored.
-    pub sample_clean_rate: f64,
+    pub clean_sample_ratio: f64,
     /// The redaction rule set; only `default` exists.
     pub redaction: String,
 }
@@ -213,7 +213,7 @@ impl Default for Events {
             max_bytes: 1 << 30,
             max_age_days: 7,
             capture_body_bytes: 8192,
-            sample_clean_rate: 0.0,
+            clean_sample_ratio: 0.0,
             redaction: "default".into(),
         }
     }
@@ -385,9 +385,9 @@ impl DaemonConfig {
         if self.events.capture_body_bytes > 1 << 20 {
             return Err("events.capture_body_bytes must be at most 1048576 (1 MiB)".into());
         }
-        let r = self.events.sample_clean_rate;
+        let r = self.events.clean_sample_ratio;
         if !(0.0..=1.0).contains(&r) {
-            return Err("events.sample_clean_rate must be from 0 to 1".into());
+            return Err("events.clean_sample_ratio must be from 0 to 1".into());
         }
         if self.events.redaction != "default" {
             return Err(format!(
@@ -460,7 +460,7 @@ events:
   max_bytes: 1073741824
   max_age_days: 7
   capture_body_bytes: 8192
-  sample_clean_rate: 0.0
+  clean_sample_ratio: 0.0
   redaction: default
 ";
         let c = parse(text).unwrap();
@@ -478,7 +478,7 @@ events:
         let e = parse("api:\n  listen: 127.0.0.1:7480\n  listn: x\n").unwrap_err();
         assert!(
             e.0.starts_with(
-                "invalid config /etc/shrike/shriked.yaml line 3: unknown field `listn`"
+                "invalid config /etc/shrike/shriked.yaml line 3: unknown key listn (did you mean listen?)"
             ),
             "{e}"
         );

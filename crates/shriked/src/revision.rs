@@ -192,12 +192,21 @@ impl RevisionStore {
             f.write_all(&bytes)?;
             f.write_all(b"\n")?;
             f.sync_all()?;
-            fs::rename(&tmp, &path)?;
-            fs::File::open(&self.dir)?.sync_all()
+            fs::rename(&tmp, &path)
         };
         if let Err(e) = write() {
             let _ = fs::remove_file(&tmp);
             return Err(format!("cannot write {}: {e}", path.display()));
+        }
+        // Once renamed, the revision is in place and a restart would load
+        // it, so it counts as committed even if the directory fsync fails
+        // (review R6).
+        if let Err(e) = fs::File::open(&self.dir).and_then(|d| d.sync_all()) {
+            tracing::warn!(
+                revision = rev.revision,
+                error = %e,
+                "revision written, but syncing its directory failed"
+            );
         }
         self.revisions.push(rev);
         self.prune();

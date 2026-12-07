@@ -271,7 +271,7 @@ owner. It is a ceiling, not a target.
   until the next build.
 
 - **Arithmetic.** Distinct presumed-benign requests a day = site requests a
-  day × `sample_clean_rate` × the share left after deduplication and
+  day × `clean_sample_ratio` × the share left after deduplication and
   removal of flagged requests. Assumed: 100,000 × 0.25 × 0.5 = 12,500 a day.
   Then the 80-day `live-capture-eval` window holds 1.0M requests (the test
   set target) and the 100 days before it hold 1.25M for training and
@@ -282,7 +282,7 @@ owner. It is a ceiling, not a target.
   50,000 a day, 45 days. So the real period is set once capture runs and
   the daily rate is measured (X9), and 180 days stays the upper bound.
 - **If the sites yield less.** At 2,700 distinct requests a day, 180 days
-  hold only 0.49M. Raising `sample_clean_rate` is the first choice, since it
+  hold only 0.49M. Raising `clean_sample_ratio` is the first choice, since it
   keeps the period short; 365 days is the fallback (about 1M for the test
   window alone). The assumptions are to be replaced by measured rates once
   capture runs (X9).

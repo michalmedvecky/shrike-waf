@@ -145,10 +145,11 @@ async fn slow_body_does_not_spend_the_deadline() {
     let mut c = d.connect().await;
     c.send(&req_headers(1, "s", true)).await;
     assert_eq!(c.recv().await.action(), Action::NeedBody);
-    // The body arrives in pieces, 120 ms in all: six times the deadline,
-    // still within the body wait (300 ms in tests).
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(40)).await;
+    // The body arrives in pieces 100 ms apart, 500 ms in all: 25 times the
+    // deadline and longer than the body wait (300 ms in tests), which is an
+    // idle limit that each frame restarts.
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
         c.send(&req_body(1, b"a=1&", false)).await;
     }
     c.send(&req_body(1, b"b=2", true)).await;
@@ -414,6 +415,91 @@ async fn half_frames_and_silent_connections_time_out() {
     let mut c = d.connect().await;
     assert_eq!(c.recv_within(Duration::from_millis(600)).await, In::Timeout);
     assert_eq!(c.get(1, "s").await.action(), Action::Allow);
+    d.stop().await;
+}
+
+/// Review R3: a connector that stops reading cannot pin its connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn connector_that_stops_reading_is_disconnected() {
+    let d = TestDaemon::start(&[]).await;
+    let mut c = d.connect().await;
+    let ping = encode(&shrike_proto::Frame {
+        stream_id: 0,
+        payload: shrike_proto::Payload::Ping([7; 8]),
+    });
+    let many: Vec<u8> = ping
+        .iter()
+        .copied()
+        .cycle()
+        .take(ping.len() * 20_000)
+        .collect();
+    // Never read the PONGs. The write may block once both socket buffers
+    // and the daemon's queue are full, until the daemon gives up.
+    let _ = tokio::time::timeout(Duration::from_secs(5), c.try_send(&many)).await;
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        c.try_send(&raw_header(0, 0xee, 0, 0)),
+    )
+    .await;
+    let t = Instant::now();
+    while d.daemon().stats().connections.load(Ordering::Relaxed) > 0 {
+        assert!(
+            t.elapsed() < Duration::from_secs(3),
+            "connection still open"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let rest = c.until_closed(Duration::from_secs(3)).await;
+    assert_ne!(rest.last(), Some(&In::Timeout), "connection still open");
+    // Other connectors are unaffected.
+    let mut c = d.connect().await;
+    assert_eq!(c.get(1, "s").await.action(), Action::Allow);
+    d.stop().await;
+}
+
+/// Review R1: the frame timeout runs per frame. A busy connection whose
+/// reads always end inside the next frame stays open, as long as every
+/// frame completes in time.
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_split_across_reads_do_not_time_out() {
+    let d = TestDaemon::start(&[]).await;
+    let mut c = d.connect().await;
+    let ping = |n: u8| {
+        encode(&shrike_proto::Frame {
+            stream_id: 0,
+            payload: shrike_proto::Payload::Ping([n; 8]),
+        })
+    };
+    let frames = 20u8; // 20 x 50 ms = 1 s, the frame timeout is 300 ms
+    let mut wire = Vec::new();
+    for n in 0..=frames {
+        wire.extend_from_slice(&ping(n));
+    }
+    let len = ping(0).len();
+    // Each write ends 10 bytes into the next frame.
+    let mut sent = 0;
+    for n in 0..frames as usize {
+        let end = (n + 1) * len + 10;
+        c.send(&wire[sent..end]).await;
+        sent = end;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    c.send(&wire[sent..]).await;
+    for n in 0..=frames {
+        let f = c.recv().await;
+        assert_eq!(
+            f,
+            In::Pong {
+                stream: 0,
+                data: [n; 8]
+            },
+            "frame {n}"
+        );
+    }
+    assert_eq!(
+        d.daemon().stats().protocol_errors.load(Ordering::Relaxed),
+        0
+    );
     d.stop().await;
 }
 

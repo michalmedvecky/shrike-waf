@@ -182,7 +182,7 @@ Pipeline rules:
 ### 3.6 Deadlines and fail behaviour
 
 - Each transaction has a deadline inside `shriked`, default 20 ms from receipt of the headers, configurable per site.
-- The deadline measures engine time, not the client's upload. While `shriked` waits for the request body after asking for it (`NEED_BODY`, section 5), the deadline is paused, the same way the connector pauses its own timeout while it reads the body. The wait for the body is bounded separately by a fixed body-wait limit of 60 s; when it passes, the fail mode applies with reason `deadline`. See decision 0007.
+- The deadline measures engine time, not the client's upload. While `shriked` waits for the request body after asking for it (`NEED_BODY`, section 5), the deadline is paused, the same way the connector pauses its own timeout while it reads the body. The connector sends the body as soon as it holds the body limit (or the whole body, if shorter), so the wait depends on the limit, not on the size of the upload (8.3). The wait is bounded by a fixed idle limit of 60 s, the longest gap before the first body frame and between two body frames (like nginx's `client_body_timeout`); when it passes, the fail mode applies with reason `deadline`. See decision 0007.
 - When the deadline passes, `shriked` stops waiting for engines and answers according to the site's fail mode: `open` (allow, default) or `closed` (block with status 503). The event records reason `deadline`.
 - An engine that returns an error, panics, or reports `failed` health is recorded with reason `engine_error` (or `overloaded`), and the pipeline continues, so a later engine can still enforce a verdict. If none does, the site's fail mode applies when the pipeline ends, with the first failure's reason. This holds for engines in `detect` mode too. An answer that arrives after the deadline is discarded and treated as `deadline`. A panic in one engine MUST NOT take down the daemon. See decision 0007.
 - The connector has its own, longer timeout for the case that `shriked` does not answer at all (section 8).
@@ -331,7 +331,7 @@ events:
   max_bytes: 1073741824        # 1 GiB
   max_age_days: 7
   capture_body_bytes: 8192
-  sample_clean_rate: 0.0       # fraction of clean requests stored
+  clean_sample_ratio: 0.0      # fraction of clean requests stored
   redaction: default           # see 6.7
 ```
 
@@ -493,7 +493,7 @@ The minimal configuration is `load_module`, then `shrike on;` in the `http` bloc
 
 1. The module registers a handler in the access phase. It acts on main requests only; subrequests and internal redirects are not inspected again.
 2. It sends REQ\_HEADERS and suspends the request without blocking the worker. All socket I/O uses nginx's event loop.
-3. On `NEED_BODY` it reads the client body through nginx's normal body reader, sends up to the body limit, and waits for the final verdict. The body is then passed to the upstream unchanged.
+3. On `NEED_BODY` it reads the client body through nginx's normal body reader and sends it as soon as it holds the body limit, or the whole body if that is shorter, flagged truncated when more follows. It does not wait for the rest of a longer upload. It then waits for the final verdict. The whole body is passed to the upstream unchanged.
 4. On `ALLOW` the request continues. On `BLOCK` the module finishes the request with the status from the verdict. The response body is a short built-in page showing the transaction id; operators can replace it with nginx's own `error_page`.
 5. It sets the variables `$shrike_action`, `$shrike_id`, `$shrike_score` and `$shrike_reason` for use in access logs.
 6. The client address it sends is the one nginx holds after real-IP processing; the peer address is the socket's.
@@ -512,6 +512,7 @@ The minimal configuration is `load_module`, then `shrike on;` in the `http` bloc
 - Locations with `proxy_request_buffering off` get header inspection only, since the body is streamed past the module.
 - A WebSocket connection is inspected at its handshake only.
 - Bodies longer than the policy's limit are inspected up to the limit, and the event is flagged.
+- A client that sends nothing for 60 s while its body is awaited gets the fail mode (3.6); the inspection never depends on how long a large upload takes in total.
 - HTTP/2 and HTTP/3 need no special handling; the module sees requests after nginx has decoded them.
 
 ## 9. ML engine

@@ -13,14 +13,17 @@ rules for resources that go beyond the C3 OpenAPI document.
 
 Default path `/etc/shrike/shriked.yaml`. A missing file at the default path
 means every default; a path given with `--config` must exist. Unknown keys
-are errors. Every error names the file and line. The file is read at start
-only; `SIGHUP` re-reads resources, not this file.
+are errors. Every error names the file. Syntax, type and unknown-key
+errors also give the line; range and consistency errors name the key
+instead (`connector.max_streams_per_connection 0 must be from 1 to
+65536`). The file is read at start only; `SIGHUP` re-reads resources, not
+this file.
 
 | Key | Default | Rule |
 | --- | --- | --- |
 | `instance.name` | host name, else `shriked` | RFC 1123 label |
 | `instance.labels` | `{}` | keys snake_case, at most 63 characters |
-| `connector.socket` | `/run/shrike/shriked.sock` | absolute path, at most 100 bytes |
+| `connector.socket` | `/run/shrike/shriked.sock` | a bare absolute path (no `unix:` prefix: the key names the transport), at most 100 bytes |
 | `connector.tcp_listen` | `null` | loopback address and port only |
 | `connector.max_streams_per_connection` | `4096` | 1 to 65536; sent in `HELLO_ACK` |
 | `api.listen` | `127.0.0.1:7480` | not served yet (W6) |
@@ -34,7 +37,7 @@ only; `SIGHUP` re-reads resources, not this file.
 | `events.max_bytes` | `1073741824` | at least 1 MiB; not used yet (W7) |
 | `events.max_age_days` | `7` | 1 to 3650 |
 | `events.capture_body_bytes` | `8192` | at most 1 MiB |
-| `events.sample_clean_rate` | `0.0` | 0 to 1 (name open in #41) |
+| `events.clean_sample_ratio` | `0.0` | 0 to 1 (renamed from `sample_clean_rate`, #41) |
 | `events.redaction` | `default` | only `default` |
 
 YAML is read with strict booleans: only `true` and `false` are booleans, so
@@ -50,7 +53,8 @@ Not configurable; changing one is a change to this contract.
 | Time for a started frame to complete | 5 s | C2 |
 | Open connector connections | 256 | C2; further connections are closed at once |
 | Drain time on graceful stop | 5 s | spec 6.1 |
-| Wait for the request body after `NEED_BODY` (the deadline is paused meanwhile; past it the fail mode applies with reason `deadline`) | 60 s | spec 3.6, decision 0007; `shrike_core::pipeline::BODY_WAIT` |
+| Idle limit while waiting for the request body after `NEED_BODY`: the longest gap before the first `REQ_BODY` and between two of them (the deadline is paused meanwhile; past it the fail mode applies with reason `deadline`) | 60 s | spec 3.6, decision 0007; `shrike_core::pipeline::BODY_WAIT` |
+| A write to a connector that makes no progress (it stopped reading) closes the connection | 5 s | C2 frame timeout |
 | Size of a YAML file (config or resources) | 4 MiB | |
 | Revisions kept | 50 | C3 |
 | Observer (log phase) queue | 4096 | dropped and counted when full |
@@ -77,7 +81,5 @@ a file resource is always `file`.
 
 ## Open points
 
-- #41: the connector address format (`connector.socket` is a bare path) and
-  the name `sample_clean_rate`.
 - Whether the fixed limits above should be configurable. The principle
   "every knob needs a reason" says no until someone needs one.

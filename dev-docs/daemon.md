@@ -39,17 +39,19 @@ log.rs         JSON log lines and the panic hook
    `REQ_BODY` frames until the last one, up to `max_bytes` (the rest is
    cut and the body marked truncated). The transaction deadline is paused
    during this wait (spec 3.6: it measures engine time, not the upload),
-   which is bounded instead by the fixed body wait of 60 s. Past it the
-   task calls `Run::expire`, which applies the fail mode with reason
-   `deadline`.
+   which is bounded instead by a fixed idle limit of 60 s, restarted by
+   every `REQ_BODY` frame. Past it the task calls `Run::expire`, which
+   applies the fail mode with reason `deadline`.
 5. The verdict goes back on the connection's writer task. Then the
    transaction and its `Report` go to the `ReportSink`, and the `Observer`
    (log-phase engines) goes to a bounded queue served by a separate thread
    with its own runtime, so log-phase work never delays verdicts. A full
    queue drops the observer and counts it.
 
-A malformed frame or a frame that stays incomplete for 5 s closes only that
-connection; extension frame types are ignored. A panic in a stream task is
+A malformed frame, a frame that stays incomplete for 5 s (the clock restarts
+with every complete frame), or a write that makes no progress for 5 s (the
+connector stopped reading) closes only that connection; extension frame
+types are ignored. A panic in a stream task is
 caught and answered with `ERROR INTERNAL` on that stream; engine panics are
 already caught by the pipeline and become `engine_error` (decision 0007).
 
@@ -138,8 +140,15 @@ itself:
 
 ## Known limits
 
-- Defaults are not seeded until an `ml` engine is compiled in. Once file
-  resources have created revision 1, the defaults are never seeded later.
+- **Today's build allows every request** unless resources configure an
+  engine: there is no `ml` engine yet, so the defaults are not seeded.
+  Once file resources have created revision 1, the defaults are never
+  seeded later.
+- A graceful stop drains for 5 s; streams still waiting for a body then
+  get the connector's fail mode (503 under `closed`).
+- When a file resource takes the name of an API resource, the API
+  resource is replaced and does not come back when the file goes away.
+- Memory is bounded per frame and per body, not per process.
 - The socket mode is set right after `bind`, so for a moment the socket has
   the mode the umask gives. The systemd unit's `UMask` closes the gap.
 - The log level cannot be changed.
