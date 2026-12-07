@@ -1,0 +1,505 @@
+//! The daemon configuration, `shriked.yaml` (spec 6.2, contract C4).
+//!
+//! It configures the process, not security behaviour. Every key has a safe
+//! default, so the daemon runs with no file at all; unknown keys are an
+//! error that names the file and line. The `api` and `events` sections are
+//! read and validated here and used by the local API (W6) and the event
+//! store (W7).
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use serde::{Deserialize, Deserializer};
+
+use crate::resource::is_label;
+use crate::yaml;
+
+/// Where the daemon looks for its configuration when `--config` is not
+/// given. A missing file there means "all defaults".
+pub const DEFAULT_PATH: &str = "/etc/shrike/shriked.yaml";
+
+/// The whole daemon configuration.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DaemonConfig {
+    /// This instance's identity.
+    pub instance: Instance,
+    /// The connector protocol listeners.
+    pub connector: Connector,
+    /// The local API (W6).
+    pub api: Api,
+    /// The async runtime.
+    pub runtime: Runtime,
+    /// File-origin resources.
+    pub resources_dir: PathBuf,
+    /// Revisions, api-origin resources and engine state.
+    pub state_dir: PathBuf,
+    /// The event store (W7).
+    pub events: Events,
+}
+
+impl Default for DaemonConfig {
+    fn default() -> Self {
+        DaemonConfig {
+            instance: Instance::default(),
+            connector: Connector::default(),
+            api: Api::default(),
+            runtime: Runtime::default(),
+            resources_dir: PathBuf::from("/etc/shrike/resources"),
+            state_dir: PathBuf::from("/var/lib/shrike"),
+            events: Events::default(),
+        }
+    }
+}
+
+/// `instance`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Instance {
+    /// The instance name, an RFC 1123 label. Default: the short hostname,
+    /// lowercased, or `shriked` if that is not a valid label.
+    pub name: String,
+    /// Free labels, reported by the API.
+    pub labels: BTreeMap<String, String>,
+}
+
+impl Default for Instance {
+    fn default() -> Self {
+        Instance {
+            name: default_instance_name(),
+            labels: BTreeMap::new(),
+        }
+    }
+}
+
+/// `connector`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Connector {
+    /// The Unix socket path (spec 5.1).
+    pub socket: PathBuf,
+    /// A loopback TCP listener; off by default.
+    #[serde(deserialize_with = "opt_from_str")]
+    pub tcp_listen: Option<SocketAddr>,
+    /// Streams one connection may have in flight; more are answered with
+    /// `OVERLOADED`. Sent in HELLO_ACK.
+    pub max_streams_per_connection: u32,
+}
+
+impl Default for Connector {
+    fn default() -> Self {
+        Connector {
+            socket: PathBuf::from("/run/shrike/shriked.sock"),
+            tcp_listen: None,
+            max_streams_per_connection: 4096,
+        }
+    }
+}
+
+/// `api.auth`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApiAuth {
+    /// A bearer token from `token_file`.
+    Token,
+    /// No authentication; only allowed on a loopback address.
+    None,
+}
+
+/// `api.tls`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tls {
+    /// PEM certificate chain.
+    pub cert_file: PathBuf,
+    /// PEM private key.
+    pub key_file: PathBuf,
+}
+
+/// `api`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Api {
+    /// The listen address.
+    #[serde(deserialize_with = "from_str")]
+    pub listen: SocketAddr,
+    /// Authentication.
+    pub auth: ApiAuth,
+    /// The token file; generated on first start (W6).
+    pub token_file: PathBuf,
+    /// TLS; off by default.
+    pub tls: Option<Tls>,
+    /// Serve `/metrics` and `/healthz` without a token.
+    pub metrics_public: bool,
+}
+
+impl Default for Api {
+    fn default() -> Self {
+        Api {
+            listen: SocketAddr::from(([127, 0, 0, 1], 7480)),
+            auth: ApiAuth::Token,
+            token_file: PathBuf::from("/etc/shrike/api-token"),
+            tls: None,
+            metrics_public: true,
+        }
+    }
+}
+
+/// `runtime.worker_threads`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerThreads {
+    /// One per CPU core.
+    Auto,
+    /// A fixed number.
+    Fixed(usize),
+}
+
+impl<'de> Deserialize<'de> for WorkerThreads {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            N(u64),
+            S(String),
+        }
+        match Raw::deserialize(d)? {
+            Raw::S(s) if s == "auto" => Ok(WorkerThreads::Auto),
+            Raw::N(n) if (1..=1024).contains(&n) => Ok(WorkerThreads::Fixed(n as usize)),
+            _ => Err(serde::de::Error::custom(
+                "expected auto or a number of threads from 1 to 1024",
+            )),
+        }
+    }
+}
+
+/// `runtime`.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Runtime {
+    /// Worker threads of the request runtime.
+    pub worker_threads: WorkerThreads,
+}
+
+impl Default for Runtime {
+    fn default() -> Self {
+        Runtime {
+            worker_threads: WorkerThreads::Auto,
+        }
+    }
+}
+
+/// `events` (W7).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Events {
+    /// Largest store size.
+    pub max_bytes: u64,
+    /// Oldest event kept.
+    pub max_age_days: u32,
+    /// Body prefix stored per event.
+    pub capture_body_bytes: u32,
+    /// Fraction of clean requests stored.
+    pub sample_clean_rate: f64,
+    /// The redaction rule set; only `default` exists.
+    pub redaction: String,
+}
+
+impl Default for Events {
+    fn default() -> Self {
+        Events {
+            max_bytes: 1 << 30,
+            max_age_days: 7,
+            capture_body_bytes: 8192,
+            sample_clean_rate: 0.0,
+            redaction: "default".into(),
+        }
+    }
+}
+
+fn from_str<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    let s = String::deserialize(d)?;
+    s.parse().map_err(serde::de::Error::custom)
+}
+
+fn opt_from_str<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: FromStr,
+    T::Err: fmt::Display,
+{
+    match Option::<String>::deserialize(d)? {
+        None => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
+/// The short hostname, lowercased, if it is an RFC 1123 label.
+fn default_instance_name() -> String {
+    let raw = ["/proc/sys/kernel/hostname", "/etc/hostname"]
+        .iter()
+        .find_map(|p| std::fs::read_to_string(p).ok())
+        .unwrap_or_default();
+    let short = raw
+        .trim()
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if is_label(&short) {
+        short
+    } else {
+        "shriked".into()
+    }
+}
+
+/// Why the configuration cannot be used.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigError(pub String);
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+impl DaemonConfig {
+    /// Reads and validates the file at `path`. When `required` is false and
+    /// the file does not exist, every default applies.
+    pub fn load(path: &Path, required: bool) -> Result<Self, ConfigError> {
+        let text = match read_limited(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !required => {
+                return Ok(DaemonConfig::default());
+            }
+            Err(e) => {
+                return Err(ConfigError(format!(
+                    "cannot read config {}: {e}",
+                    path.display()
+                )));
+            }
+        };
+        Self::parse(&text, path)
+    }
+
+    /// Parses and validates configuration text read from `path`.
+    pub fn parse(text: &str, path: &Path) -> Result<Self, ConfigError> {
+        let cfg: DaemonConfig = if text.lines().all(|l| {
+            let t = l.trim();
+            t.is_empty() || t.starts_with('#') || t == "---"
+        }) {
+            DaemonConfig::default()
+        } else {
+            yaml::from_str(text, 1).map_err(|e| match e.line {
+                Some(line) => ConfigError(format!(
+                    "invalid config {} line {line}: {}",
+                    path.display(),
+                    e.message
+                )),
+                None => ConfigError(format!("invalid config {}: {}", path.display(), e.message)),
+            })?
+        };
+        cfg.validate()
+            .map_err(|m| ConfigError(format!("invalid config {}: {m}", path.display())))?;
+        Ok(cfg)
+    }
+
+    /// Checks the rules a value-by-value parse cannot.
+    pub fn validate(&self) -> Result<(), String> {
+        if !is_label(&self.instance.name) {
+            return Err(format!(
+                "instance.name {:?} is not an RFC 1123 label (lowercase letters, digits and -, at most 63)",
+                self.instance.name
+            ));
+        }
+        for (k, v) in &self.instance.labels {
+            let key_ok = k.len() <= 63
+                && k.starts_with(|c: char| c.is_ascii_lowercase())
+                && k.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+            if !key_ok {
+                return Err(format!(
+                    "instance.labels key {k:?} must be snake_case, at most 63 characters"
+                ));
+            }
+            if v.len() > 256 {
+                return Err(format!("instance.labels.{k} is longer than 256 bytes"));
+            }
+        }
+        for (key, p) in [
+            ("connector.socket", &self.connector.socket),
+            ("api.token_file", &self.api.token_file),
+            ("resources_dir", &self.resources_dir),
+            ("state_dir", &self.state_dir),
+        ] {
+            if !p.is_absolute() {
+                return Err(format!("{key} must be an absolute path"));
+            }
+        }
+        // sockaddr_un holds at most 108 bytes (104 on macOS), with the NUL.
+        if self.connector.socket.as_os_str().len() > 100 {
+            return Err("connector.socket is longer than 100 bytes".into());
+        }
+        if let Some(addr) = self.connector.tcp_listen
+            && !addr.ip().is_loopback()
+        {
+            return Err(format!(
+                "connector.tcp_listen {addr} is not a loopback address (use 127.0.0.1 or [::1])"
+            ));
+        }
+        let streams = self.connector.max_streams_per_connection;
+        if !(1..=65_536).contains(&streams) {
+            return Err(format!(
+                "connector.max_streams_per_connection {streams} must be from 1 to 65536"
+            ));
+        }
+        if !self.api.listen.ip().is_loopback() {
+            if self.api.auth == ApiAuth::None {
+                return Err(format!(
+                    "api.listen {} is not a loopback address, so api.auth must be token",
+                    self.api.listen
+                ));
+            }
+            if self.api.tls.is_none() {
+                return Err(format!(
+                    "api.listen {} is not a loopback address, so api.tls must be set",
+                    self.api.listen
+                ));
+            }
+        }
+        if !(1..=3650).contains(&self.events.max_age_days) {
+            return Err("events.max_age_days must be from 1 to 3650".into());
+        }
+        if self.events.max_bytes < 1 << 20 {
+            return Err("events.max_bytes must be at least 1048576 (1 MiB)".into());
+        }
+        if self.events.capture_body_bytes > 1 << 20 {
+            return Err("events.capture_body_bytes must be at most 1048576 (1 MiB)".into());
+        }
+        let r = self.events.sample_clean_rate;
+        if !(0.0..=1.0).contains(&r) {
+            return Err("events.sample_clean_rate must be from 0 to 1".into());
+        }
+        if self.events.redaction != "default" {
+            return Err(format!(
+                "events.redaction {:?} is unknown (the only rule set is default)",
+                self.events.redaction
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Reads a file of at most [`yaml::MAX_FILE_BYTES`].
+pub(crate) fn read_limited(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path)?;
+    let mut text = String::new();
+    f.take(yaml::MAX_FILE_BYTES + 1).read_to_string(&mut text)?;
+    if text.len() as u64 > yaml::MAX_FILE_BYTES {
+        return Err(std::io::Error::other(format!(
+            "file is larger than {} bytes",
+            yaml::MAX_FILE_BYTES
+        )));
+    }
+    Ok(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(text: &str) -> Result<DaemonConfig, ConfigError> {
+        DaemonConfig::parse(text, Path::new("/etc/shrike/shriked.yaml"))
+    }
+
+    #[test]
+    fn empty_and_missing_mean_defaults() {
+        let d = DaemonConfig::default();
+        assert_eq!(parse("").unwrap(), d);
+        assert_eq!(parse("# nothing\n").unwrap(), d);
+        let missing = Path::new("/nonexistent/shriked.yaml");
+        assert_eq!(DaemonConfig::load(missing, false).unwrap(), d);
+        assert!(DaemonConfig::load(missing, true).is_err());
+        assert_eq!(d.connector.socket, Path::new("/run/shrike/shriked.sock"));
+        assert_eq!(d.connector.max_streams_per_connection, 4096);
+        assert_eq!(d.api.listen.to_string(), "127.0.0.1:7480");
+        d.validate().unwrap();
+    }
+
+    #[test]
+    fn spec_example_parses() {
+        let text = "\
+instance:
+  name: web-01
+  labels: {env: prod}
+connector:
+  socket: /run/shrike/shriked.sock
+  tcp_listen: null
+  max_streams_per_connection: 4096
+api:
+  listen: 127.0.0.1:7480
+  auth: token
+  token_file: /etc/shrike/api-token
+  tls: null
+  metrics_public: true
+runtime:
+  worker_threads: auto
+resources_dir: /etc/shrike/resources
+state_dir: /var/lib/shrike
+events:
+  max_bytes: 1073741824
+  max_age_days: 7
+  capture_body_bytes: 8192
+  sample_clean_rate: 0.0
+  redaction: default
+";
+        let c = parse(text).unwrap();
+        assert_eq!(c.instance.name, "web-01");
+        assert_eq!(c.instance.labels["env"], "prod");
+        assert_eq!(c.runtime.worker_threads, WorkerThreads::Auto);
+        let c = parse("runtime: {worker_threads: 3}\nconnector: {tcp_listen: '127.0.0.1:7481'}\n")
+            .unwrap();
+        assert_eq!(c.runtime.worker_threads, WorkerThreads::Fixed(3));
+        assert_eq!(c.connector.tcp_listen.unwrap().port(), 7481);
+    }
+
+    #[test]
+    fn unknown_key_names_file_and_line() {
+        let e = parse("api:\n  listen: 127.0.0.1:7480\n  listn: x\n").unwrap_err();
+        assert!(
+            e.0.starts_with(
+                "invalid config /etc/shrike/shriked.yaml line 3: unknown field `listn`"
+            ),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn start_up_rules() {
+        let e = parse("api: {listen: '0.0.0.0:7480', auth: none}\n").unwrap_err();
+        assert!(e.0.contains("api.auth must be token"), "{e}");
+        let e = parse("api: {listen: '0.0.0.0:7480'}\n").unwrap_err();
+        assert!(e.0.contains("api.tls must be set"), "{e}");
+        parse("api: {listen: '0.0.0.0:7480', tls: {cert_file: /c, key_file: /k}}\n").unwrap();
+        let e = parse("connector: {tcp_listen: '0.0.0.0:7481'}\n").unwrap_err();
+        assert!(e.0.contains("not a loopback"), "{e}");
+        let e = parse("state_dir: relative\n").unwrap_err();
+        assert!(e.0.contains("state_dir must be an absolute path"), "{e}");
+        let e = parse("instance: {name: Web_01}\n").unwrap_err();
+        assert!(e.0.contains("instance.name"), "{e}");
+        let e = parse("runtime: {worker_threads: 0}\n").unwrap_err();
+        assert!(e.0.contains("line 1"), "{e}");
+        let e = parse("events: {redaction: none}\n").unwrap_err();
+        assert!(e.0.contains("events.redaction"), "{e}");
+    }
+}

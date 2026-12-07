@@ -1,0 +1,1018 @@
+//! The configuration manager: change sets, validation, activation and
+//! revisions (spec 6.3, 6.5).
+//!
+//! Every change goes through one path: the new set of resources is
+//! validated as a whole (values, references, every engine config builds),
+//! the runtime form is built off the request path, a revision is written if
+//! anything changed, and then one pointer is swapped. A transaction holds
+//! the snapshot it started with, so it runs entirely on the old or entirely
+//! on the new configuration (spec 4.1 rule 1). An invalid change set is
+//! rejected and the running configuration stays.
+//!
+//! The methods block (engine builds may read files) and are serialised by
+//! one mutex: call them from a thread where blocking is allowed, such as
+//! `tokio::task::spawn_blocking`. They are the seam for the local API (W6):
+//! `PUT`/`PATCH` map to [`ConfigManager::put`], apply to
+//! [`ConfigManager::apply`], `DELETE` to [`ConfigManager::delete`], reload
+//! to [`ConfigManager::reload`] and rollback to
+//! [`ConfigManager::rollback`].
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::panic::AssertUnwindSafe;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
+
+use arc_swap::ArcSwap;
+use bytes::Bytes;
+use serde_json::Value;
+use shrike_core::Engine;
+use shrike_core::pipeline::{self, EngineEntry, Sites};
+
+use crate::config::read_limited;
+use crate::log::format_time;
+use crate::registry::{self, Registry};
+use crate::resource::{self, EngineConfig, Kind, Origin, Resource};
+use crate::revision::{Cause, Change, Operation, Revision, RevisionStore};
+use crate::yaml;
+
+/// One validation failure (C3 `ValidationError`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidationError {
+    /// The resource kind, when the failure is in one resource.
+    pub kind: Option<Kind>,
+    /// The resource name.
+    pub name: Option<String>,
+    /// A JSON Pointer into the resource (or, for [`ConfigManager::apply`],
+    /// into the request body), empty when not tied to one place.
+    pub path: String,
+    /// What is wrong.
+    pub message: String,
+    /// For file-origin resources, the file.
+    pub file: Option<PathBuf>,
+    /// For file-origin resources, the line.
+    pub line: Option<usize>,
+}
+
+impl fmt::Display for ValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(file) = &self.file {
+            write!(f, "{}", file.display())?;
+            if let Some(line) = self.line {
+                write!(f, " line {line}")?;
+            }
+            f.write_str(": ")?;
+        }
+        if let (Some(kind), Some(name)) = (self.kind, &self.name) {
+            write!(f, "{kind} {name:?} ")?;
+        }
+        if !self.path.is_empty() {
+            write!(f, "{}: ", self.path)?;
+        }
+        f.write_str(&self.message)
+    }
+}
+
+/// Why a write was refused. Nothing was changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteError {
+    /// The change set is invalid (C3 `422 validation-failed`).
+    Invalid(Vec<ValidationError>),
+    /// The resource comes from a file (C3 `409 read-only`).
+    ReadOnly {
+        /// Its kind.
+        kind: Kind,
+        /// Its name.
+        name: String,
+        /// The file it is defined in, when known.
+        file: Option<PathBuf>,
+    },
+    /// No such resource (C3 `404`).
+    NotFound {
+        /// Its kind.
+        kind: Kind,
+        /// Its name.
+        name: String,
+    },
+    /// Other resources reference it (C3 `409 in-use`).
+    InUse {
+        /// Its kind.
+        kind: Kind,
+        /// Its name.
+        name: String,
+        /// The resources that reference it.
+        referrers: Vec<(Kind, String)>,
+    },
+    /// The revision is not kept (C3 `404`).
+    RevisionNotKept(u64),
+    /// The daemon failed, for example writing the revision (C3 `500`).
+    Internal(String),
+}
+
+impl fmt::Display for WriteError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            WriteError::Invalid(errors) => {
+                write!(
+                    f,
+                    "{} error(s) in the change set; nothing was changed: ",
+                    errors.len()
+                )?;
+                for (i, e) in errors.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("; ")?;
+                    }
+                    write!(f, "{e}")?;
+                }
+                Ok(())
+            }
+            WriteError::ReadOnly { kind, name, file } => {
+                write!(f, "{kind} {name:?} is read-only through the API")?;
+                if let Some(file) = file {
+                    write!(f, ": it is defined in {}", file.display())?;
+                }
+                Ok(())
+            }
+            WriteError::NotFound { kind, name } => write!(f, "{kind} {name:?} does not exist"),
+            WriteError::InUse {
+                kind,
+                name,
+                referrers,
+            } => {
+                write!(f, "cannot delete {kind} {name:?}: used by ")?;
+                for (i, (k, n)) in referrers.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{k} {n:?}")?;
+                }
+                Ok(())
+            }
+            WriteError::RevisionNotKept(n) => write!(f, "revision {n} is not kept"),
+            WriteError::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl std::error::Error for WriteError {}
+
+/// The result of every write (C3 `WriteResult`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriteResult {
+    /// The active revision after the call.
+    pub revision: u64,
+    /// Nothing was activated because this was a dry run.
+    pub dry_run: bool,
+    /// What changed (or would change).
+    pub changes: Vec<Change>,
+}
+
+/// A resource in a set, with where it came from.
+#[derive(Debug, Clone, PartialEq)]
+struct Stored {
+    resource: Resource,
+    origin: Origin,
+    /// File and line of a file-origin resource read from disk.
+    source: Option<(PathBuf, usize)>,
+}
+
+type Key = (Kind, String);
+type Set = BTreeMap<Key, Stored>;
+/// The runtime form of a set: its sites and its engine instances by config.
+type BuiltSet = (Vec<Arc<pipeline::Site>>, HashMap<String, Built>);
+
+/// A built engine instance, reused while its EngineConfig is unchanged.
+#[derive(Clone)]
+struct Built {
+    config: EngineConfig,
+    kind: &'static str,
+    engine: Arc<dyn Engine>,
+}
+
+struct Inner {
+    set: Set,
+    engines: HashMap<String, Built>,
+    revisions: RevisionStore,
+    /// The revision of the active set; 0 when none.
+    revision: u64,
+}
+
+/// Owns the active configuration and its revisions. See the module docs.
+pub struct ConfigManager {
+    inner: Mutex<Inner>,
+    active: Arc<ArcSwap<Sites>>,
+    registry: Registry,
+    resources_dir: PathBuf,
+}
+
+impl fmt::Debug for ConfigManager {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfigManager")
+            .field("revision", &self.active.load().revision())
+            .finish_non_exhaustive()
+    }
+}
+
+impl ConfigManager {
+    /// Opens the revisions under `state_dir`, reads `resources_dir` and
+    /// activates the configuration (blocking).
+    ///
+    /// - First start (no revision): `defaults` are seeded as api-origin
+    ///   resources together with the file resources, as revision 1
+    ///   (issue #46). If the defaults do not validate (for example their
+    ///   engine kind is not in this build), the daemon logs an error and
+    ///   starts without them.
+    /// - Later starts: the api-origin resources of the newest revision with
+    ///   the files as they are now. If they differ from that revision, a new
+    ///   revision is created (cause `start`). If they are invalid, the
+    ///   newest revision is activated unchanged and the error is logged.
+    ///
+    /// Fails only if the revisions cannot be read or written.
+    pub fn open(
+        state_dir: &Path,
+        resources_dir: &Path,
+        registry: Registry,
+        defaults: Vec<Resource>,
+    ) -> Result<Self, String> {
+        let revisions = RevisionStore::open(state_dir)?;
+        let mgr = ConfigManager {
+            inner: Mutex::new(Inner {
+                set: Set::new(),
+                engines: HashMap::new(),
+                revisions,
+                revision: 0,
+            }),
+            active: Arc::new(ArcSwap::from_pointee(Sites::default())),
+            registry,
+            resources_dir: resources_dir.to_owned(),
+        };
+        let mut inner = mgr.lock();
+        let files = match read_files(resources_dir) {
+            Ok(files) => Some(files),
+            Err(errors) => {
+                tracing::error!(
+                    errors = %join(&errors),
+                    "resource files rejected at start; fix them and send SIGHUP"
+                );
+                None
+            }
+        };
+        let latest = inner.revisions.latest().cloned();
+        match latest {
+            None => {
+                let api: Vec<Stored> = defaults
+                    .into_iter()
+                    .map(|resource| Stored {
+                        resource,
+                        origin: Origin::Api,
+                        source: None,
+                    })
+                    .collect();
+                let files = files.unwrap_or_default();
+                let seeded = merge(api.clone(), files.clone());
+                match mgr.commit(&mut inner, seeded, Cause::Start, None, false, true) {
+                    Ok(_) => {}
+                    Err(WriteError::Invalid(errors)) => {
+                        // Errors without a file are in the defaults.
+                        if errors.iter().any(|e| e.file.is_none()) {
+                            tracing::error!(
+                                errors = %join(&errors),
+                                "default resources not seeded; starting without them"
+                            );
+                            mgr.start_with(&mut inner, merge(Vec::new(), files))?;
+                        } else {
+                            tracing::error!(
+                                errors = %join(&errors),
+                                "resource files rejected at start; fix them and send SIGHUP"
+                            );
+                            mgr.start_with(&mut inner, merge(api, Vec::new()))?;
+                        }
+                    }
+                    Err(e) => mgr.start_failed(&mut inner, e)?,
+                }
+            }
+            Some(latest) => {
+                let snapshot = latest
+                    .snapshot()
+                    .map_err(|e| format!("revision {}: {e}", latest.revision))?;
+                let snapshot_set: Set = snapshot
+                    .iter()
+                    .map(|(resource, origin)| {
+                        (
+                            (resource.kind(), resource.name().to_owned()),
+                            Stored {
+                                resource: resource.clone(),
+                                origin: *origin,
+                                source: None,
+                            },
+                        )
+                    })
+                    .collect();
+                // Changes at start are counted against the newest revision.
+                inner.set = snapshot_set.clone();
+                let result = match files {
+                    Some(files) => {
+                        let api = snapshot
+                            .iter()
+                            .filter(|(_, o)| *o == Origin::Api)
+                            .map(|(r, o)| Stored {
+                                resource: r.clone(),
+                                origin: *o,
+                                source: None,
+                            })
+                            .collect();
+                        mgr.commit(
+                            &mut inner,
+                            merge(api, files),
+                            Cause::Start,
+                            None,
+                            false,
+                            true,
+                        )
+                    }
+                    None => Err(WriteError::Invalid(Vec::new())),
+                };
+                if let Err(e) = result {
+                    if let WriteError::Invalid(errors) = &e
+                        && !errors.is_empty()
+                    {
+                        tracing::error!(
+                            errors = %join(errors),
+                            revision = latest.revision,
+                            "configuration rejected at start; the newest revision stays active"
+                        );
+                    }
+                    if let WriteError::Internal(m) = e {
+                        return Err(m);
+                    }
+                    match mgr.build(&snapshot_set, &HashMap::new()) {
+                        Ok((sites, engines)) => {
+                            mgr.activate(&mut inner, snapshot_set, engines, sites, latest.revision);
+                        }
+                        Err(errors) => {
+                            inner.set = Set::new();
+                            tracing::error!(
+                                errors = %join(&errors),
+                                revision = latest.revision,
+                                "revision cannot be activated; no configuration is active and every request is allowed"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        drop(inner);
+        Ok(mgr)
+    }
+
+    fn start_with(&self, inner: &mut Inner, set: Set) -> Result<(), String> {
+        match self.commit(inner, set, Cause::Start, None, false, true) {
+            Ok(_) => Ok(()),
+            Err(e) => self.start_failed(inner, e),
+        }
+    }
+
+    fn start_failed(&self, _inner: &mut Inner, e: WriteError) -> Result<(), String> {
+        match e {
+            WriteError::Internal(m) => Err(m),
+            e => {
+                tracing::error!(
+                    error = %e,
+                    "configuration rejected at start; no configuration is active and every request is allowed"
+                );
+                Ok(())
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The pointer the request path reads: the active sites, which carry
+    /// their revision (0 when nothing is active).
+    pub fn active(&self) -> Arc<ArcSwap<Sites>> {
+        Arc::clone(&self.active)
+    }
+
+    /// The active revision number; 0 when none is active.
+    pub fn revision(&self) -> u64 {
+        self.active.load().revision()
+    }
+
+    /// The engine kinds of this build.
+    pub fn registry(&self) -> &Registry {
+        &self.registry
+    }
+
+    /// Re-reads `resources_dir` (`SIGHUP`, `POST /v1/reload`).
+    pub fn reload(&self, dry_run: bool) -> Result<WriteResult, WriteError> {
+        let mut inner = self.lock();
+        let files = read_files(&self.resources_dir).map_err(WriteError::Invalid)?;
+        let api = api_resources(&inner.set);
+        let set = merge(api, files);
+        self.commit(&mut inner, set, Cause::Reload, None, dry_run, false)
+    }
+
+    /// Creates or replaces one api-origin resource (`PUT`, `PATCH`).
+    pub fn put(&self, resource: Resource, dry_run: bool) -> Result<WriteResult, WriteError> {
+        self.write(vec![resource], Cause::Write, dry_run, false)
+    }
+
+    /// Creates or replaces several api-origin resources as one change set
+    /// (`POST /v1/apply`, labelling with `Cause::Label`). Validation paths
+    /// point into the request body (`/resources/<i>/...`).
+    pub fn apply(
+        &self,
+        resources: Vec<Resource>,
+        cause: Cause,
+        dry_run: bool,
+    ) -> Result<WriteResult, WriteError> {
+        self.write(resources, cause, dry_run, true)
+    }
+
+    fn write(
+        &self,
+        resources: Vec<Resource>,
+        cause: Cause,
+        dry_run: bool,
+        body_paths: bool,
+    ) -> Result<WriteResult, WriteError> {
+        let mut inner = self.lock();
+        let mut set = inner.set.clone();
+        let mut keys: Vec<Key> = Vec::with_capacity(resources.len());
+        let mut dup = Vec::new();
+        for (i, resource) in resources.into_iter().enumerate() {
+            let key = (resource.kind(), resource.name().to_owned());
+            if keys.contains(&key) {
+                dup.push(ValidationError {
+                    kind: Some(key.0),
+                    name: Some(key.1.clone()),
+                    path: format!("/resources/{i}"),
+                    message: "the same kind and name appear twice in one change set".into(),
+                    file: None,
+                    line: None,
+                });
+            }
+            if let Some(s) = set.get(&key)
+                && s.origin == Origin::File
+            {
+                return Err(WriteError::ReadOnly {
+                    kind: key.0,
+                    name: key.1,
+                    file: s.source.as_ref().map(|(f, _)| f.clone()),
+                });
+            }
+            keys.push(key.clone());
+            set.insert(
+                key,
+                Stored {
+                    resource,
+                    origin: Origin::Api,
+                    source: None,
+                },
+            );
+        }
+        if !dup.is_empty() {
+            return Err(WriteError::Invalid(dup));
+        }
+        let result = self.commit(&mut inner, set, cause, None, dry_run, false);
+        match result {
+            Err(WriteError::Invalid(mut errors)) if body_paths => {
+                for e in &mut errors {
+                    if let (Some(kind), Some(name)) = (e.kind, &e.name)
+                        && let Some(i) = keys.iter().position(|k| k.0 == kind && k.1 == *name)
+                    {
+                        e.path = format!("/resources/{i}{}", e.path);
+                    }
+                }
+                Err(WriteError::Invalid(errors))
+            }
+            other => other,
+        }
+    }
+
+    /// Deletes one api-origin resource (`DELETE`).
+    pub fn delete(&self, kind: Kind, name: &str, dry_run: bool) -> Result<WriteResult, WriteError> {
+        let mut inner = self.lock();
+        let key = (kind, name.to_owned());
+        let Some(stored) = inner.set.get(&key) else {
+            return Err(WriteError::NotFound {
+                kind,
+                name: name.into(),
+            });
+        };
+        if stored.origin == Origin::File {
+            return Err(WriteError::ReadOnly {
+                kind,
+                name: name.into(),
+                file: stored.source.as_ref().map(|(f, _)| f.clone()),
+            });
+        }
+        let referrers: Vec<(Kind, String)> = inner
+            .set
+            .values()
+            .filter(|s| {
+                s.resource
+                    .references()
+                    .iter()
+                    .any(|(k, n, _)| *k == kind && *n == name)
+            })
+            .map(|s| (s.resource.kind(), s.resource.name().to_owned()))
+            .collect();
+        if !referrers.is_empty() {
+            return Err(WriteError::InUse {
+                kind,
+                name: name.into(),
+                referrers,
+            });
+        }
+        let mut set = inner.set.clone();
+        set.remove(&key);
+        self.commit(&mut inner, set, Cause::Write, None, dry_run, false)
+    }
+
+    /// Activates the api-origin resources of revision `n` as a new
+    /// revision; file-origin resources stay as they are now.
+    pub fn rollback(&self, n: u64, dry_run: bool) -> Result<WriteResult, WriteError> {
+        let mut inner = self.lock();
+        let rev = inner
+            .revisions
+            .get(n)
+            .ok_or(WriteError::RevisionNotKept(n))?;
+        let api: Vec<Stored> = rev
+            .snapshot()
+            .map_err(WriteError::Internal)?
+            .into_iter()
+            .filter(|(_, o)| *o == Origin::Api)
+            .map(|(resource, origin)| Stored {
+                resource,
+                origin,
+                source: None,
+            })
+            .collect();
+        let files = inner
+            .set
+            .values()
+            .filter(|s| s.origin == Origin::File)
+            .cloned()
+            .collect();
+        let set = merge(api, files);
+        self.commit(&mut inner, set, Cause::Rollback, Some(n), dry_run, false)
+    }
+
+    /// The kept revisions, newest first.
+    pub fn revisions(&self) -> Vec<Revision> {
+        self.lock().revisions.list().cloned().collect()
+    }
+
+    /// Revision `n`, if kept.
+    pub fn get_revision(&self, n: u64) -> Option<Revision> {
+        self.lock().revisions.get(n).cloned()
+    }
+
+    /// The active resources of `kind`, by name, in their API form, with the
+    /// file a file-origin resource was read from.
+    pub fn list(&self, kind: Kind) -> Vec<(Value, Option<PathBuf>)> {
+        self.lock()
+            .set
+            .values()
+            .filter(|s| s.resource.kind() == kind)
+            .map(|s| {
+                (
+                    s.resource.to_json(s.origin),
+                    s.source.as_ref().map(|(f, _)| f.clone()),
+                )
+            })
+            .collect()
+    }
+
+    /// One active resource in its API form.
+    pub fn get(&self, kind: Kind, name: &str) -> Option<(Value, Option<PathBuf>)> {
+        self.lock().set.get(&(kind, name.to_owned())).map(|s| {
+            (
+                s.resource.to_json(s.origin),
+                s.source.as_ref().map(|(f, _)| f.clone()),
+            )
+        })
+    }
+
+    /// The one path every change takes: validate and build, then (unless
+    /// `dry_run`) write a revision if anything changed and swap the
+    /// pointer. `force` activates even without changes (start).
+    fn commit(
+        &self,
+        inner: &mut Inner,
+        set: Set,
+        cause: Cause,
+        source_revision: Option<u64>,
+        dry_run: bool,
+        force: bool,
+    ) -> Result<WriteResult, WriteError> {
+        let (sites, engines) = self
+            .build(&set, &inner.engines)
+            .map_err(WriteError::Invalid)?;
+        let changes = diff(&inner.set, &set);
+        let current = inner.revision;
+        if dry_run {
+            return Ok(WriteResult {
+                revision: current,
+                dry_run,
+                changes,
+            });
+        }
+        if changes.is_empty() {
+            if force {
+                let revision = inner.revisions.latest().map_or(0, |r| r.revision);
+                self.activate(inner, set, engines, sites, revision);
+            }
+            return Ok(WriteResult {
+                revision: inner.revision,
+                dry_run,
+                changes,
+            });
+        }
+        let number = inner.revisions.latest().map_or(1, |r| r.revision + 1);
+        let rev = Revision {
+            revision: number,
+            time: format_time(SystemTime::now()),
+            cause,
+            source_revision,
+            changes: changes.clone(),
+            resources: set.values().map(|s| s.resource.to_json(s.origin)).collect(),
+        };
+        inner.revisions.push(rev).map_err(WriteError::Internal)?;
+        self.activate(inner, set, engines, sites, number);
+        tracing::info!(
+            revision = number,
+            cause = cause_name(cause),
+            changes = changes.len(),
+            "configuration activated"
+        );
+        Ok(WriteResult {
+            revision: number,
+            dry_run,
+            changes,
+        })
+    }
+
+    fn activate(
+        &self,
+        inner: &mut Inner,
+        set: Set,
+        engines: HashMap<String, Built>,
+        sites: Vec<Arc<pipeline::Site>>,
+        revision: u64,
+    ) {
+        inner.set = set;
+        inner.engines = engines;
+        inner.revision = revision;
+        self.active.store(Arc::new(Sites::new(revision, sites)));
+    }
+
+    /// Validates `set` as a whole and builds its runtime form. Engine
+    /// instances whose EngineConfig is unchanged are reused from `cache`.
+    fn build(
+        &self,
+        set: &Set,
+        cache: &HashMap<String, Built>,
+    ) -> Result<BuiltSet, Vec<ValidationError>> {
+        let mut errors = Vec::new();
+        let err =
+            |s: &Stored, path: String, message: String, line: Option<usize>| ValidationError {
+                kind: Some(s.resource.kind()),
+                name: Some(s.resource.name().to_owned()),
+                path,
+                message,
+                file: s.source.as_ref().map(|(f, _)| f.clone()),
+                line: line.or(s.source.as_ref().map(|(_, l)| *l)),
+            };
+        for s in set.values() {
+            for issue in s.resource.validate() {
+                errors.push(err(s, issue.path, issue.message, issue.line));
+            }
+            for (kind, name, path) in s.resource.references() {
+                if !set.contains_key(&(kind, name.to_owned())) {
+                    errors.push(err(
+                        s,
+                        path,
+                        format!("{kind} {name:?} does not exist"),
+                        None,
+                    ));
+                }
+            }
+        }
+        let mut engines = HashMap::new();
+        for s in set.values() {
+            let Resource::EngineConfig(c) = &s.resource else {
+                continue;
+            };
+            if let Some(b) = cache.get(&c.name)
+                && b.config == *c
+            {
+                engines.insert(c.name.clone(), b.clone());
+                continue;
+            }
+            let Some(factory) = self.registry.get(&c.engine) else {
+                let kinds: Vec<&str> = self.registry.kinds().collect();
+                errors.push(err(
+                    s,
+                    "/engine".into(),
+                    format!(
+                        "engine kind {:?} is not available in this build (available: {})",
+                        c.engine,
+                        if kinds.is_empty() {
+                            "none".to_owned()
+                        } else {
+                            kinds.join(", ")
+                        }
+                    ),
+                    None,
+                ));
+                continue;
+            };
+            if !c.spec.is_object() {
+                continue; // reported by validate()
+            }
+            let deps = registry::deps(&c.name, factory.kind());
+            let built =
+                std::panic::catch_unwind(AssertUnwindSafe(|| factory.build(&c.spec, &deps)));
+            match built {
+                Ok(Ok(engine)) => {
+                    engines.insert(
+                        c.name.clone(),
+                        Built {
+                            config: c.clone(),
+                            kind: factory.kind(),
+                            engine,
+                        },
+                    );
+                }
+                Ok(Err(e)) => {
+                    for issue in e.issues() {
+                        errors.push(err(
+                            s,
+                            format!("/spec{}", issue.path),
+                            issue.message.clone(),
+                            None,
+                        ));
+                    }
+                }
+                Err(_) => errors.push(err(
+                    s,
+                    "/spec".into(),
+                    "the engine panicked while building".into(),
+                    None,
+                )),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let mut policies = HashMap::new();
+        for s in set.values() {
+            let Resource::Policy(p) = &s.resource else {
+                continue;
+            };
+            let entries = p
+                .engines
+                .iter()
+                .filter_map(|e| {
+                    engines.get(&e.config).map(|b| {
+                        EngineEntry::new(e.config.as_str(), b.kind, e.mode, Arc::clone(&b.engine))
+                    })
+                })
+                .collect();
+            let policy = pipeline::Policy::new(entries)
+                .with_body(p.body.inspect, p.body.max_bytes)
+                .with_block_status(p.block.status);
+            policies.insert(p.name.clone(), Arc::new(policy));
+        }
+        let mut exceptions: HashMap<&str, Vec<pipeline::Exception>> = HashMap::new();
+        for s in set.values() {
+            let Resource::Exception(x) = &s.resource else {
+                continue;
+            };
+            match to_pipeline_exception(x) {
+                Ok(e) => exceptions.entry(x.site.as_str()).or_default().push(e),
+                Err(m) => errors.push(err(s, String::new(), m, None)),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+        let mut sites = Vec::new();
+        for s in set.values() {
+            let Resource::Site(site) = &s.resource else {
+                continue;
+            };
+            let Some(policy) = policies.get(&site.policy) else {
+                continue; // reported as a missing reference
+            };
+            let built = pipeline::Site::new(site.name.as_str(), Arc::clone(policy))
+                .with_fail_mode(site.fail_mode)
+                .with_deadline(Duration::from_millis(u64::from(site.deadline_ms)))
+                .with_exceptions(exceptions.remove(site.name.as_str()).unwrap_or_default());
+            sites.push(Arc::new(built));
+        }
+        Ok((sites, engines))
+    }
+}
+
+fn to_pipeline_exception(x: &resource::Exception) -> Result<pipeline::Exception, String> {
+    let path = match &x.matcher.path {
+        None => None,
+        Some(p) => {
+            let kind = match p.kind {
+                resource::PathMatchKind::Exact => pipeline::PathMatchKind::Exact,
+                resource::PathMatchKind::Prefix => pipeline::PathMatchKind::Prefix,
+                resource::PathMatchKind::Pattern => pipeline::PathMatchKind::Pattern,
+            };
+            Some(
+                pipeline::PathMatch::new(kind, Bytes::from(p.value.clone()))
+                    .map_err(|e| e.to_string())?,
+            )
+        }
+    };
+    let matcher = pipeline::ExceptionMatch {
+        path,
+        method: x.matcher.method.clone().map(Bytes::from),
+        field: x.matcher.field.clone(),
+    };
+    let action = match x.action {
+        resource::ExceptionAction::SkipEngine => pipeline::ExceptionAction::SkipEngine,
+        resource::ExceptionAction::ExcludeField => pipeline::ExceptionAction::ExcludeField,
+    };
+    let configs = x.configs.iter().map(|c| Arc::from(c.as_str())).collect();
+    pipeline::Exception::new(x.name.as_str(), configs, matcher, action).map_err(|e| e.to_string())
+}
+
+fn cause_name(c: Cause) -> &'static str {
+    match c {
+        Cause::Start => "start",
+        Cause::Reload => "reload",
+        Cause::Write => "write",
+        Cause::Apply => "apply",
+        Cause::Rollback => "rollback",
+        Cause::Label => "label",
+    }
+}
+
+fn join(errors: &[ValidationError]) -> String {
+    errors
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn api_resources(set: &Set) -> Vec<Stored> {
+    set.values()
+        .filter(|s| s.origin == Origin::Api)
+        .cloned()
+        .collect()
+}
+
+/// Joins api-origin and file-origin resources. Names are unique per kind
+/// across origins; on a clash the file wins and an error is logged
+/// (spec 6.3 rule 2).
+fn merge(api: Vec<Stored>, files: Vec<Stored>) -> Set {
+    let mut set: Set = api
+        .into_iter()
+        .map(|s| ((s.resource.kind(), s.resource.name().to_owned()), s))
+        .collect();
+    for f in files {
+        let key = (f.resource.kind(), f.resource.name().to_owned());
+        if set.get(&key).is_some_and(|s| s.origin == Origin::Api) {
+            tracing::error!(
+                kind = key.0.as_str(),
+                name = key.1.as_str(),
+                file = %f.source.as_ref().map(|(p, _)| p.display().to_string()).unwrap_or_default(),
+                "resource is defined both in a file and through the API; the file wins"
+            );
+        }
+        set.insert(key, f);
+    }
+    set
+}
+
+/// What changed from `old` to `new`, by kind then name.
+fn diff(old: &Set, new: &Set) -> Vec<Change> {
+    let mut changes = Vec::new();
+    for (key, n) in new {
+        let operation = match old.get(key) {
+            None => Operation::Created,
+            Some(o) if o.resource != n.resource || o.origin != n.origin => Operation::Updated,
+            Some(_) => continue,
+        };
+        changes.push(Change {
+            kind: key.0,
+            name: key.1.clone(),
+            operation,
+        });
+    }
+    for key in old.keys() {
+        if !new.contains_key(key) {
+            changes.push(Change {
+                kind: key.0,
+                name: key.1.clone(),
+                operation: Operation::Deleted,
+            });
+        }
+    }
+    changes.sort_by(|a, b| (a.kind, &a.name).cmp(&(b.kind, &b.name)));
+    changes
+}
+
+/// Reads every `*.yaml` and `*.yml` file directly in `dir`, in name order.
+/// Hidden files are skipped. A missing directory holds no resources.
+fn read_files(dir: &Path) -> Result<Vec<Stored>, Vec<ValidationError>> {
+    let file_err = |file: &Path, line: Option<usize>, message: String| ValidationError {
+        kind: None,
+        name: None,
+        path: String::new(),
+        message,
+        file: Some(file.to_owned()),
+        line,
+    };
+    let entries = match std::fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(vec![file_err(
+                dir,
+                None,
+                format!("cannot read directory: {e}"),
+            )]);
+        }
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            !name.starts_with('.')
+                && (name.ends_with(".yaml") || name.ends_with(".yml"))
+                && p.is_file()
+        })
+        .collect();
+    paths.sort();
+    let mut out: Vec<Stored> = Vec::new();
+    let mut errors = Vec::new();
+    for path in paths {
+        let text = match read_limited(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                errors.push(file_err(&path, None, format!("cannot read file: {e}")));
+                continue;
+            }
+        };
+        for doc in yaml::split_documents(&text) {
+            match Resource::from_yaml(doc.text, doc.first_line) {
+                Ok(resource) => {
+                    let key = (resource.kind(), resource.name().to_owned());
+                    if let Some(prev) = out
+                        .iter()
+                        .find(|s| (s.resource.kind(), s.resource.name()) == (key.0, key.1.as_str()))
+                    {
+                        let (pf, pl) = prev.source.clone().unwrap_or_default();
+                        errors.push(ValidationError {
+                            kind: Some(key.0),
+                            name: Some(key.1.clone()),
+                            path: String::new(),
+                            message: format!(
+                                "also defined in {} line {pl}; names are unique per kind",
+                                pf.display()
+                            ),
+                            file: Some(path.clone()),
+                            line: Some(doc.first_line),
+                        });
+                        continue;
+                    }
+                    out.push(Stored {
+                        resource,
+                        origin: Origin::File,
+                        source: Some((path.clone(), doc.first_line)),
+                    });
+                }
+                Err(issue) => errors.push(ValidationError {
+                    kind: None,
+                    name: None,
+                    path: issue.path,
+                    message: issue.message,
+                    file: Some(path.clone()),
+                    line: issue.line.or(Some(doc.first_line)),
+                }),
+            }
+        }
+    }
+    if errors.is_empty() {
+        Ok(out)
+    } else {
+        Err(errors)
+    }
+}
+
+#[cfg(test)]
+mod tests;

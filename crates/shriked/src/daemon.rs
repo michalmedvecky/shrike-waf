@@ -1,0 +1,293 @@
+//! Starting and stopping the daemon: listeners, the configuration, the
+//! connection tasks (spec 5.1, 6.1).
+
+use std::io;
+use std::os::unix::fs::FileTypeExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use tokio::net::{TcpListener, UnixListener};
+use tokio::sync::{Semaphore, watch};
+use tokio::task::{JoinHandle, JoinSet};
+
+use crate::config::DaemonConfig;
+use crate::conn::{self, Limits, Shared};
+use crate::id::IdGen;
+use crate::manager::{ConfigManager, WriteError, WriteResult};
+use crate::registry::Registry;
+use crate::report::{NoEvents, Observers, ReportSink};
+use crate::resource::{self, Resource};
+use crate::state_fs;
+use crate::stats::Stats;
+
+/// What the daemon is built with besides `shriked.yaml`. The binary uses
+/// the defaults; tests and later work packages replace parts.
+pub struct Options {
+    /// The engine kinds.
+    pub registry: Registry,
+    /// The resources seeded on first start (issue #46).
+    pub defaults: Vec<Resource>,
+    /// Where finished transactions go (the event store, W7).
+    pub sink: Arc<dyn ReportSink>,
+    /// Protocol timeouts and limits.
+    pub limits: Limits,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            registry: Registry::builtin(),
+            defaults: resource::defaults(),
+            sink: Arc::new(NoEvents),
+            limits: Limits::default(),
+        }
+    }
+}
+
+/// A running daemon.
+pub struct Daemon {
+    manager: Arc<ConfigManager>,
+    stats: Arc<Stats>,
+    shutdown: watch::Sender<bool>,
+    accept: Vec<JoinHandle<()>>,
+    socket: PathBuf,
+}
+
+impl std::fmt::Debug for Daemon {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Daemon")
+            .field("socket", &self.socket)
+            .finish_non_exhaustive()
+    }
+}
+
+enum Listener {
+    Unix(UnixListener),
+    Tcp(TcpListener),
+}
+
+impl Daemon {
+    /// Activates the configuration and starts listening. Must run on a
+    /// multi-threaded tokio runtime with time and I/O enabled.
+    pub async fn start(config: &DaemonConfig, options: Options) -> Result<Daemon, String> {
+        state_fs::create_dir(&config.state_dir)?;
+        let state_dir = config.state_dir.clone();
+        let resources_dir = config.resources_dir.clone();
+        let Options {
+            registry,
+            defaults,
+            sink,
+            limits,
+        } = options;
+        let manager = tokio::task::spawn_blocking(move || {
+            ConfigManager::open(&state_dir, &resources_dir, registry, defaults)
+        })
+        .await
+        .map_err(|e| format!("loading the configuration failed: {e}"))??;
+        let manager = Arc::new(manager);
+
+        let mut listeners = vec![("unix", Listener::Unix(bind_unix(&config.connector.socket)?))];
+        if let Some(addr) = config.connector.tcp_listen {
+            let l = TcpListener::bind(addr)
+                .await
+                .map_err(|e| format!("cannot listen on connector.tcp_listen {addr}: {e}"))?;
+            listeners.push(("tcp", Listener::Tcp(l)));
+        }
+
+        let stats = Arc::new(Stats::default());
+        let observers = Observers::start(Arc::clone(&stats))
+            .map_err(|e| format!("cannot start the observe thread: {e}"))?;
+        let (shutdown, shutdown_rx) = watch::channel(false);
+        let shared = Arc::new(Shared {
+            active: manager.active(),
+            stats: Arc::clone(&stats),
+            sink,
+            observers,
+            ids: IdGen::new(),
+            limits,
+            instance: config.instance.name.clone(),
+            max_streams: config.connector.max_streams_per_connection,
+            shutdown: shutdown_rx,
+        });
+        let slots = Arc::new(Semaphore::new(limits.max_connections));
+        let accept = listeners
+            .into_iter()
+            .map(|(name, l)| {
+                tokio::spawn(accept_loop(
+                    l,
+                    name,
+                    Arc::clone(&shared),
+                    Arc::clone(&slots),
+                ))
+            })
+            .collect();
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            instance = config.instance.name.as_str(),
+            socket = %config.connector.socket.display(),
+            revision = manager.revision(),
+            engines = manager.registry().kinds().collect::<Vec<_>>().join(","),
+            "shriked started"
+        );
+        Ok(Daemon {
+            manager,
+            stats,
+            shutdown,
+            accept,
+            socket: config.connector.socket.clone(),
+        })
+    }
+
+    /// The configuration manager (the seam for the local API, W6).
+    pub fn manager(&self) -> &Arc<ConfigManager> {
+        &self.manager
+    }
+
+    /// The counters.
+    pub fn stats(&self) -> &Arc<Stats> {
+        &self.stats
+    }
+
+    /// Re-reads the resource files, as on `SIGHUP`, and logs the result.
+    pub async fn reload(&self) -> Result<WriteResult, WriteError> {
+        let manager = Arc::clone(&self.manager);
+        let result = tokio::task::spawn_blocking(move || manager.reload(false))
+            .await
+            .unwrap_or_else(|e| Err(WriteError::Internal(format!("reload failed: {e}"))));
+        match &result {
+            Ok(r) if r.changes.is_empty() => {
+                tracing::info!(revision = r.revision, "resources reloaded; nothing changed");
+            }
+            Ok(_) => {}
+            Err(e) => tracing::error!(
+                error = %e,
+                revision = self.manager.revision(),
+                "reload rejected; the running configuration stays"
+            ),
+        }
+        result
+    }
+
+    /// Stops gracefully (spec 6.1): stops accepting connections, answers
+    /// new streams with `SHUTTING_DOWN`, waits up to the drain timeout for
+    /// the streams in flight, then closes every connection.
+    pub async fn stop(self) {
+        tracing::info!("stopping");
+        let _ = self.shutdown.send(true);
+        for task in self.accept {
+            let _ = task.await;
+        }
+        let _ = std::fs::remove_file(&self.socket);
+        tracing::info!(
+            in_flight = self
+                .stats
+                .streams_in_flight
+                .load(std::sync::atomic::Ordering::Relaxed),
+            "stopped"
+        );
+    }
+}
+
+/// Binds the Unix socket with mode 0660 (spec 5.1). A stale socket file
+/// left by a crash is replaced; a socket another process listens on is not.
+fn bind_unix(path: &Path) -> Result<UnixListener, String> {
+    if let Some(dir) = path.parent()
+        && !dir.exists()
+    {
+        state_fs::create_dir_mode(dir, 0o750)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_socket() => {
+            if std::os::unix::net::UnixStream::connect(path).is_ok() {
+                return Err(format!(
+                    "connector.socket {} is in use: another shriked is running",
+                    path.display()
+                ));
+            }
+            std::fs::remove_file(path)
+                .map_err(|e| format!("cannot remove stale socket {}: {e}", path.display()))?;
+        }
+        Ok(_) => {
+            return Err(format!(
+                "connector.socket {} exists and is not a socket",
+                path.display()
+            ));
+        }
+        Err(_) => {}
+    }
+    let l = UnixListener::bind(path)
+        .map_err(|e| format!("cannot listen on connector.socket {}: {e}", path.display()))?;
+    state_fs::set_mode(path, 0o660)
+        .map_err(|e| format!("cannot set the mode of {}: {e}", path.display()))?;
+    Ok(l)
+}
+
+async fn accept_loop(
+    listener: Listener,
+    name: &'static str,
+    shared: Arc<Shared>,
+    slots: Arc<Semaphore>,
+) {
+    let mut shutdown = shared.shutdown.clone();
+    let mut conns = JoinSet::new();
+    loop {
+        while conns.try_join_next().is_some() {}
+        let accepted = tokio::select! {
+            r = accept(&listener) => r,
+            _ = shutdown.changed() => break,
+        };
+        let io = match accepted {
+            Ok(io) => io,
+            Err(e) => {
+                // Usually out of file descriptors: wait instead of spinning.
+                tracing::warn!(listener = name, error = %e, "accepting a connection failed");
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        // Beyond the connection limit, close at once (C2): the connector
+        // applies its fail mode and retries.
+        let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+            tracing::warn!(
+                listener = name,
+                "connection limit reached; connection closed"
+            );
+            continue;
+        };
+        let shared = Arc::clone(&shared);
+        match io {
+            Io::Unix(s) => conns.spawn(async move {
+                conn::serve(s, shared, name).await;
+                drop(permit);
+            }),
+            Io::Tcp(s) => conns.spawn(async move {
+                let _ = s.set_nodelay(true);
+                conn::serve(s, shared, name).await;
+                drop(permit);
+            }),
+        };
+    }
+    drop(listener);
+    // Connections close themselves once their streams in flight are
+    // answered; whatever is left after the drain timeout is dropped.
+    let drain = async { while conns.join_next().await.is_some() {} };
+    if tokio::time::timeout(shared.limits.drain_timeout, drain)
+        .await
+        .is_err()
+    {
+        conns.abort_all();
+        while conns.join_next().await.is_some() {}
+    }
+}
+
+enum Io {
+    Unix(tokio::net::UnixStream),
+    Tcp(tokio::net::TcpStream),
+}
+
+async fn accept(l: &Listener) -> io::Result<Io> {
+    match l {
+        Listener::Unix(l) => l.accept().await.map(|(s, _)| Io::Unix(s)),
+        Listener::Tcp(l) => l.accept().await.map(|(s, _)| Io::Tcp(s)),
+    }
+}

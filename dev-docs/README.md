@@ -9,5 +9,7 @@ Written and maintained by the teams (see [AGENTS.md](../AGENTS.md)).
 - `resources.md`: infrastructure and resources available to the teams.
 - `pipeline.md`: how the policy pipeline runs engines, deadlines, failures
   and exceptions (team 1).
+- `daemon.md`: how `shriked` serves connectors, activates configuration
+  and keeps revisions (team 1).
 
 Each team may add its own folder, for example `dev-docs/daemon/`.

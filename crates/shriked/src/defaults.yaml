@@ -1,0 +1,25 @@
+# The resources a fresh installation starts with (spec 6.3 rule 5). shriked
+# seeds them as api-origin resources in revision 1 on first start, when
+# state_dir holds no revision (issue #46, contract C3), so that the engine
+# can be switched to block mode with one API call and revision 1 can be
+# rolled back to. They are compiled into the binary; resources_dir ships
+# empty.
+kind: EngineConfig
+name: ml-default
+engine: ml
+spec:
+  model: builtin:general
+  sensitivity: medium
+---
+kind: Policy
+name: default
+body: {inspect: true, max_bytes: 131072}
+block: {status: 403}
+engines:
+  - {config: ml-default, mode: detect}
+---
+kind: Site
+name: default
+policy: default
+fail_mode: open
+deadline_ms: 20

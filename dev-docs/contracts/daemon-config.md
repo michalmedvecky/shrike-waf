@@ -1,0 +1,82 @@
+# C4 (draft): daemon configuration and fixed limits
+
+Status: **draft**, proposed with W5 (PR for issue #18). Owner: team 1.
+Consumers: team 3 (control plane, API), team 4 (docs, OpenTofu, AI skill),
+team 5 (deployment tests). It needs approval from those leads before it
+counts as a contract.
+
+This page states what `shriked` accepts in `shriked.yaml` (spec 6.2), the
+limits that are fixed in code and not configurable, and the validation
+rules for resources that go beyond the C3 OpenAPI document.
+
+## `shriked.yaml`
+
+Default path `/etc/shrike/shriked.yaml`. A missing file at the default path
+means every default; a path given with `--config` must exist. Unknown keys
+are errors. Every error names the file and line. The file is read at start
+only; `SIGHUP` re-reads resources, not this file.
+
+| Key | Default | Rule |
+| --- | --- | --- |
+| `instance.name` | host name, else `shriked` | RFC 1123 label |
+| `instance.labels` | `{}` | keys snake_case, at most 63 characters |
+| `connector.socket` | `/run/shrike/shriked.sock` | absolute path, at most 100 bytes |
+| `connector.tcp_listen` | `null` | loopback address and port only |
+| `connector.max_streams_per_connection` | `4096` | 1 to 65536; sent in `HELLO_ACK` |
+| `api.listen` | `127.0.0.1:7480` | not served yet (W6) |
+| `api.auth` | `token` | `token` or `none`; a non-loopback `listen` needs `token` |
+| `api.token_file` | `/etc/shrike/api-token` | absolute path |
+| `api.tls` | `null` | `{cert_file, key_file}`, absolute paths; required for a non-loopback `listen` |
+| `api.metrics_public` | `true` | |
+| `runtime.worker_threads` | `auto` | `auto` or 1 to 1024 |
+| `resources_dir` | `/etc/shrike/resources` | absolute path |
+| `state_dir` | `/var/lib/shrike` | absolute path |
+| `events.max_bytes` | `1073741824` | at least 1 MiB; not used yet (W7) |
+| `events.max_age_days` | `7` | 1 to 3650 |
+| `events.capture_body_bytes` | `8192` | at most 1 MiB |
+| `events.sample_clean_rate` | `0.0` | 0 to 1 (name open in #41) |
+| `events.redaction` | `default` | only `default` |
+
+YAML is read with strict booleans: only `true` and `false` are booleans, so
+`mode: off` stays the string `off`.
+
+## Fixed limits
+
+Not configurable; changing one is a change to this contract.
+
+| Limit | Value | Source |
+| --- | --- | --- |
+| Time to receive `HELLO` after connect | 5 s | C2 |
+| Time for a started frame to complete | 5 s | C2 |
+| Open connector connections | 256 | C2; further connections are closed at once |
+| Drain time on graceful stop | 5 s | spec 6.1 |
+| Size of a YAML file (config or resources) | 4 MiB | |
+| Revisions kept | 50 | C3 |
+| Observer (log phase) queue | 4096 | dropped and counted when full |
+
+## Resource validation beyond C3
+
+| Field | Rule |
+| --- | --- |
+| `Site.deadline_ms` | 1 to 1000 |
+| `Policy.body.max_bytes` | 1 to 16777216 (16 MiB). C3 says minimum 0; 0 is rejected because it would ask for a body and inspect none. Use `inspect: false` instead. **C3 should change to minimum 1.** |
+| `Policy.block.status` | 400 to 599, not 444 (C2) |
+| `Exception.match.method` | 1 to 16 uppercase letters |
+| `Exception.match.path.value` | starts with `/`, at most 2048 bytes |
+| `Exception.reason` | at most 1024 bytes |
+| `Exception.source_event` | ULID, canonical upper case |
+| names | RFC 1123 labels |
+| `EngineConfig.spec` | an object, validated by the engine's factory |
+
+Resource files: every `*.yaml` and `*.yml` file directly in
+`resources_dir`, read in name order, with several resources per file
+separated by `---`. A name used twice among the files is an error. The
+`kind` and `origin` keys inside a resource file are accepted; the origin of
+a file resource is always `file`.
+
+## Open points
+
+- #41: the connector address format (`connector.socket` is a bare path) and
+  the name `sample_clean_rate`.
+- Whether the fixed limits above should be configurable. The principle
+  "every knob needs a reason" says no until someone needs one.
