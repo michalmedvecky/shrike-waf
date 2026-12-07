@@ -171,10 +171,12 @@ impl Upstream {
                 let Ok(conn) = conn else { continue };
                 let (h, s) = (Arc::clone(&h), Arc::clone(&s));
                 thread::spawn(move || {
-                    if let Ok(r) = serve_upstream(conn) {
-                        h.fetch_add(1, Ordering::SeqCst);
+                    // Recorded before the response is written, so a client
+                    // that has its response sees the request counted.
+                    let _ = serve_upstream(conn, |r| {
                         s.lock().unwrap_or_else(PoisonError::into_inner).push(r);
-                    }
+                        h.fetch_add(1, Ordering::SeqCst);
+                    });
                 });
             }
         });
@@ -207,7 +209,7 @@ impl Drop for Upstream {
     }
 }
 
-fn serve_upstream(conn: TcpStream) -> io::Result<UpstreamRequest> {
+fn serve_upstream(conn: TcpStream, record: impl FnOnce(UpstreamRequest)) -> io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(20)))?;
     let mut r = BufReader::new(conn.try_clone()?);
     let mut line = String::new();
@@ -257,6 +259,7 @@ fn serve_upstream(conn: TcpStream) -> io::Result<UpstreamRequest> {
         body.len(),
         req.body_fnv
     );
+    record(req);
     let mut w = conn;
     write!(
         w,
@@ -264,7 +267,7 @@ fn serve_upstream(conn: TcpStream) -> io::Result<UpstreamRequest> {
         text.len()
     )?;
     let _ = w.shutdown(Shutdown::Write);
-    Ok(req)
+    Ok(())
 }
 
 #[cfg(test)]
