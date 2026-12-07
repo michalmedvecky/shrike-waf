@@ -591,7 +591,8 @@ sources:
       at capture and exported by the operator (spec 10.5). Unlabelled:
       requests the current model flags go to a review queue, the rest enter
       the benign set as presumed_benign. Trains and calibrates the private
-      model only.
+      model; its validation part may also calibrate the public model's
+      thresholds (product owner, 2026-12-07), never train it.
     kind: mixed
     origin: local
     pin: null
@@ -613,10 +614,11 @@ sources:
     storage: &live_storage >-
       Encrypted volume on the DGX Spark (requested from team 5, see
       dev-docs/resources.md); never in the repository
-    # PROPOSAL for the product owner, arithmetic in the data README: at an
-    # assumed 12,500 distinct presumed-benign requests a day, 180 days hold
-    # 80 days (1.0M) for live-capture-eval and 100 days (1.25M) for
-    # live-capture. The clock starts at each record's capture time, and
+    # PROPOSAL for the product owner, an upper bound; reason and arithmetic
+    # in the data README: at an assumed 12,500 distinct presumed-benign
+    # requests a day, 180 days hold 80 days (1.0M) for live-capture-eval and
+    # 100 days (1.25M) for live-capture. Shorter once the measured rate
+    # allows (days = 2.25M / distinct requests a day). The clock starts at each record's capture time, and
     # everything derived from a record expires with it.
     max_age_days: &live_max_age_days 180
 
