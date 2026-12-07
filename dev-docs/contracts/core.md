@@ -22,8 +22,10 @@ to be interpreted or completed.
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason` |
 | `engine` | traits `EngineFactory`, `Engine`; `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `EngineErrorKind`, `ConfigError`, `ConfigIssue` |
 | `store` | traits `StateStore`, `ArtifactStore`, `MetricsRegistry`, `Counter`, `Gauge`, `Histogram`; `ArtifactRef`, `Sha256Digest`, `Artifact`, `InvalidArtifactRef`, `StoreError`, `MetricsError` |
+| `pipeline` | `EngineEntry`, `Policy`, `Site`, `Sites`, `Exception`, `ExceptionMatch`, `ExceptionAction`, `PathMatch`, `PathMatchKind`, `InvalidException`, `Run`, `Step`, `EngineRecord`, `Report`, `Observer` and the default constants (W4). Used by the daemon; engines never need it. Not re-exported at the root. Behaviour: [pipeline.md](../pipeline.md). |
 
-The crate root re-exports all of them, plus `async_trait` and `Bytes`.
+The crate root re-exports all of them except `pipeline`, plus `async_trait`
+and `Bytes`.
 
 ## JSON shapes
 

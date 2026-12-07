@@ -260,6 +260,13 @@ impl Transaction {
         }
     }
 
+    /// Replaces the normalised view with `view`, for tests in this crate that
+    /// need fields before the normaliser (W3) exists.
+    #[cfg(test)]
+    pub(crate) fn set_parsed(&mut self, view: NormalisedView) {
+        self.parsed = OnceLock::from(view);
+    }
+
     /// Sets the body and its state. The next [`parsed`](Self::parsed) call
     /// builds a view that includes the body's fields.
     ///

@@ -3,7 +3,8 @@
 //!
 //! This crate is contract C1 (`dev-docs/contracts/core.md`): its rustdoc is
 //! the contract between team 1 (daemon), team 2 (engines) and team 3 (local
-//! API and events). It holds types and traits only:
+//! API and events). It holds types and traits, and the pipeline that runs
+//! them:
 //!
 //! - [`transaction`]: one HTTP request as the daemon received it.
 //! - [`normalised`]: the flat field list engines inspect, and how a field is
@@ -15,8 +16,10 @@
 //!   pipeline hands to them.
 //! - [`store`]: the services an engine gets in [`EngineDeps`]: state,
 //!   artifacts and metrics.
+//! - [`pipeline`]: runs a transaction through a site's engines (spec 3.5,
+//!   3.6, 6.4). Used by the daemon; engines do not need it.
 //!
-//! The normaliser (work package W3) and the pipeline (W4) are not here yet.
+//! The normaliser (work package W3) is not here yet.
 //! Until W3 lands, [`Transaction::parsed`] returns an empty view.
 //!
 //! # Writing an engine
@@ -86,6 +89,7 @@ pub mod decision;
 pub mod engine;
 pub mod normalised;
 pub mod phase;
+pub mod pipeline;
 pub mod policy;
 pub mod store;
 pub mod transaction;
