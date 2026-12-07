@@ -273,8 +273,11 @@ ref() {
     done
 
     echo "== stub upstream on $host_b"
-    up="$(b 'mkdir -p ~/bench/out && rm -f ~/bench/out/*.json &&
-        nohup ~/bench/target/release/shrike-bench upstream --listen 0.0.0.0:8081 >~/bench/upstream.log 2>&1 </dev/null & echo $!')"
+    # Separate commands: `a && b & ...` would background a subshell that
+    # keeps ssh's output open.
+    up="$(b 'mkdir -p ~/bench/out; rm -f ~/bench/out/*.json;
+        nohup ~/bench/target/release/shrike-bench upstream --listen 0.0.0.0:8081 >~/bench/upstream.log 2>&1 </dev/null &
+        echo $!')"
     trap 'b "kill $up" 2>/dev/null || true; a "~/bench/scripts/bench server-stop ~/bench/run" 2>/dev/null || true' EXIT
 
     # Interleaved, so that drift of the shared host hits every scenario.
