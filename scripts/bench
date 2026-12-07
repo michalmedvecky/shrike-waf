@@ -265,11 +265,17 @@ ref() {
 
     a '~/bench/scripts/bench machine' >"$out/machine-ref-a.txt"
     b '~/bench/scripts/bench machine' >"$out/machine-ref-b.txt"
+    # Nothing else may run during a measurement. The 1-minute load average
+    # still counts the build and the copy for a while: wait up to 5 minutes
+    # for it to fall below 0.5.
     for h in a b; do
-        load="$($h 'cut -d" " -f1 /proc/loadavg')"
-        if [ "${BENCH_FORCE:-0}" != 1 ] && awk -v l="$load" 'BEGIN { exit !(l > 0.5) }'; then
-            die "ref-$h is not idle (load $load); nothing else may run during a measurement (BENCH_FORCE=1 to override)"
-        fi
+        n=0
+        while load="$($h 'cut -d" " -f1 /proc/loadavg')" && awk -v l="$load" 'BEGIN { exit !(l > 0.5) }'; do
+            [ "${BENCH_FORCE:-0}" != 1 ] || break
+            n=$((n + 1))
+            [ "$n" -le 30 ] || die "ref-$h is not idle (load $load); nothing else may run during a measurement (BENCH_FORCE=1 to override)"
+            sleep 10
+        done
     done
 
     echo "== stub upstream on $host_b"

@@ -103,7 +103,8 @@ scripts/bench ref     # -> dev-docs/bench-results/shrike-ref-pair/<date>/
 It builds `shriked`, `shrike-bench` and the release module on
 `shrike-dev-u24` (`cargo build --release -j 2`, `scripts/check
 nginx-release`), copies them to `~/bench` on both ref hosts, refuses to
-start if either host has a load average above 0.5, starts the stub
+start until both hosts have a load average below 0.5 (it waits up to 5
+minutes), starts the stub
 upstream on ref-b, runs every scenario 3 times, and writes the run files,
 access-log counts, machine descriptions and `report.md`/`report.json`.
 About 25 minutes. Environment overrides: `BENCH_BUILD_HOST`,
