@@ -1,0 +1,328 @@
+{
+  "gates": [
+    {
+      "checks": [
+        {
+          "check": "added p50",
+          "limit": "≤ 100 µs",
+          "measured": "66 µs",
+          "pass": true
+        },
+        {
+          "check": "added p99",
+          "limit": "≤ 500 µs",
+          "measured": "186 µs",
+          "pass": true
+        },
+        {
+          "check": "errors",
+          "limit": "0",
+          "measured": "0",
+          "pass": true
+        },
+        {
+          "check": "fail-open",
+          "limit": "0",
+          "measured": "0",
+          "pass": true
+        },
+        {
+          "check": "achieved rate",
+          "limit": "≥ 19800 rps",
+          "measured": "20000 rps",
+          "pass": true
+        }
+      ],
+      "gate": "P2 at 20000 rps",
+      "pass": true
+    },
+    {
+      "checks": [
+        {
+          "check": "errors",
+          "limit": "0",
+          "measured": "0",
+          "pass": true
+        },
+        {
+          "check": "fail-open",
+          "limit": "0",
+          "measured": "0",
+          "pass": true
+        },
+        {
+          "check": "achieved rate",
+          "limit": "≥ 39600 rps",
+          "measured": "40000 rps",
+          "pass": true
+        }
+      ],
+      "gate": "P2 at 40000 rps",
+      "pass": true
+    },
+    {
+      "checks": [
+        {
+          "check": "added p50",
+          "limit": "≤ 200 µs",
+          "measured": "112 µs",
+          "pass": true
+        },
+        {
+          "check": "added p99",
+          "limit": "≤ 1000 µs",
+          "measured": "182 µs",
+          "pass": true
+        },
+        {
+          "check": "errors",
+          "limit": "0",
+          "measured": "0",
+          "pass": true
+        },
+        {
+          "check": "fail-open",
+          "limit": "0",
+          "measured": "0",
+          "pass": true
+        },
+        {
+          "check": "achieved rate",
+          "limit": "≥ 9900 rps",
+          "measured": "10000 rps",
+          "pass": true
+        }
+      ],
+      "gate": "P3 at 10000 rps",
+      "pass": true
+    }
+  ],
+  "groups": [
+    {
+      "achieved_rps_min": 10000.0,
+      "added_us": null,
+      "body_bytes": 4096,
+      "due": 1800000,
+      "errors": 0,
+      "fail_open": 0,
+      "inspected": 0,
+      "latency_us": {
+        "max": 6595.175,
+        "p50": 245.312,
+        "p50_runs": [
+          245.312,
+          244.288,
+          249.024
+        ],
+        "p99": 348.032,
+        "p99_9": 640.256,
+        "p99_runs": [
+          355.456,
+          342.656,
+          348.032
+        ]
+      },
+      "nginx_log_lines": 2100000,
+      "rate": 10000,
+      "runs": [
+        "P1-10k-4096b-r1.json",
+        "P1-10k-4096b-r2.json",
+        "P1-10k-4096b-r3.json"
+      ],
+      "scenario": "P1",
+      "service_us_p50": 245.056
+    },
+    {
+      "achieved_rps_min": 20000.0,
+      "added_us": null,
+      "body_bytes": 0,
+      "due": 3600000,
+      "errors": 0,
+      "fail_open": 0,
+      "inspected": 0,
+      "latency_us": {
+        "max": 6690.469,
+        "p50": 213.952,
+        "p50_runs": [
+          215.872,
+          213.696,
+          213.952
+        ],
+        "p99": 319.36,
+        "p99_9": 578.816,
+        "p99_runs": [
+          323.712,
+          319.36,
+          317.056
+        ]
+      },
+      "nginx_log_lines": 4200000,
+      "rate": 20000,
+      "runs": [
+        "P1-20k-0b-r1.json",
+        "P1-20k-0b-r2.json",
+        "P1-20k-0b-r3.json"
+      ],
+      "scenario": "P1",
+      "service_us_p50": 213.696
+    },
+    {
+      "achieved_rps_min": 40000.0,
+      "added_us": null,
+      "body_bytes": 0,
+      "due": 7200000,
+      "errors": 0,
+      "fail_open": 0,
+      "inspected": 0,
+      "latency_us": {
+        "max": 10725.088,
+        "p50": 209.6,
+        "p50_runs": [
+          203.712,
+          209.6,
+          212.16
+        ],
+        "p99": 977.152,
+        "p99_9": 1679.872,
+        "p99_runs": [
+          1065.472,
+          977.152,
+          922.88
+        ]
+      },
+      "nginx_log_lines": 8400000,
+      "rate": 40000,
+      "runs": [
+        "P1-40k-0b-r1.json",
+        "P1-40k-0b-r2.json",
+        "P1-40k-0b-r3.json"
+      ],
+      "scenario": "P1",
+      "service_us_p50": 209.088
+    },
+    {
+      "achieved_rps_min": 20000.0,
+      "added_us": {
+        "p50": 65.72800000000001,
+        "p99": 185.59999999999997
+      },
+      "body_bytes": 0,
+      "due": 3600000,
+      "errors": 0,
+      "fail_open": 0,
+      "inspected": 4200000,
+      "latency_us": {
+        "max": 9969.088,
+        "p50": 279.68,
+        "p50_runs": [
+          278.4,
+          279.68,
+          281.472
+        ],
+        "p99": 504.96,
+        "p99_9": 783.616,
+        "p99_runs": [
+          514.176,
+          461.184,
+          504.96
+        ]
+      },
+      "nginx_log_lines": 4200000,
+      "rate": 20000,
+      "runs": [
+        "P2-20k-0b-r1.json",
+        "P2-20k-0b-r2.json",
+        "P2-20k-0b-r3.json"
+      ],
+      "scenario": "P2",
+      "service_us_p50": 279.424
+    },
+    {
+      "achieved_rps_min": 40000.0,
+      "added_us": {
+        "p50": 299.456,
+        "p99": 795.904
+      },
+      "body_bytes": 0,
+      "due": 7200000,
+      "errors": 0,
+      "fail_open": 0,
+      "inspected": 8400000,
+      "latency_us": {
+        "max": 9048.126,
+        "p50": 509.056,
+        "p50_runs": [
+          502.4,
+          509.056,
+          525.056
+        ],
+        "p99": 1773.056,
+        "p99_9": 2860.032,
+        "p99_runs": [
+          1650.176,
+          1773.056,
+          2169.856
+        ]
+      },
+      "nginx_log_lines": 8400000,
+      "rate": 40000,
+      "runs": [
+        "P2-40k-0b-r1.json",
+        "P2-40k-0b-r2.json",
+        "P2-40k-0b-r3.json"
+      ],
+      "scenario": "P2",
+      "service_us_p50": 508.288
+    },
+    {
+      "achieved_rps_min": 10000.0,
+      "added_us": {
+        "p50": 111.93599999999998,
+        "p99": 182.14400000000006
+      },
+      "body_bytes": 4096,
+      "due": 1800000,
+      "errors": 0,
+      "fail_open": 0,
+      "inspected": 2100000,
+      "latency_us": {
+        "max": 6043.524,
+        "p50": 357.248,
+        "p50_runs": [
+          356.48,
+          357.248,
+          360.832
+        ],
+        "p99": 530.176,
+        "p99_9": 849.152,
+        "p99_runs": [
+          530.176,
+          519.296,
+          537.344
+        ]
+      },
+      "nginx_log_lines": 2100000,
+      "rate": 10000,
+      "runs": [
+        "P3-10k-4096b-r1.json",
+        "P3-10k-4096b-r2.json",
+        "P3-10k-4096b-r3.json"
+      ],
+      "scenario": "P3",
+      "service_us_p50": 356.224
+    }
+  ],
+  "kind": "shrike-bench report",
+  "machines": [
+    {
+      "description": "host: shrike-ref-a\ndate: 2026-12-07T18:41:55Z\nos: Ubuntu 24.04.5 LTS\nkernel: 6.8.0-151-generic\ncpu: Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz\nvcpus: 4\nmemory: 7.7 GiB\nhypervisor: kvm\navx2: yes\nload average: 0.26 0.40 0.19\nsteal: 0.00% of cpu time since boot\nnginx: nginx/1.24.0 (Ubuntu)\n",
+      "name": "shrike-ref-a (nginx, shriked)"
+    },
+    {
+      "description": "host: shrike-ref-b\ndate: 2026-12-07T18:41:56Z\nos: Ubuntu 24.04.5 LTS\nkernel: 6.8.0-151-generic\ncpu: Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz\nvcpus: 4\nmemory: 7.7 GiB\nhypervisor: kvm\navx2: yes\nload average: 0.19 0.41 0.20\nsteal: 0.00% of cpu time since boot\nnginx: nginx/1.24.0 (Ubuntu)\n",
+      "name": "shrike-ref-b (load generator, stub upstream)"
+    }
+  ],
+  "reference_machine": false,
+  "version": "0.0.0"
+}

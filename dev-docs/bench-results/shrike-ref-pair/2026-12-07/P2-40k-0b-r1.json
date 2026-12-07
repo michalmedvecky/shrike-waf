@@ -1,0 +1,60 @@
+{
+  "achieved_rps": 40000.0,
+  "body_bytes": 0,
+  "connections": 128,
+  "duration_s": 60.0,
+  "elapsed_s": 70.000491826,
+  "kind": "shrike-bench run",
+  "label": "P2-40k-0b-r1",
+  "latency_us": {
+    "count": 2400000,
+    "max": 8761.052,
+    "mean": 580.8338593858334,
+    "min": 164.798,
+    "p50": 502.4,
+    "p90": 944.384,
+    "p99": 1650.176,
+    "p99_9": 2814.976,
+    "p99_99": 4605.952
+  },
+  "max_queue": 904,
+  "measured": {
+    "bad_status": 0,
+    "due": 2400000,
+    "errors": 0,
+    "io_errors": 0,
+    "ok": 2400000,
+    "timeouts": 0,
+    "unsent": 0
+  },
+  "method": "GET",
+  "rate": 40000,
+  "scenario": "P2",
+  "service_us": {
+    "count": 2400000,
+    "max": 8760.997,
+    "mean": 580.13575107875,
+    "min": 164.71,
+    "p50": 501.888,
+    "p90": 943.872,
+    "p99": 1648.128,
+    "p99_9": 2790.4,
+    "p99_99": 4454.4
+  },
+  "started_unix": 1796669154,
+  "statuses": {},
+  "target": "192.168.122.31:8080",
+  "threads": 2,
+  "timeout_ms": 2000,
+  "total": {
+    "bad_status": 0,
+    "due": 2800000,
+    "errors": 0,
+    "io_errors": 0,
+    "ok": 2800000,
+    "timeouts": 0,
+    "unsent": 0
+  },
+  "version": "0.0.0",
+  "warmup_s": 10.0
+}

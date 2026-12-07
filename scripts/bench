@@ -12,6 +12,8 @@
 #   scripts/bench server-stop DIR
 #   scripts/bench server-counts DIR       access-log counts as JSON
 #   scripts/bench machine                 description of this host
+#   scripts/bench cpu-split SECONDS       CPU used by nginx workers, shriked
+#                                         and the host over SECONDS
 #
 # The server-* commands run nginx (and shriked for P2, P3) on the host
 # under test; `ref` calls them over ssh. Binaries default to the layout of
@@ -188,6 +190,29 @@ machine() {
     if [ -x "$NGINX" ]; then echo "nginx: $("$NGINX" -v 2>&1 | sed 's/^nginx version: //')"; fi
 }
 
+cpu_split() {
+    # Run on the host under test in the middle of a load run. Per process
+    # group (nginx workers, shriked) in vCPUs, and the host's split.
+    secs="$1"
+    snap() {
+        awk '/^cpu / {print "host", $2+$3, $4, $7+$8, $5+$6, $9}' /proc/stat
+        for p in $(pgrep -f 'nginx: worker'); do awk '{print "nginx", $14, $15}' "/proc/$p/stat"; done
+        for p in $(pgrep -x shriked); do awk '{print "shriked", $14, $15}' "/proc/$p/stat"; done
+    }
+    t0="$(snap)"
+    sleep "$secs"
+    t1="$(snap)"
+    printf '%s\n--\n%s\n' "$t0" "$t1" | awk -v hz="$(getconf CLK_TCK)" -v secs="$secs" '
+        $1 == "--" { second = 1; next }
+        $1 == "host" { if (second) { u=$2-u; s=$3-s; i=$4-i; d=$5-d; st=$6-st } else { u=$2; s=$3; i=$4; d=$5; st=$6 } next }
+        { k = $1; if (second) { pu[k] += $2; ps[k] += $3 } else { pu[k] -= $2; ps[k] -= $3 } }
+        END {
+            t = u + s + i + d + st
+            printf "host: user %.0f%% system %.0f%% irq+softirq %.0f%% idle %.0f%% steal %.0f%% (of %.0f vCPU)\n", 100*u/t, 100*s/t, 100*i/t, 100*d/t, 100*st/t, t/hz/secs
+            for (k in pu) printf "%s: user %.2f system %.2f vCPU\n", k, pu[k]/hz/secs, ps[k]/hz/secs
+        }'
+}
+
 # Fails unless JSON file $1 satisfies the Python expression $2 (`r` is the
 # parsed file).
 check_json() {
@@ -320,5 +345,6 @@ case "${1:-}" in
     server-stop) [ $# -eq 2 ] || die "usage: server-stop DIR"; server_stop "$2" ;;
     server-counts) [ $# -eq 2 ] || die "usage: server-counts DIR"; server_counts "$2" ;;
     machine) machine ;;
-    *) sed -n '2,25p' "$0" >&2; exit 2 ;;
+    cpu-split) [ $# -eq 2 ] || die "usage: cpu-split SECONDS"; cpu_split "$2" ;;
+    *) sed -n '2,26p' "$0" >&2; exit 2 ;;
 esac

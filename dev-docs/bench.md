@@ -102,9 +102,8 @@ scripts/bench ref     # -> dev-docs/bench-results/shrike-ref-pair/<date>/
 
 It builds `shriked`, `shrike-bench` and the release module on
 `shrike-dev-u24` (`cargo build --release -j 2`, `scripts/check
-nginx-release`), copies them to `~/bench` on both ref hosts, refuses to
-start until both hosts have a load average below 0.5 (it waits up to 5
-minutes), starts the stub
+nginx-release`), copies them to `~/bench` on both ref hosts, waits until both hosts
+have a load average below 0.5 (at most 5 minutes), starts the stub
 upstream on ref-b, runs every scenario 3 times, and writes the run files,
 access-log counts, machine descriptions and `report.md`/`report.json`.
 About 25 minutes. Environment overrides: `BENCH_BUILD_HOST`,
@@ -133,3 +132,16 @@ scripts/bench server-stop /tmp/sb && scripts/bench server-counts /tmp/sb > p2.se
 # anywhere, with the P1 run at the same rate
 shrike-bench report --markdown report.md p1.json p2.json
 ```
+
+## When a gate is missed
+
+Do not tune endlessly (plan, touchpoint 3). Profile once: during a separate
+run of the failing scenario, run `scripts/bench cpu-split 20` on the host
+under test. It prints the host's CPU split (user, system, interrupts,
+idle, steal) and the vCPUs used by the nginx workers and by `shriked`, so
+that the CPU cost per request of the module and of the daemon can be
+compared with P1. Record the finding in the results directory and report
+it to the team 1 lead, who takes it to the product owner (spec 16.4:
+profiling, a shared-memory transport, or adjusting the gate). The first
+run on the ref pair has an example
+([2026-12-07](bench-results/shrike-ref-pair/2026-12-07/README.md)).
