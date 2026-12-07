@@ -18,10 +18,13 @@ spec does not list.
   spec moves into the repo with the Shrike names (`X1`), the three core
   contracts land (`W1`, `W2`, `X2`), and the daemon link is measured (`W9`,
   gate P2) before anything heavy is built on it.
-- The longest path is the ML data, not the code. To shorten it, an internal
-  **capture build** is deployed to a site of the product owner's as soon as the
-  daemon, nginx module and event store work (phase 3), so benign traffic
-  collects while the model is trained.
+- The longest path is the ML data, not the code. There are no live sites to
+  capture yet (product owner, 2026-12-07), so benign traffic comes from
+  synthetic sources built in parallel with P2: a **benign traffic lab**
+  (`X13`), the attack lab, and real URLs from a public crawl if its licence
+  allows (#51). A **honeypot** on a newly registered domain (`X14`) adds real
+  internet traffic, mostly attacks. A trial deployment on real sites follows
+  once the MVP works.
 - Teams 1, 2 and 5 carry the MVP. Team 3 owns the admin API contract and its
   implementation from phase 1. Team 4 owns UX, naming and the user docs in the
   MVP, then `shrikectl` and the AI skill (M2), the dashboard (M6) and the
@@ -37,7 +40,7 @@ spec does not list.
 | **P0 Foundation** | Teams can work | X1, X3, X4, W0, X5 | PR #1 merged. Spec in `dev-docs/spec/` with Shrike names. CI green on x86-64 and ARM64 (fmt, lint, test, licence, audit). One issue per work package in this plan, labelled `team:<n>`. Dev VMs listed in `dev-docs/resources.md`. |
 | **P1 Contracts** | Interfaces fixed so teams run in parallel | W1, W2, X2, X6 | Core types and engine trait compile and are documented. `openapi.yaml` complete for spec section 7 and lint-clean. Protocol codec passes golden frames; fuzz 1 h clean. Each contract approved by the lead of every team that consumes it (section 4). |
 | **P2 Link proof** | Prove the daemon approach is fast enough | W3, W4, W8, W5, W9 (P2, P3), X7 | `shriked` serves the protocol; nginx module passes end-to-end and ASan. **Gates P2 and P3 pass on the reference machine**, or the product owner decides how to proceed (section 8). |
-| **P3 Capture build** | Real benign traffic starts collecting | W6, W7, X8, X9 | Local API and event store done with redaction and clean sampling. Internal `.deb` installs on Debian 12. Running at the product owner's site in detect mode; fail-open verified there; first export moved to the Spark by the operator. |
+| **P3 Capture build** | `shriked` records traffic end to end | W6, W7, X8, X9, X14 | Local API and event store done with redaction and clean sampling. Internal `.deb` installs on Debian 12. Running in detect mode in the benign lab and on the honeypot; fail-open verified there; first export moved to the Spark by the operator. A trial on a real site follows only with the product owner's go. |
 | **P4 Model** | A model that passes its gates | W10, W11, W12, W13, W14 | Bundle passes every gate of spec 11.3, trained on public and synthetic data only, with evaluation report and model card. P4 to P7 and the memory gate pass. ARM64 numbers from the Spark reported. |
 | **P5 MVP release** | Install with defaults and it works | W15, W16, X10, X11 | Signed packages for every supported OS, arch and nginx version. Nightly matrix green. **A team 5 tester passes the acceptance scenario (spec 14.3) on a fresh VM using only `docs/`.** Critic and reviewer sign-off from every lead. Product owner tags `v0.1.0`. |
 
@@ -106,7 +109,9 @@ team 1 owns the daemon that mounts it.
 | X3 | Dev infrastructure | P0 | | Dev VMs provisioned and documented in `resources.md` |
 | X5 | Self-hosted runners | P0–P2 | | Runners on the reference VM pair (perf) and the Spark (ARM64, training) |
 | W0 | CI support | P0 | 1 | Matrix, caching, licence and audit jobs |
-| X9 | Capture deployment | P3 | 1, 2 | Capture build on the product owner's site; export procedure to the Spark per spec 10.5 |
+| X9 | Capture deployment | P3 | 1, 2 | Capture build in the benign lab and on the honeypot (later on a real site, with the product owner's go); export procedure to the Spark per spec 10.5 |
+| X13 | Benign traffic lab | P2–P3 | 2 | VM with 6–8 open source web apps driven by automated personas with varied input; recordings for W10 (#51) |
+| X14 | Honeypot | P2–P3 | 1, 2 | Internet-facing decoy apps on a new domain, isolated from the internal network; full requests recorded, `shriked` in detect mode once W5 exists (#51) |
 | — | Isolated attack lab | P2 | 2 | No-egress network with vulnerable apps and attack tools, recorded through `shriked` (for W10) |
 | W15 | Packaging and release pipeline | P5 | 1 | Packages of spec 13 for every OS, arch, nginx version; install, upgrade, removal tests; hardening check; signed artifacts |
 | W16 | End-to-end matrix | P5 | all | Nightly matrix green |
@@ -154,7 +159,7 @@ Dependencies (spec 14.1, plus the added packages):
 | W9 | W5, W8 |
 | W6, W7 | W5, X2 |
 | Capture build (X9) | W6, W7, W8, internal package |
-| W10 | W3, attack lab; benign data from X9 |
+| W10 | W3, attack lab; benign data from X13 (and X9, X14) |
 | W11 | W10 |
 | W12 | W3, W4, C6 |
 | W13 | W11, W12 |
@@ -164,8 +169,9 @@ Dependencies (spec 14.1, plus the added packages):
 
 - **Critical path:** X1 → W0 → W1 → W3 → W10 → W11 → W13 → W16. Data
   collection and labelling dominate it.
-- **Biggest lever:** the capture build (P3). Every week it runs earlier is a
-  week more of benign traffic for the 1M-request test set.
+- **Biggest lever:** benign data variety (X13 and the crawl URLs of #51).
+  Scripted traffic collapses under deduplication, so real-world variety
+  decides whether the 1M-request test set can be reached.
 - **Early go/no-go:** W9 gate P2 at the end of P2. If it fails widely, stop
   and decide before building W6, W7 and W12 on the link.
 - **Off the critical path:** W15 packaging. Team 5 builds an internal `.deb`
@@ -193,7 +199,10 @@ Dependencies (spec 14.1, plus the added packages):
 | P1 | Permission to register self-hosted runners on those VMs and on the Spark | Perf and ARM64 CI |
 | P1 | Job access to the DGX Spark, plus an encrypted volume for live data | W10–W14, spec 10.5 |
 | P2 | An isolated network (or VM with no egress) for the attack lab | W10 attack traffic |
-| P3 | One site where the capture build may run in detect mode, and a person to move exports to the Spark | Benign data |
+| P2 | A VM for the benign traffic lab (8 vCPU, 16 GB, 200 GB, internet) and a larger attack lab VM (4 vCPU, 8 GB, 100 GB, no internet) | X13, W10 |
+| P2 | A domain, and a small internet-facing VM on an isolated network (2 vCPU, 4 GB, 40 GB) | X14 honeypot |
+| P2 | About 500 GB of storage for raw datasets | W10 |
+| later | A real site for a trial deployment, once the MVP works | Benign data on real traffic |
 | P5 | Release signing key (or approval to use keyless Sigstore signing) | W15 |
 | P5 | Security contact address (spec 16.2) | SECURITY.md |
 | M3 | Cloud LLM API key, anonymized data only | NL rule authoring |
@@ -208,8 +217,9 @@ The product owner does not review every step. Leads escalate only:
 2. **Names** (section 9). Confirm or change in P0.
 3. **P2 gate fails** by a wide margin: choose between profiling, a
    shared-memory transport, or adjusting the gate (spec 16.4).
-4. **Capture build on a live site** (P3). It touches production, so it needs
-   an explicit go.
+4. **Capture on a real site** (after the MVP works). It touches production,
+   so it needs an explicit go. The honeypot (X14) also needs a go before it
+   goes online, because it exposes a host to the internet.
 5. **First model misses a gate** (W13): approve shipping in detect mode with
    published numbers; gates are never lowered silently.
 6. **Release `v0.1.0`.** Final go after the phase report.
@@ -260,7 +270,7 @@ proven.
 
 | Risk | Phase | Response |
 | --- | --- | --- |
-| Not enough benign traffic for the 1M test set | P3–P4 | Capture build first; state the confidence interval honestly in the model card |
+| Not enough benign traffic for the 1M test set | P2–P4 | Benign lab, crawl URLs and honeypot in parallel with P2; the model card states that the false positive rate was measured on proxy data until a real site exists |
 | Link slower than gate P2 | P2 | Measured before anything is built on it; profile, then more connections or shared memory; protocol unchanged |
 | Rust nginx bindings lack the body handling needed | P2 | Fall back to a C module (spec 8.1) |
 | First model misses a gate | P4 | Ship in detect mode with published numbers; iterate |
@@ -286,3 +296,5 @@ proven.
 | X10 | Operator guide and API reference | 4 |
 | X11 | Docs-only acceptance | 5 |
 | X12 | Private model line | 2 |
+| X13 | Benign traffic lab | 5 |
+| X14 | Honeypot | 5 |
