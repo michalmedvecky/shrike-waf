@@ -37,8 +37,11 @@ log.rs         JSON log lines and the panic hook
    (`unknown_site`).
 4. When the policy inspects bodies, the task sends `NEED_BODY` and collects
    `REQ_BODY` frames until the last one, up to `max_bytes` (the rest is
-   cut and the body marked truncated), all within the site deadline. At the
-   deadline it calls `Run::expire`, which applies the fail mode.
+   cut and the body marked truncated). The transaction deadline is paused
+   during this wait (spec 3.6: it measures engine time, not the upload),
+   which is bounded instead by the fixed body wait of 60 s. Past it the
+   task calls `Run::expire`, which applies the fail mode with reason
+   `deadline`.
 5. The verdict goes back on the connection's writer task. Then the
    transaction and its `Report` go to the `ReportSink`, and the `Observer`
    (log-phase engines) goes to a bounded queue served by a separate thread

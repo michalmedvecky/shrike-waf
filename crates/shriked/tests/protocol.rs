@@ -132,8 +132,47 @@ async fn need_body_then_verdict() {
     d.stop().await;
 }
 
+/// Spec 3.6: the deadline is paused while the connector uploads the body.
+/// A body slower than the deadline still gets the engines' verdict.
 #[tokio::test(flavor = "multi_thread")]
-async fn body_that_never_arrives_gets_the_fail_mode_at_the_deadline() {
+async fn slow_body_does_not_spend_the_deadline() {
+    let files = noop_yaml("body", "{verdict: block, phases: [request_body]}")
+        + &policy_yaml(
+            "  - {config: body, mode: block}\n",
+            "deadline_ms: 20\nfail_mode: closed\n",
+        );
+    let d = TestDaemon::start(&[("a.yaml", &files)]).await;
+    let mut c = d.connect().await;
+    c.send(&req_headers(1, "s", true)).await;
+    assert_eq!(c.recv().await.action(), Action::NeedBody);
+    // The body arrives in pieces, 120 ms in all: six times the deadline,
+    // still within the body wait (300 ms in tests).
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        c.send(&req_body(1, b"a=1&", false)).await;
+    }
+    c.send(&req_body(1, b"b=2", true)).await;
+    let v = c.recv().await;
+    assert!(
+        matches!(
+            &v,
+            In::Verdict {
+                action: Action::Block,
+                status: 403,
+                ..
+            }
+        ),
+        "{v:?}"
+    );
+    assert_eq!(
+        d.daemon().stats().failures_deadline.load(Ordering::Relaxed),
+        0
+    );
+    d.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn body_that_never_arrives_gets_the_fail_mode_after_the_body_wait() {
     let files = noop_yaml("body", "{verdict: block, phases: [request_body]}")
         + &policy_yaml(
             "  - {config: body, mode: block}\n",
@@ -145,10 +184,11 @@ async fn body_that_never_arrives_gets_the_fail_mode_at_the_deadline() {
     assert_eq!(c.recv().await.action(), Action::NeedBody);
     let t = Instant::now();
     let v = c.recv().await;
+    let waited = t.elapsed();
+    // test_limits: body_wait is 300 ms.
     assert!(
-        t.elapsed() < Duration::from_millis(500),
-        "{:?}",
-        t.elapsed()
+        waited >= Duration::from_millis(280) && waited < Duration::from_millis(1500),
+        "{waited:?}"
     );
     let In::Verdict {
         action,

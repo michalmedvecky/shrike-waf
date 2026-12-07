@@ -44,9 +44,10 @@ let Some(mut run) = sites.start(tx.site(), &tx, received_at) else {
 let outcome = match run.request_headers(&tx).await {
     Step::Done(outcome) => outcome,
     Step::NeedBody { max_bytes } => {
-        match timeout_at(run.deadline(), read_body(max_bytes)).await {
+        // The deadline is paused until request_body (spec 3.6).
+        match timeout(BODY_WAIT, read_body(max_bytes)).await {
             Ok((body, state)) => run.request_body(&mut tx, body, state).await,
-            Err(_) => run.expire(),              // body too late: deadline
+            Err(_) => run.expire(),              // no body in 60 s: deadline
         }
     }
 };
@@ -114,6 +115,14 @@ an entry that is not `off` and not skipped by an exception declared
   passed before an engine's turn (its record has duration 0), when an engine
   returns an error of kind `Deadline`, and when the daemon calls
   `Run::expire` because the body did not arrive in time.
+- **The deadline measures engine time, not the client's upload.** From
+  `Step::NeedBody` until `Run::request_body` the clock is paused: the body
+  phase gets the budget that was left when the body was asked for, however
+  long the upload took. The wait for the body is bounded separately by
+  `BODY_WAIT` (60 s, fixed, nginx's default `client_body_timeout`); past
+  it the daemon calls `Run::expire` and the fail mode applies with reason
+  `deadline`. While paused, `Run::deadline()` answers the deadline as if
+  the body arrived now.
 - **An answer that arrives after the deadline is discarded.** The pipeline
   can only stop waiting at an `.await`, so an engine that does long CPU work
   without yielding holds its thread past the deadline. When it finally

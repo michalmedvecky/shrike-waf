@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
-use shrike_core::pipeline::{Run, Sites, Step};
+use shrike_core::pipeline::{BODY_WAIT, Run, Sites, Step};
 use shrike_core::{
     Action, BodyState, Client, Header, HttpVersion, Outcome, Request, Transaction, TransactionId,
 };
@@ -47,6 +47,9 @@ pub struct Limits {
     pub max_connections: usize,
     /// How long a graceful stop waits for streams in flight (spec 6.1).
     pub drain_timeout: Duration,
+    /// The longest wait for the request body after NEED_BODY (spec 3.6);
+    /// the transaction deadline is paused meanwhile.
+    pub body_wait: Duration,
 }
 
 impl Default for Limits {
@@ -56,6 +59,7 @@ impl Default for Limits {
             frame_timeout: Duration::from_secs(5),
             max_connections: 256,
             drain_timeout: Duration::from_secs(5),
+            body_wait: BODY_WAIT,
         }
     }
 }
@@ -630,9 +634,10 @@ impl StreamCtx {
                     body_limit: u32::try_from(max_bytes).unwrap_or(u32::MAX),
                 })
                 .await;
-                let deadline = tokio::time::Instant::from_std(run.deadline());
-                match tokio::time::timeout_at(deadline, collect_body(&mut body_rx, max_bytes)).await
-                {
+                // The pipeline pauses the deadline until the body arrives
+                // (spec 3.6); the wait itself is bounded by `body_wait`.
+                let wait = self.shared.limits.body_wait;
+                match tokio::time::timeout(wait, collect_body(&mut body_rx, max_bytes)).await {
                     Ok(Some((body, state))) => run.request_body(&mut tx, body, state).await,
                     // The connection is gone; nobody waits for a verdict.
                     Ok(None) => return,

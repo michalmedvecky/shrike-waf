@@ -655,6 +655,65 @@ async fn expire_applies_the_fail_mode() {
     assert_eq!(run.expire(), outcome);
 }
 
+/// Spec 3.6: the deadline is paused while the body is uploaded; the body
+/// phase gets the budget that was left at `NeedBody`.
+#[tokio::test]
+async fn deadline_is_paused_while_waiting_for_the_body() {
+    let blocker = Arc::new(
+        Fx::new(Behave::Verdict(Verdict::Block)).phases(PhaseSet::single(Phase::RequestBody)),
+    );
+    let s = Arc::new(
+        site(vec![entry("b", Mode::Block, blocker.clone())])
+            .with_fail_mode(FailMode::Closed)
+            .with_deadline(Duration::from_millis(30)),
+    );
+    let mut tx = tx_with(b"POST", true);
+    let mut run = s.start(&tx, Instant::now());
+    assert!(matches!(
+        run.request_headers(&tx).await,
+        Step::NeedBody { .. }
+    ));
+    let before = run.deadline();
+    tokio::time::sleep(Duration::from_millis(80)).await; // a slow upload
+    assert!(
+        run.deadline() >= before + Duration::from_millis(80),
+        "paused"
+    );
+    let outcome = run
+        .request_body(&mut tx, Bytes::from_static(b"a=1"), BodyState::Complete)
+        .await;
+    assert_eq!(outcome.action, Action::Block);
+    assert_eq!(outcome.failure, None);
+    assert_eq!(blocker.calls(), 1);
+
+    // After the body arrives the clock runs again: an engine that hangs in
+    // the body phase gets the fail mode once the rest of the budget is gone.
+    let hang = Arc::new(Fx::new(Behave::Hang).phases(PhaseSet::single(Phase::RequestBody)));
+    let s = Arc::new(
+        site(vec![entry("h", Mode::Block, hang)])
+            .with_fail_mode(FailMode::Closed)
+            .with_deadline(Duration::from_millis(30)),
+    );
+    let mut tx = tx_with(b"POST", true);
+    let mut run = s.start(&tx, Instant::now());
+    assert!(matches!(
+        run.request_headers(&tx).await,
+        Step::NeedBody { .. }
+    ));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let start = Instant::now();
+    let outcome = run
+        .request_body(&mut tx, Bytes::from_static(b"a=1"), BodyState::Complete)
+        .await;
+    let took = start.elapsed();
+    assert!(
+        took >= Duration::from_millis(15) && took < Duration::from_millis(1000),
+        "{took:?}"
+    );
+    assert_eq!(outcome.action, Action::FailClosed);
+    assert_eq!(outcome.failure, Some(FailureReason::Deadline));
+}
+
 #[tokio::test]
 async fn observe_covers_failed_engines_and_isolates_panics() {
     let failing = Arc::new(Fx::new(Behave::Error(EngineErrorKind::Internal)).phases(ALL_PHASES));

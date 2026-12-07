@@ -2443,7 +2443,7 @@ components:
         max_bytes:
           description: Largest body prefix that is inspected. Daemon limit 16 MiB.
           type: integer
-          minimum: 0
+          minimum: 1
           maximum: 16777216
           default: 131072
     PolicyBlock:

@@ -50,6 +50,7 @@ Not configurable; changing one is a change to this contract.
 | Time for a started frame to complete | 5 s | C2 |
 | Open connector connections | 256 | C2; further connections are closed at once |
 | Drain time on graceful stop | 5 s | spec 6.1 |
+| Wait for the request body after `NEED_BODY` (the deadline is paused meanwhile; past it the fail mode applies with reason `deadline`) | 60 s | spec 3.6, decision 0007; `shrike_core::pipeline::BODY_WAIT` |
 | Size of a YAML file (config or resources) | 4 MiB | |
 | Revisions kept | 50 | C3 |
 | Observer (log phase) queue | 4096 | dropped and counted when full |
@@ -59,7 +60,7 @@ Not configurable; changing one is a change to this contract.
 | Field | Rule |
 | --- | --- |
 | `Site.deadline_ms` | 1 to 1000 |
-| `Policy.body.max_bytes` | 1 to 16777216 (16 MiB). C3 says minimum 0; 0 is rejected because it would ask for a body and inspect none. Use `inspect: false` instead. **C3 should change to minimum 1.** |
+| `Policy.body.max_bytes` | 1 to 16777216 (16 MiB). 0 is rejected because it would ask for a body and inspect none; use `inspect: false` instead. C3 says the same (minimum 1). |
 | `Policy.block.status` | 400 to 599, not 444 (C2) |
 | `Exception.match.method` | 1 to 16 uppercase letters |
 | `Exception.match.path.value` | starts with `/`, at most 2048 bytes |

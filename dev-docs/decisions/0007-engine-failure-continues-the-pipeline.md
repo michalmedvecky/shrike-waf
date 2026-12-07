@@ -29,6 +29,13 @@ then skip every engine after it, including engines in `block` mode.
 - The deadline is unchanged: when it passes, the pipeline stops at once and
   applies the fail mode with reason `deadline`. An answer that arrives after
   the deadline (an engine that did not yield) is discarded the same way.
+- Added 2026-12-07 (W5, PR #59, team 1 lead): the deadline is **paused
+  while the daemon waits for the request body** (from `NeedBody` to the
+  last body frame), because the nginx module sends the body only after
+  reading it from the client. That wait is bounded by a fixed body-wait
+  limit of 60 s; when it passes, the fail mode applies with reason
+  `deadline`. Otherwise every upload slower than the deadline would skip
+  body inspection under `fail_mode: open`.
 
 ## Consequences
 

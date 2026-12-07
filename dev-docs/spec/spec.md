@@ -182,6 +182,7 @@ Pipeline rules:
 ### 3.6 Deadlines and fail behaviour
 
 - Each transaction has a deadline inside `shriked`, default 20 ms from receipt of the headers, configurable per site.
+- The deadline measures engine time, not the client's upload. While `shriked` waits for the request body after asking for it (`NEED_BODY`, section 5), the deadline is paused, the same way the connector pauses its own timeout while it reads the body. The wait for the body is bounded separately by a fixed body-wait limit of 60 s; when it passes, the fail mode applies with reason `deadline`. See decision 0007.
 - When the deadline passes, `shriked` stops waiting for engines and answers according to the site's fail mode: `open` (allow, default) or `closed` (block with status 503). The event records reason `deadline`.
 - An engine that returns an error, panics, or reports `failed` health is recorded with reason `engine_error` (or `overloaded`), and the pipeline continues, so a later engine can still enforce a verdict. If none does, the site's fail mode applies when the pipeline ends, with the first failure's reason. This holds for engines in `detect` mode too. An answer that arrives after the deadline is discarded and treated as `deadline`. A panic in one engine MUST NOT take down the daemon. See decision 0007.
 - The connector has its own, longer timeout for the case that `shriked` does not answer at all (section 8).

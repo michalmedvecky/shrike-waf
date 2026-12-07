@@ -69,6 +69,7 @@ pub fn test_limits() -> Limits {
         frame_timeout: Duration::from_millis(300),
         max_connections: 256,
         drain_timeout: Duration::from_secs(2),
+        body_wait: Duration::from_millis(300),
     }
 }
 
