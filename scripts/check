@@ -9,6 +9,8 @@
 #        scripts/check deny-prep               (used by the CI deny job)
 #        scripts/check nginx                   (nginx connector end to end; Linux)
 #        scripts/check nginx-asan              (the same under AddressSanitizer)
+#        scripts/check nginx-release           (release build of the module, for benchmarks)
+#        scripts/check bench-smoke             (link benchmark smoke run; after `nginx`)
 #
 # CI calls the same steps, so a green run here means a green run there
 # (except the second architecture, which only CI covers). `fuzz` is not part
@@ -196,6 +198,30 @@ nginx_asan() {
         nginx_e2e "$NGINX_TREE/objs/nginx" "$t/$target/debug/libngx_http_shrike_module.so"
 }
 
+nginx_release() {
+    # The module as the benchmark loads it (scripts/bench, dev-docs/bench.md):
+    # target/nginx/module/release/libngx_http_shrike_module.so.
+    # shellcheck disable=SC2086 # a word list
+    set -- $NGINX_FLAGS
+    [ -z "${NGINX_CC_OPT:-}" ] || set -- "$@" "--with-cc-opt=$NGINX_CC_OPT"
+    [ -z "${NGINX_LD_OPT:-}" ] || set -- "$@" "--with-ld-opt=$NGINX_LD_OPT"
+    nginx_tree compat "$@"
+    NGINX_BUILD_DIR="$NGINX_TREE/objs" cargo build --release --manifest-path connectors/nginx/Cargo.toml \
+        --target-dir "$PWD/target/nginx/module" --locked
+}
+
+bench_smoke() {
+    # P1 to P3 at a low rate on this host: correctness of the benchmark
+    # setup only, no gate (dev-docs/bench.md). Uses the debug module that
+    # `scripts/check nginx` built.
+    module="$PWD/target/nginx/module/debug/libngx_http_shrike_module.so"
+    [ -f "$module" ] || { echo "$module is missing: run scripts/check nginx first" >&2; exit 1; }
+    cargo build -p shriked -p shrike-bench --locked
+    BENCH_NGINX="${SHRIKE_NGINX_BIN:-/usr/sbin/nginx}" BENCH_MODULE="$module" \
+        BENCH_SHRIKED="$PWD/target/debug/shriked" BENCH_BIN="$PWD/target/debug/shrike-bench" \
+        scripts/bench smoke
+}
+
 fuzz_seeds() {
     # Seed corpus: the golden valid frames as raw bytes (testdata/proto/README.md).
     python3 - <<'EOF'
@@ -251,7 +277,7 @@ usage() {
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
     echo "       scripts/check deny-prep" >&2
-    echo "       scripts/check nginx|nginx-asan" >&2
+    echo "       scripts/check nginx|nginx-asan|nginx-release|bench-smoke" >&2
     exit 2
 }
 
@@ -270,5 +296,7 @@ case "${1:-all}" in
     manifest) manifest ;;
     nginx) nginx ;;
     nginx-asan) nginx_asan ;;
+    nginx-release) nginx_release ;;
+    bench-smoke) bench_smoke ;;
     *) usage ;;
 esac
