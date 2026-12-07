@@ -43,9 +43,11 @@ review procedure in `training/data/README.md` spells them out.
    no live, eval-only or excluded content reaches the public model through
    generated or scripted data.
 6. Evaluation-only sources go to the test split only, so they influence
-   neither the weights nor the calibrated thresholds. Until the product
-   owner decides otherwise, live traffic does not train, validate,
-   calibrate or select the public model; it only evaluates it.
+   neither the weights nor the calibrated thresholds. Live traffic never
+   trains or selects the public model. The product owner decided on
+   2026-12-07 that it may calibrate the public model's thresholds (the
+   validation part of `live-capture`); only the threshold values reach the
+   public bundle.
 7. No payload collection is held out. FuzzDB is cleared for training (its
    licence holds for the selected files after a review of its third-party
    portions) because it is a collection that other lists copy, not a
@@ -54,8 +56,10 @@ review procedure in `training/data/README.md` spells them out.
    records against training. Templates of a training tool that derive from
    a held-out tool (two nuclei templates, from ZAP and sqlmap) are left
    out.
-8. Live traffic is retained on the Spark's encrypted volume for 180 days
-   from each record's capture time, and everything derived from a record
+8. Live traffic is retained on the Spark's encrypted volume for at most
+   180 days from each record's capture time (enough for 1M test requests,
+   threshold calibration and private training at the assumed rate;
+   shorter once the measured rate allows, see the data README), and everything derived from a record
    expires with it (`max_age_days`; arithmetic in the data README). 365
    days is the fallback if the capture sites yield too few requests.
 

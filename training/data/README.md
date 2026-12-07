@@ -130,13 +130,15 @@ manifest:
   split `none`.
 - Put `test` sources in the test split only, and never use the test split
   for training, calibration or model selection (spec 10.4).
-- Train, validate, calibrate and select the public model only on sources
-  with `public_model: true`, and refuse to start such a run if any input is
-  a `live_traffic` source or is derived from one. Until the product owner
-  decides whether live traffic may calibrate the public model (see
-  [Volume](#volume)), no `live_traffic` source is used for any of these;
-  live traffic only evaluates the public model, through
-  `live-capture-eval`.
+- Train and select the public model only on sources with
+  `public_model: true`, and refuse to start such a run if any training
+  input is a `live_traffic` source or is derived from one (spec 10.5.6).
+- The public model's thresholds MAY be calibrated on live traffic
+  (product owner, 2026-12-07): the `calibrate` stage may use the
+  validation part of `live-capture`. Only the calibrated threshold values
+  enter the public bundle; no live record, and nothing derived from one,
+  is written into it. `live-capture-eval` stays test only, so calibration
+  and evaluation never see the same records.
 - Remove from the test split every record that also occurs in training.
   Normalise first: lowercase, decode, and replace random tokens that tools
   fill in (numbers, short random aliases such as sqlmap's 4-letter table
@@ -249,17 +251,24 @@ validation part:
 
 For the public model, all of these together come to about 0.7M, and only
 part of that can go to validation; calibrating `low` at 0.001% is not
-measurable on public data alone. Whether the public model's thresholds may
-be calibrated on live traffic is open: spec 10.5.6 forbids training on and
-distilling from live traffic, and does not say whether calibration counts.
-Until the product owner decides, the default is no: live traffic does not
-validate, calibrate or select the public model, and only evaluates it
-through `live-capture-eval`.
+measurable on public data alone. The product owner decided on 2026-12-07
+that the public model's thresholds may be calibrated on live traffic, so
+the validation part of `live-capture` closes that gap. Live traffic still
+never trains the public model (spec 10.5.6).
 
 ## Retention
 
 `max_age_days: 180` on both live sources is a PROPOSAL for the product
-owner.
+owner. It is a ceiling, not a target.
+
+- **Why keep live traffic at all.** Three uses need a store of real benign
+  requests, and each needs volume: the benign test set (`live-capture-eval`,
+  1M distinct requests, because a 0.01% false positive rate cannot be
+  measured on less, spec 10.3); calibrating thresholds for both models
+  (the `low` threshold at 0.001% needs about as many again); and training
+  the private model. Re-running a build after a normaliser or model change
+  needs the raw requests, not only aggregates, so the records must exist
+  until the next build.
 
 - **Arithmetic.** Distinct presumed-benign requests a day = site requests a
   day × `sample_clean_rate` × the share left after deduplication and
@@ -267,6 +276,11 @@ owner.
   Then the 80-day `live-capture-eval` window holds 1.0M requests (the test
   set target) and the 100 days before it hold 1.25M for training and
   calibrating the private model: 180 days in all.
+- **A shorter period works** when the sites yield more. The period only
+  has to cover the time to collect about 2.25M distinct requests: days =
+  2,250,000 / distinct requests a day. At 25,000 a day that is 90 days; at
+  50,000 a day, 45 days. So the real period is set once capture runs and
+  the daily rate is measured (X9), and 180 days stays the upper bound.
 - **If the sites yield less.** At 2,700 distinct requests a day, 180 days
   hold only 0.49M. Raising `sample_clean_rate` is the first choice, since it
   keeps the period short; 365 days is the fallback (about 1M for the test
