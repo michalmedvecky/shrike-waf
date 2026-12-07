@@ -107,7 +107,7 @@ connector:
 resources_dir: $dir/resources
 state_dir: $dir/state
 EOF
-            "$SHRIKED" --config "$dir/shriked.yaml" >"$dir/shriked.log" 2>&1 &
+            "$SHRIKED" --config "$dir/shriked.yaml" >"$dir/shriked.log" 2>&1 </dev/null &
             echo $! >"$dir/shriked.pid"
             wait_for "[ -S '$dir/s.sock' ]" 100 || { cat "$dir/shriked.log" >&2; die "shriked did not start"; }
             load_module="load_module $MODULE;"
