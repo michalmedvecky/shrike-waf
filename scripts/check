@@ -1,5 +1,7 @@
 #!/bin/sh
-# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all|openapi]
+# Runs the checks CI runs. Usage: scripts/check [fmt|lint|test|nostd|deny|all|openapi|manifest]
+# "all" runs the Rust checks; "manifest" (the training data manifest and its
+# checker's tests) needs Python 3 with PyYAML (training/requirements-check.txt).
 # CI calls the same steps, so a green run here means a green run there
 # (except the second architecture, which only CI covers).
 set -eu
@@ -15,6 +17,10 @@ nostd() {
     RUSTFLAGS='-D warnings' cargo build -p shrike-proto --target thumbv7em-none-eabihf --locked
 }
 deny()  { cargo deny --locked check; }
+manifest() {
+    python3 -I -B training/scripts/check_manifest.py
+    python3 -I -B -m unittest discover -s training/tests -t training/tests
+}
 openapi() {
     # Lints the admin API contract (C3). Needs Node.js and npm, so it is not
     # part of `all`, which covers the Rust workspace. The whole dependency
@@ -35,5 +41,6 @@ case "${1:-all}" in
     deny) deny ;;
     all) fmt; lint; test_; nostd; deny ;;
     openapi) openapi ;;
-    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all|openapi]" >&2; exit 2 ;;
+    manifest) manifest ;;
+    *) echo "usage: scripts/check [fmt|lint|test|nostd|deny|all|openapi|manifest]" >&2; exit 2 ;;
 esac
