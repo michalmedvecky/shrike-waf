@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-7e",
+  "description": "Type 0x7E, just below ERROR",
+  "hex": "000000007e0000000000000000000000",
+  "error": "unknown_type"
+}

@@ -1,0 +1,11 @@
+{
+  "name": "error-overloaded",
+  "description": "ERROR OVERLOADED (3) on a stream",
+  "hex": "180000007f00000009000000000000000300140073747265616d206c696d69742072656163686564",
+  "frame": {
+    "type": "ERROR",
+    "stream_id": 9,
+    "code": 3,
+    "message": "stream limit reached"
+  }
+}

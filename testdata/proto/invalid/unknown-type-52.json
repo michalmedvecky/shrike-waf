@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-52",
+  "description": "Type 0x52, next to PONG, is not defined",
+  "hex": "00000000520000000100000000000000",
+  "error": "unknown_type"
+}

@@ -1,0 +1,14 @@
+{
+  "name": "hello-empty-strings",
+  "description": "HELLO with every string empty and pid 0",
+  "hex": "1000000001000000000000000000000053574146010000000000000000000000",
+  "frame": {
+    "type": "HELLO",
+    "stream_id": 0,
+    "version": 1,
+    "connector_kind": "",
+    "connector_version": "",
+    "server_version": "",
+    "pid": 0
+  }
+}

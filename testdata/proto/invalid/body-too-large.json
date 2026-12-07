@@ -1,0 +1,12 @@
+{
+  "name": "body-too-large",
+  "description": "REQ_BODY of 64 KiB + 1 bytes",
+  "hex": [
+    "01000100110100000100000000000000",
+    {
+      "repeat": "42",
+      "count": 65537
+    }
+  ],
+  "error": "body_too_large"
+}

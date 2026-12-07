@@ -1,0 +1,15 @@
+{
+  "name": "verdict-block",
+  "description": "BLOCK with status 403 and a reason",
+  "hex": "2100000020000000010000000000000001930101938f4a6c7e7b2c9d1e5f60718293a46107006d6c2e73716c6900000000",
+  "frame": {
+    "type": "VERDICT",
+    "stream_id": 1,
+    "action": 1,
+    "status": 403,
+    "id": "01938f4a6c7e7b2c9d1e5f60718293a4",
+    "score": 97,
+    "reason": "ml.sqli",
+    "body_limit": 0
+  }
+}

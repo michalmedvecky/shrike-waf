@@ -1,0 +1,12 @@
+{
+  "name": "req-body",
+  "description": "First body frame, more to come",
+  "hex": "0c0000001100000001000000000000006e616d653d736872696b6526",
+  "frame": {
+    "type": "REQ_BODY",
+    "stream_id": 1,
+    "last": false,
+    "truncated": false,
+    "data": "name=shrike&"
+  }
+}

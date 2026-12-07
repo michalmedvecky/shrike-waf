@@ -1,0 +1,6 @@
+{
+  "name": "header-count-past-end",
+  "description": "Header count 2 with one header in the payload",
+  "hex": "45000000100000000100000000000000070064656661756c7404c000020a86c804c633640786c850000b0300474554100000002f7365617263683f713d736872696b65ffffffffffffffff02000100610100000062",
+  "error": "short_payload"
+}

@@ -1,0 +1,34 @@
+{
+  "name": "req-headers-unknown-flags",
+  "description": "Flags 0xFF: bits 0 and 1 are set, the six undefined bits are ignored",
+  "hex": "7b00000010ff00000900000000000000070064656661756c7404c000020a86c804c633640786c850000b0300474554100000002f7365617263683f713d736872696b65ffffffffffffffff03000400486f73740b0000006578616d706c652e636f6d0a00557365722d4167656e740a0000006375726c2f382e352e300600416363657074030000002a2f2a",
+  "frame": {
+    "type": "REQ_HEADERS",
+    "stream_id": 9,
+    "no_body": true,
+    "tls": true,
+    "site": "default",
+    "peer": "192.0.2.10:51334",
+    "client": "198.51.100.7:51334",
+    "server_port": 80,
+    "http_version": 11,
+    "method": "GET",
+    "target": "/search?q=shrike",
+    "content_length": -1,
+    "headers": [
+      [
+        "Host",
+        "example.com"
+      ],
+      [
+        "User-Agent",
+        "curl/8.5.0"
+      ],
+      [
+        "Accept",
+        "*/*"
+      ]
+    ]
+  },
+  "canonical": false
+}

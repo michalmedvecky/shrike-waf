@@ -1,0 +1,6 @@
+{
+  "name": "payload-too-large",
+  "description": "Header declares 1 MiB + 1 bytes; rejected from the header alone",
+  "hex": "01001000100000000100000000000000",
+  "error": "payload_too_large"
+}

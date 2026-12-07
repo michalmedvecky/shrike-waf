@@ -1,0 +1,12 @@
+{
+  "name": "req-body-last",
+  "description": "Last body frame",
+  "hex": "070000001101000001000000000000006c616e673d656e",
+  "frame": {
+    "type": "REQ_BODY",
+    "stream_id": 1,
+    "last": true,
+    "truncated": false,
+    "data": "lang=en"
+  }
+}

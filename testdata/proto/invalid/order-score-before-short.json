@@ -1,0 +1,6 @@
+{
+  "name": "order-score-before-short",
+  "description": "VERDICT with score 101, cut short right after the score: fields are checked in payload order",
+  "hex": "1400000020000000010000000000000001930101938f4a6c7e7b2c9d1e5f60718293a465",
+  "error": "score_out_of_range"
+}

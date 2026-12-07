@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-21",
+  "description": "Type 0x21, next to VERDICT, is not defined",
+  "hex": "00000000210000000100000000000000",
+  "error": "unknown_type"
+}

@@ -1,0 +1,6 @@
+{
+  "name": "reserved-type-31",
+  "description": "Type 0x31 RESP_BODY is reserved in version 1",
+  "hex": "00000000310000000100000000000000",
+  "error": "reserved_type"
+}

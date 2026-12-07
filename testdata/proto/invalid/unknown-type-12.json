@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-12",
+  "description": "Type 0x12, next to REQ_BODY, is not defined",
+  "hex": "00000000120000000100000000000000",
+  "error": "unknown_type"
+}

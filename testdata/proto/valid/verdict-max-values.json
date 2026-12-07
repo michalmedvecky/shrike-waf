@@ -1,0 +1,25 @@
+{
+  "name": "verdict-max-values",
+  "description": "Score 100, the highest BLOCK status 599, body limit 0xFFFFFFFF, 65535-byte reason",
+  "hex": [
+    "1900010020000000ffffffffffffffff01570201938f4a6c7e7b2c9d1e5f60718293a464ffff",
+    {
+      "repeat": "72",
+      "count": 65535
+    },
+    "ffffffff"
+  ],
+  "frame": {
+    "type": "VERDICT",
+    "stream_id": 18446744073709551615,
+    "action": 1,
+    "status": 599,
+    "id": "01938f4a6c7e7b2c9d1e5f60718293a4",
+    "score": 100,
+    "reason": {
+      "repeat": "r",
+      "count": 65535
+    },
+    "body_limit": 4294967295
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "unknown-type-60",
+  "description": "Type 0x60 is neither defined nor an extension",
+  "hex": "00000000600000000100000000000000",
+  "error": "unknown_type"
+}

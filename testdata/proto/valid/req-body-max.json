@@ -1,0 +1,21 @@
+{
+  "name": "req-body-max",
+  "description": "Body frame of exactly 64 KiB, the largest allowed",
+  "hex": [
+    "00000100110100000200000000000000",
+    {
+      "repeat": "42",
+      "count": 65536
+    }
+  ],
+  "frame": {
+    "type": "REQ_BODY",
+    "stream_id": 2,
+    "last": true,
+    "truncated": false,
+    "data": {
+      "repeat": "B",
+      "count": 65536
+    }
+  }
+}

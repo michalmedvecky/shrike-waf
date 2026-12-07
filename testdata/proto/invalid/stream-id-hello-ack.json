@@ -1,0 +1,6 @@
+{
+  "name": "stream-id-hello-ack",
+  "description": "HELLO_ACK on stream 2; it needs stream 0",
+  "hex": "00000000020000000200000000000000",
+  "error": "invalid_stream_id"
+}

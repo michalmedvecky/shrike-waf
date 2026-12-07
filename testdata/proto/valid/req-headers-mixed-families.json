@@ -1,0 +1,33 @@
+{
+  "name": "req-headers-mixed-families",
+  "description": "HTTP/3 request: peer on a Unix socket, client IPv6 from real-IP processing",
+  "hex": "81000000100300000400000000000000070064656661756c74000600000000000000000000000000000001fb20bb011e0300474554100000002f7365617263683f713d736872696b65ffffffffffffffff03000400486f73740b0000006578616d706c652e636f6d0a00557365722d4167656e740a0000006375726c2f382e352e300600416363657074030000002a2f2a",
+  "frame": {
+    "type": "REQ_HEADERS",
+    "stream_id": 4,
+    "no_body": true,
+    "tls": true,
+    "site": "default",
+    "peer": null,
+    "client": "[::1]:8443",
+    "server_port": 443,
+    "http_version": 30,
+    "method": "GET",
+    "target": "/search?q=shrike",
+    "content_length": -1,
+    "headers": [
+      [
+        "Host",
+        "example.com"
+      ],
+      [
+        "User-Agent",
+        "curl/8.5.0"
+      ],
+      [
+        "Accept",
+        "*/*"
+      ]
+    ]
+  }
+}

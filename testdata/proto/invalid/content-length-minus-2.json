@@ -1,0 +1,6 @@
+{
+  "name": "content-length-minus-2",
+  "description": "Content length -2",
+  "hex": "3d000000100000000100000000000000070064656661756c7404c000020a86c804c633640786c850000b0300474554100000002f7365617263683f713d736872696b65feffffffffffffff0000",
+  "error": "bad_content_length"
+}

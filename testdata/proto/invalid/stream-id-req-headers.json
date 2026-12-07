@@ -1,0 +1,6 @@
+{
+  "name": "stream-id-req-headers",
+  "description": "REQ_HEADERS on stream 0; it needs a non-zero stream",
+  "hex": "00000000100000000000000000000000",
+  "error": "invalid_stream_id"
+}

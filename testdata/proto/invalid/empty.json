@@ -1,0 +1,6 @@
+{
+  "name": "empty",
+  "description": "No bytes at all. In streaming mode: incomplete, 16 bytes needed",
+  "hex": [],
+  "error": "truncated"
+}

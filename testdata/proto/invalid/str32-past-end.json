@@ -1,0 +1,6 @@
+{
+  "name": "str32-past-end",
+  "description": "Request target length 0xFFFFFFF0 runs past the payload end",
+  "hex": "3d000000100000000100000000000000070064656661756c7404c000020a86c804c633640786c850000b0300474554f0ffffff2f7365617263683f713d736872696b65ffffffffffffffff0000",
+  "error": "short_payload"
+}

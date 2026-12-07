@@ -1,0 +1,6 @@
+{
+  "name": "truncated-payload",
+  "description": "Valid header, payload cut short. In streaming mode: incomplete",
+  "hex": "2000000001000000000000000000000053574146010005006e67696e780500302e312e300600312e32362e3392",
+  "error": "truncated"
+}

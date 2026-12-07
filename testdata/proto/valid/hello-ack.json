@@ -1,0 +1,13 @@
+{
+  "name": "hello-ack",
+  "description": "HELLO_ACK from the daemon",
+  "hex": "1500000002000000000000000000000001000500302e312e3006007765622d303100040000",
+  "frame": {
+    "type": "HELLO_ACK",
+    "stream_id": 0,
+    "version": 1,
+    "daemon_version": "0.1.0",
+    "instance_id": "web-01",
+    "max_streams": 1024
+  }
+}

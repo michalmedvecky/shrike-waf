@@ -1,0 +1,33 @@
+{
+  "name": "req-headers-ipv6-tls",
+  "description": "POST over HTTP/2 with TLS from IPv6 addresses and a known content length",
+  "hex": "aa000000100200000200000000000000070064656661756c740620010db8000000000000000000000001bb010620010db800000001000000000000abcd60eabb01140400504f5354060000002f6c6f67696e1b0000000000000003000400686f73740b0000006578616d706c652e636f6d0c00636f6e74656e742d74797065210000006170706c69636174696f6e2f782d7777772d666f726d2d75726c656e636f6465640e00636f6e74656e742d6c656e677468020000003237",
+  "frame": {
+    "type": "REQ_HEADERS",
+    "stream_id": 2,
+    "no_body": false,
+    "tls": true,
+    "site": "default",
+    "peer": "[2001:db8::1]:443",
+    "client": "[2001:db8:0:1::abcd]:60000",
+    "server_port": 443,
+    "http_version": 20,
+    "method": "POST",
+    "target": "/login",
+    "content_length": 27,
+    "headers": [
+      [
+        "host",
+        "example.com"
+      ],
+      [
+        "content-type",
+        "application/x-www-form-urlencoded"
+      ],
+      [
+        "content-length",
+        "27"
+      ]
+    ]
+  }
+}

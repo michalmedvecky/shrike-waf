@@ -1,0 +1,10 @@
+{
+  "name": "abort-trailing-bytes",
+  "description": "ABORT with a 2-byte payload: ignored",
+  "hex": "02000000400000000c000000000000000102",
+  "frame": {
+    "type": "ABORT",
+    "stream_id": 12
+  },
+  "canonical": false
+}

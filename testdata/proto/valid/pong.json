@@ -1,0 +1,12 @@
+{
+  "name": "pong",
+  "description": "PONG on stream 0",
+  "hex": "080000005100000000000000000000000102030405060708",
+  "frame": {
+    "type": "PONG",
+    "stream_id": 0,
+    "data": {
+      "hex": "0102030405060708"
+    }
+  }
+}

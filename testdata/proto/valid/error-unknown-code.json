@@ -1,0 +1,11 @@
+{
+  "name": "error-unknown-code",
+  "description": "ERROR with unknown code 999 and an empty message; treated as fatal for the stream",
+  "hex": "040000007f0000000500000000000000e7030000",
+  "frame": {
+    "type": "ERROR",
+    "stream_id": 5,
+    "code": 999,
+    "message": ""
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "hello",
+  "description": "HELLO from an nginx connector",
+  "hex": "2000000001000000000000000000000053574146010005006e67696e780500302e312e300600312e32362e3392100000",
+  "frame": {
+    "type": "HELLO",
+    "stream_id": 0,
+    "version": 1,
+    "connector_kind": "nginx",
+    "connector_version": "0.1.0",
+    "server_version": "1.26.3",
+    "pid": 4242
+  }
+}
