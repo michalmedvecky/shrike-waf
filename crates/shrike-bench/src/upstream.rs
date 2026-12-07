@@ -24,7 +24,10 @@ pub fn serve_on(
     served: Arc<AtomicU64>,
 ) -> io::Result<()> {
     let response: Arc<[u8]> = http::response(response_bytes).into();
-    eprintln!("shrike-bench upstream listening on {}", listener.local_addr()?);
+    eprintln!(
+        "shrike-bench upstream listening on {}",
+        listener.local_addr()?
+    );
     for stream in listener.incoming() {
         let stream = match stream {
             Ok(s) => s,
@@ -41,10 +44,10 @@ pub fn serve_on(
         std::thread::Builder::new()
             .stack_size(64 * 1024)
             .spawn(move || {
-                if let Err(e) = connection(stream, &response, &served) {
-                    if e.kind() != io::ErrorKind::ConnectionReset {
-                        eprintln!("upstream: connection: {e}");
-                    }
+                if let Err(e) = connection(stream, &response, &served)
+                    && e.kind() != io::ErrorKind::ConnectionReset
+                {
+                    eprintln!("upstream: connection: {e}");
                 }
             })?;
     }

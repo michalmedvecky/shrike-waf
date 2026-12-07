@@ -430,14 +430,21 @@ impl Worker {
     fn sweep(&mut self, now: Instant) {
         for ci in 0..self.conns.len() {
             let c = &self.conns[ci];
-            if c.flight.as_ref().is_some_and(|f| now - f.sent >= self.timeout) {
+            if c.flight
+                .as_ref()
+                .is_some_and(|f| now - f.sent >= self.timeout)
+            {
                 self.fail(ci, Outcome::Timeout);
             }
             let c = &self.conns[ci];
             if c.stream.is_none() && now >= c.retry_at {
                 let registry = self.poll.registry();
                 let opened = connect(self.target).and_then(|mut s| {
-                    registry.register(&mut s, Token(ci), Interest::READABLE | Interest::WRITABLE)?;
+                    registry.register(
+                        &mut s,
+                        Token(ci),
+                        Interest::READABLE | Interest::WRITABLE,
+                    )?;
                     Ok(s)
                 });
                 let c = &mut self.conns[ci];
@@ -579,8 +586,16 @@ mod tests {
         // About 200 of the 400 requests were due during the stall and waited
         // from 200 ms down to nothing; a closed-loop tool would see one slow
         // request.
-        assert!(r.latency.quantile(0.75) > 50_000_000, "{}", r.latency.quantile(0.75));
-        assert!(r.service.quantile(0.5) < 10_000_000, "{}", r.service.quantile(0.5));
+        assert!(
+            r.latency.quantile(0.75) > 50_000_000,
+            "{}",
+            r.latency.quantile(0.75)
+        );
+        assert!(
+            r.service.quantile(0.5) < 10_000_000,
+            "{}",
+            r.service.quantile(0.5)
+        );
         assert!(r.max_queue > 150);
     }
 

@@ -283,7 +283,8 @@ pub fn build(
                 (false, false) => "fail (indicative)",
             };
             let _ = writeln!(md, "| {name}: {what} | {limit} | {measured} | {result} |");
-            jchecks.push(json!({"check": what, "limit": limit, "measured": measured, "pass": pass}));
+            jchecks
+                .push(json!({"check": what, "limit": limit, "measured": measured, "pass": pass}));
         }
         gates.push(json!({
             "gate": name,
