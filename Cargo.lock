@@ -182,6 +182,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "shrike-e2e"
+version = "0.0.0"
+dependencies = [
+ "shrike-proto",
+]
+
+[[package]]
 name = "shrike-proto"
 version = "0.0.0"
 dependencies = [

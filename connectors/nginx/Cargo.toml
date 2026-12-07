@@ -1,0 +1,45 @@
+# The nginx connector, `ngx_http_shrike_module` (spec section 8).
+#
+# A workspace of its own: building it needs a configured nginx source tree
+# (NGINX_SOURCE_DIR or NGINX_BUILD_DIR) and libclang, which the main
+# workspace's checks must not depend on. Build and test it with
+# `scripts/check nginx` (Linux only), see README.md.
+[workspace]
+
+[package]
+name = "shrike-nginx"
+description = "nginx connector for Shrike: the dynamic module ngx_http_shrike_module."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/michalmedvecky/shrike-waf"
+publish = false
+
+[lib]
+name = "ngx_http_shrike_module"
+crate-type = ["cdylib"]
+
+[dependencies]
+shrike-proto = { path = "../../crates/shrike-proto" }
+# The official nginx bindings (decision 0007). Pinned exactly: the safe
+# wrappers are marked experimental upstream and may change in a patch.
+ngx = { version = "=0.5.1", default-features = false, features = ["std"] }
+
+[lints.rust]
+missing_docs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "allow"
+missing_safety_doc = "allow"
+
+[profile.release]
+# A panic must never unwind into nginx. extern "C" functions abort on a
+# panic anyway; this makes the whole module consistent.
+panic = "abort"
+debug = 1
+
+[profile.dev]
+panic = "abort"
