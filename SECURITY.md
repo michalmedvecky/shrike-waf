@@ -27,5 +27,5 @@ Not vulnerabilities:
   synthetic sample; this is how the model improves.
 - Traffic passing while the daemon is down or slow. Failing open is the
   documented default (spec 3.6 and 8.4). Operators who prefer to fail closed
-  set `shrike_fail closed` in nginx (daemon down or slow) and
+  set `shrike_fail_mode closed` in nginx (daemon down or slow) and
   `fail_mode: closed` on the site (deadline or engine error).

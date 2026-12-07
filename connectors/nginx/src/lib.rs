@@ -13,7 +13,10 @@
 //!   and the `$shrike_*` variables (spec 8.3).
 //!
 //! Everything runs on the worker's single thread. No call blocks: daemon I/O
-//! is non-blocking on nginx's event loop, timers are nginx timers.
+//! is non-blocking on nginx's event loop, timers are nginx timers. The one
+//! exception is reading back a body nginx had already buffered to a file
+//! before the module asked for it: a `pread` of at most 1 MiB, normally from
+//! the page cache, as nginx's own static file reads without aio.
 
 pub mod conf;
 pub mod conn;

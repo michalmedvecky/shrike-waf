@@ -78,6 +78,12 @@ pub struct Worker {
     socklen: socklen_t,
     name: UnsafeCell<ngx_str_t>,
     log: *mut ngx_log_t,
+    /// The worker's log, passing only `alert` and `emerg`: given to
+    /// connections until they are ready, so that nginx's own line for every
+    /// failed connect attempt (`crit` for a missing socket) does not flood
+    /// the log while the daemon is away. The module logs one line per
+    /// outage instead.
+    quiet_log: UnsafeCell<ngx_log_t>,
     stats: RefCell<Stats>,
 }
 
@@ -125,6 +131,9 @@ struct Inner {
     frames_at_partial: u64,
     /// Why the connection is being closed, for the log line.
     close_reason: &'static str,
+    /// When connecting started to fail (nginx's cached time, seconds), 0
+    /// while the daemon is reachable: the failure is logged once.
+    down_since: i64,
 }
 
 #[derive(Default)]
@@ -204,6 +213,7 @@ impl Worker {
                         frames: 0,
                         frames_at_partial: 0,
                         close_reason: "",
+                        down_since: 0,
                     }),
                     orphans: RefCell::new(Vec::new()),
                     reconnect_ev: UnsafeCell::new(core::mem::zeroed()),
@@ -219,6 +229,10 @@ impl Worker {
                 socklen: mcf.socklen,
                 name: UnsafeCell::new(mcf.socket_name),
                 log,
+                quiet_log: UnsafeCell::new(ngx_log_t {
+                    log_level: ngx::ffi::NGX_LOG_ALERT as ngx::ffi::ngx_uint_t,
+                    ..*log
+                }),
                 stats: RefCell::new(Stats {
                     since: ngx_time(),
                     ..Stats::default()
@@ -499,10 +513,12 @@ impl Conn {
             pc.socklen = w.socklen;
             pc.name = w.name.get();
             pc.get = Some(ngx_event_get_peer);
-            pc.log = w.log;
+            pc.log = w.quiet_log.get();
             pc.set_log_error(ngx::ffi::ngx_connection_log_error_e_NGX_ERROR_ERR);
             let rc = ngx_event_connect_peer(&mut pc);
             if rc != NGX_OK as ngx_int_t && rc != NGX_AGAIN as ngx_int_t {
+                let err = std::io::Error::last_os_error();
+                g.connect_failed(self, w, &err);
                 g.close_reason = "connect failed";
                 g.schedule_reconnect(self, w);
                 return;
@@ -577,6 +593,12 @@ impl Conn {
                     &mut len,
                 );
                 if rc == -1 || err != 0 {
+                    let e = if rc == -1 {
+                        std::io::Error::last_os_error()
+                    } else {
+                        std::io::Error::from_raw_os_error(err)
+                    };
+                    g.connect_failed(self, w, &e);
                     g.close_reason = "connect failed";
                     false
                 } else {
@@ -610,6 +632,23 @@ impl Conn {
 }
 
 impl Inner {
+    /// Logs a failed connect, once per outage.
+    fn connect_failed(&mut self, conn: &Conn, w: &Worker, err: &std::io::Error) {
+        if self.down_since != 0 {
+            return;
+        }
+        self.down_since = ngx_time().max(1);
+        ngx_log_error!(
+            NGX_LOG_WARN,
+            w.log,
+            "shrike: connection {} cannot connect to the daemon at {}: {}; requests get the \
+             fail mode until it is reachable (is shriked running? see shrike_socket)",
+            conn.idx,
+            w.name().escape_ascii(),
+            err
+        );
+    }
+
     /// Queues HELLO once the socket is connected.
     fn on_connected(&mut self) {
         let server_version = ngx::ffi::NGINX_VERSION.to_bytes();
@@ -920,14 +959,36 @@ impl Inner {
                         ngx_del_timer(ev);
                     }
                 }
-                ngx_log_error!(
-                    NGX_LOG_INFO,
-                    w.log,
-                    "shrike: connection {} to the daemon at {} ready (max streams {})",
-                    conn.idx,
-                    w.name().escape_ascii(),
-                    self.max_streams
-                );
+                // SAFETY: the connection is open; reads nginx's cached time.
+                let now = unsafe {
+                    // From now on nginx's own messages about it are wanted.
+                    (*self.c).log = w.log;
+                    (*(*self.c).read).log = w.log;
+                    (*(*self.c).write).log = w.log;
+                    ngx_time()
+                };
+                if self.down_since != 0 {
+                    ngx_log_error!(
+                        NGX_LOG_WARN,
+                        w.log,
+                        "shrike: connection {} to the daemon at {} ready (max streams {}) after \
+                         {}s unreachable",
+                        conn.idx,
+                        w.name().escape_ascii(),
+                        self.max_streams,
+                        now - self.down_since
+                    );
+                    self.down_since = 0;
+                } else {
+                    ngx_log_error!(
+                        NGX_LOG_INFO,
+                        w.log,
+                        "shrike: connection {} to the daemon at {} ready (max streams {})",
+                        conn.idx,
+                        w.name().escape_ascii(),
+                        self.max_streams
+                    );
+                }
                 Event::Continue
             }
             (State::Ready, In::Verdict { stream, verdict }) => {

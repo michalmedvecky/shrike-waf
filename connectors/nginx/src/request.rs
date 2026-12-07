@@ -7,6 +7,18 @@
 //! cleanup is how the context is found again after an internal redirect,
 //! which clears nginx's per-module contexts: a redirected request is not
 //! inspected again, and the variables still show the outcome in the log.
+//!
+//! # Request bodies
+//!
+//! On NEED_BODY the module starts nginx's body reader, which buffers the
+//! body for the upstream as usual (memory, then a temporary file). A request
+//! body filter copies the first `limit` bytes as they arrive, and the module
+//! sends them to the daemon as soon as it has them, or the whole body if it
+//! is shorter: the verdict does not wait for the rest of the upload. A BLOCK
+//! or fail mode `closed` decided while the upload goes on is answered at
+//! once (the connection is then closed, as nginx does for an early error).
+//! An ALLOW or fail mode `open` lets the request continue once nginx has the
+//! whole body, so the upstream still gets it unchanged.
 
 use core::ffi::c_void;
 use core::mem::size_of;
@@ -26,7 +38,7 @@ use ngx::ffi::{
     sockaddr_in, sockaddr_in6, sockaddr_storage, socklen_t,
 };
 use ngx::ngx_string;
-use shrike_proto::{Address, Headers, HttpVersion, ReqHeaders, ReqHeadersEncoder};
+use shrike_proto::{Address, Frame, Headers, HttpVersion, Payload, ReqHeaders, ReqHeadersEncoder};
 
 use crate::conf::{self, FAIL_CLOSED, LocConf};
 use crate::conn::{self, BODY_CAP, VerdictData, pool_copy, worker};
@@ -77,9 +89,10 @@ pub enum Outcome {
 enum St {
     /// REQ_HEADERS sent, waiting for the verdict.
     Waiting,
-    /// NEED_BODY received, nginx is reading the client body.
+    /// NEED_BODY received; collecting the first `body_limit` bytes.
     ReadingBody,
-    /// The body was sent, waiting for the final verdict.
+    /// The body (up to the limit) was sent, waiting for the final verdict;
+    /// nginx may still be reading the rest (`reading`).
     WaitingBody,
     /// Decided, not yet applied by the access handler.
     Decided,
@@ -104,7 +117,17 @@ pub struct Ctx {
     score: Option<u8>,
     reason: ngx_str_t,
     body_limit: usize,
+    /// The first `body_limit` bytes of the body, in the request's pool.
+    body_buf: *mut u8,
+    body_len: usize,
+    /// The body filter has seen the body.
+    body_seen: bool,
+    /// nginx's body reader is still reading the body.
+    reading: bool,
 }
+
+/// The next request body filter.
+static mut NEXT_BODY_FILTER: ngx::ffi::ngx_http_request_body_filter_pt = None;
 
 const VAR_ACTION: usize = 0;
 const VAR_ID: usize = 1;
@@ -143,12 +166,15 @@ pub(crate) unsafe extern "C" fn postconfiguration(cf: *mut ngx_conf_t) -> ngx_in
             return NGX_ERROR as ngx_int_t;
         }
         *h = Some(access_handler);
+        NEXT_BODY_FILTER = ngx::ffi::ngx_http_top_request_body_filter;
+        ngx::ffi::ngx_http_top_request_body_filter = Some(body_filter);
     }
     NGX_OK as ngx_int_t
 }
 
 /// Finds the request's context; the flag says it was found through the
-/// pool cleanup, that is after an internal redirect.
+/// pool cleanup, that is after an internal redirect. nginx's realip module
+/// does the same (`ngx_http_realip_get_module_ctx`): keep it.
 unsafe fn find_ctx(r: *mut ngx_http_request_t) -> Option<(*mut Ctx, bool)> {
     unsafe {
         let idx = module().ctx_index;
@@ -226,6 +252,10 @@ unsafe fn start(r: *mut ngx_http_request_t, lcf: &LocConf) -> ngx_int_t {
                     data: ptr::null_mut(),
                 },
                 body_limit: 0,
+                body_buf: ptr::null_mut(),
+                body_len: 0,
+                body_seen: false,
+                reading: false,
             },
         );
         (*ctx).timer.data = ctx as *mut c_void;
@@ -408,6 +438,21 @@ unsafe fn resume_from_event(ctx: *mut Ctx) {
             ngx_del_timer(&mut (*ctx).timer);
         }
         (*ctx).st = St::Decided;
+        if (*ctx).reading {
+            match (*ctx).outcome {
+                // The upstream needs the whole body: the body handler
+                // resumes the request once nginx has read it.
+                Outcome::Allow | Outcome::FailOpen | Outcome::None => return,
+                // Answer now. The rest of the upload is not read; nginx's
+                // lingering close drains it and the connection is closed.
+                Outcome::Block(_) | Outcome::FailClosed => {
+                    (*ctx).reading = false;
+                    (*r).set_keepalive(0);
+                    (*r).set_lingering_close(1);
+                    (*r).read_event_handler = Some(ngx::ffi::ngx_http_block_reading);
+                }
+            }
+        }
         resume(r);
         ngx_http_run_posted_requests(c);
     }
@@ -417,9 +462,7 @@ unsafe fn resume_from_event(ctx: *mut Ctx) {
 pub(crate) unsafe fn on_verdict(ctx: *mut Ctx) {
     unsafe {
         match (*ctx).st {
-            St::Waiting | St::WaitingBody => resume_from_event(ctx),
-            // The body handler resumes the request once nginx has read it.
-            St::ReadingBody => (*ctx).st = St::Decided,
+            St::Waiting | St::ReadingBody | St::WaitingBody => resume_from_event(ctx),
             St::Decided | St::Applied => {}
         }
     }
@@ -429,13 +472,9 @@ pub(crate) unsafe fn on_verdict(ctx: *mut Ctx) {
 pub(crate) unsafe fn on_fail(ctx: *mut Ctx, reason: FailReason) {
     unsafe {
         match (*ctx).st {
-            St::Waiting | St::WaitingBody => {
+            St::Waiting | St::ReadingBody | St::WaitingBody => {
                 set_fail(ctx, reason);
                 resume_from_event(ctx);
-            }
-            St::ReadingBody => {
-                set_fail(ctx, reason);
-                (*ctx).st = St::Decided;
             }
             St::Decided | St::Applied => {}
         }
@@ -456,12 +495,46 @@ pub(crate) unsafe fn on_need_body(ctx: *mut Ctx, limit: usize) {
         }
         let r = (*ctx).r;
         let c = (*r).connection;
+        if limit == 0 || is_grpc(r) {
+            // gRPC is inspected on headers only (spec 8.5): nginx streams
+            // grpc_pass bodies, and a streaming call that waits for answers
+            // before it ends its body would stall here. A limit of 0 needs
+            // no body either. Send an empty last REQ_BODY, flagged truncated
+            // if a body exists, and keep waiting for the verdict.
+            let hi = &(*r).headers_in;
+            let has_body = hi.chunked() != 0 || hi.content_length_n > 0;
+            let sent = match worker() {
+                Some(w) => w.send_body(ctx, &[], has_body),
+                None => Err(FailReason::Unavailable),
+            };
+            match sent {
+                Ok(()) => (*ctx).st = St::WaitingBody,
+                Err(reason) => {
+                    if let Some(w) = worker() {
+                        w.detach(ctx, true);
+                    }
+                    on_fail(ctx, reason);
+                }
+            }
+            return;
+        }
         if (*ctx).timer.timer_set() != 0 {
             // Reading the client body is not the daemon's time.
             ngx_del_timer(&mut (*ctx).timer);
         }
+        let limit = limit.min(BODY_CAP);
+        let buf = ngx::ffi::ngx_pnalloc((*r).pool, limit) as *mut u8;
+        if buf.is_null() {
+            if let Some(w) = worker() {
+                w.detach(ctx, true);
+            }
+            on_fail(ctx, FailReason::Error);
+            return;
+        }
         (*ctx).st = St::ReadingBody;
-        (*ctx).body_limit = limit.min(BODY_CAP);
+        (*ctx).body_limit = limit;
+        (*ctx).body_buf = buf;
+        (*ctx).reading = true;
         let rc = ngx_http_read_client_request_body(r, Some(body_handler));
         if rc >= NGX_HTTP_SPECIAL_RESPONSE as ngx_int_t {
             // A bad or too large body: nginx answers it; nothing to inspect.
@@ -469,6 +542,7 @@ pub(crate) unsafe fn on_need_body(ctx: *mut Ctx, limit: usize) {
                 w.detach(ctx, true);
             }
             (*ctx).st = St::Applied;
+            (*ctx).reading = false;
             ngx_http_finalize_request(r, rc);
         } else {
             // The body reader holds its own reference to the request.
@@ -478,45 +552,158 @@ pub(crate) unsafe fn on_need_body(ctx: *mut Ctx, limit: usize) {
     }
 }
 
+/// Whether the request is a gRPC call: `content-type: application/grpc`,
+/// `application/grpc+proto`, `application/grpc-web` and so on.
+unsafe fn is_grpc(r: *mut ngx_http_request_t) -> bool {
+    unsafe {
+        let ct = (*r).headers_in.content_type;
+        if ct.is_null() {
+            return false;
+        }
+        let v = (*ct).value.as_bytes();
+        let prefix = b"application/grpc";
+        v.get(..prefix.len())
+            .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    }
+}
+
+/// Request body filter: copies the first `body_limit` bytes of an
+/// inspected request's body as nginx reads them, and sends them to the
+/// daemon as soon as it has them all (or the whole, shorter body).
+unsafe extern "C" fn body_filter(r: *mut ngx_http_request_t, chain: *mut ngx_chain_t) -> ngx_int_t {
+    unsafe {
+        if r == (*r).main {
+            // The context slot only: a request whose body is being read has
+            // not been redirected.
+            let ctx = *(*r).ctx.add(module().ctx_index) as *mut Ctx;
+            if !ctx.is_null() && (*ctx).st == St::ReadingBody {
+                collect_chain(ctx, chain);
+            }
+        }
+        match NEXT_BODY_FILTER {
+            Some(next) => next(r, chain),
+            None => NGX_OK as ngx_int_t,
+        }
+    }
+}
+
+unsafe fn collect_chain(ctx: *mut Ctx, chain: *mut ngx_chain_t) {
+    unsafe {
+        (*ctx).body_seen = true;
+        let mut more = false;
+        let mut last = false;
+        let mut cl = chain;
+        while !cl.is_null() {
+            let b = (*cl).buf;
+            cl = (*cl).next;
+            if b.is_null() {
+                continue;
+            }
+            if (*b).last_buf() != 0 {
+                last = true;
+            }
+            // Bodies reach the filters in memory, decoded from the network.
+            if (*b).temporary() == 0 && (*b).memory() == 0 {
+                continue;
+            }
+            let size = (*b).last.offset_from((*b).pos).max(0) as usize;
+            let room = (*ctx).body_limit - (*ctx).body_len;
+            let take = size.min(room);
+            if take > 0 {
+                ptr::copy_nonoverlapping((*b).pos, (*ctx).body_buf.add((*ctx).body_len), take);
+                (*ctx).body_len += take;
+            }
+            if size > take {
+                more = true;
+            }
+        }
+        let full = (*ctx).body_len >= (*ctx).body_limit;
+        if !full && !last {
+            return;
+        }
+        // Truncated if more of the body follows: known from Content-Length;
+        // for a chunked body, unless its end was seen.
+        let hi = &(*(*ctx).r).headers_in;
+        let truncated = if hi.chunked() == 0 && hi.content_length_n >= 0 {
+            hi.content_length_n as u64 > (*ctx).body_len as u64
+        } else {
+            more || !last
+        };
+        send_collected(ctx, truncated, true);
+    }
+}
+
+/// Sends the collected body. Inside nginx's body reader (`deferred`) a
+/// failure cannot finish the request on the spot: it is posted instead.
+unsafe fn send_collected(ctx: *mut Ctx, truncated: bool, deferred: bool) {
+    unsafe {
+        let data = core::slice::from_raw_parts((*ctx).body_buf, (*ctx).body_len);
+        let sent = match worker() {
+            Some(w) => w.send_body(ctx, data, truncated),
+            None => Err(FailReason::Unavailable),
+        };
+        match sent {
+            Ok(()) => {
+                (*ctx).st = St::WaitingBody;
+                ngx_add_timer(&mut (*ctx).timer, (*ctx).timeout);
+            }
+            Err(reason) => {
+                if let Some(w) = worker() {
+                    w.detach(ctx, true);
+                }
+                set_fail(ctx, reason);
+                (*ctx).st = St::WaitingBody;
+                if deferred {
+                    // The timer handler sees the outcome and resumes.
+                    ngx::ffi::ngx_post_event(
+                        &mut (*ctx).timer,
+                        &raw mut ngx::ffi::ngx_posted_events,
+                    );
+                } else {
+                    resume_from_event(ctx);
+                }
+            }
+        }
+    }
+}
+
 /// nginx has read the client body.
 unsafe extern "C" fn body_handler(r: *mut ngx_http_request_t) {
     unsafe {
         let Some((ctx, false)) = find_ctx(r) else {
             return;
         };
+        (*ctx).reading = false;
         match (*ctx).st {
             St::Decided => resume(r),
-            St::ReadingBody => {
-                let (data, truncated) = collect_body(r, (*ctx).body_limit);
-                let sent = match worker() {
-                    Some(w) => w.send_body(ctx, &data, truncated),
-                    None => Err(FailReason::Unavailable),
-                };
-                match sent {
-                    Ok(()) => {
-                        (*ctx).st = St::WaitingBody;
-                        ngx_add_timer(&mut (*ctx).timer, (*ctx).timeout);
-                        (*r).read_event_handler = Some(ngx_http_test_reading);
-                        (*r).write_event_handler = Some(ngx_http_request_empty_handler);
-                    }
-                    Err(reason) => {
-                        if let Some(w) = worker() {
-                            w.detach(ctx, true);
-                        }
-                        set_fail(ctx, reason);
-                        (*ctx).st = St::Decided;
-                        resume(r);
-                    }
+            St::ReadingBody | St::WaitingBody => {
+                // Wait for the verdict; notice a client that goes away.
+                (*r).read_event_handler = Some(ngx_http_test_reading);
+                (*r).write_event_handler = Some(ngx_http_request_empty_handler);
+                if (*ctx).st == St::ReadingBody {
+                    // The filter did not send it: the body was empty, or
+                    // nginx had read it before.
+                    let truncated = if (*ctx).body_seen {
+                        false
+                    } else {
+                        let (data, truncated) = collect_body(r, (*ctx).body_limit);
+                        ptr::copy_nonoverlapping(data.as_ptr(), (*ctx).body_buf, data.len());
+                        (*ctx).body_len = data.len();
+                        truncated
+                    };
+                    send_collected(ctx, truncated, false);
                 }
             }
-            St::Waiting | St::WaitingBody | St::Applied => {}
+            St::Waiting | St::Applied => {}
         }
     }
 }
 
 /// The first `limit` bytes of the body nginx read, and whether more exist.
-/// Bytes nginx buffered to a temporary file are read back from it (a read
-/// of at most `limit` bytes from the page cache, as nginx itself does).
+/// Bytes nginx buffered to a temporary file are read back from it with
+/// `ngx_read_file`: a plain, blocking `pread` of at most `limit` (1 MiB)
+/// bytes, normally served from the page cache, as nginx's own static file
+/// reads without aio.
 unsafe fn collect_body(r: *mut ngx_http_request_t, limit: usize) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut total: usize = 0;
@@ -573,11 +760,14 @@ unsafe extern "C" fn timer_handler(ev: *mut ngx_event_t) {
         }
         match (*ctx).st {
             St::Waiting | St::WaitingBody => {
-                // No verdict within shrike_timeout (spec 8.4).
-                if let Some(w) = worker() {
-                    w.detach(ctx, true);
+                if (*ctx).outcome == Outcome::None {
+                    // No verdict within shrike_timeout (spec 8.4).
+                    if let Some(w) = worker() {
+                        w.detach(ctx, true);
+                    }
+                    set_fail(ctx, FailReason::Timeout);
                 }
-                set_fail(ctx, FailReason::Timeout);
+                // Otherwise posted by send_collected with the outcome set.
                 resume_from_event(ctx);
             }
             St::ReadingBody | St::Decided | St::Applied => {}
@@ -594,6 +784,9 @@ unsafe extern "C" fn cleanup(data: *mut c_void) {
         }
         if (*ctx).timer.timer_set() != 0 {
             ngx_del_timer(&mut (*ctx).timer);
+        }
+        if (*ctx).timer.posted() != 0 {
+            ngx::ffi::ngx_delete_posted_event(&mut (*ctx).timer);
         }
         if (*ctx).stream != 0 {
             // Still pending: the client went away (spec 8.3 item 7).
@@ -619,7 +812,10 @@ unsafe fn describe<'a>(r: *mut ngx_http_request_t, site: &'a [u8]) -> (usize, De
         let content_length = u64::try_from(hi.content_length_n).ok();
         let no_body = !chunked && content_length.unwrap_or(0) == 0;
         let client = sockaddr_to_address((*c).sockaddr);
-        let peer = socket_peer(c).or(client);
+        // No fallback to the client address: on a Unix-socket listener,
+        // an unconnected UDP socket (HTTP/3) or a failed getpeername the
+        // peer is "no address" (C2 rule 10), never the real-IP address.
+        let peer = socket_peer(c);
         let server_port = sockaddr_to_address((*c).local_sockaddr).map_or(0, |a| a.port());
         let http_version = match (*r).http_version {
             9 | 1000 => HttpVersion::Http10,
@@ -636,12 +832,6 @@ unsafe fn describe<'a>(r: *mut ngx_http_request_t, site: &'a [u8]) -> (usize, De
         } else {
             None
         };
-        let mut bound =
-            16 + 2 + site.len() + 2 * 19 + 2 + 1 + 2 + method.len() + 4 + target.len() + 8 + 2;
-        for_each_header(r, |name, value| bound += 6 + name.len() + value.len());
-        if let Some(h) = add_host {
-            bound += 6 + 4 + h.len();
-        }
         let req = ReqHeaders {
             no_body,
             tls: !(*c).ssl.is_null(),
@@ -655,6 +845,24 @@ unsafe fn describe<'a>(r: *mut ngx_http_request_t, site: &'a [u8]) -> (usize, De
             content_length,
             headers: Headers::default(),
         };
+        // The frame without headers, measured by shrike-proto itself, so a
+        // field added to C2 cannot make the bound too small; then each
+        // header as C2 encodes it (u16 name length, name, u32 value length,
+        // value). Too long a frame is refused by the encoder anyway.
+        let fixed = Frame {
+            stream_id: 1, // any valid id: the length does not depend on it
+            payload: Payload::ReqHeaders(req),
+        }
+        .encoded_len()
+        .unwrap_or(usize::MAX);
+        let mut bound = fixed;
+        let field = |name: &[u8], value: &[u8]| 2 + name.len() + 4 + value.len();
+        for_each_header(r, |name, value| {
+            bound = bound.saturating_add(field(name, value));
+        });
+        if let Some(h) = add_host {
+            bound = bound.saturating_add(field(b"host", h));
+        }
         (bound, Described { req, add_host })
     }
 }
@@ -690,10 +898,12 @@ unsafe fn for_each_header(r: *mut ngx_http_request_t, mut f: impl FnMut(&[u8], &
             let elts = (*part).elts as *const ngx_table_elt_t;
             for i in 0..(*part).nelts {
                 let h = &*elts.add(i);
-                // nginx marks headers it dropped with hash 0.
-                if h.hash != 0 {
-                    f(h.key.as_bytes(), h.value.as_bytes());
-                }
+                // Every element, whatever its hash: the proxy module forwards
+                // them all, so the daemon must see them all (C2 rule 4). A
+                // request header gets hash 0 for a name of invalid
+                // characters under `ignore_invalid_headers off`, or for a
+                // name crafted to hash to 0.
+                f(h.key.as_bytes(), h.value.as_bytes());
             }
             part = (*part).next;
         }

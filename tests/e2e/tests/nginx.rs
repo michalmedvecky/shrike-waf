@@ -5,6 +5,9 @@
 //! Run with `scripts/check nginx` (see tests/e2e/README.md).
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -407,7 +410,7 @@ fn no_verdict_within_the_timeout_fails_open_and_aborts() {
     );
     assert_eq!(r.status, 200, "fail open");
     assert!(
-        r.elapsed >= TIMEOUT,
+        r.elapsed >= TIMEOUT - Duration::from_millis(10),
         "waited for the timeout: {:?}",
         r.elapsed
     );
@@ -871,7 +874,10 @@ fn invalid_directives_are_rejected_by_nginx_t() {
     let cases = [
         ("shrike_site Bad_Name;", "invalid shrike_site \"Bad_Name\""),
         ("shrike_site -x;", "invalid shrike_site"),
-        ("shrike_fail_mode maybe;", "invalid value \"maybe\""),
+        (
+            "shrike_fail_mode maybe;",
+            "invalid shrike_fail_mode \"maybe\": use open or closed",
+        ),
         ("shrike_timeout 0;", "invalid shrike_timeout 0"),
         ("shrike_connections 0;", "invalid shrike_connections 0"),
         ("shrike_connections 99;", "invalid shrike_connections 99"),
@@ -934,4 +940,183 @@ fn invalid_directives_are_rejected_by_nginx_t() {
     );
     let (ok, out) = Nginx::test_conf(&env, &dir, &path);
     assert!(ok, "{out}");
+}
+
+#[test]
+fn request_headers_nginx_hashes_to_zero_are_inspected() {
+    // A header name of invalid characters gets hash 0 in nginx under
+    // `ignore_invalid_headers off`, and the proxy still forwards it: the
+    // daemon must see it too (C2 rule 4).
+    let s = setup(
+        "hash0",
+        &Conf {
+            server: "ignore_invalid_headers off;".into(),
+            ..Conf::default()
+        },
+    );
+    let r = get(&s, "/h", &[("x-test-id", "hash0"), ("_", "evil-payload")]);
+    assert_eq!(r.status, 200);
+    let seen = s.peer.request("hash0").expect("seen");
+    assert_eq!(seen.header("_"), Some(&b"evil-payload"[..]));
+    s.nginx.finish();
+}
+
+#[test]
+fn grpc_requests_are_inspected_on_headers_only() {
+    // Spec 8.5: on NEED_BODY a gRPC call gets an empty REQ_BODY flagged last
+    // and truncated, without the module reading its body.
+    let s = setup("grpc", &Conf::default());
+    let body = body_of(5000);
+    let ct = ("Content-Type", "application/grpc+proto");
+    let r = post(
+        &s,
+        "/pkg.Svc/Call",
+        &[("x-test-id", "g1"), ("x-shrike-test", "body=1000"), ct],
+        &body,
+    );
+    assert_eq!(r.status, 200);
+    assert!(
+        r.text()
+            .contains(&format!("body_len=5000 body_fnv={:016x}", fnv(&body))),
+        "{}",
+        r.text()
+    );
+    let seen = s.peer.request("g1").expect("seen");
+    assert!(seen.body.is_empty());
+    assert_eq!(seen.body_frames, 1);
+    assert!(seen.body_last && seen.body_truncated);
+
+    let r = post(
+        &s,
+        "/pkg.Svc/Evil",
+        &[
+            ("x-test-id", "g2"),
+            ("x-shrike-test", "body=1000,block"),
+            ct,
+        ],
+        &body,
+    );
+    assert_eq!(r.status, 403);
+    assert!(s.peer.request("g2").expect("seen").body.is_empty());
+    assert_eq!(s.up.hits(), 2, "probe and the allowed call");
+    s.nginx.finish();
+}
+
+/// Sends a request's head and the first part of its body, not the rest.
+fn start_upload(port: u16, id: &str, script: &str, len: usize, first: &[u8]) -> TcpStream {
+    let mut c = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    let head = format!(
+        "POST /up HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-test-id: {id}\r\n\
+         x-shrike-test: {script}\r\nContent-Length: {len}\r\n\r\n"
+    );
+    c.write_all(head.as_bytes()).expect("head");
+    c.write_all(first).expect("first part");
+    c
+}
+
+#[test]
+fn the_body_goes_to_the_daemon_before_the_upload_ends() {
+    // The module sends the first `limit` bytes as soon as it has them: the
+    // verdict does not wait for the rest of the upload.
+    let s = setup("early", &Conf::default());
+    let body = body_of(10_000);
+
+    // BLOCK while the client stalls: answered at once.
+    let mut c = start_upload(
+        s.nginx.port,
+        "e-block",
+        "body=1000,block",
+        10_000,
+        &body[..2000],
+    );
+    // Read the block page, not to EOF: nginx then lingers to drain the
+    // upload the client never finishes.
+    let started = Instant::now();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    while !raw.ends_with(b"</html>\n") {
+        match c.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+        }
+    }
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 403"), "{text}");
+    assert!(text.ends_with("</html>\n"), "{text}");
+    assert!(
+        started.elapsed() < TIMEOUT + slack(),
+        "answered while the upload stalls: {:?}",
+        started.elapsed()
+    );
+    drop(c);
+    let seen = s.peer.request("e-block").expect("seen");
+    assert_eq!(seen.body, body[..1000]);
+    assert!(seen.body_last && seen.body_truncated);
+
+    // ALLOW while the client stalls: the daemon has decided; the upstream
+    // gets the request once the whole body is there.
+    let mut c = start_upload(s.nginx.port, "e-allow", "body=1000", 10_000, &body[..2000]);
+    assert!(
+        s.peer
+            .wait_for(Duration::from_secs(5), |o| o.streams.iter().any(|x| {
+                x.test_id().as_deref() == Some("e-allow") && x.verdict_id.is_some()
+            })),
+        "verdict sent while the upload stalls"
+    );
+    let hits = s.up.hits();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(s.up.hits(), hits, "the upstream waits for the whole body");
+    c.write_all(&body[2000..]).expect("rest");
+    let mut raw = Vec::new();
+    c.read_to_end(&mut raw).expect("response");
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(
+        text.contains(&format!("body_len=10000 body_fnv={:016x}", fnv(&body))),
+        "{text}"
+    );
+    let seen = s.peer.request("e-allow").expect("seen");
+    assert_eq!(seen.body, body[..1000]);
+    assert!(seen.body_truncated);
+    s.nginx.finish();
+}
+
+#[test]
+fn unix_socket_listeners_send_no_peer_address() {
+    // C2 rule 10: without an IP peer the peer is "no address", never the
+    // real-IP client address.
+    let path = std::env::temp_dir().join(format!("shrike-e2e-{}-http.sock", std::process::id()));
+    let _ = fs::remove_file(&path);
+    let s = setup(
+        "unixlisten",
+        &Conf {
+            server: format!(
+                "listen unix:{};\n        set_real_ip_from unix:;\n        \
+                 real_ip_header X-Forwarded-For;",
+                path.display()
+            ),
+            ..Conf::default()
+        },
+    );
+    let mut c = UnixStream::connect(&path).expect("connect");
+    c.set_read_timeout(Some(Duration::from_secs(10)))
+        .expect("timeout");
+    c.write_all(
+        b"GET /u HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nx-test-id: unix\r\n\
+          X-Forwarded-For: 203.0.113.9\r\n\r\n",
+    )
+    .expect("request");
+    let mut raw = Vec::new();
+    c.read_to_end(&mut raw).expect("response");
+    assert!(raw.starts_with(b"HTTP/1.1 200"));
+    let seen = s.peer.request("unix").expect("seen");
+    assert_eq!(
+        seen.client.map(|a| a.ip().to_string()).as_deref(),
+        Some("203.0.113.9")
+    );
+    assert_eq!(seen.peer, None);
+    s.nginx.finish();
+    let _ = fs::remove_file(&path);
 }

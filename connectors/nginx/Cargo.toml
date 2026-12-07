@@ -22,7 +22,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 shrike-proto = { path = "../../crates/shrike-proto" }
-# The official nginx bindings (decision 0007). Pinned exactly: the safe
+# The official nginx bindings (decision 0008). Pinned exactly: the safe
 # wrappers are marked experimental upstream and may change in a patch.
 ngx = { version = "=0.5.1", default-features = false, features = ["std"] }
 

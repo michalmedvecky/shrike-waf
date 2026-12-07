@@ -9,8 +9,8 @@
 //! | `shrike_timeout <time>` | http, server, location | `50ms` |
 //! | `shrike_connections <n>` | http | `1` |
 //!
-//! `shrike_fail_mode` is the spec's `shrike_fail`, named after the `fail_mode`
-//! field of Site resources (conventions page, issue #41).
+//! `shrike_fail_mode` is named after the `fail_mode` field of Site resources
+//! (conventions page, issue #41).
 
 use core::ffi::{c_char, c_void};
 use core::mem::{offset_of, size_of};
@@ -19,10 +19,9 @@ use core::ptr;
 use ngx::ffi::{
     NGX_CONF_FLAG, NGX_CONF_TAKE1, NGX_HTTP_LOC_CONF, NGX_HTTP_LOC_CONF_OFFSET, NGX_HTTP_MAIN_CONF,
     NGX_HTTP_MAIN_CONF_OFFSET, NGX_HTTP_SRV_CONF, NGX_LOG_EMERG, NGX_OK, ngx_command_t,
-    ngx_conf_enum_t, ngx_conf_set_enum_slot, ngx_conf_set_flag_slot, ngx_conf_set_msec_slot,
-    ngx_conf_set_num_slot, ngx_conf_t, ngx_cycle_t, ngx_flag_t, ngx_http_conf_ctx_t,
-    ngx_http_module, ngx_http_request_t, ngx_int_t, ngx_msec_t, ngx_parse_url, ngx_pcalloc,
-    ngx_str_t, ngx_uint_t, ngx_url_t, sockaddr, socklen_t,
+    ngx_conf_set_flag_slot, ngx_conf_set_msec_slot, ngx_conf_set_num_slot, ngx_conf_t, ngx_cycle_t,
+    ngx_flag_t, ngx_http_conf_ctx_t, ngx_http_module, ngx_http_request_t, ngx_int_t, ngx_msec_t,
+    ngx_parse_url, ngx_pcalloc, ngx_str_t, ngx_uint_t, ngx_url_t, sockaddr, socklen_t,
 };
 use ngx::{ngx_conf_log_error, ngx_string};
 
@@ -76,24 +75,6 @@ pub struct LocConf {
     pub site: ngx_str_t,
 }
 
-static mut FAIL_MODES: [ngx_conf_enum_t; 3] = [
-    ngx_conf_enum_t {
-        name: ngx_string!("open"),
-        value: FAIL_OPEN,
-    },
-    ngx_conf_enum_t {
-        name: ngx_string!("closed"),
-        value: FAIL_CLOSED,
-    },
-    ngx_conf_enum_t {
-        name: ngx_str_t {
-            len: 0,
-            data: ptr::null_mut(),
-        },
-        value: 0,
-    },
-];
-
 const ANY_LEVEL: ngx_uint_t = (NGX_HTTP_MAIN_CONF | NGX_HTTP_SRV_CONF | NGX_HTTP_LOC_CONF) as _;
 
 /// The directives, terminated by an empty command.
@@ -125,10 +106,10 @@ pub(crate) static mut COMMANDS: [ngx_command_t; 7] = [
     ngx_command_t {
         name: ngx_string!("shrike_fail_mode"),
         type_: ANY_LEVEL | NGX_CONF_TAKE1 as ngx_uint_t,
-        set: Some(ngx_conf_set_enum_slot),
+        set: Some(set_fail_mode),
         conf: NGX_HTTP_LOC_CONF_OFFSET,
-        offset: offset_of!(LocConf, fail_mode),
-        post: unsafe { &raw mut FAIL_MODES[0] } as *mut c_void,
+        offset: 0,
+        post: ptr::null_mut(),
     },
     ngx_command_t {
         name: ngx_string!("shrike_timeout"),
@@ -310,6 +291,38 @@ unsafe extern "C" fn set_enable(
 }
 
 /// `shrike_site <name>`: an RFC 1123 label, rejected otherwise.
+/// `shrike_fail_mode open | closed`, with a message that names the values
+/// (nginx's enum slot only says "invalid value").
+unsafe extern "C" fn set_fail_mode(
+    cf: *mut ngx_conf_t,
+    _cmd: *mut ngx_command_t,
+    conf: *mut c_void,
+) -> *mut c_char {
+    unsafe {
+        let lcf = &mut *(conf as *mut LocConf);
+        if lcf.fail_mode != UNSET_UINT {
+            return c"is duplicate".as_ptr() as *mut c_char;
+        }
+        let Some(value) = args(cf).get(1).copied() else {
+            return CONF_ERROR;
+        };
+        lcf.fail_mode = match value.as_bytes() {
+            b"open" => FAIL_OPEN,
+            b"closed" => FAIL_CLOSED,
+            other => {
+                ngx_conf_log_error!(
+                    NGX_LOG_EMERG,
+                    cf,
+                    "invalid shrike_fail_mode \"{}\": use open or closed",
+                    other.escape_ascii()
+                );
+                return CONF_ERROR;
+            }
+        };
+        CONF_OK
+    }
+}
+
 unsafe extern "C" fn set_site(
     cf: *mut ngx_conf_t,
     _cmd: *mut ngx_command_t,
