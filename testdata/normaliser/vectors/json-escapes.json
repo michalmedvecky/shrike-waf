@@ -1,0 +1,27 @@
+{
+ "name": "json-escapes",
+ "description": "JSON escapes are resolved, surrogate pairs become UTF-8, then percent-decoding applies",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"a\":\"\\u0027 OR 1=1--\",\"b\":\"\\ud83d\\ude00\",\"c\":\"%2527\",\"d\":\"\\\"\\\\\\/\\n\"}",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json_name", "kind_id": 8, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "json", "kind_id": 7, "name": "a", "raw": "\\u0027 OR 1=1--", "decoded": "' OR 1=1--"},
+  {"kind": "json_name", "kind_id": 8, "name": "b", "raw": "b", "decoded": "b"},
+  {"kind": "json", "kind_id": 7, "name": "b", "raw": "\\ud83d\\ude00", "decoded": "\ud83d\ude00"},
+  {"kind": "json_name", "kind_id": 8, "name": "c", "raw": "c", "decoded": "c"},
+  {"kind": "json", "kind_id": 7, "name": "c", "raw": "%2527", "decoded": "'"},
+  {"kind": "json_name", "kind_id": 8, "name": "d", "raw": "d", "decoded": "d"},
+  {"kind": "json", "kind_id": 7, "name": "d", "raw": "\\\"\\\\\\/\\n", "decoded": "\"\\/\n"}
+ ]
+}

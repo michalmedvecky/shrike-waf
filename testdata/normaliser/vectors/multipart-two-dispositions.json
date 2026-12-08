@@ -1,0 +1,22 @@
+{
+ "name": "multipart-two-dispositions",
+ "description": "two Content-Disposition headers: the first gives name and filename, the content is inspected too, and partial_parse is set",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data; boundary=XyZ"]
+  ],
+  "body": "--XyZ\r\nContent-Disposition: form-data; name=q; filename=x\r\nContent-Disposition: form-data; name=q\r\n\r\n' OR 1=1--\r\n--XyZ--",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
+  {"kind": "multipart_name", "kind_id": 12, "name": "q", "raw": "q", "decoded": "q"},
+  {"kind": "multipart_filename", "kind_id": 13, "name": "q", "raw": "x", "decoded": "x"},
+  {"kind": "multipart", "kind_id": 9, "name": "q", "raw": "' OR 1=1--", "decoded": "' OR 1=1--"}
+ ]
+}

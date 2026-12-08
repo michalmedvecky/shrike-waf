@@ -1,0 +1,20 @@
+{
+ "name": "multipart-no-boundary",
+ "description": "multipart without a boundary is one body_raw field",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data"]
+  ],
+  "body": "--XyZ\r\n\r\n",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data", "decoded": "multipart/form-data"},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "--XyZ\r\n\r\n", "decoded": "--XyZ\r\n\r\n"}
+ ]
+}

@@ -1,0 +1,16 @@
+{
+ "name": "path-dot-dot-double-encoded",
+ "description": "double-encoded dot segments decode in two rounds to visible dot segments (issue #49)",
+ "normaliser_version": 2,
+ "request": {
+  "method": "GET",
+  "target": "/a/%252e%252e/b",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/a/%252e%252e/b", "decoded": "/a/../b"}
+ ]
+}

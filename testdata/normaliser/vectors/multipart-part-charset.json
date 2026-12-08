@@ -1,0 +1,21 @@
+{
+ "name": "multipart-part-charset",
+ "description": "a part charset other than utf-8, us-ascii or iso-8859-1 sets partial_parse",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data; boundary=XyZ"]
+  ],
+  "body": "--XyZ\r\nContent-Disposition: form-data; name=a\r\nContent-Type: text/plain; charset=utf-7\r\n\r\n+ACc-\r\n--XyZ--",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
+  {"kind": "multipart_name", "kind_id": 12, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "multipart", "kind_id": 9, "name": "a", "raw": "+ACc-", "decoded": "+ACc-"}
+ ]
+}

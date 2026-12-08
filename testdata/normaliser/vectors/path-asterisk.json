@@ -1,0 +1,16 @@
+{
+ "name": "path-asterisk",
+ "description": "an asterisk-form target is the path",
+ "normaliser_version": 2,
+ "request": {
+  "method": "GET",
+  "target": "*",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "*", "decoded": "*"}
+ ]
+}

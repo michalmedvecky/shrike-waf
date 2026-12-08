@@ -1,0 +1,22 @@
+{
+ "name": "json-malformed",
+ "description": "on a syntax error the data from the bad token on is one body_raw field and partial_parse is set",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"a\":\"x\", b}",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json_name", "kind_id": 8, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "json", "kind_id": 7, "name": "a", "raw": "x", "decoded": "x"},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "b}", "decoded": "b}"}
+ ]
+}

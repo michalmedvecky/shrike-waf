@@ -1,0 +1,50 @@
+# Python bindings for the normaliser in shrike-core (spec 10.1, contract C5):
+# the Python module `shrike_core`, used by the training pipeline so that
+# training and serving share one implementation.
+#
+# Not a member of the root workspace, so building the daemon never needs
+# Python. Build and test with `scripts/check python`; build a wheel with
+# maturin (pyproject.toml).
+[package]
+name = "shrike-core-py"
+description = "Python bindings for the Shrike normaliser."
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+repository = "https://github.com/michalmedvecky/shrike-waf"
+publish = false
+
+[lib]
+name = "shrike_core_py"
+crate-type = ["cdylib"]
+# The extension module links against the interpreter that loads it, so it
+# has no Rust test harness; tests/test_golden.py tests it from Python.
+test = false
+doctest = false
+
+# - pyo3: the bindings. abi3-py310: one build works on CPython 3.10 and
+#   later, whatever version the training environment pins.
+[dependencies]
+pyo3 = { version = "0.30.1", features = ["abi3-py310"] }
+shrike-core = { path = "../../crates/shrike-core" }
+
+# - pyo3-build-config: build.rs, link arguments for an extension module.
+[build-dependencies]
+pyo3-build-config = "0.30.1"
+
+[features]
+# Set when building the module for Python to load (maturin and
+# `scripts/check python` do): leaves the interpreter's symbols to be resolved
+# at load time.
+extension-module = ["pyo3/extension-module"]
+
+# Its own workspace, so that the root workspace does not claim it.
+[workspace]
+members = ["."]
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

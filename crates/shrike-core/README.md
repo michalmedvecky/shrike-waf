@@ -1,6 +1,7 @@
 # shrike-core
 
-Transaction model and engine interface shared by the daemon and all engines.
+Transaction model, engine interface and normaliser shared by the daemon and
+all engines.
 
 Owner: team 1. Specified in sections 3 and 4 of the
 [spec](../../dev-docs/spec/spec.md). This crate is contract C1; see
@@ -19,13 +20,41 @@ Owner: team 1. Specified in sections 3 and 4 of the
 | `engine` | `EngineFactory`, `Engine`, `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `ConfigError`. |
 | `store` | `StateStore`, `ArtifactStore`, `ArtifactRef`, `MetricsRegistry` and its series handles. |
 | `pipeline` | `Site`, `Sites`, `Policy`, `EngineEntry`, `Exception`, `Run`, `Report`, `Observer`: runs a transaction through a site's engines. Used by the daemon; see [dev-docs/pipeline.md](../../dev-docs/pipeline.md). Behind the default-on cargo feature `pipeline`, the only part that needs tokio: crates that use only the types and the normaliser (Python bindings, training) build with `default-features = false`. |
+| `normaliser` | `normalise`, `decode` and the limits: builds the normalised view (spec 3.2). Contract C5, [dev-docs/contracts/normaliser.md](../../dev-docs/contracts/normaliser.md). |
 
-Everything except `pipeline` is also re-exported at the crate root.
+Everything except `normaliser` and `pipeline` is also re-exported at the crate root.
 
-## What is not in it yet
+## Normaliser
 
-- The normaliser (work package W3). Until it lands, `Transaction::parsed()`
-  returns an empty view and `NORMALISER_VERSION` is 0.
+`Transaction::parsed()` calls the normaliser; `normaliser::normalise` does
+the same from a request's parts, for the Python bindings
+([bindings/python](../../bindings/python/README.md)) and tests. Its behaviour
+is pinned by the golden vectors in
+[testdata/normaliser](../../testdata/normaliser/README.md)
+(`tests/normaliser.rs`), and fuzzed by the `normalise_*` targets in `fuzz/`
+(`scripts/check fuzz`).
+
+It is on the request path, so every change needs the benchmark:
+
+```sh
+cargo bench -p shrike-core --bench normaliser [case name filter]
+```
+
+It prints the median and 99th percentile time per request for typical
+requests and for hostile ones at the default 128 KiB body limit. It is a
+small harness on the standard library, to keep criterion out of the
+dependency tree, so its numbers are **indicative**: they catch regressions
+on one machine. The reference figures for the spec 14.4 targets come from
+`shrike-bench`. Numbers from an Apple M2, one core, `cargo bench`,
+2026-12-07 (quote your own with the machine):
+
+| Case | Size | Median |
+| --- | --- | --- |
+| `get_typical` (query, 9 headers, cookies) | 469 B | 0.9 µs |
+| `form_login` | 512 B | 1.0 µs |
+| `json_4k` (221 fields) | 2.7 KB | 19 µs |
+| `multipart_16k_file` | 17 KB | 23 µs |
+| worst hostile case (`hostile_multipart_lookalikes`) | 128 KiB | 0.49 ms |
 - Implementations of the store and metrics traits: they belong to the daemon
   (W5, W6).
 

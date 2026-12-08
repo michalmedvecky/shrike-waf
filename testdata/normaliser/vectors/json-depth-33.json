@@ -1,0 +1,20 @@
+{
+ "name": "json-depth-33",
+ "description": "the 33rd nested container and everything after it is one body_raw field",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\"x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "[\"x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]", "decoded": "[\"x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"}
+ ]
+}

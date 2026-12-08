@@ -1,0 +1,51 @@
+# shrike_core (Python bindings)
+
+The Python module `shrike_core`: the normaliser of
+[`crates/shrike-core`](../../crates/shrike-core/README.md) for the training
+pipeline, so that training and serving extract the same fields (spec 10.1).
+Owner: team 1; consumer: team 2. The interface is
+[contract C5](../../dev-docs/contracts/normaliser.md).
+
+```python
+import shrike_core
+
+fields, partial_parse = shrike_core.normalise(
+    b"GET", b"/search?q=1%27+OR+1%3D1", [(b"User-Agent", b"curl/8")])
+for kind, name, raw, decoded in fields:
+    print(kind, name, decoded)
+```
+
+## Build and install
+
+Needs the Rust toolchain of `rust-toolchain.toml` and CPython 3.10 or later.
+One build (abi3) works on every later CPython.
+
+```sh
+python3 -m pip install ./bindings/python
+```
+
+pip builds the wheel with maturin (`pyproject.toml`) from the locked
+dependencies. To build a wheel file instead, install the pinned maturin and
+run it:
+
+```sh
+python3 -m pip install --require-hashes --only-binary :all: -r bindings/python/requirements-build.txt
+maturin build --release --manifest-path bindings/python/Cargo.toml
+```
+
+## Test
+
+```sh
+scripts/check python
+```
+
+It runs clippy on this crate, builds the extension module, and runs
+`tests/test_golden.py` against every golden vector in
+`testdata/normaliser/` (the Rust normaliser runs the same vectors). CI runs
+it on x86-64 and ARM64, and also builds and tests the maturin wheel.
+
+## Layout
+
+This crate is its own Cargo workspace (like `fuzz/`), so building the
+daemon never needs Python. `cargo deny` checks it (`scripts/check deny`).
+It adds only `pyo3` (MIT OR Apache-2.0) to what `shrike-core` uses.

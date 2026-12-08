@@ -1,0 +1,16 @@
+{
+ "name": "path-backslash-and-double-slash",
+ "description": "backslashes and repeated slashes are kept",
+ "normaliser_version": 2,
+ "request": {
+  "method": "GET",
+  "target": "/a\\..\\b//c",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/a\\..\\b//c", "decoded": "/a\\..\\b//c"}
+ ]
+}

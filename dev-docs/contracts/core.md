@@ -25,7 +25,8 @@ to be interpreted or completed.
 | `pipeline` (default-on feature `pipeline`) | `EngineEntry`, `Policy`, `Site`, `Sites`, `Exception`, `ExceptionMatch`, `ExceptionAction`, `PathMatch`, `PathMatchKind`, `InvalidException`, `Run`, `Step`, `EngineRecord`, `Report`, `Observer` and the default constants (W4). Used by the daemon; engines never need it. Not re-exported at the root. Behaviour: [pipeline.md](../pipeline.md). |
 
 The crate root re-exports all of them except `pipeline`, plus `async_trait`
-and `Bytes`.
+and `Bytes`. The `normaliser` module (W3) holds the normaliser's functions
+and limits; what it produces is contract C5, [normaliser.md](normaliser.md).
 
 ## JSON shapes
 
@@ -147,6 +148,9 @@ invariants, so they can grow anyway.
 
 ## Rules for the normaliser (W3)
 
+W3 implements these; the full output rules are contract C5
+([normaliser.md](normaliser.md)), and `NORMALISER_VERSION` is now 2.
+
 - The view built after the body arrives MUST start with exactly the fields
   of the headers-only view, in the same order, then the body's fields.
   `Transaction` passes the earlier view to the builder so it can reuse those
@@ -164,8 +168,11 @@ invariants, so they can grow anyway.
   bytes when the name is valid UTF-8 (so it stays text, not `name_base64`),
   at 1024 bytes otherwise (`FieldRef::truncated_name_len`).
 - `LocationKind` ids (`as_u8`, `from_u8`) are shared with the model's
-  location tokens and the Python bindings, and are append-only. The
-  normaliser golden vectors include them.
+  location tokens and the Python bindings, and are append-only: an id is
+  never reused or renumbered. The normaliser golden vectors include them.
+  The review of W3 (PR #56) added `cookie_name` (11), `multipart_name` (12)
+  and `multipart_filename` (13), approved by team 2 as the consumer; the
+  spec 3.2 table and the admin API's `LocationKind` enum list them.
 
 ## Interpretations and gaps
 

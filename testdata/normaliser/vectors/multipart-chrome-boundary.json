@@ -1,0 +1,21 @@
+{
+ "name": "multipart-chrome-boundary",
+ "description": "the word boundary inside the boundary value is not ambiguous",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data; boundary=----WebKitFormBoundaryx7"]
+  ],
+  "body": "------WebKitFormBoundaryx7\r\nContent-Disposition: form-data; name=a\r\n\r\nv\r\n------WebKitFormBoundaryx7--\r\n",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=----WebKitFormBoundaryx7", "decoded": "multipart/form-data; boundary=----WebKitFormBoundaryx7"},
+  {"kind": "multipart_name", "kind_id": 12, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "multipart", "kind_id": 9, "name": "a", "raw": "v", "decoded": "v"}
+ ]
+}

@@ -1,0 +1,21 @@
+{
+ "name": "multipart-no-name",
+ "description": "a part without a name has an empty name and sets partial_parse",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data; boundary=XyZ"]
+  ],
+  "body": "--XyZ\r\nContent-Type: text/plain\r\n\r\nv\r\n--XyZ--",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
+  {"kind": "multipart_name", "kind_id": 12, "name": "", "raw": "", "decoded": ""},
+  {"kind": "multipart", "kind_id": 9, "name": "", "raw": "v", "decoded": "v"}
+ ]
+}

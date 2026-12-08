@@ -16,12 +16,12 @@
 //!   pipeline hands to them.
 //! - [`store`]: the services an engine gets in [`EngineDeps`]: state,
 //!   artifacts and metrics.
+//! - [`normaliser`]: builds the normalised view (spec 3.2, contract C5,
+//!   `dev-docs/contracts/normaliser.md`); also usable without a
+//!   [`Transaction`], for the Python bindings and the training pipeline.
 //! - [`pipeline`]: runs a transaction through a site's engines (spec 3.5,
 //!   3.6, 6.4). Used by the daemon; engines do not need it. Behind the
 //!   default-on cargo feature `pipeline`, which pulls in tokio.
-//!
-//! The normaliser (work package W3) is not here yet.
-//! Until W3 lands, [`Transaction::parsed`] returns an empty view.
 //!
 //! # Writing an engine
 //!
@@ -89,6 +89,7 @@
 pub mod decision;
 pub mod engine;
 pub mod normalised;
+pub mod normaliser;
 pub mod phase;
 #[cfg(feature = "pipeline")]
 pub mod pipeline;

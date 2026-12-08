@@ -1,0 +1,16 @@
+{
+ "name": "path-empty",
+ "description": "the path field is always present, even when empty",
+ "normaliser_version": 2,
+ "request": {
+  "method": "GET",
+  "target": "",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "", "decoded": ""}
+ ]
+}

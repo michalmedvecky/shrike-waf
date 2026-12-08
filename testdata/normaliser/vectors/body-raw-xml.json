@@ -1,0 +1,20 @@
+{
+ "name": "body-raw-xml",
+ "description": "any other content type gives one body_raw field",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/",
+  "headers": [
+   ["Content-Type", "text/xml"]
+  ],
+  "body": "<a>%27</a>",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "text/xml", "decoded": "text/xml"},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "<a>%27</a>", "decoded": "<a>'</a>"}
+ ]
+}
