@@ -159,6 +159,7 @@ fn tally_json(t: &load::Tally) -> Value {
     json!({
         "due": t.due,
         "ok": t.ok,
+        "ok_in_window": t.ok_in_window,
         "bad_status": t.bad_status,
         "io_errors": t.io_errors,
         "timeouts": t.timeouts,
@@ -198,7 +199,11 @@ fn cmd_load(argv: impl Iterator<Item = String>) -> Result<(), String> {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let r = load::run(&opts).map_err(|e| e.to_string())?;
-    let achieved = r.measured.ok as f64 / opts.duration.as_secs_f64();
+    // Only responses that arrived inside the window count: a server that
+    // falls behind would otherwise reach the target by answering the
+    // backlog after it.
+    let achieved = r.measured.ok_in_window as f64 / opts.duration.as_secs_f64();
+    let drain = r.elapsed.as_secs_f64() - (opts.warmup + opts.duration).as_secs_f64();
     let statuses: serde_json::Map<String, Value> = r
         .statuses
         .iter()
@@ -221,6 +226,7 @@ fn cmd_load(argv: impl Iterator<Item = String>) -> Result<(), String> {
         "timeout_ms": opts.timeout.as_millis() as u64,
         "achieved_rps": achieved,
         "elapsed_s": r.elapsed.as_secs_f64(),
+        "drain_s": drain.max(0.0),
         "max_queue": r.max_queue,
         "measured": tally_json(&r.measured),
         "total": tally_json(&r.total),
@@ -229,11 +235,12 @@ fn cmd_load(argv: impl Iterator<Item = String>) -> Result<(), String> {
         "service_us": hist_json(&r.service),
     });
     eprintln!(
-        "{label}: {rate} rps for {:.0} s: ok {} errors {} achieved {achieved:.0} rps; \
+        "{label}: {rate} rps for {:.0} s: ok {} errors {} achieved {achieved:.0} rps, drain {:.0} ms; \
          latency p50 {:.0} µs p99 {:.0} µs p99.9 {:.0} µs max {:.0} µs; max queue {}",
         opts.duration.as_secs_f64(),
         r.measured.ok,
         r.measured.errors(),
+        drain.max(0.0) * 1000.0,
         r.latency.quantile(0.5) as f64 / 1000.0,
         r.latency.quantile(0.99) as f64 / 1000.0,
         r.latency.quantile(0.999) as f64 / 1000.0,

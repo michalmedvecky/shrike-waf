@@ -56,13 +56,17 @@ pub struct LoadOpts {
 pub struct Tally {
     /// Requests that were due.
     pub due: u64,
-    /// Responses with a 2xx status.
+    /// Responses with a 2xx status within the timeout of the due time.
     pub ok: u64,
+    /// Of `ok`, those that arrived before the last request was due: the
+    /// rate the server kept up with inside the window.
+    pub ok_in_window: u64,
     /// Responses with any other status.
     pub bad_status: u64,
     /// Connection errors, resets and unparsable responses.
     pub io_errors: u64,
-    /// No response within the timeout.
+    /// No response within the timeout, counted from the due time (a
+    /// response that comes later is a timeout too) or from the send time.
     pub timeouts: u64,
     /// Due but never sent: no connection was free before the run ended.
     pub unsent: u64,
@@ -77,6 +81,7 @@ impl Tally {
     fn add(&mut self, o: &Tally) {
         self.due += o.due;
         self.ok += o.ok;
+        self.ok_in_window += o.ok_in_window;
         self.bad_status += o.bad_status;
         self.io_errors += o.io_errors;
         self.timeouts += o.timeouts;
@@ -462,6 +467,14 @@ impl Worker {
 
     fn count(&mut self, due: Instant, sent: Instant, now: Instant, outcome: Outcome) {
         self.finished = self.finished.max(now);
+        // A server that falls behind the rate answers each request quickly
+        // once it is sent, while the backlog waits in the generator: a
+        // response later than the timeout after its due time is an error.
+        let outcome = match outcome {
+            Outcome::Ok if now - due > self.timeout => Outcome::Timeout,
+            o => o,
+        };
+        let in_window = now <= self.end;
         let measured = due >= self.measure_from;
         if let Outcome::Ok = outcome
             && measured
@@ -478,7 +491,10 @@ impl Worker {
         let (t, m) = self.tally(due);
         for t in std::iter::once(t).chain(m) {
             match outcome {
-                Outcome::Ok => t.ok += 1,
+                Outcome::Ok => {
+                    t.ok += 1;
+                    t.ok_in_window += u64::from(in_window);
+                }
                 Outcome::Status(_) => t.bad_status += 1,
                 Outcome::Io => t.io_errors += 1,
                 Outcome::Timeout => t.timeouts += 1,
@@ -535,6 +551,7 @@ mod tests {
             assert_eq!(r.measured.due, 800);
             assert_eq!(r.total.errors(), 0, "{:?}", r.total);
             assert_eq!(r.total.ok, 1000);
+            assert!(r.measured.ok_in_window >= 790, "{:?}", r.measured);
             assert_eq!(r.latency.len(), 800);
             assert_eq!(served.load(Ordering::Relaxed) - before, 1000);
             assert!(r.latency.quantile(0.5) >= r.service.quantile(0.5));
@@ -597,6 +614,49 @@ mod tests {
             r.service.quantile(0.5)
         );
         assert!(r.max_queue > 150);
+    }
+
+    /// A server slower than the rate builds a backlog in the generator:
+    /// requests answered later than the timeout after their due time are
+    /// errors, even though each was answered quickly once sent.
+    #[test]
+    fn falling_behind_the_rate_is_an_error() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let resp = http::response(0);
+            let mut buf = vec![0u8; 4096];
+            loop {
+                let mut have = 0;
+                loop {
+                    let n = s.read(&mut buf[have..]).unwrap();
+                    if n == 0 {
+                        return;
+                    }
+                    have += n;
+                    if http::parse_request(&buf[..have]).unwrap().is_some() {
+                        break;
+                    }
+                }
+                // At most 500 responses per second.
+                std::thread::sleep(Duration::from_millis(2));
+                s.write_all(&resp).unwrap();
+            }
+        });
+        let r = run(&LoadOpts {
+            rate: 1000,
+            warmup: Duration::ZERO,
+            duration: Duration::from_millis(500),
+            connections: 1,
+            threads: 1,
+            timeout: Duration::from_millis(100),
+            ..opts(addr)
+        })
+        .unwrap();
+        assert!(r.measured.timeouts > 100, "{:?}", r.measured);
+        assert!(r.measured.ok_in_window < 300, "{:?}", r.measured);
+        assert!(r.service.quantile(0.5) < 10_000_000);
     }
 
     #[test]

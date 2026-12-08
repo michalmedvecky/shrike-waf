@@ -23,7 +23,8 @@
 #   BENCH_SHRIKED  the daemon                (target/release/shriked)
 #   BENCH_BIN      shrike-bench              (target/release/shrike-bench)
 # Tuning knobs, each with a reason in dev-docs/bench.md:
-#   BENCH_NGINX_WORKERS (auto), BENCH_SHRIKE_TIMEOUT (1s)
+#   BENCH_NGINX_WORKERS (auto), BENCH_SHRIKE_TIMEOUT (1s),
+#   BENCH_DEADLINE_MS (20, the default site deadline; the smoke uses 1000)
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 NGINX="${BENCH_NGINX:-/usr/sbin/nginx}"
@@ -85,6 +86,7 @@ engines:
 kind: Site
 name: default
 policy: default
+deadline_ms: ${BENCH_DEADLINE_MS:-20}
 EOF
 }
 
@@ -224,6 +226,12 @@ if not eval(sys.argv[2]):
 
 smoke() {
     [ -x "$BIN" ] || die "no shrike-bench at $BIN (BENCH_BIN)"
+    # Shared CI runners stall now and then, and shriked is a debug build
+    # there: a stall over the default 20 ms site deadline would show as a
+    # daemon reason and fail the check below with no code change. The smoke
+    # checks correctness, not latency.
+    BENCH_DEADLINE_MS="${BENCH_DEADLINE_MS:-1000}"
+    export BENCH_DEADLINE_MS
     tmp="$(mktemp -d /tmp/sb.XXXXXX)" # short: the daemon socket path is limited
     "$BIN" upstream --listen 127.0.0.1:18081 2>"$tmp/upstream.log" &
     up=$!
@@ -258,17 +266,22 @@ smoke() {
 
 ref() {
     out="${1:-$root/dev-docs/bench-results/shrike-ref-pair/$(date -u +%Y-%m-%d)}"
-    key="${BENCH_SSH_KEY:-$HOME/.ssh/shrike_agents_ed25519}"
-    jump="${BENCH_SSH_JUMP:-coppenhagen}"
-    build="${BENCH_BUILD_HOST:-shrike@192.168.122.33}"
-    host_a="${BENCH_HOST_A:-192.168.122.31}" # nginx + shriked
-    host_b="${BENCH_HOST_B:-192.168.122.32}" # load generator + stub upstream
+    # SSH destinations: host names from ~/.ssh/config (user, key and jump
+    # host live there, see dev-docs/resources.md), or any user@host.
+    build="${BENCH_BUILD_HOST:-shrike-dev-u24}"
+    host_a="${BENCH_HOST_A:-shrike-ref-a}" # nginx + shriked
+    host_b="${BENCH_HOST_B:-shrike-ref-b}" # load generator + stub upstream
     repeats="${BENCH_REPEATS:-3}"
     warmup="${BENCH_WARMUP:-10}"
     duration="${BENCH_DURATION:-60}"
-    s() { h="$1"; shift; ssh -o IdentitiesOnly=yes -o BatchMode=yes -i "$key" -J "$jump" "$h" "$@"; }
-    a() { s "shrike@$host_a" "$@"; }
-    b() { s "shrike@$host_b" "$@"; }
+    # shellcheck disable=SC2086 # BENCH_SSH_OPTS is a word list
+    s() { h="$1"; shift; ssh -o BatchMode=yes ${BENCH_SSH_OPTS:-} "$h" "$@"; }
+    a() { s "$host_a" "$@"; }
+    b() { s "$host_b" "$@"; }
+    # Addresses the two hosts reach each other on: their first address,
+    # unless given.
+    addr_a="${BENCH_ADDR_A:-$(a 'hostname -I | cut -d" " -f1')}"
+    addr_b="${BENCH_ADDR_B:-$(b 'hostname -I | cut -d" " -f1')}"
 
     sha="$(git -C "$root" rev-parse HEAD)"
     git -C "$root" diff --quiet HEAD || echo "bench: uncommitted changes are not deployed (building $sha)" >&2
@@ -285,7 +298,7 @@ ref() {
     for h in "$host_a" "$host_b"; do
         echo "== deploy to $h"
         # shellcheck disable=SC2086 # a word list
-        s "$build" "cd ~/bench-build && tar -c $files" | s "shrike@$h" 'mkdir -p ~/bench && tar -x -C ~/bench'
+        s "$build" "cd ~/bench-build && tar -c $files" | s "$h" 'mkdir -p ~/bench && tar -x -C ~/bench'
     done
 
     a '~/bench/scripts/bench machine' >"$out/machine-ref-a.txt"
@@ -303,7 +316,7 @@ ref() {
         done
     done
 
-    echo "== stub upstream on $host_b"
+    echo "== stub upstream on $host_b ($addr_b), nginx on $host_a ($addr_a)"
     # Separate commands: `a && b & ...` would background a subshell that
     # keeps ssh's output open.
     up="$(b 'mkdir -p ~/bench/out; rm -f ~/bench/out/*.json;
@@ -319,8 +332,8 @@ ref() {
             set -- $run
             label="$1-$(($2 / 1000))k-$3b-r$r"
             echo "== $label"
-            a "~/bench/scripts/bench server-start ~/bench/run $1 0.0.0.0:8080 $host_b:8081"
-            b "~/bench/target/release/shrike-bench load --target $host_a:8080 --rate $2 --body-bytes $3 \
+            a "~/bench/scripts/bench server-start ~/bench/run $1 0.0.0.0:8080 $addr_b:8081"
+            b "~/bench/target/release/shrike-bench load --target $addr_a:8080 --rate $2 --body-bytes $3 \
                 --warmup $warmup --duration $duration --scenario $1 --label $label --out ~/bench/out/$label.json"
             a "~/bench/scripts/bench server-stop ~/bench/run && ~/bench/scripts/bench server-counts ~/bench/run" \
                 >"$out/$label.server.json"
@@ -346,5 +359,5 @@ case "${1:-}" in
     server-counts) [ $# -eq 2 ] || die "usage: server-counts DIR"; server_counts "$2" ;;
     machine) machine ;;
     cpu-split) [ $# -eq 2 ] || die "usage: cpu-split SECONDS"; cpu_split "$2" ;;
-    *) sed -n '2,26p' "$0" >&2; exit 2 ;;
+    *) sed -n '2,27p' "$0" >&2; exit 2 ;;
 esac

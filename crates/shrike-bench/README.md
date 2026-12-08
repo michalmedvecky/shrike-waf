@@ -31,10 +31,14 @@ shrike-bench report [--machine NAME=FILE]... [--reference-machine]
   (`--out`, or standard output) and a one-line summary on standard error.
 - `report` groups run files by scenario, rate and body size, takes the
   median over repeats, subtracts P1 at the same rate and body size, checks
-  the gates of spec 11.4 and writes JSON and Markdown. A run file `X.json`
-  may have `X.server.json` beside it (nginx access-log counts from
-  `scripts/bench server-counts`); its fail-open count enters the report.
-  Without `--reference-machine`, every gate result is marked indicative.
+  the gates of spec 11.4 and writes JSON and Markdown. Every run file
+  `X.json` needs `X.server.json` beside it (nginx access-log counts from
+  `scripts/bench server-counts`): a run is valid only if nginx logged
+  every due request with status 200 and no alert, and, in P2 and P3, the
+  daemon allowed every one with no reason (in P1, none inspected). A gate
+  passes only with valid, error-free runs for the scenario and its P1
+  baseline, and a drain of at most 100 ms. Without `--reference-machine`,
+  every gate result is marked indicative.
 
 ## Run file
 
@@ -43,9 +47,10 @@ shrike-bench report [--machine NAME=FILE]... [--reference-machine]
 | `scenario`, `label`, `rate`, `body_bytes`, `method` | What was sent. |
 | `latency_us` | From due time to the end of the response; measured part, 2xx only: `min`, `p50`, `p90`, `p99`, `p99_9`, `p99_99`, `max`, `mean`, `count`. |
 | `service_us` | The same from the send time. A gap to `latency_us` is queueing in the generator, waiting for a free connection. |
-| `measured`, `total` | Outcomes of the measured part and of the whole run: `due`, `ok`, `bad_status`, `io_errors`, `timeouts`, `unsent`, `errors` (the sum of the four). |
-| `achieved_rps` | 2xx responses of the measured part per second. |
-| `max_queue` | Most requests waiting for a connection at one time in one thread. |
+| `measured`, `total` | Outcomes of the measured part and of the whole run: `due`, `ok`, `ok_in_window` (of `ok`, those that arrived before the last request was due), `bad_status`, `io_errors`, `timeouts` (no response within `--timeout-ms` of the due time, or of the send time), `unsent`, `errors` (the sum of the four kinds). |
+| `achieved_rps` | `ok_in_window` of the measured part per second. |
+| `drain_s` | Time from the last due time to the last response. More than a few milliseconds means the server fell behind the rate. |
+| `max_queue` | Most requests waiting for a connection at one time in one thread, warm-up included. |
 | `statuses` | Non-2xx statuses and their counts. |
 
 ## Design
