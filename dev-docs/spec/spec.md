@@ -485,7 +485,7 @@ A dynamic module, `ngx_http_shrike_module`, loaded with `load_module`. It is wri
 | `shrike on \| off` | http, server, location | `off` | Enable inspection. |
 | `shrike_site <name>` | http, server, location | `default` | Site name sent to the daemon. |
 | `shrike_socket <path>` | http | `unix:/run/shrike/shriked.sock` | Where the daemon listens. |
-| `shrike_fail open \| closed` | http, server, location | `open` | What to do when the daemon gives no answer. |
+| `shrike_fail_mode open \| closed` | http, server, location | `open` | What to do when the daemon gives no answer. |
 | `shrike_timeout <time>` | http, server, location | `50ms` | How long to wait for a verdict. |
 | `shrike_connections <n>` | http | `1` | Connections to the daemon per worker. |
 
@@ -495,7 +495,7 @@ The minimal configuration is `load_module`, then `shrike on;` in the `http` bloc
 
 1. The module registers a handler in the access phase. It acts on main requests only; subrequests and internal redirects are not inspected again.
 2. It sends REQ\_HEADERS and suspends the request without blocking the worker. All socket I/O uses nginx's event loop.
-3. On `NEED_BODY` it reads the client body through nginx's normal body reader and sends it as soon as it holds the body limit, or the whole body if that is shorter, flagged truncated when more follows. It does not wait for the rest of a longer upload. It then waits for the final verdict. The whole body is passed to the upstream unchanged.
+3. On `NEED_BODY` it reads the client body through nginx's normal body reader and sends the first bytes up to the body limit as soon as it has them (the whole body if it is shorter), flagged truncated if more follows; it does not wait for the rest of the upload. A `BLOCK` (or fail mode `closed`) is answered at once, even while the upload continues. On `ALLOW` the request continues once nginx has the whole body, which is passed to the upstream unchanged.
 4. On `ALLOW` the request continues. On `BLOCK` the module finishes the request with the status from the verdict. The response body is a short built-in page showing the transaction id; operators can replace it with nginx's own `error_page`.
 5. It sets the variables `$shrike_action`, `$shrike_id`, `$shrike_score` and `$shrike_reason` for use in access logs.
 6. The client address it sends is the one nginx holds after real-IP processing; the peer address is the socket's.
@@ -511,7 +511,7 @@ The minimal configuration is `load_module`, then `shrike on;` in the `http` bloc
 
 ### 8.5 Known limits, to be documented for operators
 
-- Locations with `proxy_request_buffering off` get header inspection only, since the body is streamed past the module.
+- When the policy asks for the body, the module has nginx buffer it before the request continues (memory, then `client_body_temp_path`), also under `proxy_request_buffering off`. A client that streams its body and waits for answers before finishing it stalls until `client_body_timeout`. Use `shrike off` in such locations. gRPC requests (`content-type: application/grpc*`) are inspected on headers only: the module answers `NEED_BODY` with an empty body flagged truncated.
 - A WebSocket connection is inspected at its handshake only.
 - Bodies longer than the policy's limit are inspected up to the limit, and the event is flagged.
 - A client that sends nothing for 60 s while its body is awaited gets the fail mode (3.6); the inspection never depends on how long a large upload takes in total.

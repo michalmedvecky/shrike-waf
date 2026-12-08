@@ -150,8 +150,6 @@ Applies to `shriked` subcommands (such as `shriked events export`) and to
 The spec predates these rules in a few places. Each is a contract change
 for the owning team (spec 14.4) and is tracked as an issue, not changed here:
 
-- The nginx directive `shrike_fail` sets what resources call `fail_mode`
-  (rename to `shrike_fail_mode`).
 - Addresses use two formats: `connector.socket` takes a bare path, while
   `shrike_socket` takes `unix:/path`. Proposed: one format (`unix:/path` or
   `host:port`) everywhere.

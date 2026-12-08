@@ -127,6 +127,38 @@ jobs:
           arguments: --all-features
           manifest-path: bindings/python/Cargo.toml
 
+      - name: nginx connector dependencies
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features --config deny.toml
+          manifest-path: connectors/nginx/Cargo.toml
+
+  nginx:
+    # Spec 14.1 W8: the connector end to end against the distribution nginx
+    # (Ubuntu 24.04, nginx 1.24.0), and again with nginx and the module
+    # built with AddressSanitizer and LeakSanitizer.
+    name: nginx connector (${{ matrix.check }})
+    strategy:
+      fail-fast: false
+      matrix:
+        check: [nginx, nginx-asan]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: install nginx and the build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -q -y --no-install-recommends \
+            nginx curl clang libclang-dev libpcre2-dev zlib1g-dev libssl-dev
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.check }}
+      - run: scripts/check ${{ matrix.check }}
+
   python:
     # Contract C5: the Python bindings return the golden normaliser vectors,
     # which the Rust normaliser passes in the rust job.

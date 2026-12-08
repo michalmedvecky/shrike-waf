@@ -9,12 +9,16 @@
 #                          normalise_json normalise_multipart; default all)
 #        scripts/check fuzz-cmin [target...]   (minimise fuzz/corpus/<target>)
 #        scripts/check deny-prep               (used by the CI deny job)
+#        scripts/check nginx                   (nginx connector end to end; Linux)
+#        scripts/check nginx-asan              (the same under AddressSanitizer)
 #
 # CI calls the same steps, so a green run here means a green run there
 # (except the second architecture, which only CI covers). `fuzz` is not part
 # of `all`: it needs the nightly toolchain below and cargo-fuzz
 # (`cargo install cargo-fuzz --version 0.13.2 --locked`). `golden` and
-# `python` need Python 3 (3.10 or later for `python`).
+# `python` need Python 3 (3.10 or later for `python`). `nginx` and
+# `nginx-asan` are not part of `all` either: they need Linux, a C toolchain,
+# libclang and nginx (tests/e2e/README.md).
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -25,6 +29,7 @@ fmt() {
     cargo fmt --all --check
     cargo fmt --manifest-path fuzz/Cargo.toml --check
     cargo fmt --manifest-path bindings/python/Cargo.toml --check
+    cargo fmt --manifest-path connectors/nginx/Cargo.toml --check
 }
 lint() {
     cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -67,6 +72,9 @@ deny() {
     cargo deny --manifest-path fuzz/Cargo.toml --config target/fuzz-deny.toml --locked check
     # So is bindings/python/ (the Python module of contract C5).
     cargo deny --manifest-path bindings/python/Cargo.toml --locked check
+    # connectors/nginx is its own workspace too (building it needs an nginx
+    # tree); its dependencies follow deny.toml unchanged.
+    cargo deny --manifest-path connectors/nginx/Cargo.toml --config deny.toml --locked check
 }
 python_() {
     # Python bindings (contract C5): lint, build the extension module, and
@@ -118,6 +126,102 @@ openapi() {
 }
 
 FUZZ_TARGETS="decode roundtrip normalise_request normalise_json normalise_multipart"
+
+# nginx connector (connectors/nginx, tests/e2e). Linux only. The module is
+# built against a configured nginx source tree of exactly the version it is
+# loaded into; the tarball is pinned by checksum.
+NGINX_VERSION=1.24.0
+NGINX_SHA256=77a2541637b92a621e3ee76776c8b7b40cf6d707e69ba53a940283e30ff2f55d
+# The flags that make the module binary compatible with the distribution
+# nginx (Ubuntu 24.04): --with-compat, plus what changes the module
+# signature (threads, PCRE through the rewrite module, ssl, http2, realip).
+NGINX_FLAGS="--with-compat --with-threads --with-http_ssl_module --with-http_v2_module --with-http_realip_module"
+
+# Unpacks nginx into target/nginx/$1 and configures it with the remaining
+# arguments, unless it is already configured with exactly those. Sets
+# NGINX_TREE. NGINX_CC_OPT and NGINX_LD_OPT add compiler and linker
+# options, for hosts where the -dev packages configure needs (pcre2, zlib,
+# openssl) are not installed system-wide.
+nginx_tree() {
+    name="$1"
+    shift
+    base="$PWD/target/nginx"
+    tarball="$base/nginx-$NGINX_VERSION.tar.gz"
+    mkdir -p "$base"
+    if [ ! -f "$tarball" ]; then
+        curl -fsSL --retry 3 -o "$tarball.part" "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
+        mv "$tarball.part" "$tarball"
+    fi
+    if ! echo "$NGINX_SHA256  $tarball" | sha256sum -c --status; then
+        echo "$tarball: checksum mismatch, removing it" >&2
+        rm -f "$tarball"
+        exit 1
+    fi
+    tree="$base/$name/nginx-$NGINX_VERSION"
+    if [ "$(cat "$base/$name/flags" 2>/dev/null)" != "$*" ] || [ ! -f "$tree/objs/Makefile" ]; then
+        rm -rf "${base:?}/$name"
+        mkdir -p "$base/$name"
+        tar -xzf "$tarball" -C "$base/$name"
+        (cd "$tree" && ./configure "$@" >"$base/$name/configure.log") ||
+            { tail -30 "$base/$name/configure.log" >&2; exit 1; }
+        printf '%s' "$*" >"$base/$name/flags"
+    fi
+    NGINX_TREE="$tree"
+}
+
+# Runs the end-to-end tests against nginx binary $1 and module $2.
+nginx_e2e() {
+    dir="$(mktemp -d)" # short: unix socket paths are limited to 107 bytes
+    SHRIKE_NGINX_BIN="$1" SHRIKE_NGINX_MODULE="$2" SHRIKE_E2E_DIR="$dir" \
+        cargo test -p shrike-e2e --features nginx --test nginx --locked -- --test-threads 2
+    rm -rf "$dir"
+}
+
+nginx() {
+    # Builds the module against the configured tree, then runs the tests
+    # against an installed nginx of the same version: by default the
+    # distribution's /usr/sbin/nginx.
+    bin="${SHRIKE_NGINX_BIN:-/usr/sbin/nginx}"
+    version="$("$bin" -v 2>&1 | sed -n 's|^nginx version: nginx/\([0-9.]*\).*|\1|p')"
+    if [ "$version" != "$NGINX_VERSION" ]; then
+        echo "$bin is nginx '$version'; these tests need $NGINX_VERSION (set SHRIKE_NGINX_BIN)" >&2
+        exit 1
+    fi
+    # shellcheck disable=SC2086 # a word list
+    set -- $NGINX_FLAGS
+    [ -z "${NGINX_CC_OPT:-}" ] || set -- "$@" "--with-cc-opt=$NGINX_CC_OPT"
+    [ -z "${NGINX_LD_OPT:-}" ] || set -- "$@" "--with-ld-opt=$NGINX_LD_OPT"
+    nginx_tree compat "$@"
+    export NGINX_BUILD_DIR="$NGINX_TREE/objs"
+    m=connectors/nginx/Cargo.toml
+    t="$PWD/target/nginx/module"
+    cargo clippy --manifest-path "$m" --target-dir "$t" --all-targets --locked -- -D warnings
+    cargo build --manifest-path "$m" --target-dir "$t" --locked
+    cargo clippy -p shrike-e2e --features nginx --all-targets --locked -- -D warnings
+    nginx_e2e "$bin" "$t/debug/libngx_http_shrike_module.so"
+}
+
+nginx_asan() {
+    # nginx and the module both built with AddressSanitizer (spec 11.1);
+    # LeakSanitizer runs too. The module needs the nightly toolchain for
+    # -Zsanitizer.
+    rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal >/dev/null
+    asan="-fsanitize=address -fno-omit-frame-pointer -g -O1 -DNGX_DEBUG_PALLOC=1"
+    # shellcheck disable=SC2086 # a word list
+    nginx_tree asan $NGINX_FLAGS --with-debug "--with-cc-opt=$asan ${NGINX_CC_OPT:-}" \
+        "--with-ld-opt=-fsanitize=address ${NGINX_LD_OPT:-}"
+    (cd "$NGINX_TREE" && make -j"$(nproc)" >../make.log 2>&1) ||
+        { tail -50 "$NGINX_TREE/../make.log" >&2; exit 1; }
+    export NGINX_BUILD_DIR="$NGINX_TREE/objs"
+    target="$(rustc -vV | sed -n 's/^host: //p')"
+    t="$PWD/target/nginx/module-asan"
+    # With an explicit --target, RUSTFLAGS reach the module but not the
+    # build scripts.
+    RUSTFLAGS="-Zsanitizer=address" cargo "+$FUZZ_TOOLCHAIN" build \
+        --manifest-path connectors/nginx/Cargo.toml --target "$target" --target-dir "$t" --locked
+    ASAN_OPTIONS="detect_leaks=1" SHRIKE_E2E_SLACK_MS=600 \
+        nginx_e2e "$NGINX_TREE/objs/nginx" "$t/$target/debug/libngx_http_shrike_module.so"
+}
 
 fuzz_seeds() {
     # Seed corpora, one directory per input format: the golden valid frames
@@ -211,6 +315,7 @@ usage() {
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
     echo "       scripts/check deny-prep" >&2
+    echo "       scripts/check nginx|nginx-asan" >&2
     exit 2
 }
 
@@ -228,5 +333,7 @@ case "${1:-all}" in
     deny-prep) deny_prep ;;
     openapi) openapi ;;
     manifest) manifest ;;
+    nginx) nginx ;;
+    nginx-asan) nginx_asan ;;
     *) usage ;;
 esac

@@ -1,8 +1,10 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
-# Needs nightly and cargo-fuzz; run it with `scripts/check fuzz`.
-exclude = ["fuzz"]
+members = ["crates/*", "tests/e2e"]
+# fuzz/ needs nightly and cargo-fuzz; run it with `scripts/check fuzz`.
+# connectors/nginx needs a configured nginx source tree; run it with
+# `scripts/check nginx`. Both are workspaces of their own.
+exclude = ["fuzz", "connectors/nginx"]
 
 [workspace.package]
 version = "0.0.0"
