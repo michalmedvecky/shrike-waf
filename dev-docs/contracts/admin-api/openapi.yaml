@@ -2359,7 +2359,7 @@ components:
     LocationKind:
       description: The location kind of a request field (spec 3.2).
       type: string
-      enum: [path, query, query_name, header, cookie, form, form_name, json, json_name, multipart, body_raw]
+      enum: [path, query, query_name, header, cookie, form, form_name, json, json_name, multipart, body_raw, cookie_name, multipart_name, multipart_filename]
     Verdict:
       description: What one engine returned for a phase.
       type: string

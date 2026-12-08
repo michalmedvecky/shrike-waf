@@ -585,8 +585,12 @@ mod tests {
                 raw: Bytes::new(),
                 decoded: Bytes::new(),
             };
-            // The placeholder view is empty, so look at the fake field directly.
-            let hit = tx.parsed().fields().is_empty() && !cx.is_excluded(&watched);
+            let present = tx
+                .parsed()
+                .fields()
+                .iter()
+                .any(|f| watched.field_ref().matches(f));
+            let hit = present && !cx.is_excluded(&watched);
             let mut d = if hit && phase == Phase::RequestBody {
                 Decision::new(
                     Verdict::Block,

@@ -1,0 +1,20 @@
+{
+ "name": "decode-invalid-escapes",
+ "description": "invalid escapes are kept literally",
+ "normaliser_version": 2,
+ "request": {
+  "method": "GET",
+  "target": "/?x=%zz%4%%41&y=%",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "query_name", "kind_id": 2, "name": "x", "raw": "x", "decoded": "x"},
+  {"kind": "query", "kind_id": 1, "name": "x", "raw": "%zz%4%%41", "decoded": "%zz%4%A"},
+  {"kind": "query_name", "kind_id": 2, "name": "y", "raw": "y", "decoded": "y"},
+  {"kind": "query", "kind_id": 1, "name": "y", "raw": "%", "decoded": "%"}
+ ]
+}

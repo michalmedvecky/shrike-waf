@@ -327,8 +327,8 @@ impl Transaction {
     /// normaliser reuses the first view's fields rather than decoding them
     /// again (cloning `Bytes` is a reference count increment).
     ///
-    /// Until the normaliser lands (work package W3), the view is always empty
-    /// and [`NORMALISER_VERSION`](crate::NORMALISER_VERSION) is 0.
+    /// The fields are those of [`normaliser::normalise`](crate::normaliser::normalise)
+    /// for the same request and body (contract C5).
     pub fn parsed(&self) -> &NormalisedView {
         self.parsed.get_or_init(|| {
             normalised::build(
@@ -430,12 +430,18 @@ pub(crate) mod tests {
 
         let before: *const NormalisedView = tx.parsed();
         assert!(std::ptr::eq(before, tx.parsed()), "built once and cached");
-        assert!(tx.parsed().fields().is_empty(), "placeholder view is empty");
+        let kinds: Vec<_> = tx.parsed().fields().iter().map(|f| f.kind).collect();
+        use crate::LocationKind::{Header, Path, Query, QueryName};
+        assert_eq!(kinds, [Path, QueryName, Query, Header]);
 
         tx.set_body(Bytes::from_static(b"a=1"), BodyState::Truncated);
         assert_eq!(&tx.body()[..], b"a=1");
         assert_eq!(tx.body_state(), BodyState::Truncated);
         assert!(!tx.parsed().partial_parse());
+        let fields = tx.parsed().fields();
+        assert_eq!(fields.len(), 5, "no content type: one body_raw field");
+        assert_eq!(fields[4].kind, crate::LocationKind::BodyRaw);
+        assert_eq!(&fields[4].raw[..], b"a=1");
     }
 
     #[test]

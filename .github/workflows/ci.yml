@@ -55,7 +55,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [decode, roundtrip]
+        # Keep in step with FUZZ_TARGETS in scripts/check.
+        target: [decode, roundtrip, normalise_request, normalise_json, normalise_multipart]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -119,6 +120,13 @@ jobs:
           command: check
           arguments: --all-features --config target/fuzz-deny.toml
           manifest-path: fuzz/Cargo.toml
+      - name: Python bindings dependencies
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check
+          arguments: --all-features
+          manifest-path: bindings/python/Cargo.toml
+
       - name: nginx connector dependencies
         uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
@@ -150,6 +158,43 @@ jobs:
         with:
           key: ${{ matrix.check }}
       - run: scripts/check ${{ matrix.check }}
+
+  python:
+    # Contract C5: the Python bindings return the golden normaliser vectors,
+    # which the Rust normaliser passes in the rust job.
+    # 3.10 is the abi3 floor the module claims; 3.14 is current.
+    name: python bindings (${{ matrix.arch }}, ${{ matrix.python }})
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86-64, arm64]
+        python: ["3.10", "3.14.10"]
+        include:
+          - arch: x86-64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: bindings/python
+      - run: scripts/check python
+      - name: the maturin wheel installs and passes the same tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          . "$RUNNER_TEMP/venv/bin/activate"
+          python3 -m pip install --require-hashes --only-binary ':all:' -r bindings/python/requirements-build.txt
+          maturin build --release --manifest-path bindings/python/Cargo.toml --out "$RUNNER_TEMP/wheels"
+          python3 -m pip install --no-index "$RUNNER_TEMP"/wheels/shrike_core-*.whl
+          python3 -B -m unittest discover -s bindings/python/tests -t bindings/python/tests
 
   openapi:
     name: admin API contract

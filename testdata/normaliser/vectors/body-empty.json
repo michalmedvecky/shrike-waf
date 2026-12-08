@@ -1,0 +1,19 @@
+{
+ "name": "body-empty",
+ "description": "an empty body gives no field",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/",
+  "headers": [
+   ["Content-Type", "application/x-www-form-urlencoded"]
+  ],
+  "body": "",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded", "decoded": "application/x-www-form-urlencoded"}
+ ]
+}

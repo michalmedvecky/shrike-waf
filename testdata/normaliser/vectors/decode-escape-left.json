@@ -1,0 +1,18 @@
+{
+ "name": "decode-escape-left",
+ "description": "an escape left after three rounds stays and sets partial_parse",
+ "normaliser_version": 2,
+ "request": {
+  "method": "GET",
+  "target": "/?b=%25252527",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "query_name", "kind_id": 2, "name": "b", "raw": "b", "decoded": "b"},
+  {"kind": "query", "kind_id": 1, "name": "b", "raw": "%25252527", "decoded": "%27"}
+ ]
+}

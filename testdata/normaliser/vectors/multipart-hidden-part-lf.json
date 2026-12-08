@@ -1,0 +1,20 @@
+{
+ "name": "multipart-hidden-part-lf",
+ "description": "a part hidden in file content after a bare LF, which other parsers split as a text field: the whole body is one body_raw field",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/upload",
+  "headers": [
+   ["Content-Type", "multipart/form-data; boundary=XyZ"]
+  ],
+  "body": "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\n--XyZ\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--XyZ--",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\n--XyZ\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--XyZ--", "decoded": "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\n--XyZ\r\nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--XyZ--"}
+ ]
+}

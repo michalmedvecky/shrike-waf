@@ -1,0 +1,18 @@
+# Builds the `shrike_core` Python module (contract C5) as a wheel:
+#   pip install ./bindings/python        (or: maturin build --release)
+# Needs the Rust toolchain of rust-toolchain.toml. See README.md.
+[build-system]
+requires = ["maturin>=1.16,<2"]
+build-backend = "maturin"
+
+[project]
+name = "shrike-core"
+description = "Python bindings for the Shrike normaliser"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+dynamic = ["version"]
+
+[tool.maturin]
+module-name = "shrike_core"
+features = ["extension-module"]
+locked = true

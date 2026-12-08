@@ -1,0 +1,23 @@
+{
+ "name": "form-truncated",
+ "description": "a truncated form body is split as far as it goes, without partial_parse",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/",
+  "headers": [
+   ["Content-Type", "application/x-www-form-urlencoded"]
+  ],
+  "body": "a=1&b=xy",
+  "body_state": "truncated"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded", "decoded": "application/x-www-form-urlencoded"},
+  {"kind": "form_name", "kind_id": 6, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "form", "kind_id": 5, "name": "a", "raw": "1", "decoded": "1"},
+  {"kind": "form_name", "kind_id": 6, "name": "b", "raw": "b", "decoded": "b"},
+  {"kind": "form", "kind_id": 5, "name": "b", "raw": "xy", "decoded": "xy"}
+ ]
+}

@@ -1,0 +1,21 @@
+{
+ "name": "json-lone-surrogate",
+ "description": "a lone surrogate escape is kept literally and sets partial_parse",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"a\":\"x\\udc00y\"}",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json_name", "kind_id": 8, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "json", "kind_id": 7, "name": "a", "raw": "x\\udc00y", "decoded": "x\\udc00y"}
+ ]
+}

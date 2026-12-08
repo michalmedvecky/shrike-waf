@@ -1,0 +1,25 @@
+{
+ "name": "cookies-duplicates",
+ "description": "a cookie name repeated, in one Cookie header or across several, sets partial_parse (spec 12.1)",
+ "normaliser_version": 2,
+ "request": {
+  "method": "GET",
+  "target": "/",
+  "headers": [
+   ["Cookie", "a=1"],
+   ["Cookie", "b=2; a=3"]
+  ],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "cookie_name", "kind_id": 11, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "cookie", "kind_id": 4, "name": "a", "raw": "1", "decoded": "1"},
+  {"kind": "cookie_name", "kind_id": 11, "name": "b", "raw": "b", "decoded": "b"},
+  {"kind": "cookie", "kind_id": 4, "name": "b", "raw": "2", "decoded": "2"},
+  {"kind": "cookie_name", "kind_id": 11, "name": "a", "raw": "a", "decoded": "a"},
+  {"kind": "cookie", "kind_id": 4, "name": "a", "raw": "3", "decoded": "3"}
+ ]
+}

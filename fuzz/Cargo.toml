@@ -1,6 +1,6 @@
-# Fuzz targets for shrike-proto (spec 5.6, 11.1). Not a member of the root
-# workspace: it needs a nightly toolchain and cargo-fuzz. Run it with
-# `scripts/check fuzz`.
+# Fuzz targets for shrike-proto (spec 5.6, 11.1) and the normaliser in
+# shrike-core (spec 3.2, 11.1). Not a member of the root workspace: it needs a
+# nightly toolchain and cargo-fuzz. Run it with `scripts/check fuzz`.
 [package]
 name = "shrike-fuzz"
 version = "0.0.0"
@@ -13,6 +13,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+shrike-core = { path = "../crates/shrike-core" }
 shrike-proto = { path = "../crates/shrike-proto" }
 
 # Its own workspace, so that the root workspace does not claim it.
@@ -32,6 +33,27 @@ bench = false
 [[bin]]
 name = "roundtrip"
 path = "fuzz_targets/roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalise_request"
+path = "fuzz_targets/normalise_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalise_json"
+path = "fuzz_targets/normalise_json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "normalise_multipart"
+path = "fuzz_targets/normalise_multipart.rs"
 test = false
 doc = false
 bench = false

@@ -1,0 +1,20 @@
+{
+ "name": "form-media-type-comma",
+ "description": "PHP cuts the media type at ; , or a space, so a type followed by , or a space is ambiguous: one body_raw field and partial_parse",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/",
+  "headers": [
+   ["Content-Type", "application/x-www-form-urlencoded,x"]
+  ],
+  "body": "a=1",
+  "body_state": "complete"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded,x", "decoded": "application/x-www-form-urlencoded,x"},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "a=1", "decoded": "a=1"}
+ ]
+}

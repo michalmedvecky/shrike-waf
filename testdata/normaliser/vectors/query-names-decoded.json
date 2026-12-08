@@ -1,0 +1,20 @@
+{
+ "name": "query-names-decoded",
+ "description": "parameter names are decoded like values and name both fields",
+ "normaliser_version": 2,
+ "request": {
+  "method": "GET",
+  "target": "/?a%5B%5D=1&b+c=2",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
+  {"kind": "query_name", "kind_id": 2, "name": "a[]", "raw": "a%5B%5D", "decoded": "a[]"},
+  {"kind": "query", "kind_id": 1, "name": "a[]", "raw": "1", "decoded": "1"},
+  {"kind": "query_name", "kind_id": 2, "name": "b c", "raw": "b+c", "decoded": "b c"},
+  {"kind": "query", "kind_id": 1, "name": "b c", "raw": "2", "decoded": "2"}
+ ]
+}

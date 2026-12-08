@@ -1,0 +1,25 @@
+{
+ "name": "json-same-key-different-objects",
+ "description": "the same key in different objects is not a duplicate",
+ "normaliser_version": 2,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"x\":{\"a\":\"1\"},\"y\":{\"a\":\"2\"}}",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
+  {"kind": "json_name", "kind_id": 8, "name": "x", "raw": "x", "decoded": "x"},
+  {"kind": "json_name", "kind_id": 8, "name": "x.a", "raw": "a", "decoded": "a"},
+  {"kind": "json", "kind_id": 7, "name": "x.a", "raw": "1", "decoded": "1"},
+  {"kind": "json_name", "kind_id": 8, "name": "y", "raw": "y", "decoded": "y"},
+  {"kind": "json_name", "kind_id": 8, "name": "y.a", "raw": "a", "decoded": "a"},
+  {"kind": "json", "kind_id": 7, "name": "y.a", "raw": "2", "decoded": "2"}
+ ]
+}
