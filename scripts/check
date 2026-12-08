@@ -26,7 +26,12 @@ fmt() {
     cargo fmt --manifest-path fuzz/Cargo.toml --check
     cargo fmt --manifest-path bindings/python/Cargo.toml --check
 }
-lint()  { cargo clippy --workspace --all-targets --locked -- -D warnings; }
+lint() {
+    cargo clippy --workspace --all-targets --locked -- -D warnings
+    # shrike-core without its tokio-based pipeline, as the Python bindings
+    # build it.
+    cargo clippy -p shrike-core --no-default-features --all-targets --locked -- -D warnings
+}
 test_() { cargo test --workspace --locked; }
 nostd() {
     # shrike-proto must build without std (spec 5): build it for a target

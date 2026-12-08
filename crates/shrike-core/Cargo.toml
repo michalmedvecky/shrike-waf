@@ -15,6 +15,9 @@ publish.workspace = true
 # - serde, serde_json: config `spec` values, JSON Schema, and the JSON shape of
 #   decisions that events and the local API carry.
 # - tracing: the logger handed to engines is a span scoped to their config.
+# - tokio (time only, feature `pipeline`): the pipeline's deadline timer
+#   (spec 3.6). The daemon runs on tokio anyway; engines stay
+#   runtime-agnostic (contract C1).
 # - ulid: the transaction id type (generation is the daemon's job). Without
 #   default features, so it does not pull in a random number generator.
 [dependencies]
@@ -22,8 +25,20 @@ async-trait = "0.1.92"
 bytes = "1.12.2"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
+tokio = { version = "1.54.1", default-features = false, features = ["time"], optional = true }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 ulid = { version = "3.0.0", default-features = false }
+
+# `pipeline` (on by default) builds the pipeline module, which needs tokio.
+# Crates that only use the types and the normaliser (the Python bindings, the
+# training `extract` stage) turn default features off and skip tokio.
+[features]
+default = ["pipeline"]
+pipeline = ["dep:tokio"]
+
+# tokio's runtime and macros drive the pipeline in unit tests.
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros", "time"] }
 
 [lints]
 workspace = true

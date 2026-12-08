@@ -19,9 +19,10 @@ Owner: team 1. Specified in sections 3 and 4 of the
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason`. |
 | `engine` | `EngineFactory`, `Engine`, `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `ConfigError`. |
 | `store` | `StateStore`, `ArtifactStore`, `ArtifactRef`, `MetricsRegistry` and its series handles. |
+| `pipeline` | `Site`, `Sites`, `Policy`, `EngineEntry`, `Exception`, `Run`, `Report`, `Observer`: runs a transaction through a site's engines. Used by the daemon; see [dev-docs/pipeline.md](../../dev-docs/pipeline.md). Behind the default-on cargo feature `pipeline`, the only part that needs tokio: crates that use only the types and the normaliser (Python bindings, training) build with `default-features = false`. |
 | `normaliser` | `normalise`, `decode` and the limits: builds the normalised view (spec 3.2). Contract C5, [dev-docs/contracts/normaliser.md](../../dev-docs/contracts/normaliser.md). |
 
-Everything except `normaliser` is also re-exported at the crate root.
+Everything except `normaliser` and `pipeline` is also re-exported at the crate root.
 
 ## Normaliser
 
@@ -54,11 +55,6 @@ on one machine. The reference figures for the spec 14.4 targets come from
 | `json_4k` (221 fields) | 2.7 KB | 19 µs |
 | `multipart_16k_file` | 17 KB | 23 µs |
 | worst hostile case (`hostile_multipart_lookalikes`) | 128 KiB | 0.49 ms |
-
-## What is not in it yet
-
-- The pipeline (W4): policy order, modes, exceptions, deadlines, fail modes,
-  panic isolation.
 - Implementations of the store and metrics traits: they belong to the daemon
   (W5, W6).
 
