@@ -65,8 +65,8 @@ info:
 
     The three default resources of spec 6.3 (EngineConfig `ml-default`,
     Policy `default`, Site `default`) are api-origin. On first start, when
-    `state_dir` holds no revision, the daemon creates them from a file the
-    package installs outside `resources_dir` and activates them as revision
+    `state_dir` holds no revision, the daemon creates them from a copy
+    built into the daemon and activates them as revision
     1 (`cause: start`); `resources_dir` ships empty. So a fresh install can
     switch the engine to block with one `PATCH` and roll back to revision 1.
 
@@ -2443,7 +2443,7 @@ components:
         max_bytes:
           description: Largest body prefix that is inspected. Daemon limit 16 MiB.
           type: integer
-          minimum: 0
+          minimum: 1
           maximum: 16777216
           default: 131072
     PolicyBlock:
@@ -2572,9 +2572,11 @@ components:
         engines see, never the raw target. `exact` compares the whole path,
         `prefix` its beginning, `pattern` the whole path where `*` matches
         any run of characters, `/` included. A path that contains a `.` or
-        `..` segment never matches an exception, so such a request is always
-        inspected (otherwise `/health/../admin` would match prefix
-        `/health/`).
+        `..` segment never matches (segments split at `/` and `\`, each cut
+        at its first `;`), so such a request is always inspected (otherwise
+        `/health/../admin` or `/health/..;/admin` would match prefix
+        `/health/`). `value` is at most 2048 bytes of UTF-8; `maxLength` is
+        only the character upper bound.
       type: object
       required: [kind, value]
       properties:

@@ -1,0 +1,156 @@
+# The daemon, `shriked`
+
+How `crates/shriked` is built and why. Owner: team 1. The behaviour is
+specified in spec section 6 and contracts C2 (connector protocol) and C3
+(admin API, resource shapes). The daemon configuration file and the fixed
+session limits are in the draft contract
+[contracts/daemon-config.md](contracts/daemon-config.md) (C4).
+
+## Parts
+
+```
+main.rs        command line, signals, sd_notify, runtime
+daemon.rs      Daemon: listeners, accept loops, reload, graceful stop
+conn.rs        one connector connection: frames, streams, verdicts
+manager.rs     ConfigManager: resources, change sets, revisions, activation
+resource.rs    typed resources (C3 shapes), validation, references
+revision.rs    revisions and their store on disk
+registry.rs    engine kinds compiled in, and their EngineDeps
+report.rs      ReportSink (events seam) and the observer thread
+stats.rs       atomic counters (metrics seam)
+config.rs      shriked.yaml
+log.rs         JSON log lines and the panic hook
+```
+
+### Request path
+
+1. `daemon.rs` accepts a connection on the Unix socket (or the optional
+   loopback TCP listener) if fewer than 256 are open; otherwise it closes
+   it at once.
+2. `conn.rs` waits up to 5 s for `HELLO`, answers `HELLO_ACK` with
+   `min(version, 1)`, then reads frames. The frame header is validated
+   before the payload is read. The payload is cut from the read buffer
+   without copying (`Bytes`), and the transaction keeps those bytes.
+3. Each `REQ_HEADERS` starts a stream task. It loads the active `Sites` with
+   one atomic pointer read (`ArcSwap`), calls `Sites::start`, and runs the
+   pipeline. A site name that does not resolve is allowed and counted
+   (`unknown_site`).
+4. When the policy inspects bodies, the task sends `NEED_BODY` and collects
+   `REQ_BODY` frames until the last one, up to `max_bytes` (the rest is
+   cut and the body marked truncated). The transaction deadline is paused
+   during this wait (spec 3.6: it measures engine time, not the upload),
+   which is bounded instead by a fixed idle limit of 60 s, restarted by
+   every `REQ_BODY` frame. Past it the task calls `Run::expire`, which
+   applies the fail mode with reason `deadline`.
+5. The verdict goes back on the connection's writer task. Then the
+   transaction and its `Report` go to the `ReportSink`, and the `Observer`
+   (log-phase engines) goes to a bounded queue served by a separate thread
+   with its own runtime, so log-phase work never delays verdicts. A full
+   queue drops the observer and counts it.
+
+A malformed frame, a frame that stays incomplete for 5 s (the clock restarts
+with every complete frame), or a write that makes no progress for 5 s (the
+connector stopped reading) closes only that connection; extension frame
+types are ignored. A panic in a stream task is
+caught and answered with `ERROR INTERNAL` on that stream; engine panics are
+already caught by the pipeline and become `engine_error` (decision 0007).
+
+The verdict maps the pipeline outcome to C2: `fail_closed` becomes
+`BLOCK 503`; the reason is the failure reason (`deadline`, `engine_error`,
+`overloaded`) or the enforcing engine's reason; the score is the highest
+engine score times 100.
+
+### Configuration path
+
+`ConfigManager` holds the full resource set behind a mutex and the active
+`Sites` behind an `ArcSwap`. Every change (file reload, API write, apply,
+delete, rollback) goes through one function, `commit`:
+
+1. validate every resource and every reference (all errors at once, each
+   with a JSON pointer, and a file and line for file resources);
+2. build the engines. An `EngineConfig` whose spec and kind did not change
+   keeps its running instance; only changed ones are built again, each
+   build under `catch_unwind`;
+3. compute the change list against the active set; no change, no revision;
+4. write the revision to disk (temporary file, `fsync`, rename, directory
+   `fsync`), then swap the pointer.
+
+A transaction started before the swap finishes on the old `Sites`; one
+started after it runs on the new one. No transaction mixes the two, and
+each `Report` records its revision (`tests/failures.rs` checks this under
+load).
+
+Origins: resources from files have origin `file` and cannot be changed
+through the API (`ReadOnly`). API resources have origin `api`. If a file
+and an API resource share a name, the file wins and an error is logged.
+
+### Revisions and restarts
+
+Revisions are files `state_dir/revisions/<number>.json` (20 digits) in the
+C3 `Revision` shape, with a full snapshot of the resources. The newest 50
+are kept. A corrupt revision file stops the start: it is never silently
+replaced.
+
+- **First start** (no revisions): the default resources (`defaults.yaml`,
+  spec 6.3) are seeded with origin `api`, together with the files, as
+  revision 1 (cause `start`, issue #46). If only the files are invalid, the
+  defaults start alone. If the defaults themselves cannot be built, they
+  are not seeded; this is the case today, because the `ml` engine does not
+  exist yet (W12).
+- **Later starts**: the API resources come from the newest revision, the
+  file resources from disk. A difference becomes a new revision with cause
+  `start`. If that set is invalid, the newest revision runs unchanged and
+  the errors are logged; if even that cannot be built, the daemon starts
+  with no sites and allows everything (fail open).
+
+## Seams for later work packages
+
+| Work package | Seam | Today |
+| --- | --- | --- |
+| W6 admin API and metrics | `Daemon::manager()` (`ConfigManager`), `Daemon::stats()` (`Stats`), `registry::deps` (`MetricsRegistry`) | No API listener. Metrics registry is a no-op. |
+| W7 event store | `Options::sink` (`ReportSink::record(&tx, &report)`) | `NoEvents`. The `events` section of `shriked.yaml` is validated but not used. |
+| W12 ML engine, artifacts | `Registry::register`, `registry::deps` (`ArtifactStore`, `StateStore`) | Artifact and state stores return errors. |
+| W3 normaliser | `Transaction::parsed()` in `shrike-core` | Empty view until W3 lands; no change needed here. |
+
+The TCP connector listener (`connector.tcp_listen`) exists because spec 6.2
+lists it; it refuses non-loopback addresses.
+
+## Logging
+
+One JSON object per line on standard output: `time` (RFC 3339 UTC with
+milliseconds), `level`, `msg`, then span fields and event fields. The level
+is fixed at `info`. The daemon logs no request content: no target, header,
+body or client address (`tests/binary.rs` checks a marker in the request
+target never reaches the log). The panic hook logs the location and thread
+of a panic, never its payload, at most 10 lines per second.
+
+## Process hardening
+
+Spec 12.3 hardening is done by the systemd unit (W15, packaging). The daemon
+itself:
+
+- creates the state directory with mode 0700 and its files with 0600;
+- creates the socket with mode 0660 and its directory with 0750, refuses to
+  start when another process listens on the socket, and replaces a stale
+  socket file;
+- reads no environment variables except `NOTIFY_SOCKET` (systemd
+  readiness);
+- refuses to start on x86-64 without AVX2 (spec 2.4);
+- caps every file it reads at 4 MiB and every frame at the C2 limit.
+
+## Known limits
+
+- **Today's build allows every request** unless resources configure an
+  engine: there is no `ml` engine yet, so the defaults are not seeded.
+  Once file resources have created revision 1, the defaults are never
+  seeded later.
+- A graceful stop drains for 5 s; streams still waiting for a body then
+  get the connector's fail mode (503 under `closed`).
+- When a file resource takes the name of an API resource, the API
+  resource is replaced and does not come back when the file goes away.
+- Memory is bounded per frame and per body, not per process.
+- The socket mode is set right after `bind`, so for a moment the socket has
+  the mode the umask gives. The systemd unit's `UMask` closes the gap.
+- The log level cannot be changed.
+- Release builds must turn off the `noop` feature
+  (`--no-default-features`).

@@ -8,5 +8,25 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
+# - shrike-core: the engine interface.
+# - serde_json: the config `spec` and its JSON Schema.
+# - tokio (time only): the configured delay.
+# Dev: tracing for the `EngineDeps` span the tests build.
+[dependencies]
+serde_json = "1.0.157"
+shrike-core = { path = "../shrike-core" }
+tokio = { version = "1.54.1", default-features = false, features = ["time"] }
+
+# The integration tests and the benchmark drive the pipeline on tokio, the
+# runtime the daemon uses; rt-multi-thread runs transactions in parallel.
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+[[bench]]
+name = "pipeline"
+harness = false
+
 [lints]
 workspace = true

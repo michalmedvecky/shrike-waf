@@ -1,0 +1,37 @@
+//! The Shrike daemon, `shriked` (spec section 6).
+//!
+//! It serves the connector protocol (spec 5, contract C2) on a Unix socket,
+//! runs each request through the pipeline of `shrike-core`, and sends back
+//! a verdict. Its security behaviour comes from resources (spec 6.3), which
+//! are validated and activated atomically as change sets, each activated
+//! change recorded as a revision (spec 6.5).
+//!
+//! The library form exists for the binary in `main.rs`, for the
+//! integration tests, and as the seams for the local API (W6, through
+//! [`ConfigManager`] and [`Stats`]) and the event store (W7, through
+//! [`ReportSink`]). See `dev-docs/daemon.md`.
+
+pub mod config;
+mod conn;
+mod daemon;
+mod id;
+pub mod log;
+pub mod manager;
+pub mod notify;
+pub mod registry;
+pub mod report;
+pub mod resource;
+pub mod revision;
+mod state_fs;
+pub mod stats;
+mod yaml;
+
+pub use config::DaemonConfig;
+pub use conn::Limits;
+pub use daemon::{Daemon, Options};
+pub use manager::{ConfigManager, ValidationError, WriteError, WriteResult};
+pub use registry::Registry;
+pub use report::{NoEvents, ReportSink};
+pub use resource::{Kind, Origin, Resource};
+pub use revision::{Cause, Change, Operation, Revision};
+pub use stats::Stats;

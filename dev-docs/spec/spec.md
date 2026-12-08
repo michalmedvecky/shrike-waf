@@ -182,8 +182,9 @@ Pipeline rules:
 ### 3.6 Deadlines and fail behaviour
 
 - Each transaction has a deadline inside `shriked`, default 20 ms from receipt of the headers, configurable per site.
+- The deadline measures engine time, not the client's upload. While `shriked` waits for the request body after asking for it (`NEED_BODY`, section 5), the deadline is paused, the same way the connector pauses its own timeout while it reads the body. The connector sends the body as soon as it holds the body limit (or the whole body, if shorter), so the wait depends on the limit, not on the size of the upload (8.3). The wait is bounded by a fixed idle limit of 60 s, the longest gap before the first body frame and between two body frames (like nginx's `client_body_timeout`); when it passes, the fail mode applies with reason `deadline`. See decision 0007.
 - When the deadline passes, `shriked` stops waiting for engines and answers according to the site's fail mode: `open` (allow, default) or `closed` (block with status 503). The event records reason `deadline`.
-- An engine that returns an error or panics is treated the same way with reason `engine_error`. A panic in one engine MUST NOT take down the daemon.
+- An engine that returns an error, panics, or reports `failed` health is recorded with reason `engine_error` (or `overloaded`), and the pipeline continues, so a later engine can still enforce a verdict. If none does, the site's fail mode applies when the pipeline ends, with the first failure's reason. This holds for engines in `detect` mode too. An answer that arrives after the deadline is discarded and treated as `deadline`. A panic in one engine MUST NOT take down the daemon. See decision 0007.
 - The connector has its own, longer timeout for the case that `shriked` does not answer at all (section 8).
 
 ## 4. Engine interface
@@ -330,7 +331,7 @@ events:
   max_bytes: 1073741824        # 1 GiB
   max_age_days: 7
   capture_body_bytes: 8192
-  sample_clean_rate: 0.0       # fraction of clean requests stored
+  clean_sample_ratio: 0.0      # fraction of clean requests stored
   redaction: default           # see 6.7
 ```
 
@@ -511,6 +512,7 @@ The minimal configuration is `load_module`, then `shrike on;` in the `http` bloc
 - When the policy asks for the body, the module has nginx buffer it before the request continues (memory, then `client_body_temp_path`), also under `proxy_request_buffering off`. A client that streams its body and waits for answers before finishing it stalls until `client_body_timeout`. Use `shrike off` in such locations. gRPC requests (`content-type: application/grpc*`) are inspected on headers only: the module answers `NEED_BODY` with an empty body flagged truncated.
 - A WebSocket connection is inspected at its handshake only.
 - Bodies longer than the policy's limit are inspected up to the limit, and the event is flagged.
+- A client that sends nothing for 60 s while its body is awaited gets the fail mode (3.6); the inspection never depends on how long a large upload takes in total.
 - HTTP/2 and HTTP/3 need no special handling; the module sees requests after nginx has decoded them.
 
 ## 9. ML engine

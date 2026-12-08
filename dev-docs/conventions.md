@@ -44,7 +44,7 @@ docs. `fail_mode` is `fail_mode` in Site resources, in the API's JSON, in
 | Metrics | `shrike_` + `snake_case`, Prometheus suffixes | `shrike_requests_total`, `shrike_engine_inspect_duration_seconds` |
 | nginx directives and variables | `shrike_` + `snake_case`; the switch itself is `shrike on\|off` | `shrike_timeout`, `$shrike_id` |
 | CLI flags | the API field with `_` replaced by `-` | `min_score` is `--min-score` |
-| Environment variables | client tools only (`shrikectl`), `SHRIKE_` + `UPPER_SNAKE`; the daemon reads none | `SHRIKE_ENDPOINT`, `SHRIKE_TOKEN` |
+| Environment variables | client tools only (`shrikectl`), `SHRIKE_` + `UPPER_SNAKE`; the daemon reads none, except `NOTIFY_SOCKET`, set by systemd | `SHRIKE_ENDPOINT`, `SHRIKE_TOKEN` |
 
 ## Names chosen by operators
 
@@ -155,5 +155,3 @@ for the owning team (spec 14.4) and is tracked as an issue, not changed here:
   `host:port`) everywhere.
 - `Exception.engines[]` does not say whether it holds engine kinds or config
   names.
-- `sample_clean_rate` is a fraction; `_rate` reads as per-second in
-  Prometheus (proposed: `clean_sample_ratio`).
