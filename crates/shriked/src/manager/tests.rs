@@ -1,0 +1,455 @@
+//! Unit tests of change sets, revisions, seeding and file resources.
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use serde_json::{Value, json};
+use shrike_core::{ConfigError, EngineDeps, EngineFactory};
+
+use super::*;
+use crate::revision::KEEP;
+
+/// A fresh, empty directory.
+pub(crate) fn testdir() -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!(
+        "shriked-mgr-{}-{}",
+        std::process::id(),
+        N.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// Stands in for the ML engine until W12: kind `ml`, accepts any spec,
+/// builds a `noop` instance, counts builds.
+struct FakeMl(Arc<AtomicUsize>);
+
+impl EngineFactory for FakeMl {
+    fn kind(&self) -> &'static str {
+        "ml"
+    }
+    fn version(&self) -> &'static str {
+        "0"
+    }
+    fn config_schema(&self) -> Value {
+        json!({})
+    }
+    fn build(&self, spec: &Value, deps: &EngineDeps) -> Result<Arc<dyn Engine>, ConfigError> {
+        if spec.get("fail").is_some() {
+            return Err(ConfigError::single("/fail", "fail requested"));
+        }
+        self.0.fetch_add(1, Ordering::Relaxed);
+        engine_noop::NoopFactory.build(&json!({}), deps)
+    }
+}
+
+fn registry(builds: &Arc<AtomicUsize>) -> Registry {
+    let mut r = Registry::builtin();
+    r.register(Arc::new(FakeMl(Arc::clone(builds)))).unwrap();
+    r
+}
+
+struct Env {
+    state: PathBuf,
+    files: PathBuf,
+    builds: Arc<AtomicUsize>,
+}
+
+impl Env {
+    fn new() -> Env {
+        let root = testdir();
+        Env {
+            state: root.join("state"),
+            files: root.join("resources"),
+            builds: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn open(&self) -> ConfigManager {
+        ConfigManager::open(
+            &self.state,
+            &self.files,
+            registry(&self.builds),
+            resource::defaults(),
+        )
+        .unwrap()
+    }
+
+    fn write(&self, name: &str, text: &str) {
+        std::fs::create_dir_all(&self.files).unwrap();
+        std::fs::write(self.files.join(name), text).unwrap();
+    }
+}
+
+fn res(v: Value) -> Resource {
+    Resource::from_json(v).unwrap()
+}
+
+fn names(changes: &[Change]) -> Vec<String> {
+    changes
+        .iter()
+        .map(|c| format!("{:?} {} {}", c.operation, c.kind, c.name))
+        .collect()
+}
+
+fn mode_of(m: &ConfigManager, policy: &str) -> Value {
+    m.get(Kind::Policy, policy).unwrap().0["engines"][0]["mode"].clone()
+}
+
+#[test]
+fn first_start_seeds_the_defaults_as_revision_1() {
+    let env = Env::new();
+    let m = env.open();
+    assert_eq!(m.revision(), 1);
+    let rev = m.get_revision(1).unwrap();
+    assert_eq!(rev.cause, Cause::Start);
+    assert_eq!(
+        names(&rev.changes),
+        [
+            "Created EngineConfig ml-default",
+            "Created Policy default",
+            "Created Site default"
+        ]
+    );
+    assert!(rev.resources.iter().all(|r| r["origin"] == "api"));
+    assert!(m.active().load().resolve("any-site").is_some());
+    // Restarting changes nothing and creates no revision.
+    drop(m);
+    let m = env.open();
+    assert_eq!(m.revision(), 1);
+    assert_eq!(m.revisions().len(), 1);
+}
+
+#[test]
+fn defaults_that_do_not_build_are_not_seeded() {
+    let env = Env::new();
+    // Only `noop` is registered: the `ml` default cannot be built.
+    let m = ConfigManager::open(
+        &env.state,
+        &env.files,
+        Registry::builtin(),
+        resource::defaults(),
+    )
+    .unwrap();
+    assert_eq!(m.revision(), 0);
+    assert!(m.revisions().is_empty());
+    assert!(m.active().load().resolve("default").is_none());
+}
+
+#[test]
+fn switch_to_block_and_roll_back_to_revision_1() {
+    let env = Env::new();
+    let m = env.open();
+    let mut policy = m.get(Kind::Policy, "default").unwrap().0;
+    policy["engines"][0]["mode"] = "block".into();
+    let r = m.put(res(policy.clone()), false).unwrap();
+    assert_eq!(r.revision, 2);
+    assert_eq!(names(&r.changes), ["Updated Policy default"]);
+    assert_eq!(mode_of(&m, "default"), "block");
+    // The same write again is a no-op: no revision.
+    let r = m.put(res(policy), false).unwrap();
+    assert_eq!((r.revision, r.changes.len()), (2, 0));
+    // An exception (as labelling would create), then roll back to 1.
+    m.apply(
+        vec![res(
+            json!({"kind": "Exception", "name": "x1", "site": "default", "configs": ["ml-default"],
+                        "match": {"method": "GET"}, "action": "skip_engine"}),
+        )],
+        Cause::Label,
+        false,
+    )
+    .unwrap();
+    assert_eq!(m.revision(), 3);
+    let r = m.rollback(1, false).unwrap();
+    assert_eq!(r.revision, 4);
+    assert_eq!(
+        names(&r.changes),
+        ["Deleted Exception x1", "Updated Policy default"]
+    );
+    assert_eq!(mode_of(&m, "default"), "detect");
+    let rev = m.get_revision(4).unwrap();
+    assert_eq!((rev.cause, rev.source_revision), (Cause::Rollback, Some(1)));
+    assert!(matches!(
+        m.rollback(99, false),
+        Err(WriteError::RevisionNotKept(99))
+    ));
+}
+
+#[test]
+fn invalid_change_sets_change_nothing() {
+    let env = Env::new();
+    let m = env.open();
+    let before = m.active().load_full();
+    let e = m
+        .apply(
+            vec![
+                res(json!({"kind": "Site", "name": "shop", "policy": "strict"})),
+                res(json!({"kind": "EngineConfig", "name": "bad", "engine": "ml", "spec": {"fail": 1}})),
+                res(json!({"kind": "EngineConfig", "name": "gone", "engine": "modsec"})),
+            ],
+            Cause::Apply,
+            false,
+        )
+        .unwrap_err();
+    let WriteError::Invalid(errors) = e else {
+        panic!("{e:?}")
+    };
+    let paths: Vec<&str> = errors.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/resources/0/policy",
+            "/resources/1/spec/fail",
+            "/resources/2/engine"
+        ]
+    );
+    assert!(
+        errors[2]
+            .message
+            .contains("not available in this build (available: ml, noop)"),
+        "{}",
+        errors[2].message
+    );
+    assert!(Arc::ptr_eq(&before, &m.active().load_full()));
+    assert_eq!(m.revision(), 1);
+    // Duplicates in one change set.
+    let site = json!({"kind": "Site", "name": "shop", "policy": "default"});
+    let e = m
+        .apply(vec![res(site.clone()), res(site)], Cause::Apply, false)
+        .unwrap_err();
+    assert!(
+        matches!(e, WriteError::Invalid(ref v) if v[0].path == "/resources/1"),
+        "{e:?}"
+    );
+}
+
+#[test]
+fn dry_run_validates_without_activating() {
+    let env = Env::new();
+    let m = env.open();
+    let r = m
+        .put(
+            res(json!({"kind": "Site", "name": "shop", "policy": "default"})),
+            true,
+        )
+        .unwrap();
+    assert!(r.dry_run);
+    assert_eq!(
+        (r.revision, names(&r.changes)),
+        (1, vec!["Created Site shop".to_owned()])
+    );
+    assert!(m.get(Kind::Site, "shop").is_none());
+    assert_eq!(m.revisions().len(), 1);
+}
+
+#[test]
+fn delete_checks_references() {
+    let env = Env::new();
+    let m = env.open();
+    let e = m.delete(Kind::Policy, "default", false).unwrap_err();
+    assert_eq!(
+        e,
+        WriteError::InUse {
+            kind: Kind::Policy,
+            name: "default".into(),
+            referrers: vec![(Kind::Site, "default".into())]
+        }
+    );
+    assert_eq!(
+        e.to_string(),
+        "cannot delete Policy \"default\": used by Site \"default\""
+    );
+    assert!(matches!(
+        m.delete(Kind::Site, "nope", false),
+        Err(WriteError::NotFound { .. })
+    ));
+    let r = m.delete(Kind::Site, "default", false).unwrap();
+    assert_eq!(names(&r.changes), ["Deleted Site default"]);
+    assert!(m.active().load().resolve("default").is_none());
+}
+
+#[test]
+fn engine_instances_are_reused_while_their_config_is_unchanged() {
+    let env = Env::new();
+    let m = env.open();
+    assert_eq!(env.builds.load(Ordering::Relaxed), 1);
+    m.put(
+        res(json!({"kind": "Site", "name": "shop", "policy": "default", "deadline_ms": 50})),
+        false,
+    )
+    .unwrap();
+    assert_eq!(env.builds.load(Ordering::Relaxed), 1);
+    m.put(
+        res(json!({"kind": "EngineConfig", "name": "ml-default", "engine": "ml", "spec": {"sensitivity": "high"}})),
+        false,
+    )
+    .unwrap();
+    assert_eq!(env.builds.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn file_resources_are_read_only_and_win_clashes() {
+    let env = Env::new();
+    env.write(
+        "10-site.yaml",
+        "kind: Site\nname: shop\npolicy: default\n---\nkind: Site\nname: default\npolicy: default\ndeadline_ms: 30\n",
+    );
+    let m = env.open();
+    let rev = m.get_revision(1).unwrap();
+    let origins: Vec<(String, Value)> = rev
+        .resources
+        .iter()
+        .map(|r| (r["name"].as_str().unwrap().to_owned(), r["origin"].clone()))
+        .collect();
+    assert_eq!(
+        origins,
+        [
+            ("ml-default".to_owned(), json!("api")),
+            ("default".to_owned(), json!("api")),
+            ("default".to_owned(), json!("file")),
+            ("shop".to_owned(), json!("file")),
+        ]
+    );
+    let e = m
+        .put(
+            res(json!({"kind": "Site", "name": "shop", "policy": "default"})),
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(e, WriteError::ReadOnly { ref file, .. } if file.as_ref().unwrap().ends_with("10-site.yaml"))
+    );
+    assert!(matches!(
+        m.delete(Kind::Site, "shop", false),
+        Err(WriteError::ReadOnly { .. })
+    ));
+    let (v, file) = m.get(Kind::Site, "default").unwrap();
+    assert_eq!(
+        (v["deadline_ms"].clone(), v["origin"].clone()),
+        (json!(30), json!("file"))
+    );
+    assert!(file.is_some());
+}
+
+#[test]
+fn reload_validates_files_with_lines_and_keeps_running_config() {
+    let env = Env::new();
+    env.write("a.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    let m = env.open();
+    assert_eq!(m.revision(), 1);
+    env.write(
+        "a.yaml",
+        "kind: Site\nname: shop\npolicy: default\n---\nkind: Site\nname: blog\npolicy: missing\n",
+    );
+    let e = m.reload(false).unwrap_err();
+    let WriteError::Invalid(errors) = &e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0].line, Some(5));
+    assert!(
+        e.to_string()
+            .contains("a.yaml line 5: Site \"blog\" /policy: Policy \"missing\" does not exist"),
+        "{e}"
+    );
+    assert_eq!(m.revision(), 1);
+    env.write(
+        "a.yaml",
+        "kind: Site\nname: shop\npolicy: default\nfail_mod: open\n",
+    );
+    let e = m.reload(false).unwrap_err().to_string();
+    assert!(
+        e.contains("a.yaml line 4: unknown key fail_mod (did you mean fail_mode?)"),
+        "{e}"
+    );
+    env.write(
+        "a.yaml",
+        "kind: Site\nname: shop\npolicy: default\nfail_mode: closed\n",
+    );
+    let r = m.reload(false).unwrap();
+    assert_eq!(
+        (r.revision, names(&r.changes)),
+        (2, vec!["Updated Site shop".to_owned()])
+    );
+    assert_eq!(m.get_revision(2).unwrap().cause, Cause::Reload);
+    // Same files again: nothing changes.
+    assert!(m.reload(false).unwrap().changes.is_empty());
+    // Duplicates across files.
+    env.write("b.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    let e = m.reload(false).unwrap_err().to_string();
+    assert!(
+        e.contains("b.yaml line 1: Site \"shop\" also defined in"),
+        "{e}"
+    );
+}
+
+#[test]
+fn restart_with_changed_or_broken_files() {
+    let env = Env::new();
+    env.write("a.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    drop(env.open());
+    env.write(
+        "a.yaml",
+        "kind: Site\nname: shop\npolicy: default\ndeadline_ms: 40\n",
+    );
+    let m = env.open();
+    assert_eq!(m.revision(), 2);
+    assert_eq!(m.get_revision(2).unwrap().cause, Cause::Start);
+    drop(m);
+    // Broken files at start: the newest revision stays active as it was.
+    env.write("a.yaml", "kind: Site\nname: shop\npolicy: nowhere\n");
+    let m = env.open();
+    assert_eq!(m.revision(), 2);
+    assert_eq!(m.get(Kind::Site, "shop").unwrap().0["deadline_ms"], 40);
+    assert_eq!(
+        m.active().load().resolve("shop").unwrap().deadline(),
+        Duration::from_millis(40)
+    );
+    assert_eq!(m.active().load().revision(), 2);
+}
+
+#[test]
+fn revisions_are_pruned_to_the_last_50() {
+    let env = Env::new();
+    let m = env.open();
+    for i in 0..(KEEP as u32 + 5) {
+        m.put(
+            res(json!({"kind": "Site", "name": "shop", "policy": "default", "deadline_ms": i + 1})),
+            false,
+        )
+        .unwrap();
+    }
+    let revs = m.revisions();
+    assert_eq!(revs.len(), KEEP);
+    assert_eq!(revs[0].revision, KEEP as u64 + 6);
+    assert_eq!(revs[KEEP - 1].revision, 7);
+    let files = std::fs::read_dir(env.state.join("revisions"))
+        .unwrap()
+        .count();
+    assert_eq!(files, KEEP);
+    drop(m);
+    let m = env.open();
+    assert_eq!(m.revisions().len(), KEEP);
+    assert_eq!(m.revision(), KEEP as u64 + 6);
+}
+
+#[test]
+fn a_corrupt_revision_stops_the_start() {
+    let env = Env::new();
+    drop(env.open());
+    std::fs::write(
+        env.state.join("revisions").join(format!("{:020}.json", 1)),
+        b"{",
+    )
+    .unwrap();
+    let e = ConfigManager::open(
+        &env.state,
+        &env.files,
+        registry(&env.builds),
+        resource::defaults(),
+    )
+    .unwrap_err();
+    assert!(e.contains("is corrupt"), "{e}");
+}

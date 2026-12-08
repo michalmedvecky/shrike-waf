@@ -1,0 +1,222 @@
+//! Revisions (spec 6.5, C3 `Revision`): every activated change gets a
+//! number and a full snapshot of the active resources. The last
+//! [`KEEP`] are kept under `state_dir/revisions/`, one JSON file each, in
+//! exactly the shape `GET /v1/revisions/{revision}` returns.
+//!
+//! The api-origin resources have no other store: the active ones are those
+//! of the newest revision.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::resource::{Kind, Origin, Resource};
+use crate::state_fs;
+
+/// How many revisions are kept.
+pub const KEEP: usize = 50;
+
+/// What created a revision (C3 `RevisionSummary.cause`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Cause {
+    /// The configuration loaded at start differed from the last revision
+    /// (or seeded the defaults).
+    Start,
+    /// `SIGHUP` or `POST /v1/reload`.
+    Reload,
+    /// `PUT`, `PATCH` or `DELETE` of one resource.
+    Write,
+    /// `POST /v1/apply`.
+    Apply,
+    /// `POST /v1/revisions/{revision}/rollback`.
+    Rollback,
+    /// Exceptions created by labelling an event.
+    Label,
+}
+
+/// What a write did to one resource (C3 `Change.operation`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    /// The resource is new.
+    Created,
+    /// The resource changed.
+    Updated,
+    /// The resource is gone.
+    Deleted,
+}
+
+/// One changed resource (C3 `Change`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Change {
+    /// The kind.
+    pub kind: Kind,
+    /// The name.
+    pub name: String,
+    /// What happened.
+    pub operation: Operation,
+}
+
+/// A revision with its snapshot (C3 `Revision`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Revision {
+    /// The number, counting up from 1.
+    pub revision: u64,
+    /// When it was activated.
+    pub time: String,
+    /// What created it.
+    pub cause: Cause,
+    /// For `rollback`, the revision rolled back to.
+    pub source_revision: Option<u64>,
+    /// What changed against the previous revision.
+    pub changes: Vec<Change>,
+    /// Every active resource, ordered by kind then name, with `origin`.
+    pub resources: Vec<Value>,
+}
+
+impl Revision {
+    /// The snapshot's resources with their origins.
+    pub fn snapshot(&self) -> Result<Vec<(Resource, Origin)>, String> {
+        self.resources
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let origin = match v.get("origin").and_then(Value::as_str) {
+                    Some("file") => Origin::File,
+                    Some("api") => Origin::Api,
+                    _ => return Err(format!("resources/{i}: missing or unknown origin")),
+                };
+                Resource::from_json(v.clone())
+                    .map(|r| (r, origin))
+                    .map_err(|e| format!("resources/{i}{}: {}", e.path, e.message))
+            })
+            .collect()
+    }
+}
+
+/// The kept revisions on disk, oldest first in memory.
+#[derive(Debug)]
+pub struct RevisionStore {
+    dir: PathBuf,
+    revisions: Vec<Revision>,
+}
+
+fn file_name(n: u64) -> String {
+    format!("{n:020}.json")
+}
+
+impl RevisionStore {
+    /// Opens `state_dir/revisions`, creating it if needed, and reads every
+    /// kept revision. A revision file that cannot be read is an error: the
+    /// daemon refuses to start rather than fall back to an older
+    /// configuration without saying so.
+    pub fn open(state_dir: &Path) -> Result<Self, String> {
+        let dir = state_dir.join("revisions");
+        state_fs::create_dir(&dir)?;
+        let mut numbers = Vec::new();
+        let entries =
+            fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(n) = name
+                .strip_suffix(".json")
+                .and_then(|s| s.parse::<u64>().ok())
+            {
+                numbers.push(n);
+            }
+        }
+        numbers.sort_unstable();
+        let mut revisions = Vec::with_capacity(numbers.len());
+        for n in numbers {
+            let path = dir.join(file_name(n));
+            let text =
+                fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+            let rev: Revision = serde_json::from_slice(&text).map_err(|e| {
+                format!(
+                    "revision file {} is corrupt: {e}; move it out of the way to start",
+                    path.display()
+                )
+            })?;
+            if rev.revision != n {
+                return Err(format!(
+                    "revision file {} holds revision {}",
+                    path.display(),
+                    rev.revision
+                ));
+            }
+            rev.snapshot().map_err(|e| {
+                format!(
+                    "revision file {} is corrupt: {e}; move it out of the way to start",
+                    path.display()
+                )
+            })?;
+            revisions.push(rev);
+        }
+        let mut store = RevisionStore { dir, revisions };
+        store.prune();
+        Ok(store)
+    }
+
+    /// The newest revision.
+    pub fn latest(&self) -> Option<&Revision> {
+        self.revisions.last()
+    }
+
+    /// The revision numbered `n`, if kept.
+    pub fn get(&self, n: u64) -> Option<&Revision> {
+        self.revisions
+            .binary_search_by_key(&n, |r| r.revision)
+            .ok()
+            .map(|i| &self.revisions[i])
+    }
+
+    /// The kept revisions, newest first.
+    pub fn list(&self) -> impl Iterator<Item = &Revision> {
+        self.revisions.iter().rev()
+    }
+
+    /// Writes `rev` durably (temporary file, fsync, rename, fsync of the
+    /// directory), then drops revisions beyond [`KEEP`].
+    pub fn push(&mut self, rev: Revision) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&rev).map_err(|e| e.to_string())?;
+        let path = self.dir.join(file_name(rev.revision));
+        let tmp = self.dir.join(format!(".{}.tmp", file_name(rev.revision)));
+        let write = || -> std::io::Result<()> {
+            let mut f = state_fs::create_file(&tmp)?;
+            f.write_all(&bytes)?;
+            f.write_all(b"\n")?;
+            f.sync_all()?;
+            fs::rename(&tmp, &path)
+        };
+        if let Err(e) = write() {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot write {}: {e}", path.display()));
+        }
+        // Once renamed, the revision is in place and a restart would load
+        // it, so it counts as committed even if the directory fsync fails
+        // (review R6).
+        if let Err(e) = fs::File::open(&self.dir).and_then(|d| d.sync_all()) {
+            tracing::warn!(
+                revision = rev.revision,
+                error = %e,
+                "revision written, but syncing its directory failed"
+            );
+        }
+        self.revisions.push(rev);
+        self.prune();
+        Ok(())
+    }
+
+    fn prune(&mut self) {
+        while self.revisions.len() > KEEP {
+            let old = self.revisions.remove(0);
+            let _ = fs::remove_file(self.dir.join(file_name(old.revision)));
+        }
+    }
+}

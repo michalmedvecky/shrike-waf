@@ -17,8 +17,9 @@
 //!    either [`Step::Done`] with the outcome, or [`Step::NeedBody`].
 //! 3. On `NeedBody`, the daemon fetches the body and calls
 //!    [`Run::request_body`], which runs phase `request_body` and returns the
-//!    outcome. If the deadline passes while waiting for the body, the daemon
-//!    calls [`Run::expire`] instead.
+//!    outcome. The deadline is paused while the daemon waits for the body;
+//!    if no body frame arrives for [`BODY_WAIT`], the daemon calls
+//!    [`Run::expire`] instead.
 //! 4. [`Run::finish`] hands over the [`Report`] (for the event and metrics)
 //!    and an [`Observer`] that runs phase `log` off the request path.
 //!
@@ -71,6 +72,12 @@ pub use exception::{
 
 /// The default transaction deadline (spec 3.6, `Site.deadline_ms`).
 pub const DEFAULT_DEADLINE: Duration = Duration::from_millis(20);
+/// The idle limit while waiting for the request body after
+/// [`Step::NeedBody`] (spec 3.6): the longest gap before the first body
+/// frame and between two body frames, like nginx's `client_body_timeout`.
+/// The deadline is paused during the wait; past this limit the daemon calls
+/// [`Run::expire`].
+pub const BODY_WAIT: Duration = Duration::from_secs(60);
 /// The default largest body prefix inspected (`Policy.body.max_bytes`).
 pub const DEFAULT_BODY_MAX_BYTES: u64 = 131_072;
 /// The default status of a block response (`Policy.block.status`).
@@ -352,6 +359,7 @@ impl Site {
             received,
             current: None,
             deadline: received + self.deadline,
+            paused: None,
             entries,
             field_skips,
             records: Vec::with_capacity(self.policy.entries.len()),
@@ -476,6 +484,8 @@ pub struct Run {
     /// after the call only if its future was dropped mid-call.
     current: Option<(usize, Phase, Instant)>,
     deadline: Instant,
+    /// When the deadline was paused for the body wait (after `NeedBody`).
+    paused: Option<Instant>,
     entries: Vec<EntryState>,
     /// Indices into `site.exceptions` of matched `skip_engine` exceptions
     /// with a field condition.
@@ -511,9 +521,22 @@ impl Run {
         self.revision
     }
 
-    /// When the transaction's deadline passes.
+    /// When the transaction's deadline passes. While the deadline is paused
+    /// for the body wait, the answer is the deadline if the body arrived
+    /// now: the budget left is kept, not spent.
     pub fn deadline(&self) -> Instant {
-        self.deadline
+        match self.paused {
+            Some(at) => self.deadline + at.elapsed(),
+            None => self.deadline,
+        }
+    }
+
+    /// Ends the body-wait pause: the time spent waiting moves the deadline
+    /// later by as much.
+    fn resume_deadline(&mut self) {
+        if let Some(at) = self.paused.take() {
+            self.deadline += at.elapsed();
+        }
     }
 
     /// The outcome, once the pipeline has ended.
@@ -543,6 +566,9 @@ impl Run {
             && let Some(max_bytes) = self.site.policy.body_max_bytes()
             && self.wants(Phase::RequestBody)
         {
+            // Spec 3.6: the deadline measures engine time, not the client's
+            // upload; it is paused until the body arrives.
+            self.paused = Some(Instant::now());
             return Step::NeedBody { max_bytes };
         }
         Step::Done(self.end().clone())
@@ -551,15 +577,19 @@ impl Run {
     /// Sets the body on `tx` and runs phase `request_body`. Returns the
     /// outcome; the pipeline has ended.
     ///
-    /// Needs a tokio runtime with the time driver enabled. Bound the wait
-    /// for the body with [`deadline`](Self::deadline) and call
+    /// The deadline is paused from [`Step::NeedBody`] until this call, so
+    /// the engines get the budget that was left when the body was asked
+    /// for. Bound the wait for each body frame with [`BODY_WAIT`] and call
     /// [`expire`](Self::expire) instead when it passes.
+    ///
+    /// Needs a tokio runtime with the time driver enabled.
     pub async fn request_body(
         &mut self,
         tx: &mut Transaction,
         body: Bytes,
         state: BodyState,
     ) -> Outcome {
+        self.resume_deadline();
         if self.outcome.is_none() {
             tx.set_body(body, state);
             self.run_phase(Phase::RequestBody, tx).await;
@@ -572,6 +602,7 @@ impl Run {
     /// applies with reason `deadline`. Returns the outcome; does nothing if
     /// the pipeline had already ended.
     pub fn expire(&mut self) -> Outcome {
+        self.paused = None;
         self.settle_interrupted();
         if self.outcome.is_none() {
             self.fail(FailureReason::Deadline);
