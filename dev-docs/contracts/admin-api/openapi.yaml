@@ -2572,9 +2572,11 @@ components:
         engines see, never the raw target. `exact` compares the whole path,
         `prefix` its beginning, `pattern` the whole path where `*` matches
         any run of characters, `/` included. A path that contains a `.` or
-        `..` segment never matches an exception, so such a request is always
-        inspected (otherwise `/health/../admin` would match prefix
-        `/health/`).
+        `..` segment never matches (segments split at `/` and `\`, each cut
+        at its first `;`), so such a request is always inspected (otherwise
+        `/health/../admin` or `/health/..;/admin` would match prefix
+        `/health/`). `value` is at most 2048 bytes of UTF-8; `maxLength` is
+        only the character upper bound.
       type: object
       required: [kind, value]
       properties:

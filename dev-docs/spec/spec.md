@@ -183,7 +183,7 @@ Pipeline rules:
 
 - Each transaction has a deadline inside `shriked`, default 20 ms from receipt of the headers, configurable per site.
 - When the deadline passes, `shriked` stops waiting for engines and answers according to the site's fail mode: `open` (allow, default) or `closed` (block with status 503). The event records reason `deadline`.
-- An engine that returns an error or panics is treated the same way with reason `engine_error`. A panic in one engine MUST NOT take down the daemon.
+- An engine that returns an error, panics, or reports `failed` health is recorded with reason `engine_error` (or `overloaded`), and the pipeline continues, so a later engine can still enforce a verdict. If none does, the site's fail mode applies when the pipeline ends, with the first failure's reason. This holds for engines in `detect` mode too. An answer that arrives after the deadline is discarded and treated as `deadline`. A panic in one engine MUST NOT take down the daemon. See decision 0007.
 - The connector has its own, longer timeout for the case that `shriked` does not answer at all (section 8).
 
 ## 4. Engine interface
