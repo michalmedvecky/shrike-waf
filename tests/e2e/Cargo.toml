@@ -1,0 +1,24 @@
+[package]
+name = "shrike-e2e"
+description = "End-to-end tests of the nginx connector, with a test peer that speaks the daemon side of the protocol."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[features]
+# Runs tests/nginx.rs against a real nginx and the built module. Needs
+# SHRIKE_NGINX_BIN and SHRIKE_NGINX_MODULE; see README.md.
+nginx = []
+
+[dependencies]
+shrike-proto = { path = "../../crates/shrike-proto" }
+
+[[test]]
+name = "nginx"
+required-features = ["nginx"]
+
+[lints]
+workspace = true
