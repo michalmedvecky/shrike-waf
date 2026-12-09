@@ -7,11 +7,12 @@ use std::io::Read;
 use std::os::unix::fs::PermissionsExt;
 use std::time::Duration;
 
-use common::{TempDir, report, settings, tx};
+use common::{TempDir, report, report_with, settings, tx, tx_with};
 use flate2::read::GzDecoder;
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
-use shrike_events::export::{ExportOptions, export};
+use shrike_core::{FieldRef, Finding, LocationKind, Score};
+use shrike_events::export::{ExportOptions, export, for_export};
 use shrike_events::{Event, EventStore, Filter, Label, Recorder, db_path, time};
 
 /// Writes `n` events (ids from `first`) and moves their commit time back by
@@ -100,8 +101,12 @@ fn layout_and_manifest() {
             .iter()
             .all(|e| e.body.prefix == b"user=a&password=__redacted_7__")
     );
-    // The record is exactly what the store returns for the event.
-    let got = store.get(events[0].id).unwrap().unwrap().event;
+    // The record is what the store returns for the event, with the export's
+    // changes (C7 product owner decisions 1 and 4) and nothing else.
+    let mut got = store.get(events[0].id).unwrap().unwrap().event;
+    assert_eq!(got.client, Some("203.0.113.7:5000".parse().unwrap()));
+    for_export(&mut got);
+    assert_eq!(got.client, Some("203.0.113.0:5000".parse().unwrap()));
     assert_eq!(got.to_json(), events[0].to_json());
 
     // The directory must not exist.
@@ -164,4 +169,109 @@ fn failures_leave_nothing() {
     let o = opts(&dir, "out", Some(time::now_ms()), None);
     assert!(export(&o).unwrap_err().contains("--since"));
     assert!(!o.out.exists());
+}
+
+/// C7 product owner decisions 1 and 4: the store keeps addresses and the
+/// evidence of a redacted field; the export truncates every client address
+/// and carries no evidence.
+#[test]
+fn exports_truncate_addresses_and_drop_evidence() {
+    let dir = TempDir::new("truncate");
+    let path = db_path(&dir.0);
+    let (rec, _) = Recorder::start(&path, &settings());
+    let t = tx_with(
+        1,
+        b"user=a&password=hunter2",
+        &[
+            ("X-Forwarded-For", "198.51.100.23, 2001:db8:aa:bb::7"),
+            ("x-real-ip", "198.51.100.23"),
+            ("True-Client-IP", "198.51.100.23"),
+            ("CF-Connecting-IP", "[2001:db8:aa:bb::7]:443"),
+            (
+                "Forwarded",
+                "for=198.51.100.23;proto=https, for=\"[2001:db8:aa:bb::7]\"",
+            ),
+            ("X-Other", "198.51.100.23"),
+        ],
+        Some("192.0.2.200:40000".parse().unwrap()),
+    );
+    let finding = |kind, name: &'static str, range| {
+        Finding::new(
+            FieldRef::new(kind, name).unwrap(),
+            "sqli",
+            Score::new(0.9).unwrap(),
+            range,
+        )
+        .unwrap()
+    };
+    let findings = vec![
+        finding(LocationKind::Form, "password", 0..3),
+        finding(LocationKind::Query, "q", 0..1),
+    ];
+    rec.record(&t, &report_with(true, findings));
+    assert!(rec.flush(Duration::from_secs(10)));
+    drop(rec);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE events SET stored_at = ?1",
+            [time::now_ms() - 300_000],
+        )
+        .unwrap();
+
+    let store = EventStore::open(&path).unwrap();
+    let stored = store.list(&Filter::default(), None, 1).unwrap().items[0].id;
+    let stored = store.get(stored).unwrap().unwrap().event;
+    assert_eq!(stored.client, Some("203.0.113.7:5000".parse().unwrap()));
+    assert_eq!(stored.peer, Some("192.0.2.200:40000".parse().unwrap()));
+    let evidence = |e: &Event| {
+        e.decisions[0].decision.as_ref().unwrap().findings[0]
+            .evidence
+            .clone()
+    };
+    assert_eq!(
+        evidence(&stored).map(|e| e.bytes),
+        Some(b"hunter2".to_vec()),
+        "the store keeps the evidence of a redacted field"
+    );
+
+    let o = opts(&dir, "out", None, None);
+    assert_eq!(export(&o).unwrap().event_count, 1);
+    let e = &lines(&o.out)[0];
+    assert_eq!(e.client, Some("203.0.113.0:5000".parse().unwrap()));
+    assert_eq!(e.peer, Some("192.0.2.0:40000".parse().unwrap()));
+    let header = |name: &str| {
+        let h = e
+            .headers
+            .iter()
+            .find(|h| h.name == name.as_bytes())
+            .unwrap();
+        String::from_utf8(h.value.clone().unwrap()).unwrap()
+    };
+    assert_eq!(header("X-Forwarded-For"), "198.51.100.0, 2001:db8:aa::");
+    assert_eq!(header("x-real-ip"), "198.51.100.0");
+    assert_eq!(header("True-Client-IP"), "198.51.100.0");
+    assert_eq!(header("CF-Connecting-IP"), "[2001:db8:aa::]:443");
+    assert_eq!(
+        header("Forwarded"),
+        "for=198.51.100.0;proto=https, for=\"[2001:db8:aa::]\""
+    );
+    assert_eq!(
+        header("X-Other"),
+        "198.51.100.23",
+        "only the listed headers"
+    );
+    for d in &e.decisions {
+        for f in &d.decision.as_ref().unwrap().findings {
+            assert!(f.evidence.is_none(), "no evidence in an export");
+        }
+    }
+    let text = {
+        let mut gz = GzDecoder::new(std::fs::File::open(o.out.join("events.jsonl.gz")).unwrap());
+        let mut t = String::new();
+        gz.read_to_string(&mut t).unwrap();
+        t
+    };
+    assert!(!text.contains("evidence"), "{text}");
+    assert!(!text.contains("bb::7"), "{text}");
 }

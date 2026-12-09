@@ -203,11 +203,19 @@ pub struct Events {
     pub capture_body_bytes: u32,
     /// Fraction of clean requests stored.
     pub clean_sample_ratio: f64,
-    /// The redaction rule set; only `default` exists.
+    /// The redaction rule set: `default`, or `none` for lab and honeypot
+    /// instances only (C7 product owner decision 5).
     pub redaction: String,
     /// Extra sensitive-name strings, added to the default list of contract
     /// C7.
     pub redact_names: Vec<String>,
+}
+
+impl Events {
+    /// `events.redaction: none`: nothing is redacted or withheld.
+    pub fn redaction_off(&self) -> bool {
+        self.redaction == "none"
+    }
 }
 
 impl Default for Events {
@@ -416,9 +424,9 @@ impl DaemonConfig {
                 ));
             }
         }
-        if self.events.redaction != "default" {
+        if !matches!(self.events.redaction.as_str(), "default" | "none") {
             return Err(format!(
-                "events.redaction {:?} is unknown (the only rule set is default)",
+                "events.redaction {:?} is unknown (use default, or none on a lab or honeypot instance)",
                 self.events.redaction
             ));
         }
@@ -526,8 +534,21 @@ events:
         assert!(e.0.contains("instance.name"), "{e}");
         let e = parse("runtime: {worker_threads: 0}\n").unwrap_err();
         assert!(e.0.contains("line 1"), "{e}");
-        let e = parse("events: {redaction: none}\n").unwrap_err();
+        let e = parse("events: {redaction: off}\n").unwrap_err();
         assert!(e.0.contains("events.redaction"), "{e}");
+        assert!(
+            !parse("events: {redaction: default}\n")
+                .unwrap()
+                .events
+                .redaction_off()
+        );
+        assert!(
+            parse("events: {redaction: none}\n")
+                .unwrap()
+                .events
+                .redaction_off()
+        );
+        assert!(!DaemonConfig::default().events.redaction_off());
         let c = parse("events: {redact_names: [pin, iban]}\n").unwrap();
         assert_eq!(c.events.redact_names, ["pin", "iban"]);
         for bad in ["[\"\"]", "[\"_-\"]", "[\"caf\u{e9}\"]"] {

@@ -42,11 +42,22 @@ pub fn settings() -> Settings {
         capture_body_bytes: 8192,
         clean_sample_ratio: 0.0,
         redact_names: Vec::new(),
+        redaction_off: false,
     }
 }
 
 /// A form login transaction with a unique id.
 pub fn tx(n: u64, body: &[u8]) -> Transaction {
+    tx_with(n, body, &[], None)
+}
+
+/// [`tx`] with extra headers and a socket peer.
+pub fn tx_with(
+    n: u64,
+    body: &[u8],
+    extra: &[(&'static str, &'static str)],
+    peer: Option<std::net::SocketAddr>,
+) -> Transaction {
     let mut r = Request::new(
         Bytes::from_static(b"POST"),
         Bytes::from_static(b"/login?q=1"),
@@ -62,6 +73,10 @@ pub fn tx(n: u64, body: &[u8]) -> Transaction {
             value: Bytes::from_static(b"sid=abc"),
         },
     ];
+    r.headers.extend(extra.iter().map(|(n, v)| Header {
+        name: Bytes::from_static(n.as_bytes()),
+        value: Bytes::from_static(v.as_bytes()),
+    }));
     r.has_body = true;
     let mut id = [0u8; 16];
     let now = shrike_events::time::now_ms();
@@ -71,7 +86,7 @@ pub fn tx(n: u64, body: &[u8]) -> Transaction {
         TransactionId::from_bytes(id),
         Arc::from("default"),
         Client {
-            peer: None,
+            peer,
             address: Some("203.0.113.7:5000".parse().unwrap()),
         },
         r,
@@ -82,14 +97,8 @@ pub fn tx(n: u64, body: &[u8]) -> Transaction {
 
 /// A report with one finding on the query (a detection) or none (clean).
 pub fn report(detection: bool) -> Report {
-    let mut d = Decision::new(
-        Verdict::Pass,
-        Score::new(if detection { 0.9 } else { 0.1 }).unwrap(),
-        Reason::from_static("ml.sqli"),
-        "SQL injection",
-    );
-    if detection {
-        d.findings.push(
+    let findings = if detection {
+        vec![
             Finding::new(
                 FieldRef::new(LocationKind::Query, "q").unwrap(),
                 "sqli",
@@ -97,8 +106,22 @@ pub fn report(detection: bool) -> Report {
                 0..1,
             )
             .unwrap(),
-        );
-    }
+        ]
+    } else {
+        Vec::new()
+    };
+    report_with(detection, findings)
+}
+
+/// A report whose decision carries `findings`.
+pub fn report_with(detection: bool, findings: Vec<Finding>) -> Report {
+    let mut d = Decision::new(
+        Verdict::Pass,
+        Score::new(if detection { 0.9 } else { 0.1 }).unwrap(),
+        Reason::from_static("ml.sqli"),
+        "SQL injection",
+    );
+    d.findings = findings;
     Report {
         site: Arc::from("default"),
         revision: 1,

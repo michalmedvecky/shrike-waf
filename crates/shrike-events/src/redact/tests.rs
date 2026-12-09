@@ -1207,3 +1207,78 @@ fn randomised_secrets_never_stored() {
     // The findings did produce evidence, so the windows were checked.
     assert!(evidence_seen > 250, "{evidence_seen}");
 }
+
+/// `events.redaction: none` (C7 product owner decision 5): nothing is
+/// replaced or withheld, every body byte up to the capture size is stored,
+/// and the evidence rules are unchanged.
+#[test]
+fn redaction_off_stores_everything_and_keeps_the_evidence_rules() {
+    let off = Redactor::off(32);
+    assert!(off.is_off() && !red().is_off());
+    assert!(!off.is_sensitive(b"password") && !off.is_sensitive(&[b'a'; 5000]));
+
+    // A form body with raw JSON bytes, a password, userinfo, a URL header
+    // with a token, a sensitive header and a cookie.
+    let body = b"{\"password\":\"' or 1=1\"}&token=abc";
+    let t = tx(
+        "http://u:pw@h/login?password=' or 1=1",
+        &[
+            FORM,
+            ("Authorization", "Bearer secret"),
+            ("Referer", "https://h/x?token=t0k"),
+            ("Cookie", "sid=' or 1=1"),
+        ],
+        body,
+        BodyState::Complete,
+    );
+    let r = off
+        .event(
+            &t,
+            &report(vec![
+                finding(LocationKind::Query, "password", 0..4),
+                finding(LocationKind::Cookie, "sid", 0..4),
+            ]),
+            false,
+        )
+        .event;
+    assert_eq!(r.target, b"http://u:pw@h/login?password=' or 1=1");
+    for h in &r.headers {
+        assert!(h.value.is_some() && h.redacted_bytes.is_none());
+    }
+    assert_eq!(
+        r.headers[2].value.as_deref(),
+        Some(&b"https://h/x?token=t0k"[..])
+    );
+    assert_eq!(r.body.prefix, &body[..32]);
+    assert!(!r.flags.iter().any(|f| f == "body_withheld"));
+    let findings = &r.decisions[0].decision.as_ref().unwrap().findings;
+    assert_eq!(findings[0].field.name(), &b"password"[..]);
+    // The query value is readable in the record: no evidence, as always.
+    assert!(findings[0].evidence.is_none());
+    // Cookies never get evidence, whatever the redaction.
+    assert!(findings[1].evidence.is_none());
+
+    // A field beyond the prefix still gets its window.
+    let long = format!("a={}&b=' or 1=1", "x".repeat(40));
+    let t = tx("/", &[FORM], long.as_bytes(), BodyState::Complete);
+    let r = off
+        .event(
+            &t,
+            &report(vec![finding(LocationKind::Form, "b", 0..4)]),
+            false,
+        )
+        .event;
+    assert_eq!(evidence(&r).unwrap().bytes, b"' or 1=1");
+
+    // The same transaction with the default rules is redacted and withheld.
+    let t = tx(
+        "http://u:pw@h/login?password=x",
+        &[FORM, ("Authorization", "Bearer secret")],
+        body,
+        BodyState::Complete,
+    );
+    let r = event(&t, Vec::new());
+    assert!(r.flags.iter().any(|f| f == "body_withheld"));
+    assert!(r.headers[1].value.is_none());
+    assert!(!s(&r.target).contains("pw"));
+}

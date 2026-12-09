@@ -98,6 +98,13 @@ Redaction runs once, in `ReportSink::record`, before the event is queued
 (spec 6.7). Nothing unredacted is queued, stored, returned by the API or
 exported. It is never undone.
 
+With `events.redaction: none` (C4; lab and honeypot instances only,
+product owner decision 5 below) nothing in this section applies except
+"Evidence": no name is sensitive, no userinfo or URL value is replaced, no
+body is withheld, and the body prefix holds every byte up to
+`capture_body_bytes`. The evidence rules stay as they are, and exports still
+truncate addresses and drop evidence.
+
 ### Sensitive names
 
 A name is compared after removing `-` and `_` and folding ASCII case. It is
@@ -330,8 +337,28 @@ DIR/
 **`events.jsonl.gz`** is gzip-compressed JSON Lines: one C3 `Event` per
 line, compact, UTF-8, each line ending in `\n`, in commit order (`stored_at`,
 then `id`), which is close to but not exactly `time` order. The label is
-the one at export time. Each event is exactly what `GET /v1/events/{id}`
-returns, so the C3 schema validates it.
+the one at export time. Each event is what `GET /v1/events/{id}` returns,
+with two changes (product owner decisions 1 and 4, below), so the C3 schema
+still validates it:
+
+- **Addresses truncated.** `client.address` and `peer.address` are cut to
+  their network: IPv4 /24 and IPv6 /48, host bits zeroed; an IPv4-mapped
+  IPv6 address is cut as IPv4. Ports are kept: they name no host. In the
+  values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP` and
+  `CF-Connecting-IP` (names without case), each comma-separated node is
+  cut the same way, keeping its form (`a.b.c.d`, `a.b.c.d:port`, IPv6,
+  `[IPv6]` and `[IPv6]:port`) and the spacing around it. In `Forwarded`,
+  the value of each `for=` parameter (quoted or not) is cut; other
+  parameters stay. A node that is `unknown` or an RFC 7239 obfuscated name
+  (`_` then letters, digits, `.`, `_`, `-`) is kept; any other node that
+  does not parse as an address could still hide one, so it is replaced by
+  the placeholder for its length. Other headers are not touched.
+- **No evidence.** No finding carries `evidence_base64` or
+  `evidence_offset`. Evidence is stored only where the field is not
+  readable in the record, which is almost always a redacted or withheld
+  field; the few other cases (a field beyond the body prefix, the query
+  overflow) are dropped too, so that an export never needs a per-field
+  judgement.
 
 **`manifest.json`**:
 
@@ -381,7 +408,8 @@ value replaced by the placeholder for its `redacted_bytes`) and the bytes
 of `prefix_base64` as the body. Pass body state `truncated` when the prefix
 is shorter than `size_bytes`, `complete` when it is not, and no body when
 `body.state` is `none` or the flag `body_withheld` is set. Findings whose
-field is then missing or unreadable carry `evidence_*`, as promised above.
+field is then missing or unreadable carry no evidence in an export (above):
+the pipeline uses their class, score and range only.
 
 ### Versioning
 

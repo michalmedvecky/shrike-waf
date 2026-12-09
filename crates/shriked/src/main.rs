@@ -100,7 +100,7 @@ async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
         Err(e) => return cannot_start(&e, None, None, events).await,
     };
     // The admin API and metrics (W6).
-    let api = match api::start(&cfg, &daemon).await {
+    let api = match api::start(&cfg, &daemon, Some(events.clone())).await {
         Ok(a) => a,
         Err(e) => return cannot_start(&e, Some(daemon), None, events).await,
     };
@@ -114,6 +114,7 @@ async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
             _ = int.recv() => break,
             _ = hup.recv() => {
                 notify::notify("RELOADING=1");
+                events.warn_if_unredacted();
                 let _ = daemon.reload().await;
                 notify::notify("READY=1");
             }

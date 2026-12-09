@@ -30,6 +30,7 @@ impl ReportSink for Recorder {
 pub struct Events {
     recorder: Arc<Recorder>,
     store: Option<Arc<EventStore>>,
+    redaction_off: bool,
 }
 
 impl Events {
@@ -45,6 +46,7 @@ impl Events {
             capture_body_bytes: e.capture_body_bytes as usize,
             clean_sample_ratio: e.clean_sample_ratio,
             redact_names: e.redact_names.clone(),
+            redaction_off: e.redaction_off(),
         };
         let (recorder, err) = Recorder::start(&path, &settings);
         if let Some(err) = err {
@@ -61,9 +63,29 @@ impl Events {
                 }
             }
         };
-        Events {
+        let events = Events {
             recorder: Arc::new(recorder),
             store,
+            redaction_off: e.redaction_off(),
+        };
+        events.warn_if_unredacted();
+        events
+    }
+
+    /// `events.redaction: none` is set: the gauge
+    /// `shrike_events_redaction_disabled` reads 1 (C8).
+    pub fn redaction_off(&self) -> bool {
+        self.redaction_off
+    }
+
+    /// Logs an error while `events.redaction: none` is set; called at start
+    /// and at every reload (C7 product owner decision 5), so the setting
+    /// cannot go unnoticed on a live site.
+    pub fn warn_if_unredacted(&self) {
+        if self.redaction_off {
+            tracing::error!(
+                "events.redaction is none: events are stored without redaction or withholding; use it only on a lab or honeypot instance where no real user's data flows"
+            );
         }
     }
 

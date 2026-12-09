@@ -69,7 +69,9 @@ impl Env {
             limits: common::test_limits(),
         };
         let daemon = Daemon::start(&config, options).await.unwrap();
-        let server = api::start_with(&config, &daemon, builtin).await.unwrap();
+        let server = api::start_with(&config, &daemon, None, builtin)
+            .await
+            .unwrap();
         let token = match config.api.auth {
             ApiAuth::Token => std::fs::read_to_string(&config.api.token_file)
                 .unwrap()
@@ -1087,7 +1089,7 @@ async fn tls_is_refused_until_supported() {
         limits: common::test_limits(),
     };
     let daemon = Daemon::start(&config, options).await.unwrap();
-    let e = api::start(&config, &daemon).await.unwrap_err();
+    let e = api::start(&config, &daemon, None).await.unwrap_err();
     assert!(e.contains("api.tls"), "{e}");
     daemon.stop().await;
     let _ = std::fs::remove_dir_all(&dir);

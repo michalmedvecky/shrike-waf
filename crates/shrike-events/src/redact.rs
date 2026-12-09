@@ -112,6 +112,9 @@ pub struct Redactor {
     /// The sensitive strings, compared form: lowercase, without `-` and `_`.
     names: Vec<Vec<u8>>,
     capture_body_bytes: usize,
+    /// `events.redaction: none` (C7 product owner decision 5): nothing is
+    /// replaced or withheld; the evidence rules stay.
+    off: bool,
 }
 
 /// Lowercase ASCII without `-` and `_`: the form names are compared in.
@@ -148,7 +151,25 @@ impl Redactor {
         Redactor {
             names,
             capture_body_bytes,
+            off: false,
         }
+    }
+
+    /// `events.redaction: none`, for lab and honeypot instances only (C7
+    /// product owner decision 5): no name is sensitive, no userinfo or URL
+    /// value is replaced, no body is withheld, and every body byte up to
+    /// `capture_body_bytes` is stored. The evidence rules are unchanged.
+    pub fn off(capture_body_bytes: usize) -> Self {
+        Redactor {
+            names: Vec::new(),
+            capture_body_bytes,
+            off: true,
+        }
+    }
+
+    /// Whether this is [`Redactor::off`].
+    pub fn is_off(&self) -> bool {
+        self.off
     }
 
     /// The body prefix size.
@@ -161,6 +182,9 @@ impl Redactor {
     /// than [`MAX_NAME`] is unchecked and counts as sensitive. No
     /// allocation; at most [`MAX_NAME`] times the strings' total length.
     pub fn is_sensitive(&self, name: &[u8]) -> bool {
+        if self.off {
+            return false;
+        }
         if name.len() > MAX_NAME {
             return true;
         }
@@ -193,6 +217,9 @@ impl Redactor {
     /// Whether a raw header name is sensitive; header names are decoded like
     /// values (C5) before they are compared.
     fn header_sensitive(&self, raw: &[u8]) -> bool {
+        if self.off {
+            return false;
+        }
         if raw.len() > MAX_NAME {
             return true;
         }
@@ -214,14 +241,16 @@ impl Redactor {
         debug_assert!(has_spans, "a normalised view without spans");
 
         let mut work = Work::default();
-        if has_spans {
+        if self.off {
+            // `events.redaction: none`: nothing to collect.
+        } else if has_spans {
             self.collect(view, &mut work);
         } else if let Some(q) = request.target.iter().position(|&b| b == b'?') {
             // A view without spans cannot be checked: the whole query goes.
             work.target.push(Repl::plain(q + 1..request.target.len()));
             work.body_unchecked = true;
         }
-        let mut has_userinfo = userinfo(&request.target, &mut work.target);
+        let mut has_userinfo = !self.off && userinfo(&request.target, &mut work.target);
         let (target, target_done) = apply(&request.target, &mut work.target, usize::MAX);
 
         // Headers.
@@ -235,7 +264,7 @@ impl Redactor {
                     value: None,
                     redacted_bytes: Some(h.value.len()),
                 });
-            } else if is_url_value(&h.value) {
+            } else if !self.off && is_url_value(&h.value) {
                 let value = self.url_value(&h.value);
                 if value != h.value[..] {
                     header_state[i] = HeaderState::Altered;
@@ -259,9 +288,10 @@ impl Redactor {
         let state = tx.body_state();
         let has_body = state != BodyState::None && !body.is_empty();
         let mut withheld = has_body
+            && !self.off
             && normaliser::body_has_names(request)
             && (work.body_unchecked || !normaliser::body_coding_known(request));
-        let form = has_body && normaliser::body_is_form(request);
+        let form = has_body && !self.off && normaliser::body_is_form(request);
         let (mut prefix, mut body_done, mut consumed) = if !has_body || withheld {
             (Vec::new(), Vec::new(), 0)
         } else {
@@ -298,7 +328,9 @@ impl Redactor {
             .filter(|f| f.kind == LocationKind::Path)
             .map(|f| {
                 let mut r = Vec::new();
-                has_userinfo |= userinfo(&f.decoded, &mut r);
+                if !self.off {
+                    has_userinfo |= userinfo(&f.decoded, &mut r);
+                }
                 apply(&f.decoded, &mut r, usize::MAX).0
             })
             .unwrap_or_default();
@@ -669,7 +701,7 @@ impl EvidenceCtx<'_> {
         );
         // A name at the length limit was cut (or nearly): the full name was
         // too long to check, so it is not stored either.
-        let long = field.name().len() + 4 > MAX_NAME;
+        let long = !self.redactor.off && field.name().len() + 4 > MAX_NAME;
         if ((self.withheld || tainted) && body_kind || long) && !field.name().is_empty() {
             let name = placeholder(field.name().len());
             if let Ok(r) = FieldRef::new(field.kind(), name.into_bytes()) {

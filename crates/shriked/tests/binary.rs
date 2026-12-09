@@ -133,6 +133,23 @@ async fn binary_serves_reloads_and_stops() {
     );
     assert!(status.starts_with("HTTP/1.1 200"), "{status}");
     assert!(!status.contains(token.trim()), "the API returned the token");
+    // The event store's series (C8), with redaction on.
+    let metrics = get(
+        "/metrics",
+        &format!("Authorization: Bearer {}\r\n", token.trim()),
+    );
+    assert!(
+        metrics.contains("\nshrike_events_written_total "),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("\nshrike_events_dropped_total{reason=\"queue_full\"} 0"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("\nshrike_events_redaction_disabled 0"),
+        "{metrics}"
+    );
 
     // SIGHUP picks up the changed file.
     std::fs::write(resources.join("a.yaml"), site("block")).unwrap();
@@ -172,6 +189,11 @@ async fn binary_serves_reloads_and_stops() {
         "{}",
         seen.join("\n")
     );
+    assert!(
+        !seen.iter().any(|l| l.contains(REDACTION_NONE)),
+        "{}",
+        seen.join("\n")
+    );
     for l in &seen {
         let v: serde_json::Value = serde_json::from_str(l).unwrap_or_else(|e| panic!("{e}: {l}"));
         for key in ["time", "level", "msg"] {
@@ -183,6 +205,95 @@ async fn binary_serves_reloads_and_stops() {
         );
         assert!(!l.contains(token.trim()), "the token in the log: {l}");
     }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+const REDACTION_NONE: &str = "events.redaction is none";
+
+/// `events.redaction: none` (C7 product owner decision 5): an error line at
+/// start and at every reload (SIGHUP and the API), and the gauge reads 1.
+#[tokio::test(flavor = "multi_thread")]
+async fn redaction_none_is_logged_at_every_start_and_reload() {
+    let dir = testdir();
+    let resources = dir.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let config = dir.join("shriked.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\napi:\n  listen: 127.0.0.1:0\n  auth: none\nevents:\n  redaction: none\n",
+            dir.join("s.sock").display(),
+            resources.display(),
+            dir.join("state").display(),
+        ),
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shriked"))
+        .arg("--config")
+        .arg(&config)
+        .env_remove("NOTIFY_SOCKET")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines() {
+            if tx.send(l.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    wait_for(&lines, &mut seen, "shriked started");
+    let listen = seen
+        .iter()
+        .find(|l| l.contains("admin API listening"))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v["listen"].as_str().map(str::to_owned))
+        .unwrap();
+    let request = |line: &str| {
+        let mut s = std::net::TcpStream::connect(&listen).unwrap();
+        write!(
+            s,
+            "{line} HTTP/1.1\r\nHost: {listen}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let metrics = request("GET /metrics");
+    assert!(
+        metrics.contains("\nshrike_events_redaction_disabled 1"),
+        "{metrics}"
+    );
+    let count = |seen: &[String]| {
+        seen.iter()
+            .filter(|l| l.contains(REDACTION_NONE) && l.contains("\"level\":\"error\""))
+            .count()
+    };
+    assert_eq!(count(&seen), 1, "{}", seen.join("\n"));
+
+    signal(&child, "HUP");
+    wait_for(&lines, &mut seen, "resources reloaded");
+    assert_eq!(count(&seen), 2, "{}", seen.join("\n"));
+    let reload = request("POST /v1/reload");
+    assert!(reload.starts_with("HTTP/1.1 200"), "{reload}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while count(&seen) < 3 {
+        assert!(Instant::now() < deadline, "{}", seen.join("\n"));
+        if let Ok(l) = lines.recv_timeout(Duration::from_millis(100)) {
+            seen.push(l);
+        }
+    }
+
+    signal(&child, "TERM");
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+    seen.extend(lines.try_iter());
+    assert_eq!(count(&seen), 3, "{}", seen.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

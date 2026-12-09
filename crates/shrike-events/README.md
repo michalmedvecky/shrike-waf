@@ -34,6 +34,8 @@ Recorder::record(tx, report)
   body). A structured body that could not be split (content-coded, a
   flagged charset, a parse that stopped early, a form body with raw `"{}<`,
   space, CR or LF, a name too long to check) is withheld.
+  `Redactor::off` is `events.redaction: none` (lab and honeypot only):
+  nothing is replaced or withheld, the evidence rules stay.
 - `queue.rs`: `Recorder`, the queue (4096 events in the channel plus the
   writer's batch, 64 MiB), the writer thread, `Counters` (C8:
   `shrike_events_written_total`, `shrike_events_dropped_total{reason}`).
@@ -45,6 +47,9 @@ Recorder::record(tx, report)
 - `store.rs`: schema, `Writer` (insert, retention, size cap through
   `max_page_count`) and `EventStore` (the read side).
 - `export.rs`: the export directory (`manifest.json`, `events.jsonl.gz`).
+  `for_export` truncates `client`, `peer` and the forwarding headers'
+  addresses (IPv4 /24, IPv6 /48) and drops every finding's evidence (C7
+  product owner decisions 1 and 4).
 - `record.rs`: the C3 `Event` and its JSON (text or `_base64` twins).
 
 The database is `<state_dir>/events/events.db` (directory 0700, file 0600),

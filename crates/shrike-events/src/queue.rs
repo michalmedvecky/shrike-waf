@@ -72,6 +72,9 @@ pub struct Settings {
     pub clean_sample_ratio: f64,
     /// `events.redact_names`.
     pub redact_names: Vec<String>,
+    /// `events.redaction: none` (C7 product owner decision 5): nothing is
+    /// redacted or withheld. Lab and honeypot instances only.
+    pub redaction_off: bool,
 }
 
 enum Msg {
@@ -176,7 +179,11 @@ impl Recorder {
     /// `store_error`, and verdicts continue (C7). The error is returned
     /// beside it for the caller to log.
     pub fn start(path: &Path, settings: &Settings) -> (Recorder, Option<OpenError>) {
-        let redactor = Redactor::new(&settings.redact_names, settings.capture_body_bytes);
+        let redactor = if settings.redaction_off {
+            Redactor::off(settings.capture_body_bytes)
+        } else {
+            Redactor::new(&settings.redact_names, settings.capture_body_bytes)
+        };
         let counters = Arc::new(Counters::default());
         let shared = Arc::new(Shared {
             counters: Arc::clone(&counters),
@@ -543,6 +550,7 @@ mod tests {
             capture_body_bytes: 8192,
             clean_sample_ratio: 0.0,
             redact_names: Vec::new(),
+            redaction_off: false,
         }
     }
 
