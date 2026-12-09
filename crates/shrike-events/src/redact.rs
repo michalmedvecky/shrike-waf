@@ -5,8 +5,9 @@
 //!
 //! Redaction never parses the request: it replaces the raw spans the
 //! normaliser reported for each field (C5 "Raw spans"). The one exception,
-//! `Referer`, is split by the normaliser itself (its value is normalised as
-//! a target), not by a second parser.
+//! the headers that carry a URL (`Referer`, [`URL_HEADERS`]), are split by
+//! the normaliser itself (their value is normalised as a target), not by a
+//! second parser.
 
 use std::ops::Range;
 
@@ -14,8 +15,8 @@ use bytes::Bytes;
 use shrike_core::normaliser::{self, decode};
 use shrike_core::pipeline::Report;
 use shrike_core::{
-    BodyState, Field, FieldSpan, Finding, HttpVersion, LocationKind, NormalisedView, Request,
-    SpanSource, Transaction,
+    BodyState, Field, FieldRef, FieldSpan, Finding, HttpVersion, LocationKind, NormalisedView,
+    Request, SpanSource, Transaction,
 };
 
 use crate::record::{
@@ -40,6 +41,43 @@ pub const DEFAULT_NAMES: [&str; 14] = [
     "jwt",
     "credential",
 ];
+
+/// The headers whose value is a URL that can repeat the request's query
+/// (C7): their query values and userinfo are redacted like the target's.
+pub const URL_HEADERS: [&str; 4] = [
+    "referer",
+    "x-original-uri",
+    "x-forwarded-uri",
+    "x-rewrite-url",
+];
+
+fn is_url_header(name: &[u8]) -> bool {
+    URL_HEADERS
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h.as_bytes()))
+}
+
+/// Bytes an `application/x-www-form-urlencoded` serializer always
+/// percent-encodes (`"`, `{`, `}`, `<`, space, CR, LF): a form body holding
+/// one raw was not written as a form (often JSON sent with the form type),
+/// so it is withheld (C7).
+/// Whether `bytes` hold a byte a form serializer never sends raw. Plain
+/// byte comparisons over fixed chunks, so the compiler vectorizes it.
+fn has_not_form_byte(bytes: &[u8]) -> bool {
+    fn hit(c: &[u8]) -> bool {
+        c.iter().fold(0u8, |a, &b| {
+            a | u8::from(b == b'"')
+                | u8::from(b == b'{')
+                | u8::from(b == b'}')
+                | u8::from(b == b'<')
+                | u8::from(b == b' ')
+                | u8::from(b == b'\r')
+                | u8::from(b == b'\n')
+        }) != 0
+    }
+    let (chunks, rest) = bytes.as_chunks::<256>();
+    chunks.iter().any(|c| hit(c)) || hit(rest)
+}
 
 /// The evidence window (spec 6.7, C4 fixed limits).
 pub const EVIDENCE_BYTES: usize = 256;
@@ -120,6 +158,9 @@ impl Redactor {
         let request = tx.request();
         let view = tx.parsed();
         let has_spans = view.fields().is_empty() || view.span(0).is_some();
+        // Views built by the normaliser always have spans; only hand-built
+        // views (tests in shrike-core) lack them. Kept as a safe fallback.
+        debug_assert!(has_spans, "a normalised view without spans");
 
         let mut work = Work::default();
         if has_spans {
@@ -129,7 +170,7 @@ impl Redactor {
             work.target.push(Repl::plain(q + 1..request.target.len()));
             work.body_unchecked = true;
         }
-        userinfo(&request.target, &mut work.target);
+        let has_userinfo = userinfo(&request.target, &mut work.target);
         let (target, target_done) = apply(&request.target, &mut work.target, usize::MAX);
 
         // Headers.
@@ -143,8 +184,8 @@ impl Redactor {
                     value: None,
                     redacted_bytes: Some(h.value.len()),
                 });
-            } else if h.name.eq_ignore_ascii_case(b"referer") {
-                let value = self.referer(&h.value);
+            } else if is_url_header(&h.name) {
+                let value = self.url_value(&h.value);
                 if value != h.value[..] {
                     header_state[i] = HeaderState::Altered;
                 }
@@ -166,10 +207,11 @@ impl Redactor {
         let body = tx.body();
         let state = tx.body_state();
         let has_body = state != BodyState::None && !body.is_empty();
-        let withheld = has_body
+        let mut withheld = has_body
             && normaliser::body_has_names(request)
             && (work.body_unchecked || !normaliser::body_coding_known(request));
-        let (prefix, body_done, consumed) = if !has_body || withheld {
+        let form = has_body && normaliser::body_is_form(request);
+        let (mut prefix, mut body_done, mut consumed) = if !has_body || withheld {
             (Vec::new(), Vec::new(), 0)
         } else {
             let (mut out, done) = apply(body, &mut work.body, self.capture_body_bytes);
@@ -177,6 +219,18 @@ impl Redactor {
             out.truncate(self.capture_body_bytes);
             (out, done, consumed)
         };
+        // A form body with a byte no form serializer sends raw was not split
+        // as its sender meant (often JSON sent with the form type): withheld.
+        // The part the prefix shows is scanned here (cost bounded by the
+        // capture size); a field beyond it is scanned when a finding needs
+        // its evidence or name (`EvidenceCtx::form_tainted`).
+        let scanned = consumed.max(self.capture_body_bytes).min(body.len());
+        if form && !withheld && has_not_form_byte(&body[..scanned]) {
+            withheld = true;
+            prefix = Vec::new();
+            body_done = Vec::new();
+            consumed = 0;
+        }
         let size_bytes = match state {
             BodyState::Complete => Some(body.len() as u64),
             BodyState::Truncated => request.content_length,
@@ -185,6 +239,11 @@ impl Redactor {
         };
 
         let ctx = EvidenceCtx {
+            redactor: self,
+            body,
+            form: form && !withheld,
+            scanned,
+            has_userinfo,
             view,
             request,
             target_done: &target_done,
@@ -212,7 +271,7 @@ impl Redactor {
                         .findings
                         .iter()
                         .map(|f| EventFinding {
-                            field: f.field().clone(),
+                            field: ctx.field_ref(f),
                             class: f.class().to_string(),
                             score: f.score(),
                             range: f.range(),
@@ -238,11 +297,17 @@ impl Redactor {
         if withheld {
             flags.push("body_withheld".to_string());
         }
+        // The path is not redacted, but an absolute-form target's userinfo
+        // is (C7), in the decoded path too.
         let decoded_path = view
             .fields()
             .first()
             .filter(|f| f.kind == LocationKind::Path)
-            .map(|f| f.decoded.to_vec())
+            .map(|f| {
+                let mut r = Vec::new();
+                userinfo(&f.decoded, &mut r);
+                apply(&f.decoded, &mut r, usize::MAX).0
+            })
             .unwrap_or_default();
         let outcome = &report.outcome;
         Redacted {
@@ -277,12 +342,26 @@ impl Redactor {
     /// Collects the replacements the view's fields call for.
     fn collect(&self, view: &NormalisedView, work: &mut Work) {
         let fields = view.fields();
+        // The decoded value of the last name field: the full name of the
+        // value fields after it, whose `name` is cut to 1024 bytes (C5).
+        let mut last_name: &[u8] = &[];
         for (i, f) in fields.iter().enumerate() {
             let Some(span) = view.span(i) else {
                 continue;
             };
+            if matches!(
+                f.kind,
+                LocationKind::QueryName | LocationKind::FormName | LocationKind::MultipartName
+            ) {
+                last_name = &f.decoded;
+            }
+            let name: &[u8] = if last_name.starts_with(&f.name) {
+                last_name
+            } else {
+                &f.name
+            };
             match (span.source, f.kind) {
-                (SpanSource::Target, LocationKind::Query) if self.is_sensitive(&f.name) => {
+                (SpanSource::Target, LocationKind::Query) if self.is_sensitive(name) => {
                     work.target.push(Repl::plain(span.raw));
                 }
                 // The query overflow: the rest of the target, from where it
@@ -292,7 +371,7 @@ impl Redactor {
                 }
                 (SpanSource::Body, LocationKind::BodyRaw) => work.body_unchecked = true,
                 (SpanSource::Body, LocationKind::Form | LocationKind::Multipart)
-                    if self.is_sensitive(&f.name) =>
+                    if self.is_sensitive(name) =>
                 {
                     work.body.push(Repl::plain(span.raw));
                 }
@@ -323,9 +402,10 @@ impl Redactor {
         }
     }
 
-    /// The `Referer` value with sensitive query values replaced, split by the
-    /// normaliser's own query code.
-    fn referer(&self, value: &Bytes) -> Vec<u8> {
+    /// A URL header's value (`Referer`, [`URL_HEADERS`]) with sensitive
+    /// query values and userinfo replaced, split by the normaliser's own
+    /// query code.
+    fn url_value(&self, value: &Bytes) -> Vec<u8> {
         let req = Request::new(Bytes::new(), value.clone(), HttpVersion::Http11);
         let view = normaliser::normalise(&req, &Bytes::new(), BodyState::None);
         let mut work = Work::default();
@@ -372,15 +452,16 @@ enum HeaderState {
     Kept,
     /// Value replaced by null.
     Redacted,
-    /// Part of the value replaced (`Referer`).
+    /// Part of the value replaced (a URL header).
     Altered,
 }
 
 /// The userinfo of an absolute-form target: the bytes between `://` and
 /// the last `@` of the authority (which ends at the first `/`, `?` or `#`).
-fn userinfo(target: &[u8], out: &mut Vec<Repl>) {
+/// Returns whether there was one.
+fn userinfo(target: &[u8], out: &mut Vec<Repl>) -> bool {
     let Some(sep) = target.windows(3).position(|w| w == b"://") else {
-        return;
+        return false;
     };
     let scheme = &target[..sep];
     let valid_scheme = scheme.first().is_some_and(u8::is_ascii_alphabetic)
@@ -388,20 +469,26 @@ fn userinfo(target: &[u8], out: &mut Vec<Repl>) {
             .iter()
             .all(|&c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'));
     if !valid_scheme {
-        return;
+        return false;
     }
     let start = sep + 3;
     let end = target[start..]
         .iter()
         .position(|&c| matches!(c, b'/' | b'?' | b'#'))
         .map_or(target.len(), |i| start + i);
-    if let Some(at) = target[start..end].iter().rposition(|&c| c == b'@') {
-        out.push(Repl::plain(start..start + at));
+    match target[start..end].iter().rposition(|&c| c == b'@') {
+        Some(at) => {
+            out.push(Repl::plain(start..start + at));
+            true
+        }
+        None => false,
     }
 }
 
 /// Applies the replacements to `src`, outermost first (a range inside an
 /// earlier one is ignored), and stops once the output holds `limit` bytes.
+/// An empty range (an absent or empty value) hides nothing and is skipped,
+/// so a record read back has the same names (C7).
 /// Returns the output (possibly longer than `limit`; the caller cuts it) and
 /// the ranges actually replaced, in order.
 fn apply(src: &[u8], repl: &mut [Repl], limit: usize) -> (Vec<u8>, Vec<Range<usize>>) {
@@ -418,7 +505,7 @@ fn apply(src: &[u8], repl: &mut [Repl], limit: usize) -> (Vec<u8>, Vec<Range<usi
         if out.len() >= limit {
             break;
         }
-        if r.range.start < pos || r.range.end > src.len() {
+        if r.range.is_empty() || r.range.start < pos || r.range.end > src.len() {
             continue;
         }
         let take = (r.range.start - pos).min(limit - out.len());
@@ -477,6 +564,14 @@ fn consumed_up_to(done: &[Range<usize>], src_len: usize, limit: usize) -> usize 
 
 /// What the evidence rules need to know about the stored record.
 struct EvidenceCtx<'a> {
+    redactor: &'a Redactor,
+    body: &'a [u8],
+    /// A form body that is stored (not withheld).
+    form: bool,
+    /// The body bytes already scanned for raw non-form bytes.
+    scanned: usize,
+    /// The target's userinfo was replaced.
+    has_userinfo: bool,
     view: &'a NormalisedView,
     request: &'a Request,
     target_done: &'a [Range<usize>],
@@ -499,6 +594,31 @@ fn is_authorization(name: &[u8]) -> bool {
 }
 
 impl EvidenceCtx<'_> {
+    /// The finding's field as stored: in a withheld body a field's name was
+    /// split from data that could not be read (JSON sent as a form, a coded
+    /// body), so it can hold values; its name is replaced (C7).
+    fn field_ref(&self, f: &Finding) -> FieldRef {
+        let field = f.field();
+        let tainted = self.field(f).is_some_and(|(i, _)| self.form_tainted(i));
+        let body_kind = matches!(
+            field.kind(),
+            LocationKind::Form
+                | LocationKind::FormName
+                | LocationKind::Json
+                | LocationKind::JsonName
+                | LocationKind::Multipart
+                | LocationKind::MultipartName
+                | LocationKind::MultipartFilename
+        );
+        if (self.withheld || tainted) && body_kind && !field.name().is_empty() {
+            let name = placeholder(field.name().len());
+            if let Ok(r) = FieldRef::new(field.kind(), name.into_bytes()) {
+                return r;
+            }
+        }
+        field.clone()
+    }
+
     /// The finding's field: the first field it names whose decoded value
     /// holds the range, else the first field it names.
     fn field(&self, f: &Finding) -> Option<(usize, &Field)> {
@@ -515,6 +635,31 @@ impl EvidenceCtx<'_> {
         first
     }
 
+    /// Whether body field `i` of a stored form body lies beyond the scanned
+    /// part and its raw bytes (or its name's) hold a byte no form serializer
+    /// sends raw: then the field was not split as meant, and it is treated
+    /// like a field of a withheld body.
+    fn form_tainted(&self, i: usize) -> bool {
+        if !self.form || !self.has_spans {
+            return false;
+        }
+        let Some(span) = self.view.span(i) else {
+            return false;
+        };
+        if span.source != SpanSource::Body || span.raw.end <= self.scanned {
+            return false;
+        }
+        let fields = self.view.fields();
+        let name = (fields[i].kind == LocationKind::Form && i > 0)
+            .then(|| self.view.span(i - 1))
+            .flatten()
+            .filter(|_| fields[i - 1].kind == LocationKind::FormName);
+        [Some(span), name]
+            .into_iter()
+            .flatten()
+            .any(|s| self.body.get(s.raw).is_some_and(has_not_form_byte))
+    }
+
     /// The evidence of a finding (C7 "Evidence"), when its field is not
     /// readable in full in the record and evidence is allowed for it.
     fn evidence(&self, f: &Finding) -> Option<Evidence> {
@@ -528,12 +673,27 @@ impl EvidenceCtx<'_> {
             return None;
         }
         let (i, field) = self.field(f)?;
+        if self.form_tainted(i) {
+            return None;
+        }
         let span = if self.has_spans {
             self.view.span(i)?
         } else {
             return None;
         };
         let overflow = field.kind == LocationKind::BodyRaw && span.source != SpanSource::Body;
+        // A path holding replaced userinfo, or a header with part of its
+        // value replaced: a window over the decoded value would show the
+        // replaced bytes again (C7 "Evidence").
+        if field.kind == LocationKind::Path && self.has_userinfo {
+            return None;
+        }
+        if let SpanSource::Header(h) = span.source
+            && !overflow
+            && self.header_state.get(h) == Some(&HeaderState::Altered)
+        {
+            return None;
+        }
         let readable = match span.source {
             _ if overflow => false,
             SpanSource::Target => !self.target_done.iter().any(|d| overlaps(&span.raw, d)),
@@ -549,9 +709,12 @@ impl EvidenceCtx<'_> {
         }
         let value = &field.decoded;
         let range = f.range().start.min(value.len())..f.range().end.min(value.len());
-        // A field holding other fields' data (the overflow field, a body_raw
-        // of a withheld body) gets the range alone, never widened.
-        let window = if field.kind == LocationKind::BodyRaw {
+        // A field holding other fields' data (the overflow field, a body_raw)
+        // and any field of a withheld body (its names could not be read)
+        // get the range alone, never widened.
+        let window = if field.kind == LocationKind::BodyRaw
+            || (span.source == SpanSource::Body && self.withheld)
+        {
             range.start..range.end.min(range.start + EVIDENCE_BYTES)
         } else {
             widen(range, value.len())
@@ -565,11 +728,13 @@ impl EvidenceCtx<'_> {
         })
     }
 
-    /// Whether a window of the overflow field's decoded value overlaps the
-    /// line of a `Cookie` or `Authorization` header. The overflow data is
-    /// the rest of the query, then `name: value` lines joined by CRLF (C5
-    /// "Limits"); a line's decoded offsets are those of the decoded raw
-    /// bytes before it, since no escape spans a CRLF.
+    /// Whether a window of the overflow field's decoded value overlaps data
+    /// the record hides: a pair of the query rest whose name is sensitive,
+    /// or the line of a header that is not stored as it was (a sensitive
+    /// name, `Cookie`, `Authorization`, a URL header with replaced parts).
+    /// The overflow data is the rest of the query, then `name: value` lines
+    /// joined by CRLF (C5 "Limits"); a line's decoded offsets are those of
+    /// the decoded raw bytes before it, since no escape spans a CRLF.
     fn overflow_window_touches_secret(
         &self,
         field: &Field,
@@ -577,22 +742,44 @@ impl EvidenceCtx<'_> {
         window: &Range<usize>,
     ) -> bool {
         let headers = &self.request.headers;
-        let secret = |name: &[u8]| name.eq_ignore_ascii_case(b"cookie") || is_authorization(name);
-        // Raw ranges of the secret lines within `field.raw`.
+        let hidden = |i: usize| self.header_state.get(i) != Some(&HeaderState::Kept);
+        // Raw ranges of the hidden data within `field.raw`.
         let mut lines = Vec::new();
         let (mut pos, first) = match span.source {
-            SpanSource::Target => (span.raw.len(), 0),
+            SpanSource::Target => {
+                let rest = &field.raw[..span.raw.len().min(field.raw.len())];
+                let mut s = 0;
+                loop {
+                    let e = rest[s..]
+                        .iter()
+                        .position(|&b| b == b'&')
+                        .map_or(rest.len(), |i| s + i);
+                    let pair = &rest[s..e];
+                    let name = &pair[..pair.iter().position(|&b| b == b'=').unwrap_or(pair.len())];
+                    if self
+                        .redactor
+                        .is_sensitive(&decode(LocationKind::Query, name))
+                    {
+                        lines.push(s..e);
+                    }
+                    if e == rest.len() {
+                        break;
+                    }
+                    s = e + 1;
+                }
+                (span.raw.len(), 0)
+            }
             SpanSource::Header(h) => {
                 let hd = &headers[h];
                 let len = hd.name.len() + 2 + (hd.value.len() - span.raw.start);
-                if secret(&hd.name) {
+                if hidden(h) {
                     lines.push(0..len);
                 }
                 (len, h + 1)
             }
             SpanSource::Body => return false,
         };
-        for hd in headers.iter().skip(first) {
+        for (i, hd) in headers.iter().enumerate().skip(first) {
             if normaliser::SKIPPED_HEADERS
                 .iter()
                 .any(|s| hd.name.eq_ignore_ascii_case(s.as_bytes()))
@@ -601,7 +788,7 @@ impl EvidenceCtx<'_> {
             }
             let start = pos + 2;
             let end = start + hd.name.len() + 2 + hd.value.len();
-            if secret(&hd.name) {
+            if hidden(i) {
                 lines.push(start..end);
             }
             pos = end;

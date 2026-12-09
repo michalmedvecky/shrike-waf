@@ -174,8 +174,40 @@ fn query_values_by_decoded_name() {
     );
     assert_eq!(
         s(&e.target),
-        "/login?user=bob&pass%77ord=__redacted_7__&token=__redacted_0__&q=a+b"
+        "/login?user=bob&pass%77ord=__redacted_7__&token=&q=a+b"
     );
+}
+
+#[test]
+fn absent_and_empty_values_get_no_placeholder() {
+    // Review N1: a placeholder for nothing would change the name when the
+    // record is read back (`?password` would become `?password__redacted_0__`).
+    let e = event(
+        &tx("/?password&token=&a=1", &[], b"", BodyState::None),
+        vec![],
+    );
+    assert_eq!(s(&e.target), "/?password&token=&a=1");
+    let t = tx("/", &[FORM], b"password&token=&a=1", BodyState::Complete);
+    assert_eq!(s(&event(&t, vec![]).body.prefix), "password&token=&a=1");
+}
+
+#[test]
+fn long_names_are_matched_in_full() {
+    // Review N11: names are cut to 1024 bytes in fields; matching uses the
+    // whole decoded name.
+    let name = format!("{}_password", "x".repeat(1100));
+    let e = event(
+        &tx(&format!("/?{name}=hunter2"), &[], b"", BodyState::None),
+        vec![],
+    );
+    assert!(s(&e.target).ends_with("_password=__redacted_7__"));
+    let t = tx(
+        "/",
+        &[FORM],
+        format!("{name}=hunter2").as_bytes(),
+        BodyState::Complete,
+    );
+    assert!(s(&event(&t, vec![]).body.prefix).ends_with("=__redacted_7__"));
 }
 
 #[test]
@@ -584,6 +616,176 @@ fn overflow_evidence_never_covers_a_cookie_line() {
 }
 
 #[test]
+fn referer_evidence_is_never_stored() {
+    // Review B1: a window over the decoded Referer showed the redacted token.
+    let referer = "https://shop.example/reset?token=TOPSECRETTOKEN&q=1'%20OR%201=1--";
+    let t = tx("/", &[("Referer", referer)], b"", BodyState::None);
+    let e = event(&t, vec![finding(LocationKind::Header, "Referer", 50..60)]);
+    assert!(evidence(&e).is_none());
+    assert!(!s(&e.to_json()).contains("TOPSECRET"));
+    // A Referer that redaction left alone is readable: no evidence either.
+    let t = tx(
+        "/",
+        &[("Referer", "https://a.example/?q=1'+OR+1=1")],
+        b"",
+        BodyState::None,
+    );
+    let e = event(&t, vec![finding(LocationKind::Header, "Referer", 20..28)]);
+    assert!(evidence(&e).is_none());
+}
+
+#[test]
+fn url_headers_are_redacted_like_referer() {
+    // Review N4: proxies repeat the target in these headers.
+    for name in ["X-Original-URI", "X-Forwarded-Uri", "x-rewrite-url"] {
+        let t = tx(
+            "/",
+            &[(name, "/cb?access_token=abc123&state=1")],
+            b"",
+            BodyState::None,
+        );
+        let e = event(&t, vec![finding(LocationKind::Header, name, 4..10)]);
+        assert_eq!(
+            e.headers[0].value.as_deref().map(s),
+            Some("/cb?access_token=__redacted_6__&state=1"),
+            "{name}"
+        );
+        assert!(evidence(&e).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn userinfo_never_reaches_decoded_path_or_evidence() {
+    // Review B2: C5 keeps the authority in the path field.
+    let t = tx(
+        "http://alice:Hunter2Secret@h.example/a?x=1",
+        &[],
+        b"",
+        BodyState::None,
+    );
+    let r = red().event(
+        &t,
+        &report(vec![finding(LocationKind::Path, "", 0..4)]),
+        false,
+    );
+    assert_eq!(s(&r.decoded_path), "http://__redacted_19__@h.example/a");
+    assert!(evidence(&r.event).is_none());
+    assert!(!s(&r.event.to_json()).contains("Hunter2"));
+    // An encoded `@` inside the userinfo is covered by the decoded rule too.
+    let t = tx("http://a%40b:pw@h.example/", &[], b"", BodyState::None);
+    let r = red().event(&t, &report(vec![]), false);
+    assert_eq!(s(&r.decoded_path), "http://__redacted_6__@h.example/");
+    assert_eq!(s(&r.event.target), "http://__redacted_8__@h.example/");
+    // Without userinfo a path finding is readable: no evidence.
+    let t = tx("http://h.example/a'--", &[], b"", BodyState::None);
+    let r = red().event(
+        &t,
+        &report(vec![finding(LocationKind::Path, "", 0..4)]),
+        false,
+    );
+    assert_eq!(s(&r.decoded_path), "http://h.example/a'--");
+    assert!(evidence(&r.event).is_none());
+}
+
+#[test]
+fn form_bodies_with_raw_json_bytes_are_withheld() {
+    // Review B3: jQuery sends JSON with the default form type; the whole
+    // JSON became a form name and was stored.
+    for body in [
+        &br#"{"username":"bob","password":"JQuerySecret1"}"#[..],
+        br#"{"user":"a=b","password":"x"}"#,
+        b"a=1&b=two words",
+        b"a=1
+b=2",
+        b"a=<script>",
+    ] {
+        let t = tx("/login", &[FORM], body, BodyState::Complete);
+        let e = event(&t, vec![]);
+        assert!(withheld(&e), "{:?}", s(body));
+    }
+    // The whole JSON became a form name: a finding's field name is replaced
+    // in a withheld body.
+    let body = br#"{"id":"1' OR 1","password":"JQuerySecret1"}"#;
+    let t = tx("/login", &[FORM], body, BodyState::Complete);
+    let name = s(body);
+    let e = event(&t, vec![finding(LocationKind::FormName, name, 0..4)]);
+    let f = &e.decisions[0].decision.as_ref().unwrap().findings[0];
+    assert_eq!(f.field.name(), placeholder(body.len()).as_bytes());
+    assert!(!s(&e.to_json()).contains("JQuerySecret1"));
+    // A form as browsers send it is stored.
+    let t = tx(
+        "/login",
+        &[FORM],
+        b"a=%22%7B%7D+x&b=%3C",
+        BodyState::Complete,
+    );
+    assert!(!withheld(&event(&t, vec![])));
+}
+
+#[test]
+fn overflow_evidence_never_covers_a_hidden_line() {
+    // Review N2: any line whose value the record hides, and sensitive pairs
+    // of the query rest.
+    let mut target = String::from("/?");
+    for i in 0..300 {
+        target.push_str(&format!("p{i}=v&"));
+    }
+    target.push_str("api_key=K3Y&z=' OR 1=1");
+    let t = tx(
+        &target,
+        &[
+            ("X-Api-Key", "' OR SECRETKEY"),
+            ("Referer", "https://a.example/?token=TOK&q=' OR 1"),
+            ("X-B", "' OR 1=1"),
+        ],
+        b"",
+        BodyState::None,
+    );
+    let view = t.parsed();
+    let over = view.fields().last().unwrap();
+    assert_eq!(over.kind, LocationKind::BodyRaw);
+    let text = s(&over.decoded).to_string();
+    let at = |needle: &str| text.find(needle).unwrap();
+    for hidden in ["api_key=K3Y", "X-Api-Key: ", "Referer: "] {
+        let p = at(hidden);
+        let e = event(&t, vec![finding(LocationKind::BodyRaw, "", p..p + 5)]);
+        assert!(evidence(&e).is_none(), "{hidden}");
+    }
+    for readable in ["z=' OR", "X-B: "] {
+        let p = at(readable);
+        let e = event(&t, vec![finding(LocationKind::BodyRaw, "", p..p + 5)]);
+        assert!(evidence(&e).is_some(), "{readable}");
+    }
+}
+
+#[test]
+fn evidence_in_a_withheld_body_is_never_widened() {
+    // Review N3: a UTF-16 form; names could not be read, so a window could
+    // cover a password value.
+    let body = "c = ' O R & p a s s = U t f 16Secret";
+    let t = tx(
+        "/",
+        &[(
+            "Content-Type",
+            "application/x-www-form-urlencoded; charset=utf-16le",
+        )],
+        body.as_bytes(),
+        BodyState::Complete,
+    );
+    let view = t.parsed();
+    let field = view
+        .fields()
+        .iter()
+        .find(|f| f.kind == LocationKind::Form)
+        .unwrap()
+        .clone();
+    let e = event(&t, vec![finding(field.kind, s(&field.name), 0..2)]);
+    assert!(withheld(&e));
+    let ev = evidence(&e).unwrap();
+    assert_eq!((ev.offset, ev.bytes.len()), (0, 2));
+}
+
+#[test]
 fn window_widening() {
     assert_eq!(widen(10..20, 1000), 0..256);
     assert_eq!(widen(500..510, 1000), 377..633);
@@ -660,21 +862,62 @@ fn pct(s: &str) -> String {
     s.bytes().map(|b| format!("%{b:02X}")).collect()
 }
 
-/// Every stored byte string of an event.
-fn stored(e: &Event) -> Vec<u8> {
+/// Every stored byte string of an event, with its decoded path.
+fn stored(r: &Redacted) -> Vec<u8> {
+    let e = &r.event;
     let mut all = e.target.clone();
     for h in &e.headers {
         all.extend_from_slice(&h.name);
+        all.push(b'\n');
         all.extend_from_slice(h.value.as_deref().unwrap_or_default());
+        all.push(b'\n');
     }
     all.extend_from_slice(&e.body.prefix);
+    all.push(b'\n');
+    all.extend_from_slice(&r.decoded_path);
+    for d in &e.decisions {
+        for f in d.decision.iter().flat_map(|d| &d.findings) {
+            all.push(b'\n');
+            all.extend_from_slice(f.field.name());
+            if let Some(ev) = &f.evidence {
+                all.push(b'\n');
+                all.extend_from_slice(&ev.bytes);
+            }
+        }
+    }
     all
+}
+
+/// The attack token the generated requests carry beside the secret: random
+/// findings point at it, so every evidence window starts next to a secret.
+const ATTACK: &[u8] = b"ATTACK";
+
+/// Findings on every field holding [`ATTACK`] (each kept at random), as an
+/// engine would report them.
+fn attack_findings(t: &Transaction, rng: &mut Rng) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for f in t.parsed().fields() {
+        let Some(p) = f.decoded.windows(ATTACK.len()).position(|w| w == ATTACK) else {
+            continue;
+        };
+        if rng.below(3) == 0 {
+            continue;
+        }
+        let Ok(field) = FieldRef::new(f.kind, f.name.clone()) else {
+            continue;
+        };
+        out.push(
+            Finding::new(field, "sqli", Score::new(0.9).unwrap(), p..p + ATTACK.len()).unwrap(),
+        );
+    }
+    out
 }
 
 #[test]
 fn randomised_secrets_never_stored() {
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
-    for round in 0..3000 {
+    let mut evidence_seen = 0;
+    for round in 0..4000 {
         let secret = format!("S3cr{}T{}", rng.next() % 100_000, round);
         // The secret's raw form: plain or percent-encoded.
         let raw = if rng.below(3) == 0 {
@@ -684,36 +927,45 @@ fn randomised_secrets_never_stored() {
         };
         let sname = rng.pick(&SENSITIVE);
         let plain = rng.pick(&PLAIN);
-        let mut target = format!("/p?{plain}=1");
-        let mut headers: Vec<(String, String)> = vec![("Host".into(), "x".into())];
+        let mut target = format!("/pATTACK?{plain}=ATTACK");
+        let mut headers: Vec<(String, String)> = vec![
+            ("Host".into(), "x".into()),
+            ("X-Note".into(), "ATTACK".into()),
+        ];
         let mut body = Vec::new();
         let mut ct = None;
-        match rng.below(10) {
+        match rng.below(14) {
             0 => target.push_str(&format!("&{sname}={raw}")),
-            1 => target = format!("http://u:{raw}@h.example/p?a=1"),
-            2 => headers.push(("Cookie".into(), format!("a=1; {plain}={raw}"))),
-            3 => headers.push(("Authorization".into(), format!("Bearer {raw}"))),
+            1 => target = format!("http://u:{raw}@h.example/pATTACK?a=ATTACK"),
+            2 => headers.push(("Cookie".into(), format!("a=ATTACK; {plain}={raw}"))),
+            3 => headers.push(("Authorization".into(), format!("Bearer ATTACK{raw}"))),
             4 => headers.push((
-                "Referer".into(),
-                format!("https://h.example/r?{plain}=2&{sname}={raw}"),
+                (*rng.pick(&[
+                    "Referer",
+                    "X-Original-URI",
+                    "X-Forwarded-Uri",
+                    "X-Rewrite-URL",
+                ]))
+                .into(),
+                format!("https://h.example/r?{plain}=ATTACK&{sname}={raw}"),
             )),
             5 => {
                 ct = Some("application/x-www-form-urlencoded");
-                body = format!("{plain}=a&{sname}={raw}&z=1").into_bytes();
+                body = format!("{plain}=ATTACK&{sname}={raw}&z=ATTACK").into_bytes();
             }
             6 => {
                 ct = Some("application/json");
                 body = match rng.below(3) {
-                    0 => format!(r#"{{"{plain}":"a","{sname}":"{raw}"}}"#),
-                    1 => format!(r#"{{"{sname}":{{"inner":"{raw}","n":[1,2]}}}}"#),
-                    _ => format!(r#"[{{"{plain}":{{"{sname}":"{raw}"}}}}]"#),
+                    0 => format!(r#"{{"{plain}":"ATTACK","{sname}":"{raw}"}}"#),
+                    1 => format!(r#"{{"{sname}":{{"inner":"{raw}","n":[1,2]}},"z":"ATTACK"}}"#),
+                    _ => format!(r#"[{{"{plain}":{{"{sname}":"{raw}","b":"ATTACK"}}}}]"#),
                 }
                 .into_bytes();
             }
             7 => {
                 ct = Some("multipart/form-data; boundary=XyZ");
                 body = format!(
-                    "--XyZ\r\nContent-Disposition: form-data; name=\"{plain}\"\r\n\r\nv\r\n\
+                    "--XyZ\r\nContent-Disposition: form-data; name=\"{plain}\"\r\n\r\nATTACK\r\n\
                      --XyZ\r\nContent-Disposition: form-data; name=\"{sname}\"\r\n\r\n{raw}\r\n--XyZ--\r\n"
                 )
                 .into_bytes();
@@ -722,11 +974,11 @@ fn randomised_secrets_never_stored() {
                 // A file part with any name.
                 ct = Some("multipart/form-data; boundary=XyZ");
                 body = format!(
-                    "--XyZ\r\nContent-Disposition: form-data; name=\"{plain}\"; filename=\"a.txt\"\r\n\r\n{raw}\r\n--XyZ--"
+                    "--XyZ\r\nContent-Disposition: form-data; name=\"{plain}\"; filename=\"a.txt\"\r\n\r\nATTACK {raw}\r\n--XyZ--"
                 )
                 .into_bytes();
             }
-            _ => {
+            9 => {
                 // A coded or broken structured body.
                 ct = Some(if rng.below(2) == 0 {
                     "application/json"
@@ -734,7 +986,35 @@ fn randomised_secrets_never_stored() {
                     "application/x-www-form-urlencoded"
                 });
                 headers.push(("Content-Encoding".into(), "gzip".into()));
-                body = format!("{plain}={raw}").into_bytes();
+                body = format!("{plain}=ATTACK&{sname}={raw}").into_bytes();
+            }
+            10 => {
+                // JSON sent as a form (review B3).
+                ct = Some("application/x-www-form-urlencoded");
+                body = format!(r#"{{"{plain}":"ATTACK","{sname}":"{raw}"}}"#).into_bytes();
+            }
+            11 => {
+                // The secret in the query overflow, next to attack data.
+                for i in 0..300 {
+                    target.push_str(&format!("&p{i}=v"));
+                }
+                target.push_str(&format!("&a=ATTACK&{sname}={raw}&b=ATTACK"));
+            }
+            12 => {
+                // The secret on a header line inside the overflow.
+                for i in 0..300 {
+                    target.push_str(&format!("&p{i}=v"));
+                }
+                headers.push(("X-Api-Key".into(), format!("ATTACK {raw}")));
+                headers.push(("Referer".into(), format!("/?{sname}={raw}&q=ATTACK")));
+            }
+            _ => {
+                // The secret in a header line of a header overflow.
+                for i in 0..520 {
+                    headers.push((format!("X-H{i}"), "v".into()));
+                }
+                headers.push(("X-Auth-Token".into(), format!("ATTACK{raw}")));
+                headers.push(("X-Next".into(), "ATTACK".into()));
             }
         }
         if let Some(ct) = ct {
@@ -754,11 +1034,19 @@ fn randomised_secrets_never_stored() {
             .map(|(n, v)| (n.as_str(), v.as_str()))
             .collect();
         let t = tx(&target, &hs, &body, state);
-        let e = event(&t, vec![]);
-        let all = stored(&e);
+        let findings = attack_findings(&t, &mut rng);
+        let r = red().event(&t, &report(findings), false);
+        evidence_seen += r
+            .event
+            .decisions
+            .iter()
+            .flat_map(|d| d.decision.iter().flat_map(|d| &d.findings))
+            .filter(|f| f.evidence.is_some())
+            .count();
+        let all = stored(&r);
         for form in [&secret, &raw] {
-            // A truncated body can cut the secret: check its first 6 bytes
-            // only when the cut kept them.
+            // A truncated body can cut the secret: its first 6 bytes are
+            // enough to find it.
             let probe = &form.as_bytes()[..form.len().min(6)];
             let present = all.windows(probe.len()).any(|w| w == probe);
             assert!(
@@ -768,4 +1056,6 @@ fn randomised_secrets_never_stored() {
             );
         }
     }
+    // The findings did produce evidence, so the windows were checked.
+    assert!(evidence_seen > 500, "{evidence_seen}");
 }

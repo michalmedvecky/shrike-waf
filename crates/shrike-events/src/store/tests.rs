@@ -407,16 +407,20 @@ fn size_cap_and_retention_down_to_ninety_percent() {
 }
 
 #[test]
-fn stored_at_never_goes_back() {
+fn stored_at_always_increases() {
     let dir = TempDir::new("stored");
     let (mut w, s) = open(&dir, 1 << 30);
-    w.last_stored_at = time::now_ms() + 3_600_000;
+    // The clock is behind the last batch (it stepped back): the next batch
+    // still commits above it.
+    let ahead = time::now_ms() + 3_600_000;
+    w.last_stored_at = ahead;
     w.insert(&[row(1, 1, "203.0.113.7", true)]).unwrap();
     let t: i64 = s
         .conn()
         .query_row("SELECT stored_at FROM events", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(t, w.last_stored_at);
+    assert_eq!((t, w.last_stored_at), (ahead + 1, ahead + 1));
+    assert_eq!(s.newest_stored_at().unwrap(), Some(ahead + 1));
     // Reopening reads the last value back.
     drop(w);
     let w = Writer::open(&db_path(&dir.0), 1 << 30, 7).unwrap();
@@ -430,7 +434,9 @@ fn too_new_schema_is_left_alone() {
     drop(Writer::open(&path, 1 << 30, 7).unwrap());
     let c = Connection::open(&path).unwrap();
     c.pragma_update(None, "user_version", 99).unwrap();
+    c.pragma_update(None, "journal_mode", "DELETE").unwrap();
     drop(c);
+    let before = fs::read(&path).unwrap();
     assert!(matches!(
         Writer::open(&path, 1 << 30, 7),
         Err(OpenError::TooNew(99))
@@ -440,6 +446,63 @@ fn too_new_schema_is_left_alone() {
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(v, 99, "untouched");
+    drop(c);
+    assert_eq!(fs::read(&path).unwrap(), before, "not even checkpointed");
+    assert!(corrupt_files(&path).is_empty(), "not moved aside");
+}
+
+#[test]
+fn an_unreadable_file_is_an_open_error_not_corruption() {
+    let dir = TempDir::new("perm-err");
+    let path = db_path(&dir.0);
+    drop(Writer::open(&path, 1 << 30, 7).unwrap());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_ok() {
+        // Running as root: permissions do not stop it.
+        return;
+    }
+    let err = Writer::open(&path, 1 << 30, 7).unwrap_err();
+    assert!(matches!(err, OpenError::Other(_)), "{err}");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(corrupt_files(&path).is_empty(), "left in place");
+    Writer::open(&path, 1 << 30, 7).unwrap();
+}
+
+#[test]
+fn at_most_one_corrupt_file_is_kept_and_counts_against_the_cap() {
+    let dir = TempDir::new("corrupt-one");
+    let path = db_path(&dir.0);
+    let junk = vec![b'j'; 200_000];
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    for _ in 0..2 {
+        fs::write(&path, &junk).unwrap();
+        drop(Writer::open(&path, 4 << 20, 7).unwrap());
+        // Distinct names (the time has millisecond precision).
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let kept = corrupt_files(&path);
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    let w = Writer::open(&path, 4 << 20, 7).unwrap();
+    assert_eq!(w.cap, (4 << 20) - 200_000);
+    // Older than the labelled events' age bound: retention deletes it and
+    // the store gets its room back.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(15 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&kept[0])
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let mut w = w;
+    w.retention(time::now_ms()).unwrap();
+    assert_eq!(w.cap, 4 << 20);
+    assert!(corrupt_files(&path).is_empty());
+
+    // A corrupt file larger than half the cap is not kept.
+    fs::write(&path, vec![b'j'; 3 << 20]).unwrap();
+    let w = Writer::open(&path, 4 << 20, 7).unwrap();
+    assert_eq!(w.cap, 4 << 20);
+    assert!(corrupt_files(&path).is_empty());
 }
 
 #[test]

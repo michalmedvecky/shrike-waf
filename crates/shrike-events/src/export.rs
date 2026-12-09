@@ -128,6 +128,15 @@ pub fn export(opts: &ExportOptions) -> Result<Manifest, String> {
         ));
     }
     let store = EventStore::open_read_only(&opts.db).map_err(|e| e.to_string())?;
+    // `until` is also capped by the store's own commit clock: every later
+    // batch commits at the newest `stored_at` plus one or above (the writer
+    // keeps `stored_at` increasing), so a chained export misses nothing
+    // even if the wall clock steps back after this one (C7 "Export").
+    let newest = store
+        .newest_stored_at()
+        .map_err(|e| format!("reading the event store: {e}"))?;
+    let since = opts.since_ms.unwrap_or(0);
+    let until = until.min(newest.map_or(since, |n| n + 1).max(since));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&opts.out)

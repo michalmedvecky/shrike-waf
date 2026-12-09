@@ -559,11 +559,10 @@ pub fn body_coding_known(request: &Request) -> bool {
     })
 }
 
-/// Whether the request's `Content-Type` (any of them, when there are
-/// several) names a body the normaliser splits by names: a form, JSON or
-/// `multipart/form-data`, compared as C5 "Body" does, with the media type
-/// also cut where PHP cuts it (`;`, `,`, space or tab).
-pub fn body_has_names(request: &Request) -> bool {
+/// Whether any of the request's `Content-Type` headers has a media type for
+/// which `pred` holds, cut as C5 "Body" cuts it (at `;`) or where PHP cuts
+/// it (`;`, `,`, space or tab).
+fn any_media_type(request: &Request, pred: impl Fn(&[u8]) -> bool) -> bool {
     request
         .headers
         .iter()
@@ -579,15 +578,31 @@ pub fn body_has_names(request: &Request) -> bool {
                 let (s, e) = trim(v, s, end);
                 &v[s..e]
             };
-            [cut(b";"), cut(b"; ,\t")].iter().any(|media| {
-                media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
-                    || media.eq_ignore_ascii_case(b"application/json")
-                    || media.eq_ignore_ascii_case(b"multipart/form-data")
-                    || (media.len() > 5
-                        && media[media.len() - 5..].eq_ignore_ascii_case(b"+json")
-                        && media.contains(&b'/'))
-            })
+            pred(cut(b";")) || pred(cut(b"; ,\t"))
         })
+}
+
+/// Whether the request's `Content-Type` (any of them, when there are
+/// several) names a body the normaliser splits by names: a form, JSON or
+/// `multipart/form-data`, compared as C5 "Body" does, with the media type
+/// also cut where PHP cuts it (`;`, `,`, space or tab).
+pub fn body_has_names(request: &Request) -> bool {
+    any_media_type(request, |media| {
+        media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+            || media.eq_ignore_ascii_case(b"application/json")
+            || media.eq_ignore_ascii_case(b"multipart/form-data")
+            || (media.len() > 5
+                && media[media.len() - 5..].eq_ignore_ascii_case(b"+json")
+                && media.contains(&b'/'))
+    })
+}
+
+/// Whether the request's `Content-Type` (any of them) is
+/// `application/x-www-form-urlencoded`, cut as [`body_has_names`] cuts it.
+pub fn body_is_form(request: &Request) -> bool {
+    any_media_type(request, |media| {
+        media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+    })
 }
 
 /// The body's fields.

@@ -24,23 +24,31 @@ Recorder::record(tx, report)
   from the raw request bytes with the normaliser's raw spans (C5), so a
   value is replaced exactly where the request carried it, whatever its
   encoding. Sensitive names match by folded substring (ASCII case, `-` and
-  `_` ignored) against the C7 list plus `events.redact_names`. Cookie and
-  Authorization values are never stored and their findings carry no
-  evidence. A structured body that could not be split (content-coded, a
-  flagged charset, a parse that stopped early) is withheld.
-- `queue.rs`: `Recorder`, the queue (4096 events or 64 MiB), the writer
-  thread, `Counters` (C8: `shrike_events_written_total`,
-  `shrike_events_dropped_total{reason}`). Redaction happens on the request
-  path, so the queue only ever holds redacted bytes.
+  `_` ignored) against the C7 list plus `events.redact_names`. URL headers
+  (`Referer`, `X-Original-URI`, `X-Forwarded-Uri`, `X-Rewrite-URL`) are
+  redacted like the target. Cookie and Authorization values are never
+  stored, and no evidence is stored where a window could show a replaced
+  byte again (those headers, a URL header or path with replaced parts,
+  overflow lines the record hides). A structured body that could not be
+  split (content-coded, a flagged charset, a parse that stopped early, a
+  form body with raw `"{}<`, space, CR or LF) is withheld.
+- `queue.rs`: `Recorder`, the queue (4096 events in the channel plus the
+  writer's batch, 64 MiB), the writer thread, `Counters` (C8:
+  `shrike_events_written_total`, `shrike_events_dropped_total{reason}`).
+  Redaction happens on the request path, so the queue only ever holds
+  redacted bytes. Every event is counted exactly once, also when the writer
+  panics (drop mode) or does not finish within 5 s of shutdown.
 - `store.rs`: schema, `Writer` (insert, retention, size cap through
   `max_page_count`) and `EventStore` (the read side).
 - `export.rs`: the export directory (`manifest.json`, `events.jsonl.gz`).
 - `record.rs`: the C3 `Event` and its JSON (text or `_base64` twins).
 
 The database is `<state_dir>/events/events.db` (directory 0700, file 0600),
-WAL mode. A corrupt file is moved aside to `events.db.corrupt-<time>` and a
-new store is created; a schema newer than this build is left untouched and
-the store stays off (events dropped and counted, verdicts continue).
+WAL mode. An existing file is opened read-only first: a schema newer than
+this build is left untouched and the store stays off (events dropped and
+counted, verdicts continue); `PRAGMA quick_check` runs for at most 500 ms.
+A corrupt file is moved aside to `events.db.corrupt-<time>` (at most one is
+kept, counted against `max_bytes`) and a new store is created.
 
 ## Store interface for W7b
 
@@ -66,12 +74,21 @@ prefix, `path` as decoded bytes); `time::parse_filter` reads C3 times.
 
 - `src/redact/tests.rs`: every C7 rule and the review's leak cases
   (content-coded bodies, multipart file content, the Referer query,
-  userinfo, Cookie and Authorization evidence), and a randomised test that
-  no secret of 3000 generated requests reaches any stored byte.
+  userinfo in the target, decoded path and evidence, Cookie and
+  Authorization evidence, Referer evidence, JSON sent as a form, hidden
+  overflow lines), and a randomised test: 4000 generated requests put a
+  secret beside attack data that engines flag, and no stored byte (target,
+  headers, prefix, decoded path, finding names, evidence) holds it.
 - `src/store/tests.rs`: filters, cursor, summary, labels and ETags,
-  retention by age and size, permissions, corrupt and too-new databases.
+  retention by age and size, permissions, corrupt (one kept) and too-new
+  (untouched) databases, open errors that are not corruption.
+- `src/queue.rs` (unit tests): a writer panic and a stalled shutdown, both
+  with exact accounting.
 - `tests/recorder.rs`: written versus dropped under a burst (every event
   is written or counted), sampling, store off, write errors.
+- `tests/full_disk.rs`: a real full filesystem under load (spec 11.2
+  case 8); `scripts/check events-full-disk` mounts a small tmpfs (Linux),
+  and CI runs it.
 - `tests/export.rs`: the manifest, chained exports, failures.
 
 ## Benchmark
@@ -79,15 +96,20 @@ prefix, `path` as decoded bytes); `time::parse_filter` reads C3 times.
 `cargo bench -p shrike-events --bench redaction` times `Redactor::event`
 with the request's view already built (the engines build it first).
 
-Apple M2, release build:
+Apple M2, release build, 2026-12-09, on a loaded machine: the normaliser
+benchmark's `get_typical` ran at 1.85 µs in the same session against
+1.06 µs idle, so expect these to be about 1.7 times the idle figures.
 
 | case | median | p99 | prefix bytes |
 | --- | --- | --- | --- |
-| form_login | 2.9 µs | 3.1 µs | 77 |
-| json_4k | 12.6 µs | 14.2 µs | 2192 |
-| form_16m_capture_1m | 60.1 µs | 66.6 µs | 1048576 |
-| text_16m_capture_1m | 18.1 µs | 20.0 µs | 1048576 |
-| json_16m_capture_1m | 28.5 µs | 32.0 µs | 1048576 |
+| form_login | 5.4 µs | 5.5 µs | 77 |
+| json_4k | 22.9 µs | 23.4 µs | 2192 |
+| form_16m_capture_1m | 321 µs | 329 µs | 1048576 |
+| text_16m_capture_1m | 27.0 µs | 27.6 µs | 1048576 |
+| json_16m_capture_1m | 49.2 µs | 50.4 µs | 1048576 |
 
-The worst case, a 16 MiB body with the largest capture (1 MiB), stays well
-under a tenth of a millisecond.
+The form case is dominated by the check for raw non-form bytes over the
+part of the body the prefix shows (C7 "withheld"), so it grows with
+`capture_body_bytes`, not with the body: at the default 8 KiB it is a few
+microseconds; at the largest capture, 1 MiB, it stays near a third of a
+millisecond under load.

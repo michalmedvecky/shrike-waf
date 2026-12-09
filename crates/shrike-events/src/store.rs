@@ -220,9 +220,155 @@ impl Queued {
     }
 }
 
-/// Opens or creates the database: directory 0700, file 0600, corrupt files
-/// moved aside, schema created or migrated, pragmas set.
-fn open_db(path: &Path, max_bytes: u64) -> Result<Connection, OpenError> {
+/// How long the integrity check at start may run. `PRAGMA quick_check`
+/// reads the whole file; past this budget the check is abandoned and the
+/// store opens, so a large store never delays readiness by much (a corrupt
+/// page found later fails its batch, which is counted as `store_error`).
+pub const CHECK_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn is_corruption(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _)
+        if matches!(f.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
+}
+
+/// What a read-only look at an existing database found.
+enum Health {
+    Ok,
+    Corrupt(String),
+}
+
+/// Looks at an existing database read-only: its schema version first (a
+/// newer one is left untouched: C7), then `PRAGMA quick_check` within
+/// [`CHECK_BUDGET`]. Only SQLite's corruption errors (`SQLITE_CORRUPT`,
+/// `SQLITE_NOTADB`) and a failed check mean corrupt; any other error (a
+/// permission, a lock) is an open error and the file is left alone.
+fn inspect(path: &Path) -> Result<Health, OpenError> {
+    let other =
+        |e: &dyn fmt::Display| OpenError::Other(format!("event store {}: {e}", path.display()));
+    let conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+        Ok(c) => c,
+        Err(e) if is_corruption(&e) => return Ok(Health::Corrupt(e.to_string())),
+        Err(e) => return Err(other(&e)),
+    };
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| other(&e))?;
+    let version: i64 = match conn.query_row("PRAGMA user_version", [], |r| r.get(0)) {
+        Ok(v) => v,
+        Err(e) if is_corruption(&e) => return Ok(Health::Corrupt(e.to_string())),
+        Err(e) => return Err(other(&e)),
+    };
+    if version > SCHEMA_VERSION {
+        return Err(OpenError::TooNew(version));
+    }
+    // A timer interrupts the check at the budget, unless it ends first.
+    let interrupt = conn.get_interrupt_handle();
+    let (done, wait) = std::sync::mpsc::channel::<()>();
+    let timer = std::thread::spawn(move || {
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(CHECK_BUDGET) {
+            interrupt.interrupt();
+        }
+    });
+    let check = conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0));
+    drop(done);
+    let _ = timer.join();
+    match check {
+        Ok(r) if r == "ok" => Ok(Health::Ok),
+        Ok(r) => Ok(Health::Corrupt(r)),
+        Err(e) if is_corruption(&e) => Ok(Health::Corrupt(e.to_string())),
+        Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == ErrorCode::OperationInterrupted => {
+            tracing::info!(
+                path = %path.display(),
+                "the event store's integrity check ran out of time and was skipped"
+            );
+            Ok(Health::Ok)
+        }
+        Err(e) => Err(other(&e)),
+    }
+}
+
+/// The moved-aside corrupt files next to `path` (`events.db.corrupt-*`,
+/// with their `-wal` and `-shm`).
+fn corrupt_files(path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.corrupt-", name.to_string_lossy());
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|e| e.path())
+        .collect()
+}
+
+fn remove_files(files: &[PathBuf]) {
+    for f in files {
+        if let Err(e) = fs::remove_file(f) {
+            tracing::warn!(path = %f.display(), error = %e, "cannot remove a corrupt event store file");
+        }
+    }
+}
+
+/// Moves a corrupt database aside to `events.db.corrupt-<time>`, removing
+/// earlier corrupt files: at most one is kept (C7).
+fn move_aside(path: &Path, why: &str) -> Result<(), OpenError> {
+    let other =
+        |e: &dyn fmt::Display| OpenError::Other(format!("event store {}: {e}", path.display()));
+    remove_files(&corrupt_files(path));
+    let aside = format!(
+        "{}.corrupt-{}",
+        path.display(),
+        time::format_ms(time::now_ms())
+    );
+    tracing::error!(
+        path = %path.display(),
+        moved_to = aside.as_str(),
+        reason = why,
+        "the event store is corrupt; it was moved aside and a new one is created"
+    );
+    fs::rename(path, &aside).map_err(|e| other(&e))?;
+    for suffix in ["-wal", "-shm"] {
+        let p = PathBuf::from(format!("{}{suffix}", path.display()));
+        if p.exists() {
+            let _ = fs::rename(&p, format!("{aside}{suffix}"));
+        }
+    }
+    Ok(())
+}
+
+/// The bytes the store may use: `max_bytes` less the kept corrupt file,
+/// which counts against it (C7). A corrupt file larger than half of
+/// `max_bytes`, or older than the labelled events' age bound, is deleted
+/// instead, so the store keeps at least half and the disk holds at most
+/// `max_bytes` of events.
+fn cap_after_corrupt(path: &Path, max_bytes: u64, max_age_ms: i64) -> u64 {
+    let files = corrupt_files(path);
+    if files.is_empty() {
+        return max_bytes;
+    }
+    let size: u64 = files
+        .iter()
+        .filter_map(|f| fs::metadata(f).ok())
+        .map(|m| m.len())
+        .sum();
+    let old = files
+        .iter()
+        .filter_map(|f| fs::metadata(f).and_then(|m| m.modified()).ok())
+        .filter_map(|t| t.elapsed().ok())
+        .any(|age| i64::try_from(age.as_millis()).unwrap_or(i64::MAX) > 2 * max_age_ms);
+    if size > max_bytes / 2 || old {
+        remove_files(&files);
+        return max_bytes;
+    }
+    max_bytes - size
+}
+
+/// Opens or creates the database: directory 0700, file 0600, an existing
+/// file inspected read-only first (version, then a bounded integrity check;
+/// a corrupt one moved aside), schema created, pragmas set.
+fn open_db(path: &Path) -> Result<Connection, OpenError> {
     let other =
         |e: &dyn fmt::Display| OpenError::Other(format!("event store {}: {e}", path.display()));
     if let Some(dir) = path.parent() {
@@ -233,24 +379,10 @@ fn open_db(path: &Path, max_bytes: u64) -> Result<Connection, OpenError> {
             .map_err(|e| other(&e))?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| other(&e))?;
     }
-    if path.exists() && !healthy(path) {
-        let aside = format!(
-            "{}.corrupt-{}",
-            path.display(),
-            time::format_ms(time::now_ms())
-        );
-        tracing::error!(
-            path = %path.display(),
-            moved_to = aside.as_str(),
-            "the event store failed its integrity check; it was moved aside and a new one is created"
-        );
-        fs::rename(path, &aside).map_err(|e| other(&e))?;
-        for suffix in ["-wal", "-shm"] {
-            let p = PathBuf::from(format!("{}{suffix}", path.display()));
-            if p.exists() {
-                let _ = fs::rename(&p, format!("{aside}{suffix}"));
-            }
-        }
+    if path.exists()
+        && let Health::Corrupt(why) = inspect(path)?
+    {
+        move_aside(path, &why)?;
     }
     // Created here with mode 0600; SQLite gives the WAL and shm files the
     // database file's mode.
@@ -261,14 +393,14 @@ fn open_db(path: &Path, max_bytes: u64) -> Result<Connection, OpenError> {
         .open(path)
         .map_err(|e| other(&e))?;
     let conn = Connection::open(path).map_err(|e| other(&e))?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| other(&e))?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .map_err(|e| other(&e))?;
     if version > SCHEMA_VERSION {
         return Err(OpenError::TooNew(version));
     }
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .map_err(|e| other(&e))?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|e| other(&e))?;
     conn.pragma_update(None, "synchronous", "NORMAL")
@@ -283,28 +415,24 @@ fn open_db(path: &Path, max_bytes: u64) -> Result<Connection, OpenError> {
         ))
         .map_err(|e| other(&e))?;
     }
-    let page_size: i64 = conn
-        .query_row("PRAGMA page_size", [], |r| r.get(0))
-        .map_err(|e| other(&e))?;
-    let pages = i64::try_from(max_bytes).unwrap_or(i64::MAX) / page_size;
-    conn.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))
-        .map_err(|e| other(&e))?;
     Ok(conn)
 }
 
-/// Whether an existing database opens and passes `PRAGMA quick_check`.
-fn healthy(path: &Path) -> bool {
-    let Ok(conn) = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE) else {
-        return false;
-    };
-    conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0))
-        .is_ok_and(|s| s == "ok")
+/// Caps the file at `bytes` with `PRAGMA max_page_count`.
+fn set_cap(conn: &Connection, bytes: u64) -> rusqlite::Result<()> {
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    let pages = i64::try_from(bytes).unwrap_or(i64::MAX) / page_size;
+    conn.query_row(&format!("PRAGMA max_page_count = {pages}"), [], |_| Ok(()))
 }
 
 /// The writer's connection.
 pub struct Writer {
     conn: Connection,
+    path: PathBuf,
+    /// `events.max_bytes`.
     max_bytes: u64,
+    /// The bytes the store may use: `max_bytes` less a kept corrupt file.
+    cap: u64,
     max_age_ms: i64,
     last_stored_at: i64,
 }
@@ -320,7 +448,11 @@ impl fmt::Debug for Writer {
 impl Writer {
     /// Opens or creates the store at `path` (C7 "The store").
     pub fn open(path: &Path, max_bytes: u64, max_age_days: u32) -> Result<Writer, OpenError> {
-        let conn = open_db(path, max_bytes)?;
+        let conn = open_db(path)?;
+        let max_age_ms = i64::from(max_age_days) * 86_400_000;
+        let cap = cap_after_corrupt(path, max_bytes, max_age_ms);
+        set_cap(&conn, cap)
+            .map_err(|e| OpenError::Other(format!("event store {}: {e}", path.display())))?;
         let last_stored_at: i64 = conn
             .query_row("SELECT coalesce(max(stored_at), 0) FROM events", [], |r| {
                 r.get(0)
@@ -328,19 +460,23 @@ impl Writer {
             .map_err(|e| OpenError::Other(format!("event store {}: {e}", path.display())))?;
         Ok(Writer {
             conn,
+            path: path.to_path_buf(),
             max_bytes,
-            max_age_ms: i64::from(max_age_days) * 86_400_000,
+            cap,
+            max_age_ms,
             last_stored_at,
         })
     }
 
     /// Inserts a batch in one transaction. `stored_at` is taken inside it
-    /// and never lower than the previous batch's.
+    /// and is above the previous batch's (C7 "Export": an export's `until`
+    /// is at most the newest `stored_at` plus one, so a later batch never
+    /// commits below it, even after the clock steps back).
     pub fn insert(&mut self, batch: &[Queued]) -> Result<(), WriteError> {
         let tx = self
             .conn
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let stored_at = time::now_ms().max(self.last_stored_at);
+        let stored_at = time::now_ms().max(self.last_stored_at + 1);
         {
             let mut stmt = tx.prepare_cached(
                 "INSERT OR IGNORE INTO events (id, time_ms, stored_at, site, action, client_ip, client, path, \
@@ -416,6 +552,14 @@ impl Writer {
     /// `max_bytes` is in use, the oldest unlabelled events, then the oldest
     /// labelled ones. Returns how many events were deleted.
     pub fn retention(&mut self, now_ms: i64) -> rusqlite::Result<usize> {
+        // A kept corrupt file past the age bound goes, and its room returns.
+        if self.cap < self.max_bytes {
+            let cap = cap_after_corrupt(&self.path, self.max_bytes, self.max_age_ms);
+            if cap != self.cap {
+                self.cap = cap;
+                set_cap(&self.conn, cap)?;
+            }
+        }
         let mut deleted = 0;
         for (where_, cutoff) in [
             ("label = 'none' AND time_ms < ?1", now_ms - self.max_age_ms),
@@ -432,7 +576,7 @@ impl Writer {
                 }
             }
         }
-        let high = self.max_bytes / 10 * 9;
+        let high = self.cap / 10 * 9;
         for where_ in ["label = 'none'", "label <> 'none'"] {
             loop {
                 let in_use = self.bytes_in_use()?;
@@ -961,6 +1105,12 @@ impl EventStore {
         Ok(etag(v))
     }
 
+    /// The newest commit time in the store, if it holds any event.
+    pub(crate) fn newest_stored_at(&self) -> rusqlite::Result<Option<i64>> {
+        self.conn()
+            .query_row("SELECT max(stored_at) FROM events", [], |r| r.get(0))
+    }
+
     /// Up to `n` events with `since <= stored_at < until`, after `after` in
     /// `(stored_at, id)` order; one short read transaction.
     pub(crate) fn export_chunk(
@@ -1042,4 +1192,4 @@ fn decode_cursor(c: &str, digest: u64) -> Option<(i64, [u8; 16])> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

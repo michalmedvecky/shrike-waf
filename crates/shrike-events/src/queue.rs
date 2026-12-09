@@ -3,7 +3,8 @@
 //! [`Recorder::record`] runs on the request runtime after the verdict was
 //! sent. It decides whether the transaction is worth an event (C7 "When an
 //! event is written"), redacts it, and hands it to the writer thread with a
-//! non-blocking `try_send`. The queue holds at most [`QUEUE_EVENTS`] events
+//! non-blocking `try_send`. The channel holds at most [`QUEUE_EVENTS`] events
+//! (and the writer one batch of up to [`BATCH_EVENTS`] more)
 //! and [`QUEUE_BYTES`] bytes of records; a record counts against the bytes
 //! from `try_send` until its batch is committed or dropped. When either
 //! bound is reached the event is dropped and counted: the request path never
@@ -13,7 +14,7 @@ use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -79,11 +80,61 @@ enum Msg {
     Flush(SyncSender<()>),
 }
 
+/// The longest [`Recorder`]'s drop waits for the writer to finish what is
+/// queued; what is left after it is counted as dropped (`store_error`).
+#[cfg(not(test))]
+pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
+/// Shorter in unit tests.
+#[cfg(test)]
+pub const SHUTDOWN_WAIT: Duration = Duration::from_millis(300);
+
+/// State shared by the request path and the writer thread.
+#[derive(Debug, Default)]
+struct Shared {
+    /// Bytes of records from `try_send` until committed or dropped.
+    bytes: AtomicUsize,
+    /// Events handed to the writer and not yet counted (written or
+    /// dropped). Whoever counts an event first claims it here, so an event
+    /// is counted exactly once even when shutdown gives up on the writer.
+    pending: AtomicUsize,
+    /// The writer thread panicked: from then on events are counted as
+    /// `store_error` without being queued.
+    broken: AtomicBool,
+    counters: Arc<Counters>,
+    #[cfg(test)]
+    fault: Fault,
+}
+
+/// Faults the unit tests inject into the writer thread.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct Fault {
+    /// Panic in the next batch.
+    panic: AtomicBool,
+    /// Sleep this long before each batch.
+    stall_ms: AtomicU64,
+}
+
+impl Shared {
+    /// Claims up to `n` pending events and counts the claimed ones in `c`;
+    /// releases `size` bytes.
+    fn settle(&self, n: usize, size: usize, c: &AtomicU64) {
+        let prev = self
+            .pending
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |p| {
+                Some(p.saturating_sub(n))
+            })
+            .unwrap_or(0);
+        Counters::add(c, prev.min(n));
+        self.bytes.fetch_sub(size, Ordering::AcqRel);
+    }
+}
+
 /// Records finished transactions as events. Cheap to call from every
 /// request task; never blocks.
 pub struct Recorder {
     tx: Option<SyncSender<Msg>>,
-    bytes: Arc<AtomicUsize>,
+    shared: Arc<Shared>,
     counters: Arc<Counters>,
     redactor: Redactor,
     clean_sample_ratio: f64,
@@ -128,12 +179,15 @@ impl Recorder {
     pub fn start(path: &Path, settings: &Settings) -> (Recorder, Option<OpenError>) {
         let redactor = Redactor::new(&settings.redact_names, settings.capture_body_bytes);
         let counters = Arc::new(Counters::default());
-        let bytes = Arc::new(AtomicUsize::new(0));
+        let shared = Arc::new(Shared {
+            counters: Arc::clone(&counters),
+            ..Shared::default()
+        });
         let off = |e| {
             (
                 Recorder {
                     tx: None,
-                    bytes: Arc::clone(&bytes),
+                    shared: Arc::clone(&shared),
                     counters: Arc::clone(&counters),
                     redactor: redactor.clone(),
                     clean_sample_ratio: settings.clean_sample_ratio,
@@ -148,11 +202,10 @@ impl Recorder {
         };
         let (tx, rx) = mpsc::sync_channel(QUEUE_EVENTS);
         let thread = {
-            let bytes = Arc::clone(&bytes);
-            let counters = Arc::clone(&counters);
+            let shared = Arc::clone(&shared);
             std::thread::Builder::new()
                 .name("shriked-events".into())
-                .spawn(move || write_loop(writer, &rx, &bytes, &counters))
+                .spawn(move || writer_thread(writer, &rx, &shared))
         };
         let thread = match thread {
             Ok(t) => t,
@@ -165,7 +218,7 @@ impl Recorder {
         (
             Recorder {
                 tx: Some(tx),
-                bytes,
+                shared,
                 counters,
                 redactor,
                 clean_sample_ratio: settings.clean_sample_ratio,
@@ -180,9 +233,9 @@ impl Recorder {
         &self.counters
     }
 
-    /// Whether the store is off (it could not open).
+    /// Whether the store is off: it could not open, or its writer failed.
     pub fn is_off(&self) -> bool {
-        self.tx.is_none()
+        self.tx.is_none() || self.shared.broken.load(Ordering::Acquire)
     }
 
     /// Records a finished transaction, after its verdict was sent (C7 "When
@@ -197,34 +250,34 @@ impl Recorder {
         if !flagged && !sampled {
             return;
         }
-        let Some(sender) = &self.tx else {
-            Counters::add(&self.counters.dropped_store_error, 1);
-            return;
+        let shared = &*self.shared;
+        let sender = match &self.tx {
+            Some(s) if !shared.broken.load(Ordering::Acquire) => s,
+            _ => {
+                Counters::add(&self.counters.dropped_store_error, 1);
+                return;
+            }
         };
         // A full byte budget drops the event before the work of redacting.
-        if self.bytes.load(Ordering::Relaxed) >= QUEUE_BYTES {
+        if shared.bytes.load(Ordering::Acquire) >= QUEUE_BYTES {
             Counters::add(&self.counters.dropped_queue_full, 1);
             return;
         }
         let redacted = self.redactor.event(tx, report, sampled);
         let row = Queued::new(&redacted, NORMALISER_VERSION);
         let size = row.size();
-        if self.bytes.fetch_add(size, Ordering::Relaxed) + size > QUEUE_BYTES {
-            self.bytes.fetch_sub(size, Ordering::Relaxed);
+        if shared.bytes.fetch_add(size, Ordering::AcqRel) + size > QUEUE_BYTES {
+            shared.bytes.fetch_sub(size, Ordering::AcqRel);
             Counters::add(&self.counters.dropped_queue_full, 1);
             return;
         }
-        match sender.try_send(Msg::Event(Box::new(row), size)) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                self.bytes.fetch_sub(size, Ordering::Relaxed);
-                Counters::add(&self.counters.dropped_queue_full, 1);
-            }
-            Err(TrySendError::Disconnected(_)) => {
-                self.bytes.fetch_sub(size, Ordering::Relaxed);
-                Counters::add(&self.counters.dropped_store_error, 1);
-            }
-        }
+        shared.pending.fetch_add(1, Ordering::AcqRel);
+        let lost = match sender.try_send(Msg::Event(Box::new(row), size)) {
+            Ok(()) => return,
+            Err(TrySendError::Full(_)) => &self.counters.dropped_queue_full,
+            Err(TrySendError::Disconnected(_)) => &self.counters.dropped_store_error,
+        };
+        shared.settle(1, size, lost);
     }
 
     /// Waits until every event queued before the call is committed or
@@ -254,25 +307,79 @@ impl Recorder {
 }
 
 impl Drop for Recorder {
+    /// Closes the queue and waits at most [`SHUTDOWN_WAIT`] for the writer
+    /// to write what is queued. A writer still busy then (a stalled disk) is
+    /// left to finish on its own; the events it has not counted yet are
+    /// counted as dropped (`store_error`) here, so shutdown stays bounded.
     fn drop(&mut self) {
-        // Closing the queue ends the writer once it has written what is
-        // queued.
         self.tx = None;
         let handle = self
             .writer
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        if let Some(h) = handle {
+        let Some(h) = handle else {
+            return;
+        };
+        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        while !h.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if h.is_finished() {
             let _ = h.join();
+            return;
+        }
+        let lost = self.shared.pending.swap(0, Ordering::AcqRel);
+        Counters::add(&self.counters.dropped_store_error, lost);
+        tracing::error!(
+            lost,
+            "the event writer did not finish in time; its queued events are counted as dropped"
+        );
+    }
+}
+
+/// What the writer holds that is not counted yet.
+#[derive(Default)]
+struct InFlight {
+    events: usize,
+    bytes: usize,
+}
+
+/// The writer thread: [`write_loop`], and if it panics, drop mode: what it
+/// held and everything queued after is counted as `store_error` and its
+/// bytes released, flushes are answered, and the error is logged once.
+fn writer_thread(writer: Writer, rx: &Receiver<Msg>, shared: &Shared) {
+    let mut held = InFlight::default();
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        write_loop(writer, rx, shared, &mut held);
+    }));
+    if r.is_ok() {
+        return;
+    }
+    shared.broken.store(true, Ordering::Release);
+    shared.settle(
+        held.events,
+        held.bytes,
+        &shared.counters.dropped_store_error,
+    );
+    tracing::error!(
+        "the event writer failed; events are no longer stored and are counted as dropped"
+    );
+    while let Ok(m) = rx.recv() {
+        match m {
+            Msg::Event(_, size) => shared.settle(1, size, &shared.counters.dropped_store_error),
+            Msg::Flush(done) => {
+                let _ = done.try_send(());
+            }
         }
     }
 }
 
-/// The writer thread: batches of at most [`BATCH_EVENTS`] or
-/// [`BATCH_WAIT`], retention every [`RETENTION_EVERY`] and when the store is
-/// full.
-fn write_loop(mut writer: Writer, rx: &Receiver<Msg>, bytes: &AtomicUsize, counters: &Counters) {
+/// Batches of at most [`BATCH_EVENTS`] or [`BATCH_WAIT`], retention every
+/// [`RETENTION_EVERY`] and when the store is full. `held` tracks the batch
+/// being built and written, for [`writer_thread`] if this panics.
+fn write_loop(mut writer: Writer, rx: &Receiver<Msg>, shared: &Shared, held: &mut InFlight) {
+    let counters = &*shared.counters;
     let mut log = ErrorLog::default();
     let mut last_retention = Instant::now();
     let retention = |writer: &mut Writer, log: &mut ErrorLog| {
@@ -294,7 +401,6 @@ fn write_loop(mut writer: Writer, rx: &Receiver<Msg>, bytes: &AtomicUsize, count
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let mut batch: Vec<Queued> = Vec::new();
-        let mut size = 0usize;
         let mut flushes = Vec::new();
         let deadline = Instant::now() + BATCH_WAIT;
         let mut next = Some(first);
@@ -302,7 +408,8 @@ fn write_loop(mut writer: Writer, rx: &Receiver<Msg>, bytes: &AtomicUsize, count
             match next.take() {
                 Some(Msg::Event(q, s)) => {
                     batch.push(*q);
-                    size += s;
+                    held.events += 1;
+                    held.bytes += s;
                 }
                 // A flush ends the batch at once.
                 Some(Msg::Flush(done)) => {
@@ -323,6 +430,16 @@ fn write_loop(mut writer: Writer, rx: &Receiver<Msg>, bytes: &AtomicUsize, count
                 }
             }
         }
+        #[cfg(test)]
+        {
+            let ms = shared.fault.stall_ms.load(Ordering::Acquire);
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms));
+            }
+            if shared.fault.panic.swap(false, Ordering::AcqRel) {
+                panic!("injected writer fault");
+            }
+        }
         if !batch.is_empty() {
             let result = match writer.insert(&batch) {
                 Err(WriteError::Full) => {
@@ -333,14 +450,15 @@ fn write_loop(mut writer: Writer, rx: &Receiver<Msg>, bytes: &AtomicUsize, count
                 }
                 r => r,
             };
-            match result {
-                Ok(()) => Counters::add(&counters.written, batch.len()),
+            let counter = match result {
+                Ok(()) => &counters.written,
                 Err(e) => {
-                    Counters::add(&counters.dropped_store_error, batch.len());
                     log.error("events were dropped: the batch could not be written", &e);
+                    &counters.dropped_store_error
                 }
-            }
-            bytes.fetch_sub(size, Ordering::Relaxed);
+            };
+            shared.settle(held.events, held.bytes, counter);
+            *held = InFlight::default();
         }
         for done in flushes {
             let _ = done.try_send(());
@@ -368,5 +486,84 @@ impl ErrorLog {
         tracing::error!(error = %e, suppressed = self.held, "{msg}");
         self.last = Some(Instant::now());
         self.held = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shrike_core::{BodyState, LocationKind};
+
+    use super::*;
+    use crate::redact::tests::{finding, report, tx};
+    use crate::store::db_path;
+    use crate::store::tests::TempDir;
+
+    fn settings() -> Settings {
+        Settings {
+            max_bytes: 1 << 30,
+            max_age_days: 7,
+            capture_body_bytes: 8192,
+            clean_sample_ratio: 0.0,
+            redact_names: Vec::new(),
+        }
+    }
+
+    fn record(rec: &Recorder, n: usize) {
+        let t = tx("/?q=1", &[], b"", BodyState::None);
+        let r = report(vec![finding(LocationKind::Query, "q", 0..1)]);
+        for _ in 0..n {
+            rec.record(&t, &r);
+        }
+    }
+
+    fn counts(rec: &Recorder) -> (u64, u64, u64) {
+        let c = rec.counters();
+        (
+            c.written.load(Ordering::Relaxed),
+            c.dropped_queue_full.load(Ordering::Relaxed),
+            c.dropped_store_error.load(Ordering::Relaxed),
+        )
+    }
+
+    #[test]
+    fn writer_panic_counts_every_event_and_releases_the_budget() {
+        let dir = TempDir::new("panic");
+        let (rec, _) = Recorder::start(&db_path(&dir.0), &settings());
+        record(&rec, 3);
+        assert!(rec.flush(Duration::from_secs(10)));
+        rec.shared.fault.panic.store(true, Ordering::Release);
+        record(&rec, 5);
+        // The flush message died with the batch; the drained queue answers
+        // later ones.
+        let _ = rec.flush(Duration::from_secs(10));
+        assert!(rec.flush(Duration::from_secs(10)));
+        assert!(rec.is_off());
+        record(&rec, 2);
+        assert_eq!(counts(&rec), (3, 0, 7));
+        assert_eq!(rec.shared.bytes.load(Ordering::Acquire), 0);
+        assert_eq!(rec.shared.pending.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn shutdown_is_bounded_and_counts_what_is_left() {
+        let dir = TempDir::new("stall");
+        let (rec, _) = Recorder::start(&db_path(&dir.0), &settings());
+        record(&rec, 1);
+        assert!(rec.flush(Duration::from_secs(10)));
+        let counters = Arc::clone(rec.counters());
+        rec.shared.fault.stall_ms.store(3_000, Ordering::Release);
+        record(&rec, 10);
+        let start = Instant::now();
+        drop(rec);
+        let took = start.elapsed();
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        assert_eq!(
+            (c(&counters.written), c(&counters.dropped_store_error)),
+            (1, 10)
+        );
+        // The detached writer finishes later and counts nothing twice.
+        std::thread::sleep(Duration::from_millis(3_500));
+        assert_eq!(c(&counters.written) + c(&counters.dropped_store_error), 11);
     }
 }

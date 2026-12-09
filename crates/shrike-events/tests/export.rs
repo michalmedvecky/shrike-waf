@@ -116,6 +116,14 @@ fn chained_exports_never_overlap_or_leave_gaps() {
     write(&path, 0, 10, 600_000);
     let first = export(&opts(&dir, "a", None, Some(time::now_ms() - 400_000))).unwrap();
     assert_eq!(first.event_count, 10);
+    // The store was idle since: `until` is its newest commit plus one, not
+    // the requested time. Every later batch commits at or above that, so a
+    // clock that steps back after this export cannot open a gap.
+    let newest: i64 = Connection::open(&path)
+        .unwrap()
+        .query_row("SELECT max(stored_at) FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(first.until, time::format_ms(newest + 1));
     // Later commits, and commits within the last minute.
     write(&path, 100, 5, 300_000);
     write(&path, 200, 3, 0);
