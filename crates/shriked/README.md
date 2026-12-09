@@ -72,13 +72,16 @@ writes the event store's events committed in the range to a new directory
 duration back from now (`24h`). Chain exports with `--since` set to the
 previous manifest's `until`. Client addresses are truncated to their
 network (IPv4 /24, IPv6 /48), also in `X-Forwarded-For`, `X-Real-IP`,
-`True-Client-IP`, `CF-Connecting-IP` and `Forwarded`, and findings carry no
-evidence. Exit codes: 0 success, 1 error, 2 usage error.
+`True-Client-IP`, `CF-Connecting-IP`, `X-Client-IP`, `X-Cluster-Client-IP`,
+`Fastly-Client-IP`, `X-Envoy-External-Address`, `X-Original-Forwarded-For`,
+`Client-IP` and `Forwarded`, and findings carry no evidence. Exit codes: 0 success, 1 error, 2 usage error.
 
 `events.redaction: none` stores events without redaction or withholding.
 It is only for lab and honeypot instances where no real user's data flows:
 the daemon logs an error at every start and reload while it is set, and
-the gauge `shrike_events_redaction_disabled` reads 1.
+the gauge `shrike_events_redaction_disabled` reads 1. Every event stored
+meanwhile carries the flag `unredacted`, and an export's manifest counts
+them in `redaction.unredacted_count`.
 
 ## Library
 

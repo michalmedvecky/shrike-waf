@@ -14,7 +14,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::record::Event;
-use crate::redact::placeholder;
+use crate::redact::{UNREDACTED, placeholder};
 use crate::store::EventStore;
 use crate::time;
 
@@ -85,6 +85,9 @@ pub struct DataFile {
 pub struct Redaction {
     /// `__redacted_<n>__`.
     pub placeholder: &'static str,
+    /// Exported events with the flag `unredacted` (stored while
+    /// `events.redaction: none` was set).
+    pub unredacted_count: u64,
 }
 
 /// Counts and hashes what goes through it.
@@ -169,6 +172,7 @@ fn write_export(
         Compression::default(),
     );
     let mut count = 0u64;
+    let mut unredacted = 0u64;
     let mut versions = BTreeSet::new();
     let mut oldest: Option<i64> = None;
     let mut after: Option<(i64, Vec<u8>)> = None;
@@ -181,6 +185,9 @@ fn write_export(
             oldest.get_or_insert(row.stored_at);
             versions.insert(row.normaliser_version);
             let mut event = row.event;
+            if event.flags.iter().any(|f| f == UNREDACTED) {
+                unredacted += 1;
+            }
             for_export(&mut event);
             let mut line = event.to_json();
             line.push(b'\n');
@@ -220,6 +227,7 @@ fn write_export(
         },
         redaction: Redaction {
             placeholder: "__redacted_<n>__",
+            unredacted_count: unredacted,
         },
     };
     // Written last, so its presence means the export is complete.
@@ -234,13 +242,20 @@ fn write_export(
 }
 
 /// The headers whose values carry client addresses, truncated in exports
-/// (C7 product owner decision 1). `Forwarded` is handled apart: only its
-/// `for=` parameters are client addresses.
-const ADDRESS_HEADERS: [&str; 4] = [
+/// (C7 product owner decision 1, extended on 2026-12-09 by the last six,
+/// issue #79). `Forwarded` is handled apart: only its `for=` parameters
+/// are client addresses.
+const ADDRESS_HEADERS: [&str; 10] = [
     "x-forwarded-for",
     "x-real-ip",
     "true-client-ip",
     "cf-connecting-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+    "x-envoy-external-address",
+    "x-original-forwarded-for",
+    "client-ip",
 ];
 
 /// What an export changes in a stored event (C7 product owner decisions 1
@@ -270,7 +285,11 @@ pub fn for_export(event: &mut Event) {
 }
 
 /// IPv4 to /24, IPv6 to /48, host bits zeroed; an IPv4-mapped IPv6
-/// address is truncated as IPv4.
+/// address is truncated as IPv4. A 6to4 address (`2002::/16`, RFC 3056)
+/// carries an IPv4 address in bits 16 to 47, which a /48 cut would keep
+/// whole: it is cut after the embedded address's /24 (`2002:AABB:CC00::`).
+/// The other embeddings (Teredo, NAT64 `64:ff9b::/96`, `::a.b.c.d`) keep the
+/// IPv4 address in the low 32 bits, which the /48 cut zeroes.
 pub fn truncate_ip(ip: IpAddr) -> IpAddr {
     let v4 = |a: Ipv4Addr| {
         let [x, y, z, _] = a.octets();
@@ -282,7 +301,8 @@ pub fn truncate_ip(ip: IpAddr) -> IpAddr {
             Some(m) => IpAddr::V6(v4(m).to_ipv6_mapped()),
             None => {
                 let s = a.segments();
-                IpAddr::V6(Ipv6Addr::new(s[0], s[1], s[2], 0, 0, 0, 0, 0))
+                let third = if s[0] == 0x2002 { s[2] & 0xff00 } else { s[2] };
+                IpAddr::V6(Ipv6Addr::new(s[0], s[1], third, 0, 0, 0, 0, 0))
             }
         },
     }
@@ -293,11 +313,35 @@ fn truncate_socket(a: SocketAddr) -> SocketAddr {
     SocketAddr::new(truncate_ip(a.ip()), a.port())
 }
 
+/// Whether an obfuscated name (RFC 7239 `_...`) could be an address
+/// written another way: it holds four or more runs of digits (any
+/// separators: `_198.51.100.7`, `_198_51_100_7`, `_198x51x100x7`), or what
+/// follows the `_` parses as an IPv6 address once each `-`, `_` and `.` is
+/// read as `:` (`_2001-db8--5`, `_2001_db8__5`, `_dead_beef__1`). Hex or
+/// other encodings of an address (`_c6336407`) are not recognised.
+fn address_like(name: &str) -> bool {
+    let rest = &name[1..];
+    let mut runs = 0;
+    let mut in_run = false;
+    for b in rest.bytes() {
+        if b.is_ascii_digit() && !in_run {
+            runs += 1;
+        }
+        in_run = b.is_ascii_digit();
+    }
+    runs >= 4
+        || rest
+            .replace(['-', '_', '.'], ":")
+            .parse::<Ipv6Addr>()
+            .is_ok()
+}
+
 /// One node of a forwarding header (`192.0.2.7`, `192.0.2.7:443`,
 /// `2001:db8::1`, `[2001:db8::1]:443`), with its address truncated and the
 /// rest as it was. `unknown` and RFC 7239 obfuscated names (`_hidden`) are
-/// kept; anything else that is not an address could still hide one, so it
-/// is replaced by the placeholder.
+/// kept, unless the name could be an address written another way
+/// ([`address_like`]); anything else that is not an address could still
+/// hide one, so it is replaced by the placeholder.
 fn truncate_node(node: &[u8]) -> Vec<u8> {
     let text = std::str::from_utf8(node).unwrap_or("");
     let keep = text.eq_ignore_ascii_case("unknown")
@@ -305,7 +349,8 @@ fn truncate_node(node: &[u8]) -> Vec<u8> {
             && text.starts_with('_')
             && text[1..]
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)));
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            && !address_like(text));
     if keep {
         return node.to_vec();
     }
@@ -332,22 +377,23 @@ fn map_list(value: &[u8], sep: u8, mut f: impl FnMut(&[u8]) -> Vec<u8>) -> Vec<u
         if i > 0 {
             out.push(sep);
         }
-        let start = part.iter().position(|b| !b" \t".contains(b));
-        let Some(start) = start else {
-            out.extend_from_slice(part);
-            continue;
-        };
-        let end = part.len()
-            - part
-                .iter()
-                .rev()
-                .position(|b| !b" \t".contains(b))
-                .unwrap_or(0);
-        out.extend_from_slice(&part[..start]);
-        out.extend(f(&part[start..end]));
-        out.extend_from_slice(&part[end..]);
+        let (lead, inner, trail) = trim(part);
+        out.extend_from_slice(lead);
+        if !inner.is_empty() {
+            out.extend(f(inner));
+        }
+        out.extend_from_slice(trail);
     }
     out
+}
+
+/// `part` as leading spaces and tabs, the rest, trailing spaces and tabs.
+fn trim(part: &[u8]) -> (&[u8], &[u8], &[u8]) {
+    let ws = |b: &u8| b" \t".contains(b);
+    let start = part.iter().position(|b| !ws(b)).unwrap_or(part.len());
+    let end = part.len() - part.iter().rev().position(|b| !ws(b)).unwrap_or(0);
+    let end = end.max(start);
+    (&part[..start], &part[start..end], &part[end..])
 }
 
 /// A comma-separated list of nodes (`X-Forwarded-For` and the like).
@@ -355,26 +401,115 @@ fn truncate_list(value: &[u8]) -> Vec<u8> {
     map_list(value, b',', truncate_node)
 }
 
-/// `Forwarded` (RFC 7239): the `for=` parameter of each element, quoted or
-/// not, is truncated like a node; other parameters stay.
+/// `Forwarded` (RFC 7239): the `for` parameter of each element is truncated
+/// like a node; everything else stays as sent. The value is parsed
+/// strictly ([`forwarded`]); if it does not parse, the whole value is
+/// replaced by the placeholder, as any node that is not an address is.
 fn truncate_forwarded(value: &[u8]) -> Vec<u8> {
-    map_list(value, b',', |element| {
-        map_list(element, b';', |pair| {
-            if pair.len() < 4 || !pair[..4].eq_ignore_ascii_case(b"for=") {
-                return pair.to_vec();
+    forwarded(value).unwrap_or_else(|| placeholder(value.len()).into_bytes())
+}
+
+/// Parses `Forwarded` as `pair *( ("," / ";") pair )` with empty elements
+/// allowed, `pair = token OWS "=" OWS ( quoted-string / value )`, and
+/// returns it with each `for` value truncated. A quoted string (RFC 7230,
+/// with `\` escapes) opens only as the first byte of a value; its content
+/// is truncated with escapes resolved and quoted again. An unquoted value
+/// is any run of visible bytes other than `"`, `,`, `;` and `=` (wider than
+/// RFC 7239's token, so `for=192.0.2.7:80` and `for=[2001:db8::1]` parse).
+/// Spaces around `=` are accepted (not RFC 7239, but sent). `None` if
+/// anything else is found.
+fn forwarded(v: &[u8]) -> Option<Vec<u8>> {
+    let ws = |b: u8| b == b' ' || b == b'\t';
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let vchar = |b: u8| b > 0x20 && b != 0x7f && !b"\",;=".contains(&b);
+    let mut out = Vec::with_capacity(v.len());
+    let mut i = 0;
+    let skip_ws = |i: &mut usize, out: &mut Vec<u8>| {
+        while *i < v.len() && ws(v[*i]) {
+            out.push(v[*i]);
+            *i += 1;
+        }
+    };
+    loop {
+        skip_ws(&mut i, &mut out);
+        if i == v.len() {
+            return Some(out);
+        }
+        if v[i] == b',' || v[i] == b';' {
+            out.push(v[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < v.len() && tchar(v[i]) {
+            i += 1;
+        }
+        if i == start {
+            return None;
+        }
+        let is_for = v[start..i].eq_ignore_ascii_case(b"for");
+        out.extend_from_slice(&v[start..i]);
+        skip_ws(&mut i, &mut out);
+        if v.get(i) != Some(&b'=') {
+            return None;
+        }
+        out.push(b'=');
+        i += 1;
+        skip_ws(&mut i, &mut out);
+        if v.get(i) == Some(&b'"') {
+            let open = i;
+            let mut inner = Vec::new();
+            i += 1;
+            loop {
+                match *v.get(i)? {
+                    b'"' => break,
+                    b'\\' => {
+                        inner.push(*v.get(i + 1)?);
+                        i += 2;
+                    }
+                    b => {
+                        inner.push(b);
+                        i += 1;
+                    }
+                }
             }
-            let v = &pair[4..];
-            let mut out = pair[..4].to_vec();
-            if v.len() >= 2 && v[0] == b'"' && v[v.len() - 1] == b'"' {
+            i += 1;
+            if is_for {
                 out.push(b'"');
-                out.extend(truncate_node(&v[1..v.len() - 1]));
+                for b in truncate_node(&inner) {
+                    if b == b'"' || b == b'\\' {
+                        out.push(b'\\');
+                    }
+                    out.push(b);
+                }
                 out.push(b'"');
             } else {
-                out.extend(truncate_node(v));
+                out.extend_from_slice(&v[open..i]);
             }
-            out
-        })
-    })
+        } else {
+            let start = i;
+            while i < v.len() && vchar(v[i]) {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            if is_for {
+                out.extend(truncate_node(&v[start..i]));
+            } else {
+                out.extend_from_slice(&v[start..i]);
+            }
+        }
+        skip_ws(&mut i, &mut out);
+        match v.get(i) {
+            None => return Some(out),
+            Some(&b) if b == b',' || b == b';' => {
+                out.push(b);
+                i += 1;
+            }
+            Some(_) => return None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -395,6 +530,12 @@ mod tests {
         assert_eq!(t("203.0.113.77"), "203.0.113.0");
         assert_eq!(t("2001:db8:85a3:8d3:1319:8a2e:370:7348"), "2001:db8:85a3::");
         assert_eq!(t("::ffff:198.51.100.9"), "::ffff:198.51.100.0");
+        // 6to4: the embedded IPv4 address (192.0.2.7) is cut to its /24.
+        assert_eq!(t("2002:c000:0207::1"), "2002:c000:200::");
+        assert_eq!(t("2002:cb00:7107:5:6::9"), "2002:cb00:7100::");
+        // Embedded in the low 32 bits: the /48 cut already zeroes it.
+        assert_eq!(t("64:ff9b::c000:207"), "64:ff9b::");
+        assert_eq!(t("2001:0:4136:e378:8000:63bf:3fff:fdd2"), "2001:0:4136::");
         assert_eq!(
             truncate_socket("[2001:db8:1:2::5]:443".parse().unwrap()).to_string(),
             "[2001:db8:1::]:443"
@@ -414,6 +555,25 @@ mod tests {
         assert_eq!(list("203.0.113.7x, "), "__redacted_12__, ");
         assert_eq!(list("host-203-0-113-7"), "__redacted_16__");
         assert_eq!(list(""), "");
+        // Obfuscated names that are addresses written another way.
+        assert_eq!(list("_198.51.100.7"), "__redacted_13__");
+        assert_eq!(list("_198-51-100-7"), "__redacted_13__");
+        assert_eq!(list("_gw.10.1.2.3"), "__redacted_12__");
+        assert_eq!(list("_2001-db8-1-2--5"), "__redacted_16__");
+        assert_eq!(list("_2001-db8--5"), "__redacted_12__");
+        // Any separators between the digit runs, and IPv6 with `_` or `.`
+        // (second review of #81).
+        assert_eq!(
+            list("_198_51_100_7, _198x51x100x7, _2001_db8__5, _dead_beef__1"),
+            "__redacted_13__, __redacted_13__, __redacted_12__, __redacted_13__"
+        );
+        // Real obfuscated names stay, numbers in them included.
+        assert_eq!(
+            list("_hidden, _gw-1, _a1.b2, _10.1.2"),
+            "_hidden, _gw-1, _a1.b2, _10.1.2"
+        );
+        // Four digit runs are replaced, whatever their values.
+        assert_eq!(list("_1.2.3.256"), "__redacted_10__");
     }
 
     #[test]
@@ -430,5 +590,109 @@ mod tests {
             fwd("for=unknown;host=example.com"),
             "for=unknown;host=example.com"
         );
+    }
+
+    #[test]
+    fn every_address_header_is_truncated() {
+        // Decision 1 and its extension of 2026-12-09 (issue #79 item 4).
+        let names = [
+            "X-Forwarded-For",
+            "X-Real-IP",
+            "True-Client-IP",
+            "CF-Connecting-IP",
+            "X-Client-IP",
+            "X-Cluster-Client-IP",
+            "Fastly-Client-IP",
+            "X-Envoy-External-Address",
+            "X-Original-Forwarded-For",
+            "Client-IP",
+            "client-ip",
+        ];
+        let mut e = Event::from_json(
+            br#"{"id":"01JDZ3K7Q4R8S6T2V9W5X1Y0AB","time":"2026-12-03T09:15:30.123Z",
+                 "site":"default","client":null,"peer":null,"method":"GET","target":"/",
+                 "headers":[],"body":{"state":"none","size_bytes":0,"prefix_base64":""},
+                 "decisions":[],"action":"allow","status":null,"enforced_by":null,
+                 "failure_reason":null,"duration_ms":1.0,"revision":1,"flags":[],
+                 "label":"none"}"#,
+        )
+        .unwrap();
+        for n in names.iter().chain(&["X-Other", "Client-IP-Note"]) {
+            e.headers.push(crate::record::EventHeader {
+                name: n.as_bytes().to_vec(),
+                value: Some(b"198.51.100.23, 2001:db8:aa:bb::7".to_vec()),
+                redacted_bytes: None,
+            });
+        }
+        for_export(&mut e);
+        for h in &e.headers {
+            let v = String::from_utf8(h.value.clone().unwrap()).unwrap();
+            let name = String::from_utf8(h.name.clone()).unwrap();
+            if names.contains(&name.as_str()) {
+                assert_eq!(v, "198.51.100.0, 2001:db8:aa::", "{name}");
+            } else {
+                assert_eq!(
+                    v, "198.51.100.23, 2001:db8:aa:bb::7",
+                    "{name} is not touched"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn forwarded_is_parsed_strictly() {
+        // A quote opens only at the start of a value; a stray one makes the
+        // value unparsable, and it is replaced whole (second review of
+        // #81: the proxy-appended address must not slip through).
+        assert_eq!(fwd(r#"host=a"b, for=198.51.100.7"#), "__redacted_26__");
+        assert_eq!(fwd(r#"proto=h"ttp;for=198.51.100.7"#), "__redacted_28__");
+        assert_eq!(fwd(r#"for=198.51.100.7, host="a"b""#), "__redacted_28__");
+        for bad in [
+            "for",
+            "=1.2.3.4",
+            "for=",
+            "for=1.2.3.4 x",
+            "f(r=1",
+            "for=a=b",
+        ] {
+            assert_eq!(fwd(bad), placeholder(bad.len()), "{bad}");
+        }
+        // Empty elements and pairs are allowed.
+        assert_eq!(fwd(" , for=198.51.100.7;; ,"), " , for=198.51.100.0;; ,");
+        assert_eq!(fwd(""), "");
+        // Other parameters stay byte for byte, quoted ones included.
+        assert_eq!(
+            fwd(r#"by="_p\"x";for=198.51.100.7;host=a.example"#),
+            r#"by="_p\"x";for=198.51.100.0;host=a.example"#
+        );
+    }
+
+    #[test]
+    fn forwarded_splits_outside_quoted_strings() {
+        // A comma or semicolon inside quotes is not a separator.
+        assert_eq!(fwd(r#"for="_a,198.51.100.7""#), r#"for="__redacted_15__""#);
+        assert_eq!(fwd(r#"for="_a;198.51.100.7""#), r#"for="__redacted_15__""#);
+        assert_eq!(
+            fwd(r#"for="198.51.100.7";host="a,b", for=203.0.113.9"#),
+            r#"for="198.51.100.0";host="a,b", for=203.0.113.0"#
+        );
+        // Escapes inside quotes.
+        assert_eq!(fwd(r#"for="198.51.100.\7""#), r#"for="198.51.100.0""#);
+        assert_eq!(fwd(r#"for="\",198.51.100.7""#), r#"for="__redacted_14__""#);
+        // A quote is not part of an obfuscated name: replaced, and the result quoted.
+        assert_eq!(fwd(r#"for="_a\"b""#), r#"for="__redacted_4__""#);
+        // Spaces around `=` (not RFC 7239, but sent).
+        assert_eq!(
+            fwd("for = 198.51.100.7 ;proto=http"),
+            "for = 198.51.100.0 ;proto=http"
+        );
+        assert_eq!(
+            fwd(r#"For= "[2001:db8:cafe::17]:4711""#),
+            r#"For= "[2001:db8:cafe::]:4711""#
+        );
+        // A value that does not parse is replaced whole.
+        assert_eq!(fwd(r#"for="198.51.100.7"#), "__redacted_17__");
+        // An obfuscated name with an address in it.
+        assert_eq!(fwd("for=_198.51.100.7"), "for=__redacted_13__");
     }
 }

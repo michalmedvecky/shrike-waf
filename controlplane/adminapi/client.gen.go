@@ -996,7 +996,9 @@ type Event struct {
 	// normaliser hit a limit), `would_block` (an engine in `detect`
 	// mode returned `block`), `sampled` (stored by clean sampling),
 	// `body_withheld` (the body could not be redacted, so its prefix
-	// is not stored; contract C7). More may be added; clients ignore
+	// is not stored; contract C7), `unredacted` (stored while
+	// `events.redaction: none` was set: nothing in the event was
+	// redacted or withheld; C7). More may be added; clients ignore
 	// unknown flags.
 	Flags []string `json:"flags"`
 
@@ -1107,7 +1109,9 @@ type EventListItem struct {
 	// normaliser hit a limit), `would_block` (an engine in `detect`
 	// mode returned `block`), `sampled` (stored by clean sampling),
 	// `body_withheld` (the body could not be redacted, so its prefix
-	// is not stored; contract C7). More may be added; clients ignore
+	// is not stored; contract C7), `unredacted` (stored while
+	// `events.redaction: none` was set: nothing in the event was
+	// redacted or withheld; C7). More may be added; clients ignore
 	// unknown flags.
 	Flags []string `json:"flags"`
 

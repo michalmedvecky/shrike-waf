@@ -66,7 +66,7 @@ One event is one C3 `Event` object. Where each value comes from:
 | `action`, `status`, `enforced_by`, `failure_reason` | The pipeline's `Outcome` (C1 point 19). |
 | `duration_ms` | Receipt of the headers to the verdict, excluding the body wait (spec 3.6); the same span as `shrike_transaction_duration_seconds` (C8). |
 | `revision` | The revision whose Sites ran the transaction (spec 11.2 case 4). |
-| `flags` | `partial_parse` (normaliser), `would_block` (a `detect`-mode `block`), `sampled` (clean sampling), `body_withheld` (below). Readers ignore unknown flags. |
+| `flags` | `partial_parse` (normaliser), `would_block` (a `detect`-mode `block`), `sampled` (clean sampling), `body_withheld` (below), `unredacted` (stored while `events.redaction: none` was set, below). Readers ignore unknown flags. |
 | `label` | `none` when written; set later through `POST /v1/events/{id}/label`. |
 
 The store keeps four things beside the `Event` that the API does not
@@ -103,7 +103,11 @@ product owner decision 5 below) nothing in this section applies except
 "Evidence": no name is sensitive, no userinfo or URL value is replaced, no
 body is withheld, and the body prefix holds every byte up to
 `capture_body_bytes`. The evidence rules stay as they are, and exports still
-truncate addresses and drop evidence.
+truncate addresses and drop evidence. Every event stored this way carries
+the flag `unredacted`, in the store, the API and exports, and the export
+manifest counts them (`redaction.unredacted_count`), so the training
+`ingest` stage and people can tell unredacted live data from redacted data
+(issue #80; approved by the team 1 lead, for the product owner).
 
 ### Sensitive names
 
@@ -343,16 +347,32 @@ still validates it:
 
 - **Addresses truncated.** `client.address` and `peer.address` are cut to
   their network: IPv4 /24 and IPv6 /48, host bits zeroed; an IPv4-mapped
-  IPv6 address is cut as IPv4. Ports are kept: they name no host. In the
-  values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP` and
-  `CF-Connecting-IP` (names without case), each comma-separated node is
+  IPv6 address is cut as IPv4, and a 6to4 address (`2002::/16`, which
+  carries an IPv4 address in bits 16 to 47) is cut after that embedded
+  address's /24 (`2002:AABB:CC00::`). Ports are kept: they name no host. In the
+  values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`,
+  `CF-Connecting-IP`, `X-Client-IP`, `X-Cluster-Client-IP`,
+  `Fastly-Client-IP`, `X-Envoy-External-Address`,
+  `X-Original-Forwarded-For` and `Client-IP` (names without case; the
+  last six added on 2026-12-09, decision 1), each comma-separated node is
   cut the same way, keeping its form (`a.b.c.d`, `a.b.c.d:port`, IPv6,
   `[IPv6]` and `[IPv6]:port`) and the spacing around it. In `Forwarded`,
-  the value of each `for=` parameter (quoted or not) is cut; other
-  parameters stay. A node that is `unknown` or an RFC 7239 obfuscated name
-  (`_` then letters, digits, `.`, `_`, `-`) is kept; any other node that
-  does not parse as an address could still hide one, so it is replaced by
-  the placeholder for its length. Other headers are not touched.
+  the value of each `for` parameter (quoted or not) is cut; other
+  parameters stay. `Forwarded` is parsed strictly as `token "=" value`
+  pairs separated by `,` or `;` (empty elements allowed, spaces around
+  `=` accepted); a value is either a quoted string (RFC 7230, with `\`
+  escapes), which opens only as the first byte of the value, or a run of
+  visible bytes other than `"`, `,`, `;` and `=`. A quoted `for` value is
+  cut with its escapes resolved and quoted again. If the value does not
+  parse, the whole header value is replaced by the placeholder for its
+  length. A node that is `unknown` or an RFC 7239 obfuscated name (`_` then
+  letters, digits, `.`, `_`, `-`) is kept, unless the name holds four or
+  more runs of digits or parses as an IPv6 address once each `-`, `_` and
+  `.` is read as `:`; any other node that does not parse as an address
+  could still hide one, so it is replaced by the placeholder for its
+  length. Hex or other encodings of an address inside an obfuscated name
+  (`_c6336407`) are not recognised. Other headers are not touched
+  (issue #79).
 - **No evidence.** No finding carries `evidence_base64` or
   `evidence_offset`. Evidence is stored only where the field is not
   readable in the record, which is almost always a redacted or withheld
@@ -379,7 +399,8 @@ still validates it:
     "sha256": "<64 lowercase hex of the compressed file>"
   },
   "redaction": {
-    "placeholder": "__redacted_<n>__"
+    "placeholder": "__redacted_<n>__",
+    "unredacted_count": 0
   }
 }
 ```
@@ -395,6 +416,10 @@ still validates it:
 - The manifest does not list the sensitive names: the configuration is read
   at start only (C4), so events in one export may have been redacted under
   different lists. Readers need only the placeholder pattern.
+- `redaction.unredacted_count` is the number of exported events with the
+  flag `unredacted`. When it is not 0, the export holds live data that was
+  never redacted; `ingest` may refuse such events from a source not marked
+  lab or honeypot in `training/data/manifest.yaml`.
 - The training `ingest` stage checks `sha256` and `event_count` before it
   reads anything (spec 10.2) and refuses a `format_version` it does not
   know.
@@ -489,7 +514,10 @@ These change what personal data is kept or leaves the instance (AGENTS.md,
    address in the values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`,
    `CF-Connecting-IP` and the `for=` parameters of `Forwarded`. The network
    keeps requests from one source together for training without naming a
-   host.
+   host. Extended by the product owner on 2026-12-09 (issue #79 item 4):
+   the same applies to `X-Client-IP`, `X-Cluster-Client-IP`,
+   `Fastly-Client-IP`, `X-Envoy-External-Address`,
+   `X-Original-Forwarded-For` (ingress-nginx) and `Client-IP`.
 2. **Unparsed bodies: kept.** XML, plain text and other bodies without names
    are stored as received (spec 6.7 as written); withholding them would lose
    XXE and similar evidence.

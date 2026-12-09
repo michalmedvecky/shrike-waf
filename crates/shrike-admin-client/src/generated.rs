@@ -863,7 +863,7 @@ pub mod types {
         #[doc = "Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub failure_reason: ::std::option::Option<FailureReason>,
-        #[doc = "Flags of the transaction. Known values: `partial_parse` (the\nnormaliser hit a limit), `would_block` (an engine in `detect`\nmode returned `block`), `sampled` (stored by clean sampling),\n`body_withheld` (the body could not be redacted, so its prefix\nis not stored; contract C7). More may be added; clients ignore\nunknown flags.\n"]
+        #[doc = "Flags of the transaction. Known values: `partial_parse` (the\nnormaliser hit a limit), `would_block` (an engine in `detect`\nmode returned `block`), `sampled` (stored by clean sampling),\n`body_withheld` (the body could not be redacted, so its prefix\nis not stored; contract C7), `unredacted` (stored while\n`events.redaction: none` was set: nothing in the event was\nredacted or withheld; C7). More may be added; clients ignore\nunknown flags.\n"]
         pub flags: ::std::vec::Vec<::std::string::String>,
         #[doc = "Request headers in received order with original case."]
         pub headers: ::std::vec::Vec<Header>,
@@ -928,7 +928,7 @@ pub mod types {
         #[doc = "Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub failure_reason: ::std::option::Option<FailureReason>,
-        #[doc = "Flags of the transaction. Known values: `partial_parse` (the\nnormaliser hit a limit), `would_block` (an engine in `detect`\nmode returned `block`), `sampled` (stored by clean sampling),\n`body_withheld` (the body could not be redacted, so its prefix\nis not stored; contract C7). More may be added; clients ignore\nunknown flags.\n"]
+        #[doc = "Flags of the transaction. Known values: `partial_parse` (the\nnormaliser hit a limit), `would_block` (an engine in `detect`\nmode returned `block`), `sampled` (stored by clean sampling),\n`body_withheld` (the body could not be redacted, so its prefix\nis not stored; contract C7), `unredacted` (stored while\n`events.redaction: none` was set: nothing in the event was\nredacted or withheld; C7). More may be added; clients ignore\nunknown flags.\n"]
         pub flags: ::std::vec::Vec<::std::string::String>,
         pub id: Ulid,
         pub label: Label,

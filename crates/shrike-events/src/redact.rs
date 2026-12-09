@@ -127,6 +127,10 @@ fn fold(name: &[u8], out: &mut Vec<u8>) {
     );
 }
 
+/// The flag of an event stored while `events.redaction: none` was set
+/// (C7): nothing in it was redacted or withheld.
+pub const UNREDACTED: &str = "unredacted";
+
 /// The placeholder for `n` replaced bytes.
 pub fn placeholder(n: usize) -> String {
     format!("__redacted_{n}__")
@@ -392,6 +396,9 @@ impl Redactor {
         }
         if withheld {
             flags.push("body_withheld".to_string());
+        }
+        if self.off {
+            flags.push(UNREDACTED.to_string());
         }
         let outcome = &report.outcome;
         Redacted {
