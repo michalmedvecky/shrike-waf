@@ -20,11 +20,18 @@ here is not exposed; adding one is a change to this contract.
   names, engine kinds, fixed enums. Never from request data: not the site
   name a connector sent before it resolved, not paths, clients or reasons
   chosen by engines. Every label below lists its value set, so the number of
-  series is bounded by the number of resources.
+  series is bounded by configuration, not by traffic: for example
+  `shrike_engine_decisions_total` has at most sites × configs × 2 modes ×
+  3 verdicts series. C3 does not cap the number of Sites; an operator with
+  very many Sites gets proportionally many series.
 - **Series of removed resources** (a Site or EngineConfig deleted, an engine
-  instance replaced) disappear when the revision that removes them is
-  activated, the same rule C1 sets for engine series. A counter that comes
-  back starts from zero, which Prometheus handles as a reset.
+  instance replaced). Series handles are owned by the revision's Sites and
+  engine instances, as C1 sets for engine series. Transactions still running
+  on the old revision keep counting into its handles; a series is removed
+  when the last holder of its handle is dropped, so it disappears shortly
+  after the activation that removed its resource and is never re-created by
+  old transactions. A counter that comes back later starts from zero, which
+  Prometheus handles as a reset.
 - **No instance labels.** `instance.name` and `instance.labels` are not
   added to series; the scrape configuration adds target labels.
 - **Histogram buckets for durations** (seconds, spec 6.8: 50 µs to 100 ms):
@@ -54,7 +61,7 @@ Label value sets used below:
 | `shrike_transaction_duration_seconds` | histogram | `site` | Receipt of the headers to the verdict, the body wait excluded (spec 3.6). |
 | `shrike_failures_total` | counter | `site`, `reason` | Transactions that got the fail mode, by the failure reason. |
 | `shrike_engine_decisions_total` | counter | `site`, `engine`, `config`, `mode`, `verdict` | Decisions returned, per engine entry. |
-| `shrike_engine_errors_total` | counter | `site`, `engine`, `config`, `reason` | Engine calls that produced no decision (error, panic, `failed` health, deadline). The pipeline goes on after them (decision 0007), so `shrike_failures_total` alone would hide a failing engine when a later one enforces. |
+| `shrike_engine_errors_total` | counter | `site`, `engine`, `config`, `reason` | Engine calls that produced no decision (error, panic, `failed` health, deadline). The pipeline goes on after them (decision 0007), so `shrike_failures_total` alone would hide a failing engine when a later one enforces. A `deadline` is charged to the engine whose call the deadline cut; engines never called after it are not counted. |
 | `shrike_engine_inspect_duration_seconds` | histogram | `engine`, `config`, `phase` | Time of one `inspect` call. |
 | `shrike_engine_health` | gauge | `engine`, `config` | Health of each built instance: `2` ready, `1` degraded, `0` failed. Alert on `< 2`. |
 | `shrike_engine_foreign_reasons_total` | counter | none | Decisions whose reason does not start with the engine's kind (C1 "Engine kinds"); a bug in an engine. |

@@ -2998,9 +2998,8 @@ components:
         which field triggered and why.
       type: object
       # Exactly one of method and method_base64, and of target and
-      # target_base64, is present (conventions "Binary data"). The not
-      # clause forbids both; the description states the rest, as for
-      # FieldRef.
+      # target_base64, is present (conventions "Binary data"): the not
+      # clause forbids both of a pair and neither of a pair.
       required: [id, time, site, client, peer, decisions, action, status, enforced_by, failure_reason, duration_ms, revision, flags, label]
       not:
         anyOf:
@@ -3016,6 +3015,36 @@ components:
               target: true
               target_base64: true
             required: [target, target_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              method: true
+              method_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    method: true
+                  required: [method]
+                - type: object
+                  properties:
+                    method_base64: true
+                  required: [method_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              target: true
+              target_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    target: true
+                  required: [target]
+                - type: object
+                  properties:
+                    target_base64: true
+                  required: [target_base64]
       properties:
         id:
           $ref: '#/components/schemas/Ulid'
@@ -3150,6 +3179,36 @@ components:
               value: true
               value_base64: true
             required: [value, value_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              name: true
+              name_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    name: true
+                  required: [name]
+                - type: object
+                  properties:
+                    name_base64: true
+                  required: [name_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              value: true
+              value_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    value: true
+                  required: [value]
+                - type: object
+                  properties:
+                    value_base64: true
+                  required: [value_base64]
       properties:
         name:
           type: string

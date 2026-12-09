@@ -16,7 +16,7 @@ to be interpreted or completed.
 | Module | Items |
 | --- | --- |
 | `transaction` | `Transaction`, `TransactionId`, `ParseTransactionIdError`, `Client`, `Request`, `Header`, `HttpVersion`, `BodyState` |
-| `normalised` | `NormalisedView`, `Field`, `FieldRef`, `InvalidFieldRef`, `LocationKind`, `NORMALISER_VERSION` |
+| `normalised` | `NormalisedView`, `Field`, `FieldRef`, `InvalidFieldRef`, `LocationKind`, `NORMALISER_VERSION`; `FieldSpan`, `SpanSource` (raw spans, C5 G13, proposed in PR #74) |
 | `phase` | `Phase`, `PhaseSet` |
 | `decision` | `Decision`, `Verdict`, `Score`, `InvalidScore`, `Reason`, `InvalidReason`, `Finding`, `InvalidFinding`, `InvalidTag` |
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason` |
