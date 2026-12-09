@@ -256,6 +256,18 @@ impl Query {
             .map(|v| std::str::from_utf8(v).unwrap_or(""))
     }
 
+    /// The parameters in `names` as sent, in a fixed order: what a cursor
+    /// is bound to.
+    pub(crate) fn sent(&self, names: &[&str]) -> String {
+        let mut v: Vec<&(String, Vec<u8>)> = self
+            .0
+            .iter()
+            .filter(|(k, _)| names.contains(&k.as_str()))
+            .collect();
+        v.sort();
+        format!("{v:?}")
+    }
+
     /// A parameter's bytes.
     pub(crate) fn get_bytes(&self, name: &str) -> Option<&[u8]> {
         self.0

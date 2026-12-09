@@ -571,6 +571,7 @@ impl ConfigManager {
             }
         }
         let mut exceptions = Vec::new();
+        let mut missing = Vec::new();
         for resource in derived {
             let key = (resource.kind(), resource.name().to_owned());
             if kept.contains(&key.1) || exceptions.iter().any(|(k, _)| *k == key) {
@@ -579,6 +580,23 @@ impl ConfigManager {
             if set.contains_key(&key) {
                 kept.push(key.1);
                 continue;
+            }
+            // The event names the site and configs it ran under; one renamed
+            // or deleted since cannot be scoped to, so say which.
+            for (kind, name, path) in resource.references() {
+                if !set.contains_key(&(kind, name.to_owned())) {
+                    missing.push(ValidationError {
+                        kind: Some(Kind::Exception),
+                        name: Some(key.1.clone()),
+                        path,
+                        message: format!(
+                            "the event ran under {} {name:?}, which no longer exists, so no exception can be scoped to it; label without create_exception, or write the exception by hand",
+                            kind.as_str()
+                        ),
+                        file: None,
+                        line: None,
+                    });
+                }
             }
             let json = resource.to_json(Origin::Api);
             owned.push((key.1.clone(), etag(&json)));
@@ -591,6 +609,9 @@ impl ConfigManager {
                 },
             );
             exceptions.push((key, json));
+        }
+        if !missing.is_empty() {
+            return Err(WriteError::Invalid(missing));
         }
         let result = self.commit(&mut inner, set, Cause::Label, None, dry_run, false)?;
         Ok(Labelled {

@@ -25,5 +25,5 @@ pub use record::{Event, Label};
 pub use redact::{Redacted, Redactor};
 pub use store::{
     ClientFilter, EventPage, EventStore, Filter, Group, GroupBy, LabelError, LabelException,
-    OpenError, StoreError, StoredEvent, Summary, db_path,
+    OpenError, PAGE_BUDGET, StoreError, StoredEvent, Summary, db_path,
 };

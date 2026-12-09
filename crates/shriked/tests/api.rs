@@ -281,6 +281,22 @@ async fn every_operation_meets_the_contract() {
     api.contract.check("GET", "/v1/status", &r);
     assert_eq!(r.status, 401);
     assert_eq!(r.header("www-authenticate"), Some("Bearer"));
+    // The event routes too (authentication is central; a regression guard).
+    let event = "/v1/events/01JDZ3K7Q4R8S6T2V9W5X1Y0AB";
+    for (method, path, body) in [
+        ("GET", "/v1/events".to_string(), None),
+        ("GET", "/v1/events/summary?group_by=site".to_string(), None),
+        ("GET", event.to_string(), None),
+        (
+            "POST",
+            format!("{event}/label"),
+            Some(("application/json", br#"{"label":"legit"}"#.to_vec())),
+        ),
+    ] {
+        let r = api.raw(method, &path, &[("Host", &api.host())], body).await;
+        api.contract.check(method, &path, &r);
+        assert_eq!(r.status, 401, "{method} {path}");
+    }
 
     let mut c = Connector::connect(&env.config.connector.socket).await;
     assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
@@ -1374,7 +1390,7 @@ async fn event_endpoints() {
     let want = |id: &str| {
         json!({"kind": "Exception", "name": name(id), "origin": "api", "site": "default",
                "configs": ["e"],
-               "match": {"path": {"kind": "exact", "value": "/index.html"},
+               "match": {"path": {"kind": "exact", "value": "/index.html"}, "method": "GET",
                          "field": {"kind": "query", "name": "q"}},
                "action": "exclude_field", "reason": format!("labelled legit from event {id}"),
                "source_event": id})
@@ -1616,5 +1632,298 @@ async fn event_endpoints_without_a_store() {
                 .contains("event store is off")
         );
     }
+    env.stop().await;
+}
+
+/// The verdict's event id.
+fn event_of(v: In) -> String {
+    match v {
+        In::Verdict { id, .. } => shrike_core::TransactionId::from_bytes(id).to_string(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The kinds of the fields an event's findings name, over all decisions,
+/// sorted and without repeats.
+fn finding_kinds(e: &Value) -> Vec<String> {
+    let mut kinds: Vec<String> = e["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|d| {
+            d["decision"]["findings"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .map(|f| f["field"]["kind"].as_str().unwrap().to_owned())
+        .collect();
+    kinds.sort();
+    kinds.dedup();
+    kinds
+}
+
+/// Puts a noop engine config with the marker, inspecting headers and body.
+async fn marker_config(api: &Api, name: &str) {
+    let r = api
+        .send(
+            "PUT",
+            &format!("/v1/engine-configs/{name}"),
+            &json!({"kind": "EngineConfig", "name": name, "engine": "noop",
+                    "spec": {"verdict": "pass", "score": 0.6, "marker": "SECRET-MARKER",
+                             "phases": ["request_headers", "request_body"]}}),
+        )
+        .await;
+    assert!(r.status == 200 || r.status == 201, "{}", r.text());
+}
+
+async fn set_policy(api: &Api, configs: &[&str]) {
+    let engines: Vec<Value> = configs
+        .iter()
+        .map(|c| json!({"config": c, "mode": "detect"}))
+        .collect();
+    let r = api
+        .send(
+            "PUT",
+            "/v1/policies/default",
+            &json!({"kind": "Policy", "name": "default", "engines": engines}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// The client loop of a UI or CLI: a relative `since`, paging until the
+/// cursor is `null`, with time passing between pages (review of #78, B1).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_pages_keep_a_relative_window() {
+    let env = Env::start(|_| {}).await;
+    let api = env.api.clone();
+    marker_config(&api, "e").await;
+    let mut c = Connector::connect(&env.config.connector.socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
+    let mut sent = Vec::new();
+    for stream in 1..=5 {
+        sent.push(event_of(c.get(stream, "default").await));
+    }
+    assert!(env.events.flush(Duration::from_secs(10)));
+
+    let mut seen = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut pages = 0;
+    loop {
+        // The parameters in another order on later pages: the same filters.
+        let path = match &cursor {
+            None => "/v1/events?since=1h&limit=2".to_string(),
+            Some(c) => format!("/v1/events?limit=2&cursor={c}&since=1h"),
+        };
+        let r = api.get(&path).await;
+        assert_eq!(r.status, 200, "page {pages}: {}", r.text());
+        let page = r.json();
+        for e in page["items"].as_array().unwrap() {
+            seen.push(e["id"].as_str().unwrap().to_owned());
+        }
+        pages += 1;
+        match page["next_cursor"].as_str() {
+            Some(c) => cursor = Some(c.to_owned()),
+            None => break,
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(pages, 3);
+    sent.sort();
+    sent.reverse();
+    let mut sorted = seen.clone();
+    sorted.sort();
+    sorted.reverse();
+    assert_eq!(sorted, sent, "every event once");
+
+    // The cursor stays bound to the filters as sent.
+    let first = api.get("/v1/events?since=1h&limit=2").await.json();
+    let c = first["next_cursor"].as_str().unwrap();
+    for other in [
+        format!("/v1/events?since=2h&limit=2&cursor={c}"),
+        format!("/v1/events?limit=2&cursor={c}"),
+        format!("/v1/events?since=1h&site=default&limit=2&cursor={c}"),
+    ] {
+        let r = api.get(&other).await;
+        assert_eq!(r.status, 400, "{other}: {}", r.text());
+    }
+    env.stop().await;
+}
+
+/// A label never derives an exception for `body_raw`, so a later request
+/// cannot move its payload there to skip inspection: another media type, a
+/// broken JSON body, or more than 512 fields (review of #78, B2). A config
+/// deleted since the event gives a clear `422` (N3).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn labels_never_exclude_the_raw_body() {
+    let env = Env::start(|_| {}).await;
+    let api = env.api.clone();
+    marker_config(&api, "e").await;
+    let mut c = Connector::connect(&env.config.connector.socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
+
+    // A legit plain-text post with the marker in the query and the body.
+    let plain: &[(&[u8], &[u8])] = &[(b"Content-Type", b"text/plain")];
+    let legit = event_of(
+        c.request(
+            1,
+            "default",
+            b"POST",
+            b"/submit?q=SECRET-MARKER",
+            plain,
+            Some(b"note SECRET-MARKER"),
+        )
+        .await,
+    );
+    assert!(env.events.flush(Duration::from_secs(10)));
+    let stored = api.get(&format!("/v1/events/{legit}")).await.json();
+    assert_eq!(finding_kinds(&stored), ["body_raw", "query"], "{stored}");
+
+    let r = api
+        .send(
+            "POST",
+            &format!("/v1/events/{legit}/label"),
+            &json!({"label": "legit", "create_exception": true}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let out = r.json();
+    assert_eq!(out["exception_outcome"], "created");
+    let exceptions = out["exceptions"].as_array().unwrap();
+    assert_eq!(exceptions.len(), 1, "{out}");
+    assert_eq!(
+        exceptions[0]["match"],
+        json!({"path": {"kind": "exact", "value": "/submit"}, "method": "POST",
+               "field": {"kind": "query", "name": "q"}})
+    );
+
+    // The marker moved into `body_raw` is still found: each request writes
+    // an event with a `body_raw` finding.
+    let mut padded = b"/submit?".to_vec();
+    for i in 0..600 {
+        padded.extend(format!("a{i}=1&").as_bytes());
+    }
+    padded.extend(b"q=SECRET-MARKER");
+    let json: &[(&[u8], &[u8])] = &[(b"Content-Type", b"application/json")];
+    type Attempt<'a> = (&'a [u8], &'a [(&'a [u8], &'a [u8])], Option<&'a [u8]>);
+    let attempts: [Attempt<'_>; 3] = [
+        (b"/submit", plain, Some(b"SECRET-MARKER")),
+        (b"/submit", json, Some(br#"{"a": "x", SECRET-MARKER"#)),
+        (&padded, &[], Some(b"")),
+    ];
+    let mut ids = Vec::new();
+    for (i, (target, headers, body)) in attempts.iter().enumerate() {
+        let v = c
+            .request(10 + i as u64, "default", b"POST", target, headers, *body)
+            .await;
+        ids.push(event_of(v));
+    }
+    assert!(env.events.flush(Duration::from_secs(10)));
+    for id in &ids {
+        let r = api.get(&format!("/v1/events/{id}")).await;
+        assert_eq!(r.status, 200, "{id} was not inspected: {}", r.text());
+        let e = r.json();
+        assert!(finding_kinds(&e).contains(&"body_raw".to_string()), "{e}");
+    }
+
+    // A config deleted since the event: a clear 422, nothing changed.
+    marker_config(&api, "e2").await;
+    set_policy(&api, &["e", "e2"]).await;
+    let two = event_of(c.get_target(20, "default", b"/other?q=SECRET-MARKER").await);
+    assert!(env.events.flush(Duration::from_secs(10)));
+    set_policy(&api, &["e"]).await;
+    let r = api
+        .send("DELETE", "/v1/engine-configs/e2", &json!({}))
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let before = api.get(&format!("/v1/events/{two}")).await;
+    let r = api
+        .send(
+            "POST",
+            &format!("/v1/events/{two}/label"),
+            &json!({"label": "legit", "create_exception": true}),
+        )
+        .await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    assert!(r.text().contains("no longer exists"), "{}", r.text());
+    let after = api.get(&format!("/v1/events/{two}")).await;
+    assert_eq!(after.json()["label"], "none");
+    assert_eq!(after.header("etag"), before.header("etag"));
+    let r = api
+        .send(
+            "POST",
+            &format!("/v1/events/{two}/label"),
+            &json!({"label": "legit"}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    env.stop().await;
+}
+
+/// The label is stored before the exceptions are committed; if the commit
+/// then fails, the old label and bookkeeping are put back (review of #78,
+/// N1). The commit is made to fail by a read-only revisions directory.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_exception_change_puts_the_old_label_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::start(|_| {}).await;
+    let api = env.api.clone();
+    marker_config(&api, "e").await;
+    let mut c = Connector::connect(&env.config.connector.socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
+    let id = event_of(c.get(1, "default").await);
+    assert!(env.events.flush(Duration::from_secs(10)));
+    let before = api.get(&format!("/v1/events/{id}")).await;
+    let etag = before.header("etag").unwrap().to_owned();
+
+    let revisions = env.config.state_dir.join("revisions");
+    let mode =
+        |m: u32| std::fs::set_permissions(&revisions, std::fs::Permissions::from_mode(m)).unwrap();
+    mode(0o500);
+    if std::fs::write(revisions.join("probe"), b"").is_ok() {
+        // Running as root: permissions do not stop the write.
+        let _ = std::fs::remove_file(revisions.join("probe"));
+        mode(0o700);
+        env.stop().await;
+        return;
+    }
+    let r = api
+        .send_with(
+            "POST",
+            &format!("/v1/events/{id}/label"),
+            &[("If-Match", &etag)],
+            &json!({"label": "legit", "create_exception": true}),
+        )
+        .await;
+    mode(0o700);
+    assert_eq!(r.status, 500, "{}", r.text());
+    let after = api.get(&format!("/v1/events/{id}")).await;
+    assert_eq!(after.json()["label"], "none", "the old label is back");
+    let name = format!("event-{}-query-8e35c2cd", id.to_ascii_lowercase());
+    assert_eq!(api.get(&format!("/v1/exceptions/{name}")).await.status, 404);
+
+    // With the directory writable again, the same label goes through; the
+    // old ETag no longer matches (the label changed twice), so it is 412.
+    let r = api
+        .send_with(
+            "POST",
+            &format!("/v1/events/{id}/label"),
+            &[("If-Match", &etag)],
+            &json!({"label": "legit", "create_exception": true}),
+        )
+        .await;
+    assert_eq!(r.status, 412, "{}", r.text());
+    let etag = after.header("etag").unwrap().to_owned();
+    let r = api
+        .send_with(
+            "POST",
+            &format!("/v1/events/{id}/label"),
+            &[("If-Match", &etag)],
+            &json!({"label": "legit", "create_exception": true}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    assert_eq!(api.get(&format!("/v1/exceptions/{name}")).await.status, 200);
     env.stop().await;
 }

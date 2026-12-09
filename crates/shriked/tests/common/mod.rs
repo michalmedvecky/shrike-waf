@@ -361,6 +361,52 @@ impl Connector {
             .await;
         self.recv().await
     }
+
+    /// Sends one request with `headers` (beside `Host`) and, if given, a
+    /// body in one frame when the daemon asks for it; returns the verdict.
+    pub async fn request(
+        &mut self,
+        stream: u64,
+        site: &str,
+        method: &[u8],
+        target: &[u8],
+        headers: &[(&[u8], &[u8])],
+        body: Option<&[u8]>,
+    ) -> In {
+        let mut pairs: Vec<(&[u8], &[u8])> = vec![(b"Host", b"example.com")];
+        pairs.extend_from_slice(headers);
+        self.send(&encode(&Frame {
+            stream_id: stream,
+            payload: Payload::ReqHeaders(ReqHeaders {
+                no_body: body.is_none(),
+                tls: false,
+                site: site.as_bytes(),
+                peer: Some("192.0.2.1:50000".parse().unwrap()),
+                client: Some("198.51.100.7:50001".parse().unwrap()),
+                server_port: 443,
+                http_version: HttpVersion::Http11,
+                method,
+                target,
+                content_length: Some(body.map_or(0, |b| b.len() as u64)),
+                headers: Headers::from_pairs(&pairs),
+            }),
+        }))
+        .await;
+        let first = self.recv().await;
+        match (body, &first) {
+            (
+                Some(b),
+                In::Verdict {
+                    action: proto::Action::NeedBody,
+                    ..
+                },
+            ) => {
+                self.send(&req_body(stream, b, true)).await;
+                self.recv().await
+            }
+            _ => first,
+        }
+    }
 }
 
 fn owned(frame: Frame<'_>) -> In {

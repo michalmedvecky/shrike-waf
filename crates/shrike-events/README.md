@@ -67,15 +67,25 @@ are synchronous, so call them from `spawn_blocking`.
 
 | C3 operation | Call |
 | --- | --- |
-| `GET /v1/events` | `list(&Filter, cursor, limit) -> EventPage` (newest first, `next_cursor`; `StoreError::BadCursor` for a cursor from other filters) |
+| `GET /v1/events` | `list_page(&Filter, sent, cursor, limit, budget) -> EventPage` (newest first, `next_cursor`; `StoreError::BadCursor` for a cursor from other filters; `list` is the same with no `sent` and `PAGE_BUDGET`) |
 | `GET /v1/events/{id}` | `get(id) -> Option<StoredEvent>` (event, `etag`, `label_exceptions`, `decoded_path`, `normaliser_version`) |
 | `GET /v1/events/summary` | `summary(GroupBy, &Filter, limit) -> Summary` |
-| `POST /v1/events/{id}/label` | `set_label(id, Label, if_match, &[LabelException]) -> etag` (`LabelError::NotFound`, `PreconditionFailed`) |
+| `POST /v1/events/{id}/label` | `labelling()` (a lock held for the whole label call), `set_label(id, Label, if_match, &[LabelException]) -> etag` (`LabelError::NotFound`, `PreconditionFailed`) |
 | label bookkeeping | `label_exceptions(id)` |
 
 `Filter` holds the C3 filters (`since_ms`, `until_ms`, `site`, `action`,
 `engine`, `reason`, `label`, `min_score`, `client` as a `ClientFilter`
 prefix, `path` as decoded bytes); `time::parse_filter` reads C3 times.
+
+Paging: a cursor carries the position, the resolved `since` and `until`
+of the first page, and a digest of the filters as the client sent them
+(`sent`) and of the other filters. On later pages the store takes the
+times from the cursor, so `since=1h` keeps the window of its first page.
+A page ends at `limit` or once its items add up to `budget` bytes
+(`PAGE_BUDGET`, 8 MiB, for the API), whichever comes first. List rows are
+read without headers and body (`json_remove` in SQL), in chunks of 1000
+rows, each under one short lock of the connection, and decoded outside
+it; the summary scans in the same chunks and groups in memory.
 `Event::to_json()` and `to_list_item_json()` give the C3 `Event` and
 `EventListItem` bodies.
 

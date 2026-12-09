@@ -153,14 +153,26 @@ the product owner and the architect.
     Keeping the resource as specified (the provider and the M6 bulk
     reclassification rely on it), labelling creates one exception per
     distinct field, with `configs` the configs whose findings named it, in
-    one revision. Names are `event-<id>-<kind>-<hash of name>`, so a relabel
-    updates rather than renumbers. Every label call replaces the exceptions
+    one revision, on the event's method and exact decoded path. Names are
+    `event-<id>-<kind>-<hash of name>`, so a relabel updates rather than
+    renumbers. Every label call replaces the exceptions
     earlier labels of that event created (labelling `none` or `attack`
     removes them), but only those still unmodified since creation (`ETag`
     unchanged); exceptions the operator edited are kept and listed in
     `kept_exceptions`. Label accepts `If-Match` on the event's `ETag`.
-    Findings of class `budget` (a field the engine could not inspect) never
-    become exceptions. The path match uses the decoded path the event record
+    Only fields of an allow-list of kinds become exceptions (`path`,
+    `query`, `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+    `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+    `multipart_filename`; a kind added to C5 later is not derivable until
+    listed). `body_raw` never is: it also holds the unsplit rest of a
+    request (another media type, a parse error, the 512-field limit), so a
+    label excluding it would let any later request on the path skip
+    inspection (amended after the review of #78, approved by the team 1
+    lead; it narrows behaviour). Findings of class `budget` (a field the
+    engine could not inspect) never become exceptions. Label calls are
+    serialised; the label is stored before the exceptions are activated
+    and put back if activating fails, so a failure never leaves label-made
+    exceptions without their bookkeeping. The path match uses the decoded path the event record
     stores (C7); if it has a `.` or `..` segment or is not valid UTF-8, no
     exception is created and `exception_outcome` is `path_not_matchable`.
     Exceptions a label created stay when retention deletes the event; with

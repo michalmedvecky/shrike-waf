@@ -3066,15 +3066,27 @@ type ClientInterface interface {
 	// 7.3.4): for each distinct field named by a finding, one Exception
 	// with the event's `site`, `match.path` exact on the event's decoded
 	// path (the normalised `path` field, which the event record stores
-	// beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
+	// beside the raw `target`; contract C7), `match.method` the event's
+	// method (left out if it does not fit `ExceptionMatch.method`),
+	// `match.field` that field, `action: exclude_field`, `configs`
 	// the configs whose findings named the field (that is what "scoped to
 	// the engine that produced it" means when two configs flag the same
 	// field), and `source_event` the event id. Header names are folded to
 	// lower case to find distinct fields.
 	//
-	// Findings of class `budget` name a field the engine could not
-	// inspect, not evidence, so they produce no exception; an event with
-	// only such findings has `exception_outcome: no_findings`. If the
+	// Only fields of these kinds are derived: `path`, `query`,
+	// `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+	// `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+	// `multipart_filename`. A `body_raw` finding never becomes an
+	// exception: `body_raw` is also where the rest of a request goes after
+	// a parse error or once the field limit is hit, and where any body of
+	// another media type goes (contract C5), so excluding it would let a
+	// later request on the path skip inspection by choice. Findings of
+	// class `budget` name a field the engine could not inspect, not
+	// evidence, so they produce no exception either. Neither do fields
+	// whose stored name is a redaction placeholder (`__redacted_<n>__`,
+	// C7), which would match nothing. An event with only such findings
+	// has `exception_outcome: no_findings`. If the
 	// decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 	// no `match.path` could ever match it (see `PathMatch`), so no
 	// exception is created and `exception_outcome` is
@@ -3095,9 +3107,16 @@ type ClientInterface interface {
 	// `legit` without `create_exception`). An exception the operator has
 	// edited since is kept unchanged and listed in `kept_exceptions`; a
 	// newly derived exception with the same name is then not created.
-	// All exception changes are activated as one change set (one revision) before the label is
-	// stored; if storing the label then fails the response is `500` and
-	// the exceptions stay.
+	// All exception changes are activated as one change set (one
+	// revision). Label calls are serialised. The daemon first computes
+	// the change (a `422` then changes nothing; a derived exception whose
+	// site or config no longer exists is a `422` naming it), then stores
+	// the label with the bookkeeping the change will leave, then
+	// activates the change. If activating fails, the old label and
+	// bookkeeping are put back and the response is the error (a `500` for
+	// a storage failure); the event's `ETag` then differs from before. So
+	// a failure never leaves exceptions active without the label that
+	// created them.
 	//
 	// If the event has no findings, no exception is created and
 	// `exception_outcome` is `no_findings`. `create_exception: true` with
@@ -3117,15 +3136,27 @@ type ClientInterface interface {
 	// 7.3.4): for each distinct field named by a finding, one Exception
 	// with the event's `site`, `match.path` exact on the event's decoded
 	// path (the normalised `path` field, which the event record stores
-	// beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
+	// beside the raw `target`; contract C7), `match.method` the event's
+	// method (left out if it does not fit `ExceptionMatch.method`),
+	// `match.field` that field, `action: exclude_field`, `configs`
 	// the configs whose findings named the field (that is what "scoped to
 	// the engine that produced it" means when two configs flag the same
 	// field), and `source_event` the event id. Header names are folded to
 	// lower case to find distinct fields.
 	//
-	// Findings of class `budget` name a field the engine could not
-	// inspect, not evidence, so they produce no exception; an event with
-	// only such findings has `exception_outcome: no_findings`. If the
+	// Only fields of these kinds are derived: `path`, `query`,
+	// `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+	// `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+	// `multipart_filename`. A `body_raw` finding never becomes an
+	// exception: `body_raw` is also where the rest of a request goes after
+	// a parse error or once the field limit is hit, and where any body of
+	// another media type goes (contract C5), so excluding it would let a
+	// later request on the path skip inspection by choice. Findings of
+	// class `budget` name a field the engine could not inspect, not
+	// evidence, so they produce no exception either. Neither do fields
+	// whose stored name is a redaction placeholder (`__redacted_<n>__`,
+	// C7), which would match nothing. An event with only such findings
+	// has `exception_outcome: no_findings`. If the
 	// decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 	// no `match.path` could ever match it (see `PathMatch`), so no
 	// exception is created and `exception_outcome` is
@@ -3146,9 +3177,16 @@ type ClientInterface interface {
 	// `legit` without `create_exception`). An exception the operator has
 	// edited since is kept unchanged and listed in `kept_exceptions`; a
 	// newly derived exception with the same name is then not created.
-	// All exception changes are activated as one change set (one revision) before the label is
-	// stored; if storing the label then fails the response is `500` and
-	// the exceptions stay.
+	// All exception changes are activated as one change set (one
+	// revision). Label calls are serialised. The daemon first computes
+	// the change (a `422` then changes nothing; a derived exception whose
+	// site or config no longer exists is a `422` naming it), then stores
+	// the label with the bookkeeping the change will leave, then
+	// activates the change. If activating fails, the old label and
+	// bookkeeping are put back and the response is the error (a `500` for
+	// a storage failure); the event's `ETag` then differs from before. So
+	// a failure never leaves exceptions active without the label that
+	// created them.
 	//
 	// If the event has no findings, no exception is created and
 	// `exception_outcome` is `no_findings`. `create_exception: true` with
@@ -3725,15 +3763,27 @@ func (c *Client) GetEvent(ctx context.Context, id EventIdPath, reqEditors ...Req
 // 7.3.4): for each distinct field named by a finding, one Exception
 // with the event's `site`, `match.path` exact on the event's decoded
 // path (the normalised `path` field, which the event record stores
-// beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
+// beside the raw `target`; contract C7), `match.method` the event's
+// method (left out if it does not fit `ExceptionMatch.method`),
+// `match.field` that field, `action: exclude_field`, `configs`
 // the configs whose findings named the field (that is what "scoped to
 // the engine that produced it" means when two configs flag the same
 // field), and `source_event` the event id. Header names are folded to
 // lower case to find distinct fields.
 //
-// Findings of class `budget` name a field the engine could not
-// inspect, not evidence, so they produce no exception; an event with
-// only such findings has `exception_outcome: no_findings`. If the
+// Only fields of these kinds are derived: `path`, `query`,
+// `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+// `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+// `multipart_filename`. A `body_raw` finding never becomes an
+// exception: `body_raw` is also where the rest of a request goes after
+// a parse error or once the field limit is hit, and where any body of
+// another media type goes (contract C5), so excluding it would let a
+// later request on the path skip inspection by choice. Findings of
+// class `budget` name a field the engine could not inspect, not
+// evidence, so they produce no exception either. Neither do fields
+// whose stored name is a redaction placeholder (`__redacted_<n>__`,
+// C7), which would match nothing. An event with only such findings
+// has `exception_outcome: no_findings`. If the
 // decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 // no `match.path` could ever match it (see `PathMatch`), so no
 // exception is created and `exception_outcome` is
@@ -3754,9 +3804,16 @@ func (c *Client) GetEvent(ctx context.Context, id EventIdPath, reqEditors ...Req
 // `legit` without `create_exception`). An exception the operator has
 // edited since is kept unchanged and listed in `kept_exceptions`; a
 // newly derived exception with the same name is then not created.
-// All exception changes are activated as one change set (one revision) before the label is
-// stored; if storing the label then fails the response is `500` and
-// the exceptions stay.
+// All exception changes are activated as one change set (one
+// revision). Label calls are serialised. The daemon first computes
+// the change (a `422` then changes nothing; a derived exception whose
+// site or config no longer exists is a `422` naming it), then stores
+// the label with the bookkeeping the change will leave, then
+// activates the change. If activating fails, the old label and
+// bookkeeping are put back and the response is the error (a `500` for
+// a storage failure); the event's `ETag` then differs from before. So
+// a failure never leaves exceptions active without the label that
+// created them.
 //
 // If the event has no findings, no exception is created and
 // `exception_outcome` is `no_findings`. `create_exception: true` with
@@ -3786,15 +3843,27 @@ func (c *Client) LabelEventWithBody(ctx context.Context, id EventIdPath, params 
 // 7.3.4): for each distinct field named by a finding, one Exception
 // with the event's `site`, `match.path` exact on the event's decoded
 // path (the normalised `path` field, which the event record stores
-// beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
+// beside the raw `target`; contract C7), `match.method` the event's
+// method (left out if it does not fit `ExceptionMatch.method`),
+// `match.field` that field, `action: exclude_field`, `configs`
 // the configs whose findings named the field (that is what "scoped to
 // the engine that produced it" means when two configs flag the same
 // field), and `source_event` the event id. Header names are folded to
 // lower case to find distinct fields.
 //
-// Findings of class `budget` name a field the engine could not
-// inspect, not evidence, so they produce no exception; an event with
-// only such findings has `exception_outcome: no_findings`. If the
+// Only fields of these kinds are derived: `path`, `query`,
+// `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+// `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+// `multipart_filename`. A `body_raw` finding never becomes an
+// exception: `body_raw` is also where the rest of a request goes after
+// a parse error or once the field limit is hit, and where any body of
+// another media type goes (contract C5), so excluding it would let a
+// later request on the path skip inspection by choice. Findings of
+// class `budget` name a field the engine could not inspect, not
+// evidence, so they produce no exception either. Neither do fields
+// whose stored name is a redaction placeholder (`__redacted_<n>__`,
+// C7), which would match nothing. An event with only such findings
+// has `exception_outcome: no_findings`. If the
 // decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 // no `match.path` could ever match it (see `PathMatch`), so no
 // exception is created and `exception_outcome` is
@@ -3815,9 +3884,16 @@ func (c *Client) LabelEventWithBody(ctx context.Context, id EventIdPath, params 
 // `legit` without `create_exception`). An exception the operator has
 // edited since is kept unchanged and listed in `kept_exceptions`; a
 // newly derived exception with the same name is then not created.
-// All exception changes are activated as one change set (one revision) before the label is
-// stored; if storing the label then fails the response is `500` and
-// the exceptions stay.
+// All exception changes are activated as one change set (one
+// revision). Label calls are serialised. The daemon first computes
+// the change (a `422` then changes nothing; a derived exception whose
+// site or config no longer exists is a `422` naming it), then stores
+// the label with the bookkeeping the change will leave, then
+// activates the change. If activating fails, the old label and
+// bookkeeping are put back and the response is the error (a `500` for
+// a storage failure); the event's `ETag` then differs from before. So
+// a failure never leaves exceptions active without the label that
+// created them.
 //
 // If the event has no findings, no exception is created and
 // `exception_outcome` is `no_findings`. `create_exception: true` with
@@ -6830,15 +6906,27 @@ type ClientWithResponsesInterface interface {
 	// 7.3.4): for each distinct field named by a finding, one Exception
 	// with the event's `site`, `match.path` exact on the event's decoded
 	// path (the normalised `path` field, which the event record stores
-	// beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
+	// beside the raw `target`; contract C7), `match.method` the event's
+	// method (left out if it does not fit `ExceptionMatch.method`),
+	// `match.field` that field, `action: exclude_field`, `configs`
 	// the configs whose findings named the field (that is what "scoped to
 	// the engine that produced it" means when two configs flag the same
 	// field), and `source_event` the event id. Header names are folded to
 	// lower case to find distinct fields.
 	//
-	// Findings of class `budget` name a field the engine could not
-	// inspect, not evidence, so they produce no exception; an event with
-	// only such findings has `exception_outcome: no_findings`. If the
+	// Only fields of these kinds are derived: `path`, `query`,
+	// `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+	// `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+	// `multipart_filename`. A `body_raw` finding never becomes an
+	// exception: `body_raw` is also where the rest of a request goes after
+	// a parse error or once the field limit is hit, and where any body of
+	// another media type goes (contract C5), so excluding it would let a
+	// later request on the path skip inspection by choice. Findings of
+	// class `budget` name a field the engine could not inspect, not
+	// evidence, so they produce no exception either. Neither do fields
+	// whose stored name is a redaction placeholder (`__redacted_<n>__`,
+	// C7), which would match nothing. An event with only such findings
+	// has `exception_outcome: no_findings`. If the
 	// decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 	// no `match.path` could ever match it (see `PathMatch`), so no
 	// exception is created and `exception_outcome` is
@@ -6859,9 +6947,16 @@ type ClientWithResponsesInterface interface {
 	// `legit` without `create_exception`). An exception the operator has
 	// edited since is kept unchanged and listed in `kept_exceptions`; a
 	// newly derived exception with the same name is then not created.
-	// All exception changes are activated as one change set (one revision) before the label is
-	// stored; if storing the label then fails the response is `500` and
-	// the exceptions stay.
+	// All exception changes are activated as one change set (one
+	// revision). Label calls are serialised. The daemon first computes
+	// the change (a `422` then changes nothing; a derived exception whose
+	// site or config no longer exists is a `422` naming it), then stores
+	// the label with the bookkeeping the change will leave, then
+	// activates the change. If activating fails, the old label and
+	// bookkeeping are put back and the response is the error (a `500` for
+	// a storage failure); the event's `ETag` then differs from before. So
+	// a failure never leaves exceptions active without the label that
+	// created them.
 	//
 	// If the event has no findings, no exception is created and
 	// `exception_outcome` is `no_findings`. `create_exception: true` with
@@ -6881,15 +6976,27 @@ type ClientWithResponsesInterface interface {
 	// 7.3.4): for each distinct field named by a finding, one Exception
 	// with the event's `site`, `match.path` exact on the event's decoded
 	// path (the normalised `path` field, which the event record stores
-	// beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
+	// beside the raw `target`; contract C7), `match.method` the event's
+	// method (left out if it does not fit `ExceptionMatch.method`),
+	// `match.field` that field, `action: exclude_field`, `configs`
 	// the configs whose findings named the field (that is what "scoped to
 	// the engine that produced it" means when two configs flag the same
 	// field), and `source_event` the event id. Header names are folded to
 	// lower case to find distinct fields.
 	//
-	// Findings of class `budget` name a field the engine could not
-	// inspect, not evidence, so they produce no exception; an event with
-	// only such findings has `exception_outcome: no_findings`. If the
+	// Only fields of these kinds are derived: `path`, `query`,
+	// `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+	// `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+	// `multipart_filename`. A `body_raw` finding never becomes an
+	// exception: `body_raw` is also where the rest of a request goes after
+	// a parse error or once the field limit is hit, and where any body of
+	// another media type goes (contract C5), so excluding it would let a
+	// later request on the path skip inspection by choice. Findings of
+	// class `budget` name a field the engine could not inspect, not
+	// evidence, so they produce no exception either. Neither do fields
+	// whose stored name is a redaction placeholder (`__redacted_<n>__`,
+	// C7), which would match nothing. An event with only such findings
+	// has `exception_outcome: no_findings`. If the
 	// decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 	// no `match.path` could ever match it (see `PathMatch`), so no
 	// exception is created and `exception_outcome` is
@@ -6910,9 +7017,16 @@ type ClientWithResponsesInterface interface {
 	// `legit` without `create_exception`). An exception the operator has
 	// edited since is kept unchanged and listed in `kept_exceptions`; a
 	// newly derived exception with the same name is then not created.
-	// All exception changes are activated as one change set (one revision) before the label is
-	// stored; if storing the label then fails the response is `500` and
-	// the exceptions stay.
+	// All exception changes are activated as one change set (one
+	// revision). Label calls are serialised. The daemon first computes
+	// the change (a `422` then changes nothing; a derived exception whose
+	// site or config no longer exists is a `422` naming it), then stores
+	// the label with the bookkeeping the change will leave, then
+	// activates the change. If activating fails, the old label and
+	// bookkeeping are put back and the response is the error (a `500` for
+	// a storage failure); the event's `ETag` then differs from before. So
+	// a failure never leaves exceptions active without the label that
+	// created them.
 	//
 	// If the event has no findings, no exception is created and
 	// `exception_outcome` is `no_findings`. `create_exception: true` with
@@ -11146,15 +11260,27 @@ func (c *ClientWithResponses) GetEventWithResponse(ctx context.Context, id Event
 // 7.3.4): for each distinct field named by a finding, one Exception
 // with the event's `site`, `match.path` exact on the event's decoded
 // path (the normalised `path` field, which the event record stores
-// beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
+// beside the raw `target`; contract C7), `match.method` the event's
+// method (left out if it does not fit `ExceptionMatch.method`),
+// `match.field` that field, `action: exclude_field`, `configs`
 // the configs whose findings named the field (that is what "scoped to
 // the engine that produced it" means when two configs flag the same
 // field), and `source_event` the event id. Header names are folded to
 // lower case to find distinct fields.
 //
-// Findings of class `budget` name a field the engine could not
-// inspect, not evidence, so they produce no exception; an event with
-// only such findings has `exception_outcome: no_findings`. If the
+// Only fields of these kinds are derived: `path`, `query`,
+// `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+// `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+// `multipart_filename`. A `body_raw` finding never becomes an
+// exception: `body_raw` is also where the rest of a request goes after
+// a parse error or once the field limit is hit, and where any body of
+// another media type goes (contract C5), so excluding it would let a
+// later request on the path skip inspection by choice. Findings of
+// class `budget` name a field the engine could not inspect, not
+// evidence, so they produce no exception either. Neither do fields
+// whose stored name is a redaction placeholder (`__redacted_<n>__`,
+// C7), which would match nothing. An event with only such findings
+// has `exception_outcome: no_findings`. If the
 // decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 // no `match.path` could ever match it (see `PathMatch`), so no
 // exception is created and `exception_outcome` is
@@ -11175,9 +11301,16 @@ func (c *ClientWithResponses) GetEventWithResponse(ctx context.Context, id Event
 // `legit` without `create_exception`). An exception the operator has
 // edited since is kept unchanged and listed in `kept_exceptions`; a
 // newly derived exception with the same name is then not created.
-// All exception changes are activated as one change set (one revision) before the label is
-// stored; if storing the label then fails the response is `500` and
-// the exceptions stay.
+// All exception changes are activated as one change set (one
+// revision). Label calls are serialised. The daemon first computes
+// the change (a `422` then changes nothing; a derived exception whose
+// site or config no longer exists is a `422` naming it), then stores
+// the label with the bookkeeping the change will leave, then
+// activates the change. If activating fails, the old label and
+// bookkeeping are put back and the response is the error (a `500` for
+// a storage failure); the event's `ETag` then differs from before. So
+// a failure never leaves exceptions active without the label that
+// created them.
 //
 // If the event has no findings, no exception is created and
 // `exception_outcome` is `no_findings`. `create_exception: true` with
@@ -11203,15 +11336,27 @@ func (c *ClientWithResponses) LabelEventWithBodyWithResponse(ctx context.Context
 // 7.3.4): for each distinct field named by a finding, one Exception
 // with the event's `site`, `match.path` exact on the event's decoded
 // path (the normalised `path` field, which the event record stores
-// beside the raw `target`; contract C7), `match.field` that field, `action: exclude_field`, `configs`
+// beside the raw `target`; contract C7), `match.method` the event's
+// method (left out if it does not fit `ExceptionMatch.method`),
+// `match.field` that field, `action: exclude_field`, `configs`
 // the configs whose findings named the field (that is what "scoped to
 // the engine that produced it" means when two configs flag the same
 // field), and `source_event` the event id. Header names are folded to
 // lower case to find distinct fields.
 //
-// Findings of class `budget` name a field the engine could not
-// inspect, not evidence, so they produce no exception; an event with
-// only such findings has `exception_outcome: no_findings`. If the
+// Only fields of these kinds are derived: `path`, `query`,
+// `query_name`, `header`, `cookie`, `cookie_name`, `form`,
+// `form_name`, `json`, `json_name`, `multipart`, `multipart_name`,
+// `multipart_filename`. A `body_raw` finding never becomes an
+// exception: `body_raw` is also where the rest of a request goes after
+// a parse error or once the field limit is hit, and where any body of
+// another media type goes (contract C5), so excluding it would let a
+// later request on the path skip inspection by choice. Findings of
+// class `budget` name a field the engine could not inspect, not
+// evidence, so they produce no exception either. Neither do fields
+// whose stored name is a redaction placeholder (`__redacted_<n>__`,
+// C7), which would match nothing. An event with only such findings
+// has `exception_outcome: no_findings`. If the
 // decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 // no `match.path` could ever match it (see `PathMatch`), so no
 // exception is created and `exception_outcome` is
@@ -11232,9 +11377,16 @@ func (c *ClientWithResponses) LabelEventWithBodyWithResponse(ctx context.Context
 // `legit` without `create_exception`). An exception the operator has
 // edited since is kept unchanged and listed in `kept_exceptions`; a
 // newly derived exception with the same name is then not created.
-// All exception changes are activated as one change set (one revision) before the label is
-// stored; if storing the label then fails the response is `500` and
-// the exceptions stay.
+// All exception changes are activated as one change set (one
+// revision). Label calls are serialised. The daemon first computes
+// the change (a `422` then changes nothing; a derived exception whose
+// site or config no longer exists is a `422` naming it), then stores
+// the label with the bookkeeping the change will leave, then
+// activates the change. If activating fails, the old label and
+// bookkeeping are put back and the response is the error (a `500` for
+// a storage failure); the event's `ETag` then differs from before. So
+// a failure never leaves exceptions active without the label that
+// created them.
 //
 // If the event has no findings, no exception is created and
 // `exception_outcome` is `no_findings`. `create_exception: true` with

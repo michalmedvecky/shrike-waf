@@ -13,11 +13,11 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use shrike_core::{Action, FieldRef, Finding, LocationKind, Reason, TransactionId, base64};
 use shrike_events::{
-    ClientFilter, EventStore, Filter, GroupBy, Label, LabelError, LabelException, StoreError,
-    StoredEvent, time,
+    ClientFilter, EventStore, Filter, GroupBy, Label, LabelError, LabelException, PAGE_BUDGET,
+    StoreError, StoredEvent, time,
 };
 
-use crate::backend::{Backend, LabelChange};
+use crate::backend::{Backend, LabelChange, LabelWritten};
 use crate::handlers::{
     IfMatch, Query, Resp, Result, allow, blocking, if_match, invalid, is_name, read_json, response,
     with_etag, write_error, write_result,
@@ -221,7 +221,10 @@ async fn list(st: &State, q: &Query) -> Result<Resp> {
     let f = filter(q, time::now_ms())?;
     let limit = q.limit()?;
     let cursor = q.get("cursor").map(str::to_owned);
-    let page = blocking(move || store.list(&f, cursor.as_deref(), limit))
+    // The cursor is bound to the filters as sent: `since=1h` is the same
+    // filter on every page, and the cursor keeps its first page's window.
+    let sent = q.sent(&FILTERS);
+    let page = blocking(move || store.list_page(&f, &sent, cursor.as_deref(), limit, PAGE_BUDGET))
         .await?
         .map_err(store_error)?;
     let mut body = b"{\"items\":[".to_vec();
@@ -384,6 +387,46 @@ impl Outcome {
     }
 }
 
+fn precondition_failed(id: TransactionId) -> Problem {
+    Problem::new(
+        crate::problem::ProblemType::PreconditionFailed,
+        format!("event {id} has been labelled since it was read; read it again and retry"),
+    )
+}
+
+fn label_error(id: TransactionId, e: LabelError) -> Problem {
+    match e {
+        LabelError::NotFound => missing(id),
+        LabelError::PreconditionFailed => precondition_failed(id),
+        LabelError::Db(e) => {
+            tracing::error!(error = %e, "storing a label failed");
+            Problem::internal(format!("storing the label of event {id} failed: {e}"))
+        }
+    }
+}
+
+fn bookkeeping(owned: &[(String, String)]) -> Vec<LabelException> {
+    owned
+        .iter()
+        .map(|(name, etag)| LabelException {
+            name: name.clone(),
+            etag: etag.clone(),
+        })
+        .collect()
+}
+
+/// Labels an event (C3 `labelEvent`), under the store's labelling lock so
+/// two labels cannot interleave:
+///
+/// 1. the event is read and `If-Match` checked (`412`);
+/// 2. the exception change is computed as a dry run (a `422` here leaves
+///    everything as it was);
+/// 3. the label is stored with the bookkeeping that change will leave;
+/// 4. the exception change is committed (one revision, cause `label`);
+/// 5. if that fails, the old label and bookkeeping are put back.
+///
+/// The one failure left half-done is a label stored without its
+/// exceptions: less tuning, never less inspection.
 fn label_blocking(
     backend: &dyn Backend,
     store: &EventStore,
@@ -393,6 +436,7 @@ fn label_blocking(
     cond: &IfMatch,
     dry_run: bool,
 ) -> Result<Value> {
+    let _labelling = store.labelling();
     let stored = store
         .get(id)
         .map_err(store_error)?
@@ -402,45 +446,70 @@ fn label_blocking(
         IfMatch::Tags(tags) => tags.contains(&stored.etag),
     };
     if !matches {
-        return Err(Problem::new(
-            crate::problem::ProblemType::PreconditionFailed,
-            format!("event {id} has been labelled since it was read; read it again and retry"),
-        ));
+        return Err(precondition_failed(id));
     }
     let (outcome, derived) = if create {
         derive(&stored)
     } else {
         (Outcome::NotRequested, Vec::new())
     };
-    let previous = stored
+    let previous: Vec<(String, String)> = stored
         .label_exceptions
         .iter()
         .map(|e| (e.name.clone(), e.etag.clone()))
         .collect();
-    let written = backend
-        .label_exceptions(LabelChange { derived, previous }, dry_run)
+    let change = || LabelChange {
+        derived: derived.clone(),
+        previous: previous.clone(),
+    };
+    let planned = backend
+        .label_exceptions(change(), true)
         .map_err(write_error)?;
-    if !dry_run {
-        let owned: Vec<LabelException> = written
-            .owned
-            .iter()
-            .map(|(name, etag)| LabelException {
-                name: name.clone(),
-                etag: etag.clone(),
-            })
-            .collect();
-        // The ETag read above, checked again in the store's transaction.
+    let written = if dry_run {
+        planned
+    } else {
         let check = (!matches!(cond, IfMatch::Absent)).then_some(stored.etag.as_str());
-        if let Err(e) = store.set_label(id, label, check, &owned) {
-            if !matches!(e, LabelError::NotFound | LabelError::PreconditionFailed) {
-                tracing::error!(error = %e, "storing a label failed");
+        store
+            .set_label(id, label, check, &bookkeeping(&planned.owned))
+            .map_err(|e| label_error(id, e))?;
+        match backend.label_exceptions(change(), false) {
+            Ok(w) => {
+                // The configuration may have changed between the dry run
+                // and the commit; the bookkeeping follows what was done.
+                if w.owned != planned.owned {
+                    store
+                        .set_label(id, label, None, &bookkeeping(&w.owned))
+                        .map_err(|e| label_error(id, e))?;
+                }
+                w
             }
-            return Err(Problem::internal(format!(
-                "the exceptions were activated (revision {}), but storing the label of event {id} failed: {e}",
-                written.result.revision
-            )));
+            Err(e) => {
+                restore(store, id, &stored, &previous);
+                return Err(write_error(e));
+            }
         }
+    };
+    Ok(label_response(written, outcome))
+}
+
+/// Puts back the label and bookkeeping a failed exception change had
+/// replaced.
+fn restore(
+    store: &EventStore,
+    id: TransactionId,
+    stored: &StoredEvent,
+    previous: &[(String, String)],
+) {
+    if let Err(e) = store.set_label(id, stored.event.label, None, &bookkeeping(previous)) {
+        tracing::error!(
+            event = %id,
+            error = %e,
+            "the exceptions of a label were not written, and putting the old label back failed"
+        );
     }
+}
+
+fn label_response(written: LabelWritten, outcome: Outcome) -> Value {
     let mut out = match write_result(&written.result) {
         Value::Object(m) => m,
         _ => Map::new(),
@@ -448,7 +517,7 @@ fn label_blocking(
     out.insert("exception_outcome".into(), outcome.as_str().into());
     out.insert("exceptions".into(), Value::Array(written.exceptions));
     out.insert("kept_exceptions".into(), json!(written.kept));
-    Ok(Value::Object(out))
+    Value::Object(out)
 }
 
 /// Whether a stored field name is a redaction placeholder
@@ -475,10 +544,40 @@ fn matchable_path(path: &[u8]) -> Option<&str> {
     (!dot).then_some(s)
 }
 
+/// The location kinds a label may derive an exception for (C3 README point
+/// 11). Left out: `body_raw`, which is also where a request's unsplit rest
+/// goes (another media type, a parse error, the field limit), so excluding
+/// it would let any later request on the path skip inspection by choosing
+/// its media type. A kind added to C5 later is not derivable until it is
+/// listed here.
+const DERIVABLE: [LocationKind; 13] = [
+    LocationKind::Path,
+    LocationKind::Query,
+    LocationKind::QueryName,
+    LocationKind::Header,
+    LocationKind::Cookie,
+    LocationKind::CookieName,
+    LocationKind::Form,
+    LocationKind::FormName,
+    LocationKind::Json,
+    LocationKind::JsonName,
+    LocationKind::Multipart,
+    LocationKind::MultipartName,
+    LocationKind::MultipartFilename,
+];
+
+/// The event's method as an exact `match.method` (C3 `ExceptionMatch`:
+/// `^[A-Z]{1,16}$`), if it is one.
+fn match_method(method: &[u8]) -> Option<&str> {
+    let ok = (1..=16).contains(&method.len()) && method.iter().all(u8::is_ascii_uppercase);
+    ok.then(|| std::str::from_utf8(method).ok()).flatten()
+}
+
 /// The exceptions a `legit` label with `create_exception` derives from an
-/// event (spec 7.3 point 4, C3 `labelEvent`): one per distinct field named
-/// by a finding (header names folded to lower case), scoped to the configs
-/// whose findings named it, on the event's exact decoded path.
+/// event (spec 7.3 point 4, C3 `labelEvent`): one per distinct field of a
+/// derivable kind named by a finding (header names folded to lower case),
+/// scoped to the configs whose findings named it, on the event's method
+/// and exact decoded path.
 pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
     let e = &stored.event;
     let mut fields: BTreeMap<(LocationKind, Vec<u8>), BTreeSet<String>> = BTreeMap::new();
@@ -488,10 +587,13 @@ pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
         };
         for f in &decision.findings {
             let name = f.field.name();
-            if f.class == Finding::BUDGET_CLASS || is_placeholder(name) {
+            let kind = f.field.kind();
+            if f.class == Finding::BUDGET_CLASS
+                || is_placeholder(name)
+                || !DERIVABLE.contains(&kind)
+            {
                 continue;
             }
-            let kind = f.field.kind();
             let name = if kind == LocationKind::Header {
                 name.to_ascii_lowercase()
             } else {
@@ -511,21 +613,26 @@ pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
     };
     let id = e.id.to_string();
     let lower = id.to_ascii_lowercase();
+    let method = match_method(&e.method);
     let derived = fields
         .into_iter()
         .filter_map(|((kind, name), configs)| {
             let hash = Sha256::digest(&name);
             let hash: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
             let field = FieldRef::new(kind, name).ok()?;
+            let mut matches = json!({
+                "path": {"kind": "exact", "value": path},
+                "field": field,
+            });
+            if let Some(m) = method {
+                matches["method"] = json!(m);
+            }
             Some(json!({
                 "kind": "Exception",
                 "name": format!("event-{lower}-{}-{hash}", kind.as_str().replace('_', "-")),
                 "site": e.site,
                 "configs": configs,
-                "match": {
-                    "path": {"kind": "exact", "value": path},
-                    "field": field,
-                },
+                "match": matches,
                 "action": "exclude_field",
                 "reason": format!("labelled legit from event {id}"),
                 "source_event": id,
@@ -653,14 +760,14 @@ mod tests {
             vec![
                 json!({"kind": "Exception", "name": format!("{base}-query-{}", hash(b"q")),
                        "site": "default", "configs": ["ml-a"],
-                       "match": {"path": {"kind": "exact", "value": "/search"},
+                       "match": {"path": {"kind": "exact", "value": "/search"}, "method": "GET",
                                  "field": {"kind": "query", "name": "q"}},
                        "action": "exclude_field",
                        "reason": "labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
                        "source_event": "01JDZ3K7Q4R8S6T2V9W5X1Y0AB"}),
                 json!({"kind": "Exception", "name": format!("{base}-header-{}", hash(b"x-token")),
                        "site": "default", "configs": ["ml-a", "ml-b"],
-                       "match": {"path": {"kind": "exact", "value": "/search"},
+                       "match": {"path": {"kind": "exact", "value": "/search"}, "method": "GET",
                                  "field": {"kind": "header", "name": "x-token"}},
                        "action": "exclude_field",
                        "reason": "labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
@@ -689,6 +796,44 @@ mod tests {
         assert_eq!((outcome, derived.len()), (Outcome::NoFindings, 0));
         let (outcome, _) = derive(&stored(json!([]), b"/a/../search"));
         assert_eq!(outcome, Outcome::NoFindings, "no findings comes first");
+    }
+
+    #[test]
+    fn body_raw_is_never_derived() {
+        // `body_raw` is also where another media type, a broken body or the
+        // overflow past the field limit goes: never excluded by a label.
+        let only_raw = json!([decision("ml-a", json!([finding("body_raw", "", "sqli")]))]);
+        let (outcome, derived) = derive(&stored(only_raw, b"/search"));
+        assert_eq!((outcome, derived.len()), (Outcome::NoFindings, 0));
+        let mixed = json!([decision(
+            "ml-a",
+            json!([
+                finding("body_raw", "", "sqli"),
+                finding("cookie", "s", "xss")
+            ])
+        )]);
+        let (outcome, derived) = derive(&stored(mixed, b"/search"));
+        assert_eq!((outcome, derived.len()), (Outcome::Created, 1));
+        assert_eq!(
+            derived[0]["match"]["field"],
+            json!({"kind": "cookie", "name": "s"})
+        );
+        // Every other kind is derivable.
+        for kind in LocationKind::ALL {
+            assert_eq!(
+                DERIVABLE.contains(&kind),
+                kind != LocationKind::BodyRaw,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn methods_are_matched_when_they_can_be() {
+        assert_eq!(match_method(b"POST"), Some("POST"));
+        for m in [&b""[..], b"get", b"M-SEARCH", b"\xff", b"ABCDEFGHIJKLMNOPQ"] {
+            assert_eq!(match_method(m), None, "{m:?}");
+        }
     }
 
     #[test]

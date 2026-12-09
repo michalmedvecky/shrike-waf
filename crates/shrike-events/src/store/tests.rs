@@ -526,3 +526,119 @@ fn corrupt_database_is_moved_aside() {
         "{names:?}"
     );
 }
+
+#[test]
+fn cursor_keeps_the_window_of_its_first_page() {
+    let dir = TempDir::new("window");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let rows: Vec<Queued> = (0..6)
+        .map(|n| row(n, 1_000 + i64::from(n) * 10, "203.0.113.7", true))
+        .collect();
+    w.insert(&rows).unwrap();
+    // `since=…` as sent, resolved to 1_010 on the first page.
+    let first = Filter {
+        since_ms: Some(1_010),
+        ..Filter::default()
+    };
+    let p = s
+        .list_page(&first, "since=1h", None, 2, PAGE_BUDGET)
+        .unwrap();
+    assert_eq!(ids(&p), [5, 4]);
+    // Later pages resolve the same parameter to another time; the cursor's
+    // window wins, so the pages neither fail nor shift.
+    let later = Filter {
+        since_ms: Some(1_045),
+        ..Filter::default()
+    };
+    let p = s
+        .list_page(&later, "since=1h", p.next_cursor.as_deref(), 2, PAGE_BUDGET)
+        .unwrap();
+    assert_eq!(ids(&p), [3, 2]);
+    let p = s
+        .list_page(&later, "since=1h", p.next_cursor.as_deref(), 2, PAGE_BUDGET)
+        .unwrap();
+    assert_eq!(ids(&p), [1]);
+    assert!(p.next_cursor.is_none());
+    // Other filters as sent: refused.
+    let p = s
+        .list_page(&first, "since=1h", None, 2, PAGE_BUDGET)
+        .unwrap();
+    assert!(matches!(
+        s.list_page(&first, "since=2h", p.next_cursor.as_deref(), 2, PAGE_BUDGET),
+        Err(StoreError::BadCursor)
+    ));
+}
+
+#[test]
+fn pages_end_at_the_memory_budget() {
+    let dir = TempDir::new("budget");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let rows: Vec<Queued> = (0..5)
+        .map(|n| row(n, 1_000 + i64::from(n), "203.0.113.7", true))
+        .collect();
+    w.insert(&rows).unwrap();
+    let one = s.list(&Filter::default(), None, 1).unwrap().items[0]
+        .to_list_item_json()
+        .len();
+    // A budget of two items and a bit: pages of three (the item that
+    // passes the budget is the last one).
+    let f = Filter::default();
+    let mut seen = Vec::new();
+    let mut sizes = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = s
+            .list_page(&f, "", cursor.as_deref(), 1000, 2 * one + 1)
+            .unwrap();
+        sizes.push(p.items.len());
+        seen.extend(ids(&p));
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(seen, [4, 3, 2, 1, 0]);
+    assert_eq!(sizes, [3, 2]);
+    // A budget smaller than one item still makes progress.
+    let p = s.list_page(&f, "", None, 1000, 1).unwrap();
+    assert_eq!((p.items.len(), p.next_cursor.is_some()), (1, true));
+}
+
+#[test]
+fn list_items_are_read_without_headers_and_body() {
+    let dir = TempDir::new("noheaders");
+    let (mut w, s) = open(&dir, 1 << 30);
+    w.insert(&[row(1, 1_000, "203.0.113.7", true)]).unwrap();
+    let listed = s.list(&Filter::default(), None, 1).unwrap().items[0].clone();
+    let full = s.get(listed.id).unwrap().unwrap().event;
+    assert!(!full.headers.is_empty());
+    assert!(listed.headers.is_empty());
+    assert_eq!(listed.to_list_item_json(), full.to_list_item_json());
+}
+
+#[test]
+fn reads_span_several_chunks() {
+    let dir = TempDir::new("chunks");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let n = READ_CHUNK * 2 + 7;
+    let rows: Vec<Queued> = (0..n)
+        .map(|i| row((i % 256) as u8, 1_000 + i as i64, "203.0.113.7", i % 3 == 0))
+        .collect();
+    w.insert(&rows).unwrap();
+    let sum = s.summary(GroupBy::Path, &Filter::default(), 10).unwrap();
+    assert_eq!(sum.total, n as u64);
+    assert_eq!(sum.groups.iter().map(|g| g.count).sum::<u64>(), n as u64);
+    let sum = s.summary(GroupBy::Reason, &Filter::default(), 1).unwrap();
+    assert_eq!(sum.groups[0].count, (n - n.div_ceil(3)) as u64);
+    assert_eq!(sum.other_count, n.div_ceil(3) as u64);
+    let p = s.list(&Filter::default(), None, 1000).unwrap();
+    assert_eq!(p.items.len(), 1000);
+    let mut total = p.items.len();
+    let mut cursor = p.next_cursor;
+    while let Some(c) = cursor {
+        let p = s.list(&Filter::default(), Some(&c), 1000).unwrap();
+        total += p.items.len();
+        cursor = p.next_cursor;
+    }
+    assert_eq!(total, n);
+}

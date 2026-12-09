@@ -29,6 +29,14 @@ pub const DELETE_CHUNK: usize = 1000;
 /// The WAL is truncated to this after each checkpoint (C4).
 pub const JOURNAL_SIZE_LIMIT: i64 = 64 << 20;
 
+/// The memory budget of one page of `GET /v1/events` (C3 "Pagination"):
+/// a page ends once its list items add up to this many bytes of JSON.
+pub const PAGE_BUDGET: usize = 8 << 20;
+
+/// Rows read per store lock by `list` and `summary`, so a long read does
+/// not hold the connection (and labels) for its whole run.
+const READ_CHUNK: usize = 1000;
+
 const SCHEMA: &str = "
 CREATE TABLE events (
     id BLOB NOT NULL UNIQUE,
@@ -731,12 +739,20 @@ impl Filter {
         (w.join(" AND "), v)
     }
 
-    /// A short digest of the filters, so a cursor is valid only with the
-    /// filters it was issued for.
-    fn digest(&self) -> u64 {
+    /// A short digest of the filters as the client sent them (`sent`) and
+    /// of the filters other than the times, so a cursor is valid only with
+    /// the filters it was issued for. The times are left out: a relative
+    /// `since=1h` resolves differently on every page, and the cursor
+    /// carries the times of its first page instead.
+    fn digest(&self, sent: &str) -> u64 {
         // FNV-1a over the Debug form: stable within one daemon build, which
         // is all a cursor needs.
-        let s = format!("{self:?}");
+        let rest = Filter {
+            since_ms: None,
+            until_ms: None,
+            ..self.clone()
+        };
+        let s = format!("{sent:?}{rest:?}");
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for b in s.bytes() {
             h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
@@ -748,11 +764,20 @@ impl Filter {
 /// One page of `GET /v1/events`.
 #[derive(Debug, Clone)]
 pub struct EventPage {
-    /// The events, newest first (by `time`, then `id`), without headers and
-    /// body; serialize them with [`Event::to_list_item_json`].
+    /// The events, newest first (by `time`, then `id`), read without
+    /// headers and body; serialize them with [`Event::to_list_item_json`].
     pub items: Vec<Event>,
     /// The cursor of the next page, or `None` at the end.
     pub next_cursor: Option<String>,
+}
+
+/// Where a cursor points: after `(t, id)`, with the times of the page
+/// that issued the first cursor.
+struct Cursor {
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    t: i64,
+    id: [u8; 16],
 }
 
 /// The dimension of a summary (C3 `group_by`).
@@ -855,6 +880,7 @@ fn etag(version: i64) -> String {
 /// export. Methods block on SQLite; call them from a blocking thread.
 pub struct EventStore {
     conn: Mutex<Connection>,
+    labelling: Mutex<()>,
 }
 
 impl fmt::Debug for EventStore {
@@ -894,6 +920,7 @@ impl EventStore {
             .map_err(other)?;
         Ok(EventStore {
             conn: Mutex::new(conn),
+            labelling: Mutex::new(()),
         })
     }
 
@@ -919,7 +946,17 @@ impl EventStore {
         }
         Ok(EventStore {
             conn: Mutex::new(conn),
+            labelling: Mutex::new(()),
         })
+    }
+
+    /// A lock that serialises labelling (C3 `labelEvent`): the caller holds
+    /// it from reading the event to storing the label and its exceptions,
+    /// so two labels of one event cannot interleave. Reads do not take it.
+    pub fn labelling(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.labelling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -928,54 +965,103 @@ impl EventStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Events matching `filter`, newest first, at most `limit` (1 to 1000).
+    /// Events matching `filter`, newest first, at most `limit` (1 to 1000),
+    /// in a page of at most [`PAGE_BUDGET`] bytes; see
+    /// [`list_page`](Self::list_page).
     pub fn list(
         &self,
         filter: &Filter,
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<EventPage, StoreError> {
+        self.list_page(filter, "", cursor, limit, PAGE_BUDGET)
+    }
+
+    /// Events matching `filter`, newest first, at most `limit` (1 to 1000).
+    ///
+    /// `sent` is the filters as the client sent them (the query string
+    /// without `cursor` and `limit`), so a relative `since` is the same
+    /// filter on every page. With a `cursor`, the times of `filter` are
+    /// replaced by those the cursor carries: the window of the first page
+    /// stays fixed. The page ends early, with a cursor, once its items
+    /// (read without headers and body) add up to `budget` bytes of JSON;
+    /// it holds at least one item. Rows are read in chunks, each under one
+    /// short store lock, and decoded outside it.
+    pub fn list_page(
+        &self,
+        filter: &Filter,
+        sent: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        budget: usize,
+    ) -> Result<EventPage, StoreError> {
         let limit = limit.clamp(1, 1000);
-        let (mut where_, mut values) = filter.sql();
-        let digest = filter.digest();
+        let digest = filter.digest(sent);
+        let mut filter = filter.clone();
+        let mut after = None;
         if let Some(c) = cursor {
-            let (t, id) = decode_cursor(c, digest).ok_or(StoreError::BadCursor)?;
-            values.push(rusqlite::types::Value::Integer(t));
-            values.push(rusqlite::types::Value::Blob(id.to_vec()));
-            let (a, b) = (values.len() - 1, values.len());
-            where_ = format!("{where_} AND (time_ms < ?{a} OR (time_ms = ?{a} AND id < ?{b}))");
+            let c = decode_cursor(c, digest).ok_or(StoreError::BadCursor)?;
+            filter.since_ms = c.since_ms;
+            filter.until_ms = c.until_ms;
+            after = Some((c.t, c.id.to_vec()));
         }
-        let sql = format!(
-            "SELECT time_ms, id, label, record FROM events WHERE {where_} ORDER BY time_ms DESC, id DESC LIMIT {}",
-            limit + 1
-        );
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            let t: i64 = r.get(0)?;
-            let id: Vec<u8> = r.get(1)?;
-            let label: String = r.get(2)?;
-            let record: Vec<u8> = r.get(3)?;
-            Ok((t, id, read_event(&record, &label)?))
-        })?;
         let mut items = Vec::new();
-        let mut last = None;
+        let mut size = 0usize;
+        let mut last: Option<(i64, Vec<u8>)> = None;
         let mut more = false;
-        for row in rows {
-            let (t, id, e) = row?;
-            if items.len() == limit {
-                more = true;
+        'chunks: loop {
+            // One more row than wanted, to know whether a next page exists.
+            let want = (limit - items.len() + 1).min(READ_CHUNK);
+            let rows = self.list_chunk(&filter, after.as_ref(), want)?;
+            let n = rows.len();
+            for (t, id, label, record) in rows {
+                if items.len() == limit || (!items.is_empty() && size >= budget) {
+                    more = true;
+                    break 'chunks;
+                }
+                size += record.len();
+                items.push(read_event(&record, &label)?);
+                last = Some((t, id));
+            }
+            if n < want {
                 break;
             }
-            last = Some((t, id));
-            items.push(e);
+            after.clone_from(&last);
         }
         let next_cursor = if more {
-            last.map(|(t, id)| encode_cursor(t, &id, digest))
+            last.map(|(t, id)| encode_cursor(&filter, t, &id, digest))
         } else {
             None
         };
         Ok(EventPage { items, next_cursor })
+    }
+
+    /// Up to `n` rows of `list` after `after`, newest first: time, id,
+    /// label and the record without headers and body.
+    #[allow(clippy::type_complexity)]
+    fn list_chunk(
+        &self,
+        filter: &Filter,
+        after: Option<&(i64, Vec<u8>)>,
+        n: usize,
+    ) -> Result<Vec<(i64, Vec<u8>, String, Vec<u8>)>, StoreError> {
+        let (where_, values) = keyset(filter, after);
+        // `CAST AS TEXT`: a BLOB argument would be read as JSONB.
+        let sql = format!(
+            "SELECT time_ms, id, label, json_remove(CAST(record AS TEXT), '$.headers', '$.body') \
+             FROM events WHERE {where_} ORDER BY time_ms DESC, id DESC LIMIT {n}"
+        );
+        let conn = self.conn();
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get::<_, String>(3)?.into_bytes(),
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// One event in full.
@@ -1009,45 +1095,60 @@ impl EventStore {
     }
 
     /// Counts of the matching events grouped by `group_by`, the largest
-    /// `limit` groups first.
+    /// `limit` groups first (ties by key). The rows are read in chunks,
+    /// each under one short store lock, so labels are not held up by a
+    /// scan of a long range; events retention deletes during the scan may
+    /// be counted or not.
     pub fn summary(
         &self,
         group_by: GroupBy,
         filter: &Filter,
         limit: usize,
     ) -> Result<Summary, StoreError> {
-        let (where_, values) = filter.sql();
         let key = match group_by {
             GroupBy::Reason => "CAST(group_reason AS BLOB)",
             GroupBy::Path => "path",
             GroupBy::Client => "CAST(client AS BLOB)",
             GroupBy::Site => "CAST(site AS BLOB)",
         };
-        let conn = self.conn();
-        let sql = format!(
-            "SELECT {key} AS k, count(*) AS n FROM events WHERE {where_} GROUP BY k ORDER BY n DESC, k"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut groups = Vec::new();
-        let mut total = 0u64;
-        let mut other = 0u64;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (k, n) = row?;
-            let n = u64::try_from(n).unwrap_or(0);
-            total += n;
-            if groups.len() < limit {
-                groups.push(Group { key: k, count: n });
-            } else {
-                other += n;
+        let mut counts: std::collections::HashMap<Vec<u8>, u64> = std::collections::HashMap::new();
+        let mut after: Option<(i64, Vec<u8>)> = None;
+        loop {
+            let (where_, values) = keyset(filter, after.as_ref());
+            let sql = format!(
+                "SELECT time_ms, id, {key} FROM events WHERE {where_} \
+                 ORDER BY time_ms DESC, id DESC LIMIT {READ_CHUNK}"
+            );
+            let rows: Vec<(i64, Vec<u8>, Vec<u8>)> = {
+                let conn = self.conn();
+                let mut stmt = conn.prepare(&sql)?;
+                let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+                rows.collect::<rusqlite::Result<_>>()?
+            };
+            let n = rows.len();
+            for (t, id, k) in rows {
+                *counts.entry(k).or_default() += 1;
+                after = Some((t, id));
+            }
+            if n < READ_CHUNK {
+                break;
             }
         }
+        let mut all: Vec<(Vec<u8>, u64)> = counts.into_iter().collect();
+        all.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let total = all.iter().map(|g| g.1).sum();
+        let other_count = all.iter().skip(limit).map(|g| g.1).sum();
+        let groups = all
+            .into_iter()
+            .take(limit)
+            .map(|(key, count)| Group { key, count })
+            .collect();
         Ok(Summary {
             total,
             groups,
-            other_count: other,
+            other_count,
         })
     }
 
@@ -1166,10 +1267,45 @@ fn label_exceptions(conn: &Connection, id: TransactionId) -> rusqlite::Result<Ve
     rows.collect()
 }
 
-fn encode_cursor(t: i64, id: &[u8], digest: u64) -> String {
-    let mut raw = Vec::with_capacity(32);
+/// `filter`'s `WHERE` clause, and rows after `after` in `list` order.
+fn keyset(
+    filter: &Filter,
+    after: Option<&(i64, Vec<u8>)>,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let (mut where_, mut values) = filter.sql();
+    if let Some((t, id)) = after {
+        values.push(rusqlite::types::Value::Integer(*t));
+        values.push(rusqlite::types::Value::Blob(id.clone()));
+        let (a, b) = (values.len() - 1, values.len());
+        where_ = format!("{where_} AND (time_ms < ?{a} OR (time_ms = ?{a} AND id < ?{b}))");
+    }
+    (where_, values)
+}
+
+fn push_time(raw: &mut Vec<u8>, t: Option<i64>) {
+    raw.push(u8::from(t.is_some()));
+    raw.extend_from_slice(&t.unwrap_or(0).to_be_bytes());
+}
+
+fn read_time(raw: &[u8]) -> Option<Option<i64>> {
+    let t = i64::from_be_bytes(raw[1..9].try_into().ok()?);
+    match raw[0] {
+        0 => Some(None),
+        1 => Some(Some(t)),
+        _ => None,
+    }
+}
+
+/// Cursor layout: `t`, `id`, `since`, `until` (each a presence byte and
+/// eight bytes), the filter digest; base64url without padding.
+const CURSOR_LEN: usize = 8 + 16 + 9 + 9 + 8;
+
+fn encode_cursor(filter: &Filter, t: i64, id: &[u8], digest: u64) -> String {
+    let mut raw = Vec::with_capacity(CURSOR_LEN);
     raw.extend_from_slice(&t.to_be_bytes());
     raw.extend_from_slice(id);
+    push_time(&mut raw, filter.since_ms);
+    push_time(&mut raw, filter.until_ms);
     raw.extend_from_slice(&digest.to_be_bytes());
     base64::encode(&raw)
         .trim_end_matches('=')
@@ -1177,18 +1313,21 @@ fn encode_cursor(t: i64, id: &[u8], digest: u64) -> String {
         .replace('/', "_")
 }
 
-fn decode_cursor(c: &str, digest: u64) -> Option<(i64, [u8; 16])> {
+fn decode_cursor(c: &str, digest: u64) -> Option<Cursor> {
     let mut s = c.replace('-', "+").replace('_', "/");
     while !s.len().is_multiple_of(4) {
         s.push('=');
     }
     let raw = base64::decode(&s)?;
-    if raw.len() != 32 || raw[24..] != digest.to_be_bytes() {
+    if raw.len() != CURSOR_LEN || raw[CURSOR_LEN - 8..] != digest.to_be_bytes() {
         return None;
     }
-    let t = i64::from_be_bytes(raw[..8].try_into().ok()?);
-    let id: [u8; 16] = raw[8..24].try_into().ok()?;
-    Some((t, id))
+    Some(Cursor {
+        t: i64::from_be_bytes(raw[..8].try_into().ok()?),
+        id: raw[8..24].try_into().ok()?,
+        since_ms: read_time(&raw[24..33])?,
+        until_ms: read_time(&raw[33..42])?,
+    })
 }
 
 #[cfg(test)]

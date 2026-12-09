@@ -103,26 +103,34 @@ operator-owned exceptions and removal).
 
 ## Event endpoints
 
-- **List** (`GET /v1/events`): newest first by `time`, then `id`; the
-  cursor carries the last `(time, id)` and a digest of the filters, so it
-  is refused with other filters. Pages are cut by `limit` only.
+- **List** (`GET /v1/events`): newest first by `time`, then `id`. The
+  cursor carries the last `(time, id)`, the resolved `since` and `until`
+  of the first page (so `since=1h` keeps its window while paging), and a
+  digest of the filters as sent; it is refused with other filters. A page
+  ends at `limit` or at the 8 MiB memory budget (`PAGE_BUDGET`), whichever
+  comes first. Rows are read without headers and body, in chunks under
+  short store locks, and encoded outside them.
 - **Get** (`GET /v1/events/{id}`): the stored record with the `ETag` the
   store keeps for it (it changes only with the label). The id must be the
   canonical upper-case ULID.
 - **Summary** (`GET /v1/events/summary`): `since` defaults to `24h` and
   `until` to now; both are returned resolved. A `path` key that is not
   UTF-8 is `key_base64`.
-- **Label** (`POST /v1/events/{id}/label`): `If-Match` is checked against
-  the event's `ETag`, then again in the store's transaction. With `legit`
-  and `create_exception`, one exception per distinct field of the
-  findings (header names in lower case; `budget` findings and fields whose
-  stored name is a redaction placeholder left out), on the exact decoded
-  path, with `configs` the configs that named the field. The backend then,
-  under the configuration lock, replaces or deletes the exceptions earlier
-  labels created that are unchanged since (by `ETag`), keeps any other
-  existing exception of a derived name (`kept_exceptions`), creates the
-  rest, all in one revision with cause `label`; only after that is the
-  label stored, with the new bookkeeping. A failure to store it is a `500`
-  and the exceptions stay (C3).
+- **Label** (`POST /v1/events/{id}/label`): under the store's labelling
+  lock (label calls are serialised), `If-Match` is checked against the
+  event's `ETag` (`412`). With `legit` and `create_exception`, one
+  exception per distinct field of an allow-listed kind (never `body_raw`)
+  named by the findings (header names in lower case; `budget` findings and
+  fields whose stored name is a redaction placeholder left out), on the
+  event's method and exact decoded path, with `configs` the configs that
+  named the field. The backend (`ConfigManager::label`, under the
+  configuration lock) replaces or deletes the exceptions earlier labels
+  created that are unchanged since (by `ETag`), keeps any other existing
+  exception of a derived name (`kept_exceptions`), and creates the rest,
+  in one revision with cause `label`; a site or config that no longer
+  exists is a `422` naming it. Order: the change is computed as a dry
+  run, the label is stored with the bookkeeping it will leave, the change
+  is committed, and if that fails the old label and bookkeeping are put
+  back (C3).
 - Without an event store (none configured, or it could not open) every
   event operation answers `500` saying so.
