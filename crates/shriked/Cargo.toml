@@ -18,6 +18,7 @@ noop = ["dep:engine-noop"]
 
 # Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
 # - shrike-core, shrike-proto: the pipeline and the connector protocol.
+# - shrike-events: the event store (W7a, contract C7).
 # - engine-noop (feature `noop`): the test engine.
 # - tokio: the runtime (spec 6.1): sockets, timers, signals, channels.
 # - bytes: request bytes are shared zero-copy from the socket buffer.
@@ -37,6 +38,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
 serde_json = "1.0.157"
 shrike-core = { path = "../shrike-core" }
+shrike-events = { path = "../shrike-events" }
 shrike-proto = { path = "../shrike-proto" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "net", "io-util", "time", "signal", "sync", "macros"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }

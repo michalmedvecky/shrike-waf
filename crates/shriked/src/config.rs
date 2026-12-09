@@ -205,6 +205,9 @@ pub struct Events {
     pub clean_sample_ratio: f64,
     /// The redaction rule set; only `default` exists.
     pub redaction: String,
+    /// Extra sensitive-name strings, added to the default list of contract
+    /// C7.
+    pub redact_names: Vec<String>,
 }
 
 impl Default for Events {
@@ -215,6 +218,7 @@ impl Default for Events {
             capture_body_bytes: 8192,
             clean_sample_ratio: 0.0,
             redaction: "default".into(),
+            redact_names: Vec::new(),
         }
     }
 }
@@ -389,6 +393,29 @@ impl DaemonConfig {
         if !(0.0..=1.0).contains(&r) {
             return Err("events.clean_sample_ratio must be from 0 to 1".into());
         }
+        if self.events.max_bytes < 64 * u64::from(self.events.capture_body_bytes) {
+            return Err(format!(
+                "events.max_bytes {} must be at least 64 times events.capture_body_bytes ({}), so that one event always fits",
+                self.events.max_bytes,
+                64 * u64::from(self.events.capture_body_bytes)
+            ));
+        }
+        if self.events.redact_names.len() > 64 {
+            return Err("events.redact_names holds at most 64 entries".into());
+        }
+        for n in &self.events.redact_names {
+            if n.is_empty() || n.len() > 64 || !n.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            {
+                return Err(format!(
+                    "events.redact_names entry {n:?} must be 1 to 64 printable ASCII characters"
+                ));
+            }
+            if n.bytes().all(|b| b == b'-' || b == b'_') {
+                return Err(format!(
+                    "events.redact_names entry {n:?} is empty once - and _ are removed"
+                ));
+            }
+        }
         if self.events.redaction != "default" {
             return Err(format!(
                 "events.redaction {:?} is unknown (the only rule set is default)",
@@ -501,5 +528,19 @@ events:
         assert!(e.0.contains("line 1"), "{e}");
         let e = parse("events: {redaction: none}\n").unwrap_err();
         assert!(e.0.contains("events.redaction"), "{e}");
+        let c = parse("events: {redact_names: [pin, iban]}\n").unwrap();
+        assert_eq!(c.events.redact_names, ["pin", "iban"]);
+        for bad in ["[\"\"]", "[\"_-\"]", "[\"caf\u{e9}\"]"] {
+            let e = parse(&format!("events: {{redact_names: {bad}}}\n")).unwrap_err();
+            assert!(e.0.contains("events.redact_names"), "{bad}: {e}");
+        }
+        let many = (0..65)
+            .map(|i| format!("n{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let e = parse(&format!("events: {{redact_names: [{many}]}}\n")).unwrap_err();
+        assert!(e.0.contains("at most 64"), "{e}");
+        let e = parse("events: {max_bytes: 1048576, capture_body_bytes: 32768}\n").unwrap_err();
+        assert!(e.0.contains("64 times"), "{e}");
     }
 }

@@ -4,13 +4,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use shriked::config::{DEFAULT_PATH, WorkerThreads};
+use shriked::events::{Events, export_command};
 use shriked::{Daemon, DaemonConfig, Options, log, notify};
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "usage: shriked [--config <path>]\n       shriked --version\n";
+const USAGE: &str = "usage: shriked [--config <path>]\n       shriked events export --out DIR [--since TIME] [--until TIME] [--config FILE] [--output json]\n       shriked --version\n";
 
 fn main() -> ExitCode {
-    let mut args = std::env::args().skip(1);
+    let all: Vec<String> = std::env::args().skip(1).collect();
+    if all.first().map(String::as_str) == Some("events") {
+        return match all.get(1).map(String::as_str) {
+            Some("export") => ExitCode::from(export_command(&all[2..], DEFAULT_PATH) as u8),
+            _ => usage("unknown events command (only export)"),
+        };
+    }
+    let mut args = all.into_iter();
     let mut config: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -46,6 +54,7 @@ fn main() -> ExitCode {
     };
     log::init();
     log::install_panic_hook();
+    let events = Events::start(&cfg);
 
     let mut rt = tokio::runtime::Builder::new_multi_thread();
     rt.enable_all().thread_name("shriked-worker");
@@ -59,7 +68,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let code = rt.block_on(run(cfg));
+    let code = rt.block_on(run(cfg, events));
     // Tasks still running after the drain timeout are dropped here.
     rt.shutdown_timeout(std::time::Duration::from_secs(1));
     code
@@ -70,7 +79,7 @@ fn usage(msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-async fn run(cfg: DaemonConfig) -> ExitCode {
+async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
     let signals = (
         signal(SignalKind::terminate()),
         signal(SignalKind::interrupt()),
@@ -80,7 +89,11 @@ async fn run(cfg: DaemonConfig) -> ExitCode {
         tracing::error!("cannot install signal handlers");
         return ExitCode::FAILURE;
     };
-    let daemon = match Daemon::start(&cfg, Options::default()).await {
+    let options = Options {
+        sink: events.sink(),
+        ..Options::default()
+    };
+    let daemon = match Daemon::start(&cfg, options).await {
         Ok(d) => d,
         Err(e) => {
             tracing::error!(error = e.as_str(), "shriked cannot start");
@@ -101,6 +114,8 @@ async fn run(cfg: DaemonConfig) -> ExitCode {
     }
     notify::notify("STOPPING=1");
     daemon.stop().await;
+    let _ =
+        tokio::task::spawn_blocking(move || events.flush(std::time::Duration::from_secs(2))).await;
     ExitCode::SUCCESS
 }
 

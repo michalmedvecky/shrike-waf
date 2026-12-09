@@ -1,0 +1,465 @@
+//! Store tests: schema, permissions, filters, cursor, summary, labels,
+//! retention, the size cap, corrupt and too-new databases.
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use shrike_core::{BodyState, LocationKind, NORMALISER_VERSION, TransactionId};
+
+use super::*;
+use crate::redact::Redactor;
+use crate::redact::tests::{finding, report, tx};
+
+pub(crate) struct TempDir(pub(crate) PathBuf);
+
+impl TempDir {
+    pub(crate) fn new(name: &str) -> TempDir {
+        let p = std::env::temp_dir().join(format!(
+            "shrike-events-{name}-{}-{}",
+            std::process::id(),
+            time::now_ms()
+        ));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
+        TempDir(p)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A row for event `n` at `time_ms`, from path `/p{n % 3}`.
+pub(crate) fn row(n: u8, time_ms: i64, client: &str, sqli: bool) -> Queued {
+    let mut id = [0u8; 16];
+    id[..6].copy_from_slice(&time_ms.to_be_bytes()[2..]);
+    id[15] = n;
+    let target = format!("/p{}?q=1", n % 3);
+    let t = tx(&target, &[("Host", "x")], b"", BodyState::None);
+    let mut rep = report(if sqli {
+        vec![finding(LocationKind::Query, "q", 0..1)]
+    } else {
+        vec![]
+    });
+    rep.site = Arc::from(if n.is_multiple_of(2) {
+        "default"
+    } else {
+        "shop"
+    });
+    let mut r = Redactor::new(&[], 8192).event(&t, &rep, false);
+    r.event.id = TransactionId::from_bytes(id);
+    r.event.time_ms = time_ms;
+    r.event.client = Some(std::net::SocketAddr::new(client.parse().unwrap(), 1000));
+    Queued::new(&r, NORMALISER_VERSION)
+}
+
+fn open(dir: &TempDir, max_bytes: u64) -> (Writer, EventStore) {
+    let path = db_path(&dir.0);
+    let w = Writer::open(&path, max_bytes, 7).unwrap();
+    let s = EventStore::open(&path).unwrap();
+    (w, s)
+}
+
+fn ids(page: &EventPage) -> Vec<u8> {
+    page.items.iter().map(|e| e.id.to_bytes()[15]).collect()
+}
+
+#[test]
+fn creates_private_files() {
+    let dir = TempDir::new("perm");
+    let (mut w, _) = open(&dir, 1 << 30);
+    w.insert(&[row(1, 1000, "203.0.113.7", true)]).unwrap();
+    let path = db_path(&dir.0);
+    let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(path.parent().unwrap()), 0o700);
+    assert_eq!(mode(&path), 0o600);
+    let wal = PathBuf::from(format!("{}-wal", path.display()));
+    assert_eq!(mode(&wal), 0o600, "the WAL takes the database's mode");
+}
+
+#[test]
+fn list_filters_and_cursor() {
+    let dir = TempDir::new("list");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let rows: Vec<Queued> = (0..10)
+        .map(|n| {
+            let client = if n < 5 { "203.0.113.7" } else { "2001:db8::1" };
+            row(n, 1_000 + i64::from(n) * 10, client, n % 2 == 0)
+        })
+        .collect();
+    w.insert(&rows).unwrap();
+
+    let all = s.list(&Filter::default(), None, 100).unwrap();
+    assert_eq!(ids(&all), [9, 8, 7, 6, 5, 4, 3, 2, 1, 0], "newest first");
+    assert!(all.next_cursor.is_none());
+
+    // Pages of 3 follow the cursor to the end.
+    let f = Filter::default();
+    let mut seen = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = s.list(&f, cursor.as_deref(), 3).unwrap();
+        seen.extend(ids(&p));
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(seen, [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]);
+
+    // A cursor is valid only with its filters.
+    let p = s.list(&f, None, 3).unwrap();
+    let site = Filter {
+        site: Some("shop".into()),
+        ..Filter::default()
+    };
+    assert!(matches!(
+        s.list(&site, p.next_cursor.as_deref(), 3),
+        Err(StoreError::BadCursor)
+    ));
+    assert!(matches!(
+        s.list(&f, Some("garbage"), 3),
+        Err(StoreError::BadCursor)
+    ));
+
+    let check =
+        |f: Filter, want: &[u8]| assert_eq!(ids(&s.list(&f, None, 100).unwrap()), want, "{f:?}");
+    check(site.clone(), &[9, 7, 5, 3, 1]);
+    check(
+        Filter {
+            since_ms: Some(1_030),
+            until_ms: Some(1_060),
+            ..Filter::default()
+        },
+        &[5, 4, 3],
+    );
+    check(
+        Filter {
+            reason: Some("ml.sqli".into()),
+            ..Filter::default()
+        },
+        &[8, 6, 4, 2, 0],
+    );
+    check(
+        Filter {
+            engine: Some("ml".into()),
+            ..Filter::default()
+        },
+        &[9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    );
+    check(
+        Filter {
+            engine: Some("m".into()),
+            ..Filter::default()
+        },
+        &[],
+    );
+    check(
+        Filter {
+            min_score: Some(0.9),
+            ..Filter::default()
+        },
+        &[9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    );
+    check(
+        Filter {
+            min_score: Some(0.95),
+            ..Filter::default()
+        },
+        &[],
+    );
+    check(
+        Filter {
+            client: ClientFilter::parse("203.0.113.0/24"),
+            ..Filter::default()
+        },
+        &[4, 3, 2, 1, 0],
+    );
+    check(
+        Filter {
+            client: ClientFilter::parse("2001:db8::/32"),
+            ..Filter::default()
+        },
+        &[9, 8, 7, 6, 5],
+    );
+    check(
+        Filter {
+            client: ClientFilter::parse("203.0.113.8"),
+            ..Filter::default()
+        },
+        &[],
+    );
+    check(
+        Filter {
+            path: Some(b"/p1".to_vec()),
+            ..Filter::default()
+        },
+        &[7, 4, 1],
+    );
+    check(
+        Filter {
+            action: Some(Action::Block),
+            ..Filter::default()
+        },
+        &[],
+    );
+    check(
+        Filter {
+            label: Some(Label::None),
+            ..Filter::default()
+        },
+        &[9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+    );
+}
+
+#[test]
+fn client_filter_parsing() {
+    assert!(ClientFilter::parse("10.0.0.0/8").is_some());
+    assert!(ClientFilter::parse("::/0").is_some());
+    for bad in ["10.0.0.0/33", "x", "10.0.0.0/", "::1/129"] {
+        assert!(ClientFilter::parse(bad).is_none(), "{bad}");
+    }
+}
+
+#[test]
+fn summary_groups() {
+    let dir = TempDir::new("summary");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let rows: Vec<Queued> = (0..9)
+        .map(|n| row(n, 1_000 + i64::from(n), "203.0.113.7", n < 4))
+        .collect();
+    w.insert(&rows).unwrap();
+    let sum = s.summary(GroupBy::Path, &Filter::default(), 2).unwrap();
+    assert_eq!(sum.total, 9);
+    assert_eq!(sum.groups.len(), 2);
+    assert_eq!(
+        sum.groups.iter().map(|g| g.count).sum::<u64>() + sum.other_count,
+        9
+    );
+    let sum = s.summary(GroupBy::Reason, &Filter::default(), 10).unwrap();
+    assert_eq!(
+        sum.groups,
+        [
+            Group {
+                key: Vec::new(),
+                count: 5
+            },
+            Group {
+                key: b"ml.sqli".to_vec(),
+                count: 4
+            }
+        ]
+    );
+    let sum = s.summary(GroupBy::Site, &Filter::default(), 10).unwrap();
+    assert_eq!(sum.groups[0].key, b"default");
+    let sum = s.summary(GroupBy::Client, &Filter::default(), 10).unwrap();
+    assert_eq!(sum.groups[0].key, b"203.0.113.7");
+}
+
+#[test]
+fn labels_and_etags() {
+    let dir = TempDir::new("label");
+    let (mut w, s) = open(&dir, 1 << 30);
+    w.insert(&[row(1, 1000, "203.0.113.7", true)]).unwrap();
+    let id = s.list(&Filter::default(), None, 1).unwrap().items[0].id;
+    let got = s.get(id).unwrap().unwrap();
+    assert_eq!(got.event.label, Label::None);
+    assert_eq!(got.decoded_path, b"/p1");
+    assert_eq!(got.normaliser_version, NORMALISER_VERSION);
+    let e0 = got.etag;
+
+    assert!(matches!(
+        s.set_label(id, Label::Legit, Some("\"other\""), &[]),
+        Err(LabelError::PreconditionFailed)
+    ));
+    let exc = [LabelException {
+        name: "event-x-query-1".into(),
+        etag: "\"abc\"".into(),
+    }];
+    let e1 = s.set_label(id, Label::Legit, Some(&e0), &exc).unwrap();
+    assert_ne!(e0, e1);
+    let got = s.get(id).unwrap().unwrap();
+    assert_eq!(
+        (got.event.label, got.etag.clone()),
+        (Label::Legit, e1.clone())
+    );
+    assert_eq!(got.label_exceptions, exc);
+    // The same label again: same ETag, bookkeeping replaced.
+    let e2 = s.set_label(id, Label::Legit, Some("*"), &[]).unwrap();
+    assert_eq!(e1, e2);
+    assert!(s.label_exceptions(id).unwrap().is_empty());
+    let missing = TransactionId::from_bytes([9; 16]);
+    assert!(matches!(
+        s.set_label(missing, Label::Attack, None, &[]),
+        Err(LabelError::NotFound)
+    ));
+    assert!(s.get(missing).unwrap().is_none());
+    // Lists show the current label.
+    assert_eq!(
+        s.list(&Filter::default(), None, 1).unwrap().items[0].label,
+        Label::Legit
+    );
+}
+
+#[test]
+fn retention_by_age_and_label() {
+    let dir = TempDir::new("age");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let day = 86_400_000;
+    let now = 100 * day;
+    w.insert(&[
+        row(1, now - 8 * day, "203.0.113.7", true), // unlabelled, too old
+        row(2, now - 8 * day, "203.0.113.7", true), // labelled: kept 14 days
+        row(3, now - 15 * day, "203.0.113.7", true), // labelled, too old
+        row(4, now - day, "203.0.113.7", true),
+    ])
+    .unwrap();
+    for n in [2u8, 3] {
+        let id = s
+            .list(&Filter::default(), None, 10)
+            .unwrap()
+            .items
+            .iter()
+            .find(|e| e.id.to_bytes()[15] == n)
+            .unwrap()
+            .id;
+        s.set_label(
+            id,
+            Label::Attack,
+            None,
+            &[LabelException {
+                name: format!("e{n}"),
+                etag: "\"t\"".into(),
+            }],
+        )
+        .unwrap();
+    }
+    assert_eq!(w.retention(now).unwrap(), 2);
+    assert_eq!(ids(&s.list(&Filter::default(), None, 10).unwrap()), [4, 2]);
+    // Label bookkeeping went with its event.
+    let n: i64 = s
+        .conn()
+        .query_row("SELECT count(*) FROM label_exceptions", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+/// A row with a large body prefix, to fill the store quickly.
+fn big_row(n: u32, time_ms: i64) -> Queued {
+    let mut q = row(0, time_ms, "203.0.113.7", true);
+    q.id[12..].copy_from_slice(&n.to_be_bytes());
+    q.record = {
+        let mut e = Event::from_json(&q.record).unwrap();
+        e.body.prefix = vec![b'x'; 8192];
+        e.to_json()
+    };
+    q
+}
+
+#[test]
+fn size_cap_and_retention_down_to_ninety_percent() {
+    let dir = TempDir::new("size");
+    let max = 1u64 << 20;
+    let (mut w, s) = open(&dir, max);
+    let mut n = 0u32;
+    let mut full = false;
+    for _ in 0..200 {
+        let batch: Vec<Queued> = (0..8)
+            .map(|_| {
+                n += 1;
+                big_row(n, 1_000 + i64::from(n))
+            })
+            .collect();
+        match w.insert(&batch) {
+            Ok(()) => {}
+            Err(WriteError::Full) => {
+                full = true;
+                break;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    assert!(full, "max_page_count caps the file");
+    assert!(w.bytes_in_use().unwrap() <= max);
+    let file = fs::metadata(db_path(&dir.0)).unwrap().len();
+    assert!(file <= max, "file {file}");
+    let deleted = w.retention(i64::MAX / 4).unwrap();
+    assert!(deleted > 0);
+    // Age retention deleted everything here (time far in the future); fill
+    // again and check the 90 % rule with a current time.
+    let now = 10_000;
+    loop {
+        n += 1;
+        if w.insert(&[big_row(n, 1_000 + i64::from(n) % 100)]).is_err() {
+            break;
+        }
+    }
+    let before = s.list(&Filter::default(), None, 1000).unwrap().items.len();
+    w.retention(now).unwrap();
+    assert!(w.bytes_in_use().unwrap() <= max / 10 * 9);
+    let after = s.list(&Filter::default(), None, 1000).unwrap().items.len();
+    assert!(after < before && after > 0, "{before} -> {after}");
+    // Room again.
+    w.insert(&[big_row(n + 1, 1_000)]).unwrap();
+}
+
+#[test]
+fn stored_at_never_goes_back() {
+    let dir = TempDir::new("stored");
+    let (mut w, s) = open(&dir, 1 << 30);
+    w.last_stored_at = time::now_ms() + 3_600_000;
+    w.insert(&[row(1, 1, "203.0.113.7", true)]).unwrap();
+    let t: i64 = s
+        .conn()
+        .query_row("SELECT stored_at FROM events", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(t, w.last_stored_at);
+    // Reopening reads the last value back.
+    drop(w);
+    let w = Writer::open(&db_path(&dir.0), 1 << 30, 7).unwrap();
+    assert_eq!(w.last_stored_at, t);
+}
+
+#[test]
+fn too_new_schema_is_left_alone() {
+    let dir = TempDir::new("new");
+    let path = db_path(&dir.0);
+    drop(Writer::open(&path, 1 << 30, 7).unwrap());
+    let c = Connection::open(&path).unwrap();
+    c.pragma_update(None, "user_version", 99).unwrap();
+    drop(c);
+    assert!(matches!(
+        Writer::open(&path, 1 << 30, 7),
+        Err(OpenError::TooNew(99))
+    ));
+    let c = Connection::open(&path).unwrap();
+    let v: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(v, 99, "untouched");
+}
+
+#[test]
+fn corrupt_database_is_moved_aside() {
+    let dir = TempDir::new("corrupt");
+    let path = db_path(&dir.0);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        &path,
+        b"this is not a database, just junk bytes that fill a page",
+    )
+    .unwrap();
+    let mut w = Writer::open(&path, 1 << 30, 7).unwrap();
+    w.insert(&[row(1, 1, "203.0.113.7", true)]).unwrap();
+    let names: Vec<String> = fs::read_dir(path.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        names.iter().any(|n| n.starts_with("events.db.corrupt-")),
+        "{names:?}"
+    );
+}

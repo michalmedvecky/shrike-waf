@@ -34,12 +34,12 @@ this file.
 | `runtime.worker_threads` | `auto` | `auto` or 1 to 1024 |
 | `resources_dir` | `/etc/shrike/resources` | absolute path |
 | `state_dir` | `/var/lib/shrike` | absolute path |
-| `events.max_bytes` | `1073741824` | at least 1 MiB and at least 64 times `events.capture_body_bytes`, so that one event always fits; bytes in use by the event store, its WAL excluded (C7); not used yet (W7) |
+| `events.max_bytes` | `1073741824` | at least 1 MiB and at least 64 times `events.capture_body_bytes`, so that one event always fits; bytes in use by the event store, its WAL excluded (C7) |
 | `events.max_age_days` | `7` | 1 to 3650 |
 | `events.capture_body_bytes` | `8192` | at most 1 MiB |
 | `events.clean_sample_ratio` | `0.0` | 0 to 1 (renamed from `sample_clean_rate`, #41) |
 | `events.redaction` | `default` | only `default` |
-| `events.redact_names` | `[]` | extra sensitive-name strings, added to the default list of contract C7; each 1 to 64 printable ASCII characters, compared like the default list (ASCII case, `-` and `_` ignored); at most 64 entries. Spec 6.7 lets operators extend redaction, and application-specific secret names (`pin`, `iban`) cannot be listed in advance. Not parsed yet: W7a adds it. |
+| `events.redact_names` | `[]` | extra sensitive-name strings, added to the default list of contract C7; each 1 to 64 printable ASCII characters, compared like the default list (ASCII case, `-` and `_` ignored); at most 64 entries. Spec 6.7 lets operators extend redaction, and application-specific secret names (`pin`, `iban`) cannot be listed in advance. A string that is empty once `-` and `_` are removed is rejected (it would match every name). |
 
 YAML is read with strict booleans: only `true` and `false` are booleans, so
 `mode: off` stays the string `off`.

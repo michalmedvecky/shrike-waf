@@ -17,6 +17,7 @@ resource.rs    typed resources (C3 shapes), validation, references
 revision.rs    revisions and their store on disk
 registry.rs    engine kinds compiled in, and their EngineDeps
 report.rs      ReportSink (events seam) and the observer thread
+events.rs      the event store wiring (shrike-events) and `events export`
 stats.rs       atomic counters (metrics seam)
 config.rs      shriked.yaml
 log.rs         JSON log lines and the panic hook
@@ -108,7 +109,7 @@ replaced.
 | Work package | Seam | Today |
 | --- | --- | --- |
 | W6 admin API and metrics | `Daemon::manager()` (`ConfigManager`), `Daemon::stats()` (`Stats`), `registry::deps` (`MetricsRegistry`) | No API listener. Metrics registry is a no-op. |
-| W7 event store | `Options::sink` (`ReportSink::record(&tx, &report)`) | `NoEvents`. The `events` section of `shriked.yaml` is validated but not used. |
+| W7b event endpoints | `events::Events::store()` (`shrike_events::EventStore`: `list`, `get`, `summary`, `set_label`, `label_exceptions`) and `events::Events::counters()` for W6 metrics | W7a records events: `main.rs` starts `Events` and passes `Events::sink()` as `Options::sink`. Library users and tests keep `NoEvents` unless they pass a sink. |
 | W12 ML engine, artifacts | `Registry::register`, `registry::deps` (`ArtifactStore`, `StateStore`) | Artifact and state stores return errors. |
 | W3 normaliser | `Transaction::parsed()` in `shrike-core` | Empty view until W3 lands; no change needed here. |
 

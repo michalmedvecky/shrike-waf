@@ -56,6 +56,12 @@ Logs are JSON lines on standard output. Exit codes: 0 after a clean stop,
 1 when it cannot start (the reason is on standard error or in the log),
 2 for a wrong command line.
 
+`shriked events export --out DIR [--since TIME] [--until TIME] [--config FILE] [--output json]`
+writes the event store's events committed in the range to a new directory
+(`manifest.json` and `events.jsonl.gz`, contract C7). TIME is RFC 3339 or a
+duration back from now (`24h`). Chain exports with `--since` set to the
+previous manifest's `until`. Exit codes: 0 success, 1 error, 2 usage error.
+
 ## Library
 
 The crate is also a library, used by `main.rs`, by the integration tests
@@ -67,6 +73,7 @@ and, later, by the admin API (W6) and the event store (W7):
 | `ConfigManager` | Resources and revisions: `list`, `get`, `put`, `apply`, `delete`, `reload`, `rollback`, `revisions`. The seam for the resource endpoints of the API. |
 | `Stats` | Atomic counters (verdicts, failures, connections). The seam for metrics. |
 | `ReportSink` | Receives every finished transaction with its `Report`. The seam for the event store. |
+| `events::Events` | The event store of a running daemon ([shrike-events](../shrike-events)): `sink()`, `store()` for the event endpoints (W7b), `counters()` for metrics (W6). |
 | `Registry` | Engine kinds compiled in. `Registry::builtin()` has `noop` with the default feature. |
 
 ## Features

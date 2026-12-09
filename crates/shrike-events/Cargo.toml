@@ -1,0 +1,45 @@
+[package]
+name = "shrike-events"
+description = "The event store of shriked: redaction, bounded queue, SQLite storage, retention and export (contract C7)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
+# - shrike-core: the transaction, the normalised view with its raw spans
+#   (C5), the pipeline report and the core types an event carries.
+# - rusqlite (feature `bundled`): the store is SQLite (spec 6.7, C7). The
+#   bundled build compiles the SQLite amalgamation into the binary, so the
+#   package does not depend on the distribution's libsqlite3 version and
+#   every platform runs the same SQLite. rusqlite is the maintained, plain
+#   synchronous binding (MIT); the alternatives are async frameworks (sqlx)
+#   that pull in far more, or raw FFI. SQLite itself is public domain.
+# - flate2 (default `rust_backend`, miniz_oxide): the export's
+#   `events.jsonl.gz` (C7: gzip so the pipeline needs only the Python
+#   standard library). Pure Rust backend, no C zlib.
+# - sha2: the SHA-256 of the export's data file in the manifest.
+# - serde, serde_json: the C3 `Event` JSON, stored and exported.
+# - bytes: request data is shared zero-copy (shrike-core's buffers).
+# - tracing: store errors are logged (rate limited).
+[dependencies]
+bytes = "1.12.2"
+flate2 = "1.1.11"
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+shrike-core = { path = "../shrike-core" }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true
+
+# The redaction benchmark (runs on the request runtime after the verdict):
+# `cargo bench -p shrike-events --bench redaction`. Its own small harness,
+# like the normaliser benchmark.
+[[bench]]
+name = "redaction"
+harness = false

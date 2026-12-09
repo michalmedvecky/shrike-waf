@@ -9,11 +9,12 @@
 //! The library form exists for the binary in `main.rs`, for the
 //! integration tests, and as the seams for the local API (W6, through
 //! [`ConfigManager`] and [`Stats`]) and the event store (W7, through
-//! [`ReportSink`]). See `dev-docs/daemon.md`.
+//! [`ReportSink`] and [`events::Events`]). See `dev-docs/daemon.md`.
 
 pub mod config;
 mod conn;
 mod daemon;
+pub mod events;
 mod id;
 pub mod log;
 pub mod manager;
