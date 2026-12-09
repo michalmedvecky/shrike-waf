@@ -83,6 +83,7 @@ Label value sets used below:
 | --- | --- | --- | --- |
 | `shrike_events_written_total` | counter | none | Events committed to the store. |
 | `shrike_events_dropped_total` | counter | `reason`: `queue_full`, `store_error` | Events lost: the queue was full, or the batch could not be written (disk full, I/O error, store off). Spec 11.2 case 8 checks this counter. |
+| `shrike_events_redaction_disabled` | gauge | none | 1 while `events.redaction` is `none` (lab and honeypot only, C7 product owner decision 5), else 0. Alert on 1 for any production instance. |
 
 ## ML engine (`engine-ml`, W12, team 2)
 

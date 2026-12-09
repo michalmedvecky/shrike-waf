@@ -57,7 +57,7 @@ One event is one C3 `Event` object. Where each value comes from:
 | `id` | The transaction ULID (spec 3.1). Unique; the store's key. |
 | `time` | When the daemon received `REQ_HEADERS`, RFC 3339 UTC with milliseconds. Age retention uses it. |
 | `site` | The resolved Site (C1 "Site", C3 README point 15). |
-| `client`, `peer` | `Client::address`, `Client::peer` (C1 point 15); `null` for address family 0. Not redacted (see open questions). |
+| `client`, `peer` | `Client::address`, `Client::peer` (C1 point 15); `null` for address family 0. Stored as received; truncated in exports (product owner decision 2026-12-09, below). |
 | `method` / `method_base64` | The method as received. Text when valid UTF-8, else base64 (conventions "Binary data"); exactly one is present. |
 | `target` / `target_base64` | The request target as received, redacted (below). Text when valid UTF-8, else base64; exactly one is present. The API's `path` filter and `group_by=path` work on these stored bytes. |
 | `headers` | Every request header in received order and original case, redacted (below). Name as `name` or `name_base64`, value as `value` or `value_base64`. |
@@ -111,8 +111,8 @@ signature  session  jwt  credential
 plus the operator's own strings from `events.redact_names` (C4), compared
 the same way. The list is the union of the spec's header list and
 parameter list, applied to both, plus the last four strings and `apikey`
-(which covers `api_key`, `api-key` and `X-Api-Key`); the additions are
-**pending the product owner's confirmation**. So one rule covers
+(which covers `api_key`, `api-key` and `X-Api-Key`); the additions were
+confirmed by the product owner on 2026-12-09. So one rule covers
 `Proxy-Authorization`, `Set-Cookie`, `X-Auth-Token`, `X-Amz-Signature` and
 `sessionid`. Short strings such as `key` or `pin` are left out on purpose:
 they match `monkey` and `shopping` and would destroy evidence. Matching is
@@ -200,7 +200,8 @@ Data that did not become a named field cannot be checked by name, so:
   from data that could not be read, so it can hold values.
 - **Any other media type** (XML, plain text, binary, no `Content-Type`) is
   one `body_raw` field by design (C5). It has no names, so it is stored as
-  spec 6.7 says, unredacted (see open questions).
+  spec 6.7 says, unredacted (product owner decision 2026-12-09: kept, so
+  that XXE and similar evidence reaches training).
 
 Known limits of name-based redaction, which follow from C5's splitting:
 
@@ -409,7 +410,7 @@ For the lead to confirm. Each fills a gap in spec 6.7, 7.2, 7.3 or 10.5.
    without case, `-` and `_`, as substrings of the decoded name; for JSON
    the key itself is matched, and its whole value is replaced. The added
    strings (`apikey`, `signature`, `session`, `jwt`, `credential`) are
-   pending the product owner's confirmation.
+   confirmed by the product owner on 2026-12-09.
 3. Placeholder `__redacted_<n>__`, `<n>` the raw byte count (closes the C3
    README open point "Redaction placeholder").
 4. Redaction replaces the raw spans the normaliser reports (C5 G13, an
@@ -441,7 +442,7 @@ For the lead to confirm. Each fills a gap in spec 6.7, 7.2, 7.3 or 10.5.
 12. Export is a directory with a gzip JSON Lines file and a manifest with
     its SHA-256; gzip rather than zstd so that the pipeline needs only the
     Python standard library. **Spec 10.5 rule 1 says "to a file"**: this
-    deviation is listed for the product owner.
+    deviation was accepted by the product owner on 2026-12-09.
 13. One new key, `events.redact_names`, because spec 6.7 lets operators
     extend the rule set and application-specific secret names cannot be
     listed in advance.
@@ -449,31 +450,37 @@ For the lead to confirm. Each fills a gap in spec 6.7, 7.2, 7.3 or 10.5.
     manifest as `normaliser_versions`, not an `Event` field (team 3's
     preference: it keeps the API smaller).
 
-## Open questions for the product owner
+## Product owner decisions (2026-12-09)
 
-These change what personal data is kept or leaves the instance, so they are
-not decided here (AGENTS.md, "data handling").
+These change what personal data is kept or leaves the instance (AGENTS.md,
+"data handling"); the product owner decided them on 2026-12-09.
 
-1. **Client addresses.** Events keep `client` and `peer`, and headers such
-   as `X-Forwarded-For` keep addresses. Should the export drop or truncate
-   addresses (the training pipeline does not need them), or keep them as
-   stored?
-2. **Unparsed bodies.** XML, plain text and other bodies have no names to
-   redact, so the prefix is stored as is (spec 6.7 as written). Keep, or
-   withhold them like unsplit form bodies? Withholding loses XXE and similar
-   evidence for training.
-3. **Secrets in the path.** Paths are never redacted (`/reset/<token>`,
-   `/api/keys/<key>`). Accept, or add a path rule?
-4. **Evidence of redacted fields, in the store and in exports.** A redacted
-   field that triggered a finding keeps up to 256 bytes (spec 6.7), readable
-   through the API and carried by exports to the Spark (cookies and
-   `Authorization` excepted, above). Keep, or drop evidence of fields with a
-   sensitive name in the store, in exports, or both?
-5. **Lab and honeypot instances.** Redaction also removes attack payloads
-   sent in fields named `password` or `token` (login-form injection is
-   common). For the attack lab and the honeypot, where no real user's data
-   flows, should the daemon offer `events.redaction: none`, and with what
-   safeguard against it being set on a live site?
+1. **Client addresses: truncated in exports.** The store keeps `client`
+   and `peer` as received. `shriked events export` truncates them to the
+   network (IPv4 /24, IPv6 /48, host bits zeroed) and does the same to every
+   address in the values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`,
+   `CF-Connecting-IP` and the `for=` parameters of `Forwarded`. The network
+   keeps requests from one source together for training without naming a
+   host.
+2. **Unparsed bodies: kept.** XML, plain text and other bodies without names
+   are stored as received (spec 6.7 as written); withholding them would lose
+   XXE and similar evidence.
+3. **Secrets in the path: accepted for now.** Paths are not redacted; this
+   is revisited once lab recordings show what real paths carry.
+4. **Evidence of redacted fields: kept in the store, never exported.** The
+   API shows it to the operator; `shriked events export` drops
+   `evidence_base64` and `evidence_offset` from every finding whose field
+   was redacted or withheld. Evidence of fields readable in the stored record
+   is not stored at all (above), so exports carry no evidence windows.
+5. **Lab and honeypot: `events.redaction: none`.** C4's `events.redaction`
+   gains the value `none`: no redaction and no withholding, every byte up to
+   `capture_body_bytes` stored, evidence rules unchanged. Safeguard: the
+   daemon logs an error-level message at every start and every reload while
+   it is set, and the gauge `shrike_events_redaction_disabled` (C8) reads 1,
+   so a dashboard or alert sees it. It is meant only for instances where no
+   real user's data flows (attack lab, benign lab, honeypot).
+6. **Extended sensitive-name list and the directory export** (decisions 2
+   and 12 above): confirmed.
 
 Known limitation, for the same decisions: name-based redaction does not see
 inside nested encodings: JSON inside a JSON string, GraphQL inline

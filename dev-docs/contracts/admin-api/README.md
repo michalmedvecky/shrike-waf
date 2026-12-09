@@ -224,7 +224,8 @@ the product owner and the architect.
 - Host check only for a loopback listen address (12.1), point 19.
 - Event additions from C7, point 14: `_base64` twins for `method`, `target`
   and header names (so `method` and `target` are no longer always present),
-  the flag `body_withheld`, and the finding evidence fields.
+  the flag `body_withheld`, and the finding evidence fields. Approved by the
+  product owner with the merge of PR #74 (2026-12-09).
 
 ## Open points
 
