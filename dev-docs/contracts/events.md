@@ -66,7 +66,7 @@ One event is one C3 `Event` object. Where each value comes from:
 | `action`, `status`, `enforced_by`, `failure_reason` | The pipeline's `Outcome` (C1 point 19). |
 | `duration_ms` | Receipt of the headers to the verdict, excluding the body wait (spec 3.6); the same span as `shrike_transaction_duration_seconds` (C8). |
 | `revision` | The revision whose Sites ran the transaction (spec 11.2 case 4). |
-| `flags` | `partial_parse` (normaliser), `would_block` (a `detect`-mode `block`), `sampled` (clean sampling), `body_withheld` (below). Readers ignore unknown flags. |
+| `flags` | `partial_parse` (normaliser), `would_block` (a `detect`-mode `block`), `sampled` (clean sampling), `body_withheld` (below), `unredacted` (stored while `events.redaction: none` was set, below). Readers ignore unknown flags. |
 | `label` | `none` when written; set later through `POST /v1/events/{id}/label`. |
 
 The store keeps four things beside the `Event` that the API does not
@@ -103,7 +103,11 @@ product owner decision 5 below) nothing in this section applies except
 "Evidence": no name is sensitive, no userinfo or URL value is replaced, no
 body is withheld, and the body prefix holds every byte up to
 `capture_body_bytes`. The evidence rules stay as they are, and exports still
-truncate addresses and drop evidence.
+truncate addresses and drop evidence. Every event stored this way carries
+the flag `unredacted`, in the store, the API and exports, and the export
+manifest counts them (`redaction.unredacted_count`), so the training
+`ingest` stage and people can tell unredacted live data from redacted data
+(issue #80; approved by the team 1 lead, for the product owner).
 
 ### Sensitive names
 
@@ -343,16 +347,23 @@ still validates it:
 
 - **Addresses truncated.** `client.address` and `peer.address` are cut to
   their network: IPv4 /24 and IPv6 /48, host bits zeroed; an IPv4-mapped
-  IPv6 address is cut as IPv4. Ports are kept: they name no host. In the
+  IPv6 address is cut as IPv4, and a 6to4 address (`2002::/16`, which
+  carries an IPv4 address in bits 16 to 47) is cut after that embedded
+  address's /24 (`2002:AABB:CC00::`). Ports are kept: they name no host. In the
   values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP` and
   `CF-Connecting-IP` (names without case), each comma-separated node is
   cut the same way, keeping its form (`a.b.c.d`, `a.b.c.d:port`, IPv6,
   `[IPv6]` and `[IPv6]:port`) and the spacing around it. In `Forwarded`,
-  the value of each `for=` parameter (quoted or not) is cut; other
-  parameters stay. A node that is `unknown` or an RFC 7239 obfuscated name
-  (`_` then letters, digits, `.`, `_`, `-`) is kept; any other node that
-  does not parse as an address could still hide one, so it is replaced by
-  the placeholder for its length. Other headers are not touched.
+  the value of each `for` parameter (quoted or not) is cut; other
+  parameters stay. `Forwarded` is split at `,` and `;` outside quoted
+  strings only (RFC 7230 `quoted-string`, with `\` escapes), spaces
+  around `=` are accepted, and a quoted value is cut with its escapes
+  resolved and quoted again. A node that is `unknown` or an RFC 7239
+  obfuscated name (`_` then letters, digits, `.`, `_`, `-`) is kept, unless
+  the name holds an IPv4 dotted quad (`.` or `-` between the numbers) or
+  parses as an address once `-` is read as `:`; any other node that does
+  not parse as an address could still hide one, so it is replaced by the
+  placeholder for its length. Other headers are not touched (issue #79).
 - **No evidence.** No finding carries `evidence_base64` or
   `evidence_offset`. Evidence is stored only where the field is not
   readable in the record, which is almost always a redacted or withheld
@@ -379,7 +390,8 @@ still validates it:
     "sha256": "<64 lowercase hex of the compressed file>"
   },
   "redaction": {
-    "placeholder": "__redacted_<n>__"
+    "placeholder": "__redacted_<n>__",
+    "unredacted_count": 0
   }
 }
 ```
@@ -395,6 +407,10 @@ still validates it:
 - The manifest does not list the sensitive names: the configuration is read
   at start only (C4), so events in one export may have been redacted under
   different lists. Readers need only the placeholder pattern.
+- `redaction.unredacted_count` is the number of exported events with the
+  flag `unredacted`. When it is not 0, the export holds live data that was
+  never redacted; `ingest` may refuse such events from a source not marked
+  lab or honeypot in `training/data/manifest.yaml`.
 - The training `ingest` stage checks `sha256` and `event_count` before it
   reads anything (spec 10.2) and refuses a `format_version` it does not
   know.

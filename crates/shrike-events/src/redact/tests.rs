@@ -1251,6 +1251,8 @@ fn redaction_off_stores_everything_and_keeps_the_evidence_rules() {
     );
     assert_eq!(r.body.prefix, &body[..32]);
     assert!(!r.flags.iter().any(|f| f == "body_withheld"));
+    // Marked, so the API, exports and ingest can tell (issue #80).
+    assert!(r.flags.iter().any(|f| f == "unredacted"), "{:?}", r.flags);
     let findings = &r.decisions[0].decision.as_ref().unwrap().findings;
     assert_eq!(findings[0].field.name(), &b"password"[..]);
     // The query value is readable in the record: no evidence, as always.
@@ -1279,6 +1281,7 @@ fn redaction_off_stores_everything_and_keeps_the_evidence_rules() {
     );
     let r = event(&t, Vec::new());
     assert!(r.flags.iter().any(|f| f == "body_withheld"));
+    assert!(!r.flags.iter().any(|f| f == "unredacted"));
     assert!(r.headers[1].value.is_none());
     assert!(!s(&r.target).contains("pw"));
 }

@@ -83,6 +83,7 @@ fn layout_and_manifest() {
         serde_json::from_slice(&std::fs::read(o.out.join("manifest.json")).unwrap()).unwrap();
     assert_eq!(manifest["event_count"], 1500);
     assert_eq!(manifest["data"]["file"], "events.jsonl.gz");
+    assert_eq!(manifest["redaction"]["unredacted_count"], 0);
 
     let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode(&o.out), 0o700);
@@ -274,4 +275,49 @@ fn exports_truncate_addresses_and_drop_evidence() {
     };
     assert!(!text.contains("evidence"), "{text}");
     assert!(!text.contains("bb::7"), "{text}");
+}
+
+/// Events stored under `events.redaction: none` carry the flag
+/// `unredacted`, keep it in the export, and are counted in the manifest
+/// (issue #80).
+#[test]
+fn exports_count_unredacted_events() {
+    let dir = TempDir::new("unredacted");
+    let path = db_path(&dir.0);
+    write(&path, 0, 2, 300_000);
+    let off = shrike_events::Settings {
+        redaction_off: true,
+        ..settings()
+    };
+    let (rec, _) = Recorder::start(&path, &off);
+    for i in 10..13 {
+        rec.record(&tx(i, b"user=a&password=hunter2"), &report(true));
+    }
+    assert!(rec.flush(Duration::from_secs(10)));
+    drop(rec);
+    Connection::open(&path)
+        .unwrap()
+        .execute(
+            "UPDATE events SET stored_at = ?1",
+            [time::now_ms() - 300_000],
+        )
+        .unwrap();
+
+    let o = opts(&dir, "out", None, None);
+    let m = export(&o).unwrap();
+    assert_eq!((m.event_count, m.redaction.unredacted_count), (5, 3));
+    let events = lines(&o.out);
+    let marked: Vec<&Event> = events
+        .iter()
+        .filter(|e| e.flags.iter().any(|f| f == "unredacted"))
+        .collect();
+    assert_eq!(marked.len(), 3);
+    assert!(
+        marked
+            .iter()
+            .all(|e| e.body.prefix == b"user=a&password=hunter2")
+    );
+    let manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(o.out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["redaction"]["unredacted_count"], 3);
 }

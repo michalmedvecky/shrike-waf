@@ -35,7 +35,8 @@ Recorder::record(tx, report)
   flagged charset, a parse that stopped early, a form body with raw `"{}<`,
   space, CR or LF, a name too long to check) is withheld.
   `Redactor::off` is `events.redaction: none` (lab and honeypot only):
-  nothing is replaced or withheld, the evidence rules stay.
+  nothing is replaced or withheld, the evidence rules stay, and every
+  event gets the flag `unredacted` (`UNREDACTED`).
 - `queue.rs`: `Recorder`, the queue (4096 events in the channel plus the
   writer's batch, 64 MiB), the writer thread, `Counters` (C8:
   `shrike_events_written_total`, `shrike_events_dropped_total{reason}`).
@@ -50,6 +51,12 @@ Recorder::record(tx, report)
   `for_export` truncates `client`, `peer` and the forwarding headers'
   addresses (IPv4 /24, IPv6 /48) and drops every finding's evidence (C7
   product owner decisions 1 and 4).
+  Truncation details (issue #79): 6to4 addresses are cut after the
+  embedded IPv4 /24; `Forwarded` is split outside quoted strings, accepts
+  spaces around `=`, and re-quotes a cut quoted value; an obfuscated name
+  that holds a dotted quad or parses as an address (`-` read as `:`) is
+  replaced. The manifest's `redaction.unredacted_count` counts events with
+  the flag `unredacted`.
 - `record.rs`: the C3 `Event` and its JSON (text or `_base64` twins).
 
 The database is `<state_dir>/events/events.db` (directory 0700, file 0600),

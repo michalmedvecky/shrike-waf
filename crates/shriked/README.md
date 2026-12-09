@@ -78,7 +78,9 @@ evidence. Exit codes: 0 success, 1 error, 2 usage error.
 `events.redaction: none` stores events without redaction or withholding.
 It is only for lab and honeypot instances where no real user's data flows:
 the daemon logs an error at every start and reload while it is set, and
-the gauge `shrike_events_redaction_disabled` reads 1.
+the gauge `shrike_events_redaction_disabled` reads 1. Every event stored
+meanwhile carries the flag `unredacted`, and an export's manifest counts
+them in `redaction.unredacted_count`.
 
 ## Library
 
