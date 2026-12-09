@@ -10,7 +10,8 @@
 # and libclang-dev (nginx bindings), libpcre2-dev, zlib1g-dev, libssl-dev
 # (nginx configure), curl and dpkg-dev. Writes the .deb files to DIR
 # (default target/deb). VERSION defaults to
-# <workspace version>~git<commit time>.<commit>, which sorts in commit order.
+# <workspace version>~git<commit time>.<commit>, which sorts in commit order,
+# with +dirty appended when tracked files have uncommitted changes.
 #
 # Built with dpkg-deb from a staged tree, not debhelper: there is no
 # debian/ directory to keep, the Rust and nginx builds stay what
@@ -30,7 +31,8 @@ while [ "$#" -gt 0 ]; do
 done
 
 # The nginx of each supported Debian release: version, tarball checksum
-# (the same file as Debian's orig tarball), the ABI Debian's nginx package
+# (the same file as the orig tarball of Debian's nginx_1.22.1-9+deb12u9.dsc
+# and nginx_1.26.3-3+deb13u12.dsc), the ABI Debian's nginx package
 # provides, the module signature of Debian's binary, and the configure
 # flags of `nginx -V` that are built in (dynamic modules and paths left
 # out: they do not change what a module is compiled against).
@@ -70,6 +72,10 @@ if [ -z "$version" ]; then
     base="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
     stamp="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd)"
     version="$base~git$stamp.$(git rev-parse --short=10 HEAD)"
+    # A build from uncommitted changes must not pass for the commit's.
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+        version="$version+dirty"
+    fi
 fi
 
 # 1. The daemon. The `noop` feature (the default) stays on: the capture

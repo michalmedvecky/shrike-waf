@@ -2,6 +2,10 @@
 # daemon-config.md). Every key not set here has its default. Unknown keys
 # stop the daemon. Changes take effect on `systemctl restart shriked`.
 #
+# The systemd unit lets the daemon write only to /var/lib/shrike and
+# /run/shrike. Changing state_dir or connector.socket also needs a drop-in
+# for the unit (ReadWritePaths=), or the daemon cannot start.
+#
 # This is the internal capture build (dev-docs/packaging.md). It records
 # every request in the local event store, redacted, within the store's
 # limits (1 GiB and 7 days by default), so that the benign lab and the

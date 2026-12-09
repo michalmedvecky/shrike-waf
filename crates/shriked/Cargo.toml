@@ -11,7 +11,8 @@ publish.workspace = true
 # `noop` registers the test engine (spec 4.2). It is on by default so that
 # development builds and the tests can run without the ML engine; release
 # packages (W15) build with `--no-default-features`, because the no-op engine
-# is never shipped.
+# is never shipped in them. The internal capture package of P3 keeps it on
+# (dev-docs/packaging.md).
 [features]
 default = ["noop"]
 noop = ["dep:engine-noop"]

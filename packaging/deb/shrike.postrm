@@ -7,6 +7,12 @@ if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
     systemctl --system daemon-reload >/dev/null || true
 fi
 
+# As debhelper does: a removed (not purged) unit is masked, and postinst
+# unmasks it on reinstall, keeping whether it was enabled.
+if [ "$1" = remove ] && [ -x /usr/bin/deb-systemd-helper ]; then
+    deb-systemd-helper mask shriked.service >/dev/null || true
+fi
+
 if [ "$1" = purge ]; then
     if [ -x /usr/bin/deb-systemd-helper ]; then
         deb-systemd-helper purge shriked.service >/dev/null || true

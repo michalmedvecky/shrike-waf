@@ -15,9 +15,14 @@ built them (`scripts/package-deb`).
 On Debian 13 the module package is `shrike-nginx-1.26.3_...`, built on
 Debian 13; everything else on this page is the same.
 
-## 1. Install
+## Before you start
 
-nginx must be Debian's package (`apt install nginx`).
+- nginx is Debian's package (`apt install nginx`), not nginx.org's.
+- No login account on the host is called `shrike`. The package creates a
+  system account of that name for the daemon and refuses to install if a
+  login account already has it.
+
+## 1. Install
 
 ```sh
 sudo apt install ./shrike_*_amd64.deb ./shrike-nginx-1.22.1_*_amd64.deb
@@ -26,9 +31,18 @@ sudo apt install ./shrike_*_amd64.deb ./shrike-nginx-1.22.1_*_amd64.deb
 The daemon starts at once. Check it:
 
 ```sh
-systemctl status shriked
-curl http://127.0.0.1:7480/healthz        # prints: ok
+systemctl is-active shriked                 # prints: active
+curl http://127.0.0.1:7480/healthz          # prints: ok
 ```
+
+`journalctl -u shriked` shows two lines with `"level":"error"` at the
+first start. Both are expected in this build and need no action:
+
+- `default resources not seeded; starting without them`: the built-in
+  defaults use the ML engine, which this build does not have yet.
+- `resource is defined both in a file and through the API; the file wins`:
+  the capture site in `/etc/shrike/resources/capture.yaml` replaces the
+  built-in default site, as intended.
 
 ## 2. Enable the module in nginx
 
@@ -48,24 +62,45 @@ http {
 }
 ```
 
-Then reload nginx:
+Then check the configuration and reload nginx. The reload is needed even
+if nginx already ran: it lets the workers join the `shrike` group that
+gives them access to the daemon's socket.
 
 ```sh
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
-Every request nginx handles now goes through `shriked` and is recorded.
+## 3. Check that nginx reaches the daemon
 
-## 3. See the recorded requests
-
-Count the recorded requests (no token needed):
+Send a request through nginx (use a host name and port nginx serves), then
+read the daemon's counters:
 
 ```sh
-curl -s http://127.0.0.1:7480/metrics | grep -E '^shrike_(requests|events_written)_total'
+curl -s -o /dev/null http://localhost/
+curl -s http://127.0.0.1:7480/metrics | grep -E '^shrike_(requests_total|events_written_total|connector_connections)'
 ```
 
+Expected output, with your own numbers (each at least 1 where shown):
+
+```text
+shrike_connector_connections{kind="tcp"} 0
+shrike_connector_connections{kind="unix"} 4
+shrike_events_written_total 1
+shrike_requests_total{site="default",action="allow"} 1
+shrike_requests_total{site="default",action="block"} 0
+shrike_requests_total{site="default",action="fail_closed"} 0
+shrike_requests_total{site="default",action="fail_open"} 0
+```
+
+`connector_connections{kind="unix"}` counts nginx worker processes
+connected to the daemon. `requests_total{...action="allow"}` and
+`events_written_total` go up with every request. If they stay at 0, see
+[If it does not work](#if-it-does-not-work).
+
+## 4. Read the recorded requests
+
 The admin API needs the token in `/etc/shrike/api-token` (readable by root
-only):
+and by the `shrike` account):
 
 ```sh
 TOKEN=$(sudo cat /etc/shrike/api-token)
@@ -74,23 +109,41 @@ curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7480/v1/status
 
 This build has no API endpoints for events yet. To read the recorded events
 or move them off the machine, export them. Client addresses are truncated,
-evidence is left out, and events of the last minute are not included yet:
+evidence is left out, and events of the last minute are not included yet.
+The export directory must not exist yet:
 
 ```sh
-sudo -u shrike shriked events export --out /var/lib/shrike/export-$(date +%F) --since 24h
-sudo zcat /var/lib/shrike/export-$(date +%F)/events.jsonl.gz | head
+out=/var/lib/shrike/export-$(date +%Y%m%dT%H%M%S)
+sudo -u shrike shriked events export --out "$out" --since 24h
+sudo zcat "$out/events.jsonl.gz" | head
 ```
+
+Copy the directory off the machine, then delete it (`sudo rm -r "$out"`):
+exports are not removed by the event store's retention.
 
 ## If the daemon stops
 
 nginx keeps serving: when `shriked` is not running, requests pass without
-inspection (fail open). Start it again with `sudo systemctl start shriked`.
+inspection and are not recorded (fail open). Start it again with
+`sudo systemctl start shriked`. nginx reconnects within 5 seconds.
+
+## If it does not work
+
+| Symptom | Cause and fix |
+| --- | --- |
+| `apt install` says `shrike-nginx-1.22.1 : Depends: nginx-abi-1.22.1-7 but it is not installable` | nginx is not installed, it is nginx.org's package rather than Debian's, or the module package is for another Debian release. Install Debian's nginx, or use the module package built for this release (1.22.1 on Debian 12, 1.26.3 on Debian 13). |
+| `apt install` stops with `the existing account 'shrike' ... is a login account` | Rename that account (`usermod -l`), then install again. |
+| `nginx -t` says the module is `not binary compatible`, or `version 1022001 instead of ...` | The module was built for another nginx. Use the module package for this Debian release, and keep nginx at Debian's version. |
+| `requests_total` and `events_written_total` stay at 0 | nginx does not reach the daemon and lets requests pass. Check that `id -nG www-data` lists `shrike`; reload nginx (step 2); check that `shrike on;` is in the `http` block; look for `shrike` in `/var/log/nginx/error.log`. |
+| `requests_total` goes up but `events_written_total` does not | Look at `journalctl -u shriked` for event store errors, and at `shrike_events_dropped_total` in `/metrics`. Check free disk space in `/var/lib/shrike`. |
+| `shriked` does not start | Read `journalctl -u shriked`. If `/etc/shrike/api-token` was deleted, the daemon cannot create it again (it may not write to `/etc`): run `sudo dpkg-reconfigure shrike`, which creates a new token and restarts the daemon. |
+| Streaming uploads stall, or clients that send a body slowly wait | The capture build inspects request bodies, so nginx reads the whole body before passing the request on, also under `proxy_request_buffering off`. Put `shrike off;` in locations that stream request bodies. |
 
 ## Files
 
 | Path | Contents |
 | --- | --- |
-| `/etc/shrike/shriked.yaml` | Daemon settings. Restart `shriked` after a change. |
+| `/etc/shrike/shriked.yaml` | Daemon settings. `sudo systemctl restart shriked` after a change. |
 | `/etc/shrike/resources/capture.yaml` | The site, policy and engine. `sudo systemctl reload shriked` after a change. |
 | `/etc/shrike/api-token` | The admin API token. |
 | `/var/lib/shrike/` | The event store and configuration history. |
@@ -104,15 +157,40 @@ where no real user's data flows may turn redaction off with
 `events: {redaction: none}` in `shriked.yaml`; never do that where real
 users send requests.
 
-## Upgrade and removal
+## Upgrade
 
-Upgrade by installing a newer pair of files the same way; the token, the
-events and your edited configuration are kept.
+Install a newer pair of files the same way. The token, the events and your
+edited configuration are kept, and the daemon restarts. Reload nginx to
+load the new module:
 
 ```sh
-sudo apt remove shrike-nginx-1.22.1 shrike   # keeps configuration and events
-sudo apt purge shrike-nginx-1.22.1 shrike    # deletes them too
+sudo apt install ./shrike_*_amd64.deb ./shrike-nginx-1.22.1_*_amd64.deb
+sudo nginx -t && sudo systemctl reload nginx
 ```
 
-Remove the `shrike on;` line from the nginx configuration before you
-remove the module package; the package removes the link from step 2.
+## Removal
+
+Take the module out of nginx first, or nginx fails at its next reload:
+
+1. Delete the `shrike on;` line (and any other `shrike` directive) from the
+   nginx configuration, and delete the link from step 2:
+
+   ```sh
+   sudo rm /etc/nginx/modules-enabled/50-mod-http-shrike.conf
+   ```
+
+2. Check and reload nginx. `nginx -t` must print `syntax is ok` and
+   `test is successful`:
+
+   ```sh
+   sudo nginx -t && sudo systemctl reload nginx
+   ```
+
+3. Remove the packages. `remove` keeps the configuration, the token and
+   the events; `purge` deletes them too:
+
+   ```sh
+   sudo apt remove shrike-nginx-1.22.1 shrike
+   # or
+   sudo apt purge shrike-nginx-1.22.1 shrike
+   ```

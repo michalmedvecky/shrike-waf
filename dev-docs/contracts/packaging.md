@@ -20,7 +20,14 @@ The module package depends on the ABI that Debian's nginx package provides
 (`nginx-abi-1.22.1-7` on Debian 12, `nginx-abi-1.26.3-1` on Debian 13),
 not on an exact package revision: a Debian security update that keeps the
 ABI keeps the module installable, and an nginx with another ABI cannot be
-installed alongside it.
+installed alongside it. This is how this contract reads spec 13.1's
+"depends on that exact nginx version"; a wording change ("depends on that
+nginx's module ABI") is proposed to the product owner.
+
+Every `shrike-nginx-<version>` installs the same module path. That is
+fine while one Debian release has one nginx; when W15 builds several
+module packages for one OS (distribution and nginx.org versions), they
+need `Conflicts:` with each other or per-version file names.
 
 ## Files
 
@@ -41,18 +48,30 @@ installed alongside it.
 `/usr/share/shrike/artifacts/` (spec 13.1) appears with the built-in model
 (W12).
 
+**Rule:** nothing secret may be readable by the group `shrike` in
+`/etc/shrike`. `www-data` is in that group (for the socket), so it can read
+the 0640 YAML files. Secrets (the API token today; TLS keys and control
+plane credentials later) are `shrike:shrike` 0600.
+
 ## Install behaviour
 
 - **`shrike` install** creates the system user and group `shrike` (kept on
-  purge; an existing account of that name is used, with a warning if it is
-  a login account), sets the modes above, creates the API token if none exists,
-  enables and starts `shriked.service`. The daemon runs in detect mode: the
+  purge). An existing system account `shrike` (uid below 1000, no login
+  shell) is used, and gets a group of its own if it has none; an existing
+  login account `shrike` makes the install fail with a message. It sets the
+  modes above, creates the API token if none exists (an existing one gets
+  owner `shrike` and mode 0600 again), enables and starts
+  `shriked.service`. The daemon runs in detect mode: the
   site `default` never blocks.
 - **`shrike` upgrade** keeps the token, the state and changed conffiles,
   and restarts the daemon.
-- **`shrike` removal** stops and disables the daemon; **purge** also
-  deletes the token, `/var/lib/shrike` (events and revisions) and the empty
-  `/etc/shrike`.
+- **`shrike` removal** stops the daemon and masks the unit (as debhelper
+  does), keeping the configuration, the token and the state; a reinstall
+  unmasks it and keeps whether it was enabled. **Purge** also deletes the
+  token, `/var/lib/shrike` (events and revisions), the empty `/etc/shrike`
+  and the unit's enablement state.
+- **`dpkg-reconfigure shrike`** creates a token if the file is missing and
+  restarts the daemon.
 - **Module package install** adds `www-data` to the group `shrike` so that
   nginx can open the socket, and prints the three steps that enable the
   module. It does not edit the nginx configuration and does not reload
@@ -73,9 +92,11 @@ checks that `systemd-analyze security shriked.service` scores 2.0 or less.
 ## Capture build differences (internal only)
 
 The internal package is the capture build of P3. W15's release package
-will differ in two places:
+will differ:
 
 | | Capture build | Release (spec 13.1) |
 | --- | --- | --- |
 | Engine | `noop` in detect mode, from `/etc/shrike/resources/capture.yaml` | the built-in ML model in detect mode, seeded by the daemon |
 | `events.clean_sample_ratio` | `1.0` in `shriked.yaml`: every request is recorded | `0.0`, the daemon default |
+| `noop` engine | compiled in (default feature) | `cargo build --no-default-features`; CI checks that the binary has no `noop` engine |
+| `/etc/shrike/resources/capture.yaml` | shipped | not shipped; the release package removes it on upgrade with `dpkg-maintscript-helper rm_conffile`, or a daemon without `noop` rejects the resource files at start |

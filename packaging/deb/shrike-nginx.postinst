@@ -8,7 +8,7 @@ if [ "$1" = configure ]; then
     # The socket is 0660 shrike:shrike in a 0750 directory. nginx workers
     # pick up the group when they are started again (reload).
     if getent passwd www-data >/dev/null && getent group shrike >/dev/null &&
-        ! id -nG www-data | grep -qw shrike; then
+        ! id -nG www-data | tr ' ' '\n' | grep -qx shrike; then
         adduser --quiet www-data shrike
     fi
 

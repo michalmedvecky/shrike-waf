@@ -7,7 +7,9 @@
 #
 # Install, health, hardening score, a request through nginx to an upstream
 # recorded as an event, fail open with the daemon stopped, reinstall over
-# itself, upgrade (with the newer pair), purge, install again, purge.
+# itself, upgrade (with the newer pair), remove and install again, a new
+# token through dpkg-reconfigure, purge, install again, purge. The host
+# must have no login account named shrike: the package refuses to use one.
 # Leaves the host as it found it, except the shrike user and group, which
 # purge keeps (Debian policy).
 set -eu
@@ -53,7 +55,28 @@ check_installed() {
     [ "$(stat -c '%U:%G %a' /var/lib/shrike)" = "shrike:shrike 700" ] || fail "/var/lib/shrike owner or mode"
     [ "$(stat -c '%U:%G %a' /etc/shrike)" = "root:shrike 750" ] || fail "/etc/shrike owner or mode"
     [ "$(stat -c '%U:%G %a' /run/shrike/shriked.sock)" = "shrike:shrike 660" ] || fail "socket owner or mode"
-    id -nG www-data | grep -qw shrike || fail "www-data is not in the shrike group"
+    id -nG www-data | tr ' ' '\n' | grep -qx shrike || fail "www-data is not in the shrike group"
+    [ "$(id -u shrike)" -lt 1000 ] || fail "shrike is not a system user"
+    [ "$(getent passwd shrike | cut -d: -f7)" = /usr/sbin/nologin ] || fail "shrike has a login shell"
+}
+
+enable_module() {
+    ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf "$link"
+    cat >"$conf" <<'EOF'
+shrike on;
+server {
+    listen 127.0.0.1:8081;
+    location / { proxy_pass http://127.0.0.1:8082; }
+}
+server {
+    listen 127.0.0.1:8082;
+    shrike off;
+    location / { return 200 "upstream"; }
+}
+EOF
+    nginx -t -q
+    systemctl reload nginx
+    sleep 1
 }
 
 written() {
@@ -102,22 +125,7 @@ echo "exposure $score"
 awk -v s="$score" 'BEGIN { exit !(s != "" && s <= 2.0) }' || fail "exposure $score is above 2.0"
 
 step "nginx with the module, request to an upstream"
-ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf "$link"
-cat >"$conf" <<'EOF'
-shrike on;
-server {
-    listen 127.0.0.1:8081;
-    location / { proxy_pass http://127.0.0.1:8082; }
-}
-server {
-    listen 127.0.0.1:8082;
-    shrike off;
-    location / { return 200 "upstream"; }
-}
-EOF
-nginx -t -q
-systemctl reload nginx
-sleep 1
+enable_module
 request_recorded
 exported "$marker"
 
@@ -146,6 +154,32 @@ if [ -n "$new_deb" ]; then
     request_recorded
 fi
 
+cur_deb="${new_deb:-$deb}" cur_mod="${new_mod:-$mod}"
+
+step "remove, then install again"
+rm -f "$conf"
+apt-get remove -y -q shrike "$pkg" >/dev/null
+! systemctl is-active --quiet shriked || fail "shriked still active after remove"
+[ "$(systemctl is-enabled shriked 2>/dev/null || true)" = masked ] || fail "shriked not masked after remove"
+[ ! -L "$link" ] || fail "$link left after remove"
+[ -e /etc/shrike/api-token ] || fail "remove deleted the token"
+[ -d /var/lib/shrike/events ] || fail "remove deleted the event store"
+nginx -t -q || fail "nginx configuration broken after remove"
+systemctl reload nginx
+install_pair "$cur_deb" "$cur_mod"
+check_installed
+[ "$(systemctl is-enabled shriked)" = enabled ] || fail "shriked not enabled after reinstall"
+[ "$(cat /etc/shrike/api-token)" = "$token" ] || fail "reinstall after remove replaced the token"
+enable_module
+request_recorded
+
+step "deleted token, dpkg-reconfigure"
+rm /etc/shrike/api-token
+dpkg-reconfigure shrike
+check_installed
+[ "$(cat /etc/shrike/api-token)" != "$token" ] || fail "reconfigure kept the deleted token"
+token="$(cat /etc/shrike/api-token)"
+
 step "purge"
 rm -f "$conf"
 apt-get purge -y -q shrike "$pkg" >/dev/null
@@ -157,7 +191,7 @@ nginx -t -q || fail "nginx configuration broken after purge"
 systemctl reload nginx
 
 step "install again after purge"
-install_pair "$deb" "$mod"
+install_pair "$cur_deb" "$cur_mod"
 check_installed
 [ "$(cat /etc/shrike/api-token)" != "$token" ] || fail "token survived the purge"
 

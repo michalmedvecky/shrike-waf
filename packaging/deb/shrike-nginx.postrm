@@ -14,7 +14,7 @@ if [ "$1" = remove ] || [ "$1" = purge ]; then
     fi
 fi
 
-if [ "$1" = purge ] && getent group shrike >/dev/null && id -nG www-data 2>/dev/null | grep -qw shrike; then
+if [ "$1" = purge ] && getent group shrike >/dev/null && id -nG www-data 2>/dev/null | tr ' ' '\n' | grep -qx shrike; then
     gpasswd -d www-data shrike >/dev/null || true
 fi
 

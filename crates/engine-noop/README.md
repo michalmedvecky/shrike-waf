@@ -1,6 +1,7 @@
 # engine-noop
 
-Test engine with configurable delay and verdict. Never shipped in release packages.
+Test engine with configurable delay and verdict. Never shipped in release packages;
+the internal capture package of P3 includes it ([dev-docs/packaging.md](../../dev-docs/packaging.md)).
 
 Owner: team 1. Specified in section 4.2 of the [spec](../../dev-docs/spec/spec.md).
 

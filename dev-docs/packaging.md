@@ -75,8 +75,10 @@ debhelper.
   engine, request no body and record no body prefix. The capture resources
   (`/etc/shrike/resources/capture.yaml`) run `noop` with verdict `pass` in
   detect mode, declaring the body phase. Detect mode never blocks, so this
-  is as safe as no engine. On first start the daemon logs one error that
-  the defaults were not seeded; that is expected until W12.
+  is as safe as no engine. On first start the daemon logs two expected
+  errors: the defaults were not seeded, and the capture site `default`
+  replaces the default site of the same name (the file wins). Both go away
+  with W12 and the release resources.
 - **Every request is recorded** (`events.clean_sample_ratio: 1.0` in the
   shipped `shriked.yaml`): the purpose of the capture build. Redaction
   stays on (`default`); the lab and honeypot deployments of X9 set
@@ -86,40 +88,78 @@ debhelper.
   keeps `/etc` read-only for `shriked` (`ProtectSystem=strict`), and
   letting the daemon write its own configuration directory would weaken
   that. Same format as the daemon writes (64 hex characters and a newline,
-  mode 0600, owner `shrike`).
+  mode 0600, owner `shrike`), checked before it is installed; an existing
+  token is kept with its owner and mode reset. `dpkg-reconfigure shrike`
+  creates a new one after the file was deleted.
+- **A login account named `shrike` is refused.** postinst creates a system
+  account (`adduser --system`, shell `/usr/sbin/nologin`). If `shrike`
+  exists with uid 1000 or more or with a login shell, postinst fails with a
+  message: the daemon parses hostile input and must not run as a person's
+  or an admin's account, and the module package would put `www-data` in
+  that account's group. An existing system user without a group of its own
+  gets one.
 - **The module is not enabled by the package** (spec 13.1). The package
   adds `www-data` to the group `shrike` and prints the steps.
 - **The module package depends on `nginx-abi-*`**, the virtual package
   Debian's nginx provides for exactly this purpose, not on an exact nginx
-  revision.
+  revision. Spec 13.1 says "depends on that exact nginx version"; C9
+  records this reading, and the PR proposes the spec wording to the
+  product owner.
 
 ## Test
 
-`scripts/test-deb` runs on the target host as root, with Debian's nginx
-installed:
+`scripts/test-deb` runs as root on a disposable host with Debian's nginx
+installed and no login account named `shrike`. The dev VMs have such an
+account, so the test runs in a container booted with systemd on them:
 
 ```sh
-sudo scripts/test-deb target/deb/shrike_*.deb target/deb/shrike-nginx-*.deb [newer pair]
+sudo apt install debootstrap systemd-container
+sudo debootstrap --variant=minbase \
+    --include=systemd,systemd-sysv,dbus,nginx,curl,adduser,init-system-helpers,procps,passwd \
+    bookworm /var/lib/machines/deb-bookworm http://deb.debian.org/debian
+printf '[Exec]\nPrivateUsers=no\n[Network]\nPrivate=yes\nVirtualEthernet=no\n' |
+    sudo tee /etc/systemd/nspawn/deb-bookworm.nspawn
+sudo mkdir /var/lib/machines/deb-bookworm/root/t
+sudo cp scripts/test-deb target/deb/*.deb /var/lib/machines/deb-bookworm/root/t/
+sudo machinectl start deb-bookworm
+sudo systemd-run -M deb-bookworm --wait -q -p WorkingDirectory=/root/t \
+    /bin/sh -c 'sh test-deb shrike_*.deb shrike-nginx-*.deb >log 2>&1'
+sudo cat /var/lib/machines/deb-bookworm/root/t/log
 ```
 
-It installs the pair, checks the daemon is active, `/healthz` answers,
-owners and modes, and that `systemd-analyze security` scores 2.0 or less;
-enables the module with a test server proxying to an upstream, sends a
-request and waits for its event in `GET /v1/events`; stops `shriked` and
-checks nginx still answers (fail open); reinstalls over itself and checks
-the token is kept; upgrades to the newer pair if given; purges and checks
-nothing is left and nginx's configuration is still valid; installs again
-and purges.
+(`trixie` for Debian 13.) The container has only loopback networking, which
+is all the test needs. In it:
+
+```sh
+sh test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
+```
+
+It installs the pair and checks the daemon is active, `/healthz` answers,
+owners and modes, the system account, and that `systemd-analyze security`
+scores 2.0 or less. It enables the module with a test server proxying to
+an upstream, sends a request, waits until `shrike_events_written_total`
+goes up, and finds the request in `shriked events export`. It stops
+`shriked` and checks nginx still answers (fail open). It reinstalls over
+itself (token kept), upgrades to the newer pair if given, removes and
+reinstalls (unit masked, then enabled again, token and events kept, module
+link removed, `nginx -t` passes), deletes the token and runs
+`dpkg-reconfigure shrike` (new token), purges (nothing left, `nginx -t`
+passes), installs again and purges.
 
 ### Results (2026-12-09)
 
-`scripts/test-deb` passed on both dev VMs, each with packages built on
-itself, including an upgrade from the package of an earlier commit:
+`scripts/test-deb` passed in fresh containers (debootstrap and
+systemd-nspawn, booted with systemd) on the dev VMs, with packages built on
+the VM, upgrading from the package of an earlier commit. The system
+account path ran: no `shrike` account existed before the install.
 
-| Host | nginx | Exposure score | Result |
+| Container | nginx | Exposure score | Result |
 | --- | --- | --- | --- |
-| `dev-d12`, Debian 12.15 | 1.22.1-9+deb12u12 | 0.9 | all steps pass |
-| `dev-d13`, Debian 13.8 | 1.26.3-3+deb13u12 | 0.9 | all steps pass |
+| Debian 12 on `dev-d12` | 1.22.1-9+deb12u12 | 0.9 | all steps pass |
+| Debian 13 on `dev-d13` | 1.26.3-3+deb13u12 | 0.9 | all steps pass |
+
+On the VMs themselves, which have a login account `shrike`, postinst
+refuses as intended, and a purge removes the half-configured package.
 
 The recorded event of a request through nginx carries the body prefix,
 both noop decisions in detect mode, action `allow` and the flag `sampled`.
@@ -131,12 +171,11 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
   which holds only events committed more than a minute ago (C7).
 - After `shriked` restarts, nginx workers reconnect with a backoff of up to
   5 s; requests in that window pass uninspected and are not recorded.
-- The first start logs an error that the default resources were not
-  seeded (no `ml` engine yet); expected until W12.
-- On the dev VMs (and the Hetzner machines of `infra/hetzner`) the login
-  account is called `shrike`. postinst then uses it instead of creating a
-  system user and prints a warning, so the daemon runs as that account
-  (still without capabilities, `NoNewPrivileges`, home hidden). Hosts for
-  the lab and the honeypot should use another login name.
+- The first start logs two expected errors (see Decisions).
+- The capture resources declare the body phase, so nginx reads every
+  request body before passing the request on, also under
+  `proxy_request_buffering off`; streaming uploads need `shrike off;`.
+- The dev VMs have a login account `shrike`, so the package cannot be
+  installed on them directly; test in a container as above.
 - amd64 only so far; ARM64, Ubuntu, nginx.org packages and signing are
   W15.
