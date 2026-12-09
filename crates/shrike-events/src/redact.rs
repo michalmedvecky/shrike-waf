@@ -5,9 +5,14 @@
 //!
 //! Redaction never parses the request: it replaces the raw spans the
 //! normaliser reported for each field (C5 "Raw spans"). The one exception,
-//! the headers that carry a URL (`Referer`, [`URL_HEADERS`]), are split by
-//! the normaliser itself (their value is normalised as a target), not by a
+//! headers whose value is a URL ([`is_url_value`]), are split by the
+//! normaliser itself (their value is normalised as a target), not by a
 //! second parser.
+//!
+//! Cost: redaction works on the body prefix (`capture_body_bytes`) plus a
+//! constant per field and per finding. Names longer than [`MAX_NAME`] are
+//! not matched but treated as unchecked, and fields beyond the prefix are
+//! looked at only up to [`MAX_FIELD_SCAN`] bytes.
 
 use std::ops::Range;
 
@@ -42,19 +47,38 @@ pub const DEFAULT_NAMES: [&str; 14] = [
     "credential",
 ];
 
-/// The headers whose value is a URL that can repeat the request's query
-/// (C7): their query values and userinfo are redacted like the target's.
-pub const URL_HEADERS: [&str; 4] = [
-    "referer",
-    "x-original-uri",
-    "x-forwarded-uri",
-    "x-rewrite-url",
-];
+/// The longest name that is matched against the sensitive strings: C1's
+/// field name limit. A longer name is unchecked (C7): a query value under it
+/// is replaced, a structured body holding it is withheld. This keeps the
+/// matching cost constant per field.
+pub const MAX_NAME: usize = 1024;
 
-fn is_url_header(name: &[u8]) -> bool {
-    URL_HEADERS
+/// The most raw bytes of one field beyond the body prefix that are scanned
+/// when a finding needs its evidence or name; a larger field is treated as
+/// unreadable (no evidence, its name replaced).
+pub const MAX_FIELD_SCAN: usize = 64 << 10;
+
+/// Whether a header value is a URL that can repeat a request's query (C7
+/// "URL headers"): after leading spaces and tabs it starts with `/` and
+/// holds a `?`, or starts with `scheme://`. `Referer`, `X-Original-URI`,
+/// `X-Forwarded-Uri`, `X-Original-URL`, `X-Envoy-Original-Path` and headers
+/// nobody listed are all caught by the value, not the name.
+pub fn is_url_value(value: &[u8]) -> bool {
+    let start = value
         .iter()
-        .any(|h| name.eq_ignore_ascii_case(h.as_bytes()))
+        .position(|&b| b != b' ' && b != b'\t')
+        .unwrap_or(value.len());
+    let v = &value[start..];
+    if v.first() == Some(&b'/') {
+        return v.contains(&b'?');
+    }
+    let Some(sep) = v
+        .iter()
+        .position(|&b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+    else {
+        return false;
+    };
+    sep > 0 && v[0].is_ascii_alphabetic() && v[sep..].starts_with(b"://")
 }
 
 /// Bytes an `application/x-www-form-urlencoded` serializer always
@@ -133,18 +157,45 @@ impl Redactor {
     }
 
     /// Whether a (decoded) name is sensitive: after removing `-` and `_` and
-    /// folding ASCII case, it contains one of the strings.
+    /// folding ASCII case, it contains one of the strings. A name longer
+    /// than [`MAX_NAME`] is unchecked and counts as sensitive. No
+    /// allocation; at most [`MAX_NAME`] times the strings' total length.
     pub fn is_sensitive(&self, name: &[u8]) -> bool {
-        let mut buf = Vec::with_capacity(name.len());
-        fold(name, &mut buf);
-        self.names
-            .iter()
-            .any(|n| buf.len() >= n.len() && buf.windows(n.len()).any(|w| w == n.as_slice()))
+        if name.len() > MAX_NAME {
+            return true;
+        }
+        let skip = |b: u8| b == b'-' || b == b'_';
+        (0..name.len()).filter(|&i| !skip(name[i])).any(|i| {
+            let first = name[i].to_ascii_lowercase();
+            self.names.iter().any(|n| {
+                if n[0] != first {
+                    return false;
+                }
+                // Compare the folded name from `i` with `n`.
+                let mut k = 0;
+                for &b in &name[i..] {
+                    if skip(b) {
+                        continue;
+                    }
+                    if b.to_ascii_lowercase() != n[k] {
+                        return false;
+                    }
+                    k += 1;
+                    if k == n.len() {
+                        return true;
+                    }
+                }
+                false
+            })
+        })
     }
 
     /// Whether a raw header name is sensitive; header names are decoded like
     /// values (C5) before they are compared.
     fn header_sensitive(&self, raw: &[u8]) -> bool {
+        if raw.len() > MAX_NAME {
+            return true;
+        }
         if raw.contains(&b'%') {
             self.is_sensitive(&decode(LocationKind::Header, raw))
         } else {
@@ -170,7 +221,7 @@ impl Redactor {
             work.target.push(Repl::plain(q + 1..request.target.len()));
             work.body_unchecked = true;
         }
-        let has_userinfo = userinfo(&request.target, &mut work.target);
+        let mut has_userinfo = userinfo(&request.target, &mut work.target);
         let (target, target_done) = apply(&request.target, &mut work.target, usize::MAX);
 
         // Headers.
@@ -184,7 +235,7 @@ impl Redactor {
                     value: None,
                     redacted_bytes: Some(h.value.len()),
                 });
-            } else if is_url_header(&h.name) {
+            } else if is_url_value(&h.value) {
                 let value = self.url_value(&h.value);
                 if value != h.value[..] {
                     header_state[i] = HeaderState::Altered;
@@ -238,6 +289,19 @@ impl Redactor {
             BodyState::None => request.content_length,
         };
 
+        // The path is not redacted, but an absolute-form target's userinfo
+        // is (C7), in the decoded path too; userinfo found only after
+        // decoding also bars path evidence, so the two agree.
+        let decoded_path = view
+            .fields()
+            .first()
+            .filter(|f| f.kind == LocationKind::Path)
+            .map(|f| {
+                let mut r = Vec::new();
+                has_userinfo |= userinfo(&f.decoded, &mut r);
+                apply(&f.decoded, &mut r, usize::MAX).0
+            })
+            .unwrap_or_default();
         let ctx = EvidenceCtx {
             redactor: self,
             body,
@@ -297,18 +361,6 @@ impl Redactor {
         if withheld {
             flags.push("body_withheld".to_string());
         }
-        // The path is not redacted, but an absolute-form target's userinfo
-        // is (C7), in the decoded path too.
-        let decoded_path = view
-            .fields()
-            .first()
-            .filter(|f| f.kind == LocationKind::Path)
-            .map(|f| {
-                let mut r = Vec::new();
-                userinfo(&f.decoded, &mut r);
-                apply(&f.decoded, &mut r, usize::MAX).0
-            })
-            .unwrap_or_default();
         let outcome = &report.outcome;
         Redacted {
             event: Event {
@@ -370,6 +422,11 @@ impl Redactor {
                     work.target.push(Repl::plain(span.raw))
                 }
                 (SpanSource::Body, LocationKind::BodyRaw) => work.body_unchecked = true,
+                // A body name too long to check: the body is withheld.
+                (
+                    SpanSource::Body,
+                    LocationKind::FormName | LocationKind::MultipartName | LocationKind::JsonName,
+                ) if f.decoded.len() > MAX_NAME => work.body_unchecked = true,
                 (SpanSource::Body, LocationKind::Form | LocationKind::Multipart)
                     if self.is_sensitive(name) =>
                 {
@@ -402,7 +459,7 @@ impl Redactor {
         }
     }
 
-    /// A URL header's value (`Referer`, [`URL_HEADERS`]) with sensitive
+    /// A URL header's value ([`is_url_value`]) with sensitive
     /// query values and userinfo replaced, split by the normaliser's own
     /// query code.
     fn url_value(&self, value: &Bytes) -> Vec<u8> {
@@ -610,7 +667,10 @@ impl EvidenceCtx<'_> {
                 | LocationKind::MultipartName
                 | LocationKind::MultipartFilename
         );
-        if (self.withheld || tainted) && body_kind && !field.name().is_empty() {
+        // A name at the length limit was cut (or nearly): the full name was
+        // too long to check, so it is not stored either.
+        let long = field.name().len() + 4 > MAX_NAME;
+        if ((self.withheld || tainted) && body_kind || long) && !field.name().is_empty() {
             let name = placeholder(field.name().len());
             if let Ok(r) = FieldRef::new(field.kind(), name.into_bytes()) {
                 return r;
@@ -654,10 +714,9 @@ impl EvidenceCtx<'_> {
             .then(|| self.view.span(i - 1))
             .flatten()
             .filter(|_| fields[i - 1].kind == LocationKind::FormName);
-        [Some(span), name]
-            .into_iter()
-            .flatten()
-            .any(|s| self.body.get(s.raw).is_some_and(has_not_form_byte))
+        [Some(span), name].into_iter().flatten().any(|s| {
+            s.raw.len() > MAX_FIELD_SCAN || self.body.get(s.raw).is_some_and(has_not_form_byte)
+        })
     }
 
     /// The evidence of a finding (C7 "Evidence"), when its field is not
@@ -681,6 +740,12 @@ impl EvidenceCtx<'_> {
         } else {
             return None;
         };
+        // A withheld body was withheld because where its secrets are cannot
+        // be told: any window into it, even the range alone, could hold one
+        // (C7 "Evidence").
+        if span.source == SpanSource::Body && self.withheld {
+            return None;
+        }
         let overflow = field.kind == LocationKind::BodyRaw && span.source != SpanSource::Body;
         // A path holding replaced userinfo, or a header with part of its
         // value replaced: a window over the decoded value would show the
@@ -710,11 +775,8 @@ impl EvidenceCtx<'_> {
         let value = &field.decoded;
         let range = f.range().start.min(value.len())..f.range().end.min(value.len());
         // A field holding other fields' data (the overflow field, a body_raw)
-        // and any field of a withheld body (its names could not be read)
-        // get the range alone, never widened.
-        let window = if field.kind == LocationKind::BodyRaw
-            || (span.source == SpanSource::Body && self.withheld)
-        {
+        // gets the range alone, never widened.
+        let window = if field.kind == LocationKind::BodyRaw {
             range.start..range.end.min(range.start + EVIDENCE_BYTES)
         } else {
             widen(range, value.len())
@@ -756,9 +818,10 @@ impl EvidenceCtx<'_> {
                         .map_or(rest.len(), |i| s + i);
                     let pair = &rest[s..e];
                     let name = &pair[..pair.iter().position(|&b| b == b'=').unwrap_or(pair.len())];
-                    if self
-                        .redactor
-                        .is_sensitive(&decode(LocationKind::Query, name))
+                    if name.len() > MAX_NAME
+                        || self
+                            .redactor
+                            .is_sensitive(&decode(LocationKind::Query, name))
                     {
                         lines.push(s..e);
                     }

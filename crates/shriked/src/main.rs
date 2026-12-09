@@ -115,7 +115,8 @@ async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
     notify::notify("STOPPING=1");
     daemon.stop().await;
     let _ =
-        tokio::task::spawn_blocking(move || events.flush(std::time::Duration::from_secs(2))).await;
+        tokio::task::spawn_blocking(move || events.shutdown(shrike_events::queue::SHUTDOWN_WAIT))
+            .await;
     ExitCode::SUCCESS
 }
 

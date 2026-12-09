@@ -83,9 +83,16 @@ impl Events {
         self.recorder.counters()
     }
 
-    /// Writes what is queued, waiting at most `timeout` (on stop).
+    /// Writes what is queued, waiting at most `timeout`.
     pub fn flush(&self, timeout: Duration) -> bool {
         self.recorder.flush(timeout)
+    }
+
+    /// Stops the writer on daemon stop: what is queued is written, waiting
+    /// at most `timeout`; what is left is counted as dropped. Blocks: call
+    /// it from a blocking thread.
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        self.recorder.shutdown(timeout)
     }
 }
 

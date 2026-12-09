@@ -24,20 +24,24 @@ Recorder::record(tx, report)
   from the raw request bytes with the normaliser's raw spans (C5), so a
   value is replaced exactly where the request carried it, whatever its
   encoding. Sensitive names match by folded substring (ASCII case, `-` and
-  `_` ignored) against the C7 list plus `events.redact_names`. URL headers
-  (`Referer`, `X-Original-URI`, `X-Forwarded-Uri`, `X-Rewrite-URL`) are
-  redacted like the target. Cookie and Authorization values are never
-  stored, and no evidence is stored where a window could show a replaced
-  byte again (those headers, a URL header or path with replaced parts,
-  overflow lines the record hides). A structured body that could not be
-  split (content-coded, a flagged charset, a parse that stopped early, a
-  form body with raw `"{}<`, space, CR or LF) is withheld.
+  `_` ignored, no allocation) against the C7 list plus
+  `events.redact_names`; a name over 1024 bytes is unchecked, so matching
+  costs a constant per field. Headers whose value is a URL (`/...?...` or
+  `scheme://...`) are redacted like the target. Cookie and Authorization
+  values are never stored, and no evidence is stored where a window could
+  show a replaced byte again (those headers, a URL header or path with
+  replaced parts, overflow lines the record hides, any field of a withheld
+  body). A structured body that could not be split (content-coded, a
+  flagged charset, a parse that stopped early, a form body with raw `"{}<`,
+  space, CR or LF, a name too long to check) is withheld.
 - `queue.rs`: `Recorder`, the queue (4096 events in the channel plus the
   writer's batch, 64 MiB), the writer thread, `Counters` (C8:
   `shrike_events_written_total`, `shrike_events_dropped_total{reason}`).
   Redaction happens on the request path, so the queue only ever holds
   redacted bytes. Every event is counted exactly once, also when the writer
-  panics (drop mode) or does not finish within 5 s of shutdown.
+  panics (drop mode) or does not finish within 5 s of `shutdown` (which
+  the daemon calls from a blocking thread; dropping a `Recorder` never
+  waits).
 - `store.rs`: schema, `Writer` (insert, retention, size cap through
   `max_page_count`) and `EventStore` (the read side).
 - `export.rs`: the export directory (`manifest.json`, `events.jsonl.gz`).
@@ -97,16 +101,19 @@ prefix, `path` as decoded bytes); `time::parse_filter` reads C3 times.
 with the request's view already built (the engines build it first).
 
 Apple M2, release build, 2026-12-09, on a loaded machine: the normaliser
-benchmark's `get_typical` ran at 1.85 µs in the same session against
+benchmark's `get_typical` ran at 1.83 µs in the same session against
 1.06 µs idle, so expect these to be about 1.7 times the idle figures.
 
 | case | median | p99 | prefix bytes |
 | --- | --- | --- | --- |
-| form_login | 5.4 µs | 5.5 µs | 77 |
-| json_4k | 22.9 µs | 23.4 µs | 2192 |
-| form_16m_capture_1m | 321 µs | 329 µs | 1048576 |
-| text_16m_capture_1m | 27.0 µs | 27.6 µs | 1048576 |
-| json_16m_capture_1m | 49.2 µs | 50.4 µs | 1048576 |
+| form_login | 3.9 µs | 4.0 µs | 77 |
+| json_4k | 17.5 µs | 18.0 µs | 2192 |
+| form_16m_capture_1m | 271 µs | 283 µs | 1048576 |
+| text_16m_capture_1m | 26.3 µs | 27.1 µs | 1048576 |
+| json_16m_capture_1m | 43.0 µs | 44.2 µs | 1048576 |
+| long_name_form_16m (one 16 MiB name) | 3.2 µs | 3.3 µs | 0 (withheld) |
+| long_name_json_16m | 3.1 µs | 3.2 µs | 0 (withheld) |
+| long_name_multipart_16m | 3.3 µs | 3.3 µs | 0 (withheld) |
 
 The form case is dominated by the check for raw non-form bytes over the
 part of the body the prefix shows (C7 "withheld"), so it grows with

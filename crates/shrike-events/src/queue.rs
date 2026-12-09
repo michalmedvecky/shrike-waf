@@ -78,15 +78,12 @@ enum Msg {
     Event(Box<Queued>, usize),
     /// Commit what is pending, then answer.
     Flush(SyncSender<()>),
+    /// Commit what is pending, then end the writer thread.
+    Stop,
 }
 
-/// The longest [`Recorder`]'s drop waits for the writer to finish what is
-/// queued; what is left after it is counted as dropped (`store_error`).
-#[cfg(not(test))]
+/// How long the daemon's stop waits for the writer ([`Recorder::shutdown`]).
 pub const SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
-/// Shorter in unit tests.
-#[cfg(test)]
-pub const SHUTDOWN_WAIT: Duration = Duration::from_millis(300);
 
 /// State shared by the request path and the writer thread.
 #[derive(Debug, Default)]
@@ -100,6 +97,8 @@ struct Shared {
     /// The writer thread panicked: from then on events are counted as
     /// `store_error` without being queued.
     broken: AtomicBool,
+    /// [`Recorder::shutdown`] ran: events are counted as `store_error`.
+    stopped: AtomicBool,
     counters: Arc<Counters>,
     #[cfg(test)]
     fault: Fault,
@@ -252,7 +251,12 @@ impl Recorder {
         }
         let shared = &*self.shared;
         let sender = match &self.tx {
-            Some(s) if !shared.broken.load(Ordering::Acquire) => s,
+            Some(s)
+                if !shared.broken.load(Ordering::Acquire)
+                    && !shared.stopped.load(Ordering::Acquire) =>
+            {
+                s
+            }
             _ => {
                 Counters::add(&self.counters.dropped_store_error, 1);
                 return;
@@ -306,35 +310,61 @@ impl Recorder {
     }
 }
 
-impl Drop for Recorder {
-    /// Closes the queue and waits at most [`SHUTDOWN_WAIT`] for the writer
-    /// to write what is queued. A writer still busy then (a stalled disk) is
-    /// left to finish on its own; the events it has not counted yet are
-    /// counted as dropped (`store_error`) here, so shutdown stays bounded.
-    fn drop(&mut self) {
-        self.tx = None;
+impl Recorder {
+    /// Stops the writer: it commits what is queued and ends, waiting at most
+    /// `timeout`. A writer still busy then (a stalled disk) is left to finish
+    /// on its own, and the events it has not counted yet are counted as
+    /// dropped (`store_error`) here, so a stop stays bounded. Events recorded
+    /// after this are counted as `store_error`. It blocks: the daemon calls
+    /// it from a blocking thread on stop, never from a runtime worker.
+    /// Returns false when the writer did not finish in time.
+    pub fn shutdown(&self, timeout: Duration) -> bool {
+        self.shared.stopped.store(true, Ordering::Release);
         let handle = self
             .writer
-            .get_mut()
+            .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
-        let Some(h) = handle else {
-            return;
+        let (Some(h), Some(sender)) = (handle, &self.tx) else {
+            return true;
         };
-        let deadline = Instant::now() + SHUTDOWN_WAIT;
+        let deadline = Instant::now() + timeout;
+        let mut sent = false;
+        while !sent && !h.is_finished() && Instant::now() < deadline {
+            match sender.try_send(Msg::Stop) {
+                Ok(()) => sent = true,
+                Err(TrySendError::Full(_)) => std::thread::sleep(Duration::from_millis(5)),
+                Err(TrySendError::Disconnected(_)) => break,
+            }
+        }
         while !h.is_finished() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
-        if h.is_finished() {
+        let finished = h.is_finished();
+        if finished {
             let _ = h.join();
-            return;
         }
+        // Events queued behind the stop (or all of them, when the writer is
+        // stuck) are never written: count them.
         let lost = self.shared.pending.swap(0, Ordering::AcqRel);
         Counters::add(&self.counters.dropped_store_error, lost);
-        tracing::error!(
-            lost,
-            "the event writer did not finish in time; its queued events are counted as dropped"
-        );
+        if !finished {
+            tracing::error!(
+                lost,
+                "the event writer did not finish in time; its queued events are counted as dropped"
+            );
+        }
+        finished
+    }
+}
+
+impl Drop for Recorder {
+    /// Closes the queue without waiting: the last `Arc` can be dropped on a
+    /// runtime worker, which must not sleep. The writer writes what is
+    /// queued and ends on its own; [`Recorder::shutdown`] is the bounded,
+    /// blocking way to wait for it.
+    fn drop(&mut self) {
+        self.tx = None;
     }
 }
 
@@ -371,6 +401,7 @@ fn writer_thread(writer: Writer, rx: &Receiver<Msg>, shared: &Shared) {
             Msg::Flush(done) => {
                 let _ = done.try_send(());
             }
+            Msg::Stop => break,
         }
     }
 }
@@ -400,6 +431,9 @@ fn write_loop(mut writer: Writer, rx: &Receiver<Msg>, shared: &Shared, held: &mu
             }
             Err(RecvTimeoutError::Disconnected) => break,
         };
+        if matches!(first, Msg::Stop) {
+            break;
+        }
         let mut batch: Vec<Queued> = Vec::new();
         let mut flushes = Vec::new();
         let deadline = Instant::now() + BATCH_WAIT;
@@ -414,6 +448,10 @@ fn write_loop(mut writer: Writer, rx: &Receiver<Msg>, shared: &Shared, held: &mu
                 // A flush ends the batch at once.
                 Some(Msg::Flush(done)) => {
                     flushes.push(done);
+                    break;
+                }
+                Some(Msg::Stop) => {
+                    open = false;
                     break;
                 }
                 None => {}
@@ -554,16 +592,40 @@ mod tests {
         rec.shared.fault.stall_ms.store(3_000, Ordering::Release);
         record(&rec, 10);
         let start = Instant::now();
-        drop(rec);
+        assert!(!rec.shutdown(Duration::from_millis(300)));
         let took = start.elapsed();
         assert!(took < Duration::from_secs(2), "{took:?}");
+        // Recorded after the stop: counted, never queued.
+        record(&rec, 1);
+        drop(rec);
         let c = |a: &AtomicU64| a.load(Ordering::Relaxed);
         assert_eq!(
             (c(&counters.written), c(&counters.dropped_store_error)),
-            (1, 10)
+            (1, 11)
         );
         // The detached writer finishes later and counts nothing twice.
         std::thread::sleep(Duration::from_millis(3_500));
-        assert_eq!(c(&counters.written) + c(&counters.dropped_store_error), 11);
+        assert_eq!(c(&counters.written) + c(&counters.dropped_store_error), 12);
+    }
+
+    #[test]
+    fn shutdown_writes_what_is_queued_and_drop_never_waits() {
+        let dir = TempDir::new("stop");
+        let (rec, _) = Recorder::start(&db_path(&dir.0), &settings());
+        record(&rec, 20);
+        assert!(rec.shutdown(SHUTDOWN_WAIT));
+        assert_eq!(counts(&rec), (20, 0, 0));
+        record(&rec, 1);
+        assert_eq!(counts(&rec), (20, 0, 1));
+        assert!(rec.shutdown(SHUTDOWN_WAIT), "a second call does nothing");
+
+        // Dropping a recorder whose writer is stalled returns at once.
+        let dir = TempDir::new("drop");
+        let (rec, _) = Recorder::start(&db_path(&dir.0), &settings());
+        rec.shared.fault.stall_ms.store(2_000, Ordering::Release);
+        record(&rec, 1);
+        let start = Instant::now();
+        drop(rec);
+        assert!(start.elapsed() < Duration::from_millis(100));
     }
 }

@@ -192,22 +192,105 @@ fn absent_and_empty_values_get_no_placeholder() {
 }
 
 #[test]
-fn long_names_are_matched_in_full() {
-    // Review N11: names are cut to 1024 bytes in fields; matching uses the
-    // whole decoded name.
+fn names_over_the_limit_are_unchecked() {
+    // Review N11 and second review N1: a name over 1024 bytes is not matched
+    // (that would cost time per byte of the name) but treated as unchecked.
     let name = format!("{}_password", "x".repeat(1100));
+    let short = "x".repeat(1024);
     let e = event(
-        &tx(&format!("/?{name}=hunter2"), &[], b"", BodyState::None),
-        vec![],
+        &tx(
+            &format!("/?{name}=hunter2&{short}=kept"),
+            &[],
+            b"",
+            BodyState::None,
+        ),
+        vec![finding(LocationKind::Query, &name[..1024], 0..1)],
     );
-    assert!(s(&e.target).ends_with("_password=__redacted_7__"));
-    let t = tx(
-        "/",
-        &[FORM],
-        format!("{name}=hunter2").as_bytes(),
-        BodyState::Complete,
+    assert!(
+        s(&e.target).contains("_password=__redacted_7__&"),
+        "value replaced"
     );
-    assert!(s(&event(&t, vec![]).body.prefix).ends_with("=__redacted_7__"));
+    assert!(
+        s(&e.target).ends_with("=kept"),
+        "1024 bytes are still checked"
+    );
+    let f = &e.decisions[0].decision.as_ref().unwrap().findings[0];
+    assert_eq!(f.field.name(), placeholder(1024).as_bytes(), "finding name");
+    let multipart = format!(
+        "--B\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\nhunter2\r\n--B--\r\n"
+    );
+    for (ct, body) in [
+        (FORM.1, format!("{name}=hunter2")),
+        (JSON.1, format!(r#"{{"{name}":"hunter2"}}"#)),
+        ("multipart/form-data; boundary=B", multipart),
+    ] {
+        let t = tx(
+            "/",
+            &[("Content-Type", ct)],
+            body.as_bytes(),
+            BodyState::Complete,
+        );
+        let e = event(&t, vec![]);
+        assert!(withheld(&e), "{ct}");
+    }
+    // A long header name is treated as sensitive.
+    let t = tx("/", &[(&name[..], "v")], b"", BodyState::None);
+    assert_eq!(event(&t, vec![]).headers[0].value, None);
+}
+
+#[test]
+fn long_names_cost_a_constant() {
+    // Second review N1: one 16 MiB name cost about a second per request.
+    // Redaction now costs the prefix plus a constant per field.
+    let big = "x".repeat(16 << 20);
+    let multipart =
+        format!("--B\r\nContent-Disposition: form-data; name=\"{big}\"\r\n\r\nv\r\n--B--\r\n");
+    for (ct, body) in [
+        (FORM.1, big.clone()),
+        (JSON.1, format!(r#"{{"{big}":1}}"#)),
+        ("multipart/form-data; boundary=B", multipart),
+    ] {
+        let t = tx(
+            "/?q=1",
+            &[("Content-Type", ct)],
+            body.as_bytes(),
+            BodyState::Complete,
+        );
+        t.parsed();
+        let rep = report(vec![finding(LocationKind::Query, "q", 0..1)]);
+        let start = std::time::Instant::now();
+        let e = red().event(&t, &rep, false).event;
+        let took = start.elapsed();
+        assert!(withheld(&e), "{ct}");
+        // Generous for a debug build on a busy runner; it was seconds.
+        assert!(
+            took < std::time::Duration::from_millis(100),
+            "{ct}: {took:?}"
+        );
+    }
+}
+
+#[test]
+fn matcher_folds_without_allocating() {
+    let r = Redactor::new(&["iban".into()], 10);
+    for (name, want) in [
+        (&b"P-A_S-S"[..], true),
+        (b"xx_t-o_k-e_nxx", true),
+        (b"pas", false),
+        (b"pa ss", false),
+        (b"I_B_A_N", true),
+        (b"-_-_", false),
+        (b"", false),
+        (b"tokeN", true),
+        (b"toke", false),
+    ] {
+        assert_eq!(
+            r.is_sensitive(name),
+            want,
+            "{:?}",
+            String::from_utf8_lossy(name)
+        );
+    }
 }
 
 #[test]
@@ -541,16 +624,31 @@ fn no_evidence_for_cookies_or_authorization() {
 }
 
 #[test]
-fn evidence_in_withheld_body_is_the_range_alone() {
+fn no_evidence_in_a_withheld_body() {
+    // Second review: where a withheld body's secrets are cannot be told, so
+    // even the range alone could hold one.
     let mut body = br#"{"a":"b", "#.to_vec();
     body.extend(std::iter::repeat_n(b'x', 1000));
     let t = tx("/", &[JSON], &body, BodyState::Complete);
-    // The body_raw field starts at the bad token.
-    let e = event(&t, vec![finding(LocationKind::BodyRaw, "", 10..20)]);
-    let ev = evidence(&e).unwrap();
-    assert_eq!((ev.offset, ev.bytes.len()), (10, 10));
-    let e = event(&t, vec![finding(LocationKind::BodyRaw, "", 0..900)]);
-    assert_eq!(evidence(&e).unwrap().bytes.len(), 256);
+    for range in [10..20, 0..900] {
+        let e = event(&t, vec![finding(LocationKind::BodyRaw, "", range)]);
+        assert!(withheld(&e));
+        assert!(evidence(&e).is_none());
+    }
+    // JSON sent as a form: a range over one "field" covers its neighbours.
+    let body = br#"{"username":"bob' OR 1=1--","password":"JQuerySecret1"}"#;
+    let t = tx("/login", &[FORM], body, BodyState::Complete);
+    let field = t
+        .parsed()
+        .fields()
+        .iter()
+        .find(|f| f.kind == LocationKind::Form)
+        .unwrap()
+        .clone();
+    let e = event(&t, vec![finding(field.kind, s(&field.name), 0..40)]);
+    assert!(withheld(&e));
+    assert!(evidence(&e).is_none());
+    assert!(!s(&e.to_json()).contains("JQuerySecret1"));
 }
 
 #[test]
@@ -637,6 +735,46 @@ fn referer_evidence_is_never_stored() {
 #[test]
 fn url_headers_are_redacted_like_referer() {
     // Review N4: proxies repeat the target in these headers.
+    // Recognised by the value, not by a list of names.
+    for (value, url) in [
+        (&b"/a?b=1"[..], true),
+        (b"  /a?b=1", true),
+        (b"https://h/", true),
+        (b"HTTP://h", true),
+        (b"/a/b", false),
+        (b"text/html,*/*", false),
+        (b"gzip, deflate", false),
+        (b"://x", false),
+        (b"1http://x", false),
+    ] {
+        assert_eq!(is_url_value(value), url, "{:?}", s(value));
+    }
+    let t = tx(
+        "/",
+        &[
+            ("X-Original-URL", "/admin?session_id=s1&x=1"),
+            ("X-Envoy-Original-Path", "/v1/cb?code=1&token=t2"),
+            ("X-Upstream", "http://user:pw@backend:8080/"),
+            ("Accept", "text/html"),
+        ],
+        b"",
+        BodyState::None,
+    );
+    let e = event(&t, vec![]);
+    let values: Vec<_> = e
+        .headers
+        .iter()
+        .map(|h| s(h.value.as_deref().unwrap()).to_string())
+        .collect();
+    assert_eq!(
+        values,
+        [
+            "/admin?session_id=__redacted_2__&x=1",
+            "/v1/cb?code=1&token=__redacted_2__",
+            "http://__redacted_7__@backend:8080/",
+            "text/html",
+        ]
+    );
     for name in ["X-Original-URI", "X-Forwarded-Uri", "x-rewrite-url"] {
         let t = tx(
             "/",
@@ -676,6 +814,17 @@ fn userinfo_never_reaches_decoded_path_or_evidence() {
     let r = red().event(&t, &report(vec![]), false);
     assert_eq!(s(&r.decoded_path), "http://__redacted_6__@h.example/");
     assert_eq!(s(&r.event.target), "http://__redacted_8__@h.example/");
+    // Userinfo that appears only after decoding (`%40`): the raw target
+    // keeps it (by URL rules it is not userinfo), the decoded path hides it,
+    // and a path finding gets no window over it.
+    let t = tx("http://a:b%40h.example/x", &[], b"", BodyState::None);
+    let r = red().event(
+        &t,
+        &report(vec![finding(LocationKind::Path, "", 0..4)]),
+        false,
+    );
+    assert_eq!(s(&r.decoded_path), "http://__redacted_3__@h.example/x");
+    assert!(evidence(&r.event).is_none());
     // Without userinfo a path finding is readable: no evidence.
     let t = tx("http://h.example/a'--", &[], b"", BodyState::None);
     let r = red().event(
@@ -759,10 +908,10 @@ fn overflow_evidence_never_covers_a_hidden_line() {
 }
 
 #[test]
-fn evidence_in_a_withheld_body_is_never_widened() {
+fn no_evidence_in_a_body_withheld_for_its_charset() {
     // Review N3: a UTF-16 form; names could not be read, so a window could
     // cover a password value.
-    let body = "c = ' O R & p a s s = U t f 16Secret";
+    let body = "c\0=\0'\0O\0R\0&\0p\0a\0s\0s\0=\0U\0t\0f\x0016Secret";
     let t = tx(
         "/",
         &[(
@@ -781,8 +930,7 @@ fn evidence_in_a_withheld_body_is_never_widened() {
         .clone();
     let e = event(&t, vec![finding(field.kind, s(&field.name), 0..2)]);
     assert!(withheld(&e));
-    let ev = evidence(&e).unwrap();
-    assert_eq!((ev.offset, ev.bytes.len()), (0, 2));
+    assert!(evidence(&e).is_none());
 }
 
 #[test]
@@ -1057,5 +1205,5 @@ fn randomised_secrets_never_stored() {
         }
     }
     // The findings did produce evidence, so the windows were checked.
-    assert!(evidence_seen > 500, "{evidence_seen}");
+    assert!(evidence_seen > 250, "{evidence_seen}");
 }

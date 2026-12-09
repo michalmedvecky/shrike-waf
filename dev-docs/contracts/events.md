@@ -118,6 +118,14 @@ parameter list, applied to both, plus the last four strings and `apikey`
 they match `monkey` and `shopping` and would destroy evidence. Matching is
 on the decoded name (C5), so `pass%77ord` is sensitive.
 
+A name longer than 1024 bytes (C1's name limit) is not matched: it is
+**unchecked**, like data that did not become a named field. A query value
+under it is replaced, a header with such a name is redacted, a form, JSON
+or multipart body holding one is withheld, and a finding naming it stores
+the placeholder as its field name. This keeps the cost of matching
+constant per field: redaction costs the body prefix plus a constant per
+field and per finding, whatever the body holds.
+
 ### How bytes are found
 
 Redaction never parses the request. It replaces the raw spans the
@@ -125,16 +133,15 @@ normaliser reports for each field (C5 "Raw spans"), so it acts on exactly
 the bytes the engines saw as that field (spec 12.1). When spans nest (a
 sensitive JSON key whose value is an object), the outermost span is
 replaced and the spans inside it are ignored. The one exception is the
-URL headers (`Referer` and the others below), whose value is split with the
-normaliser's own target code (C5 "Query and form parameters"), not a
-second parser.
+URL headers (below), whose value is split with the normaliser's own target
+code (C5 "Query and form parameters"), not a second parser.
 
 ### What is replaced
 
 | Where | Rule |
 | --- | --- |
 | Header | A header with a sensitive name keeps its name; its value becomes `value: null` and `redacted_bytes` (the original length). The whole `Cookie` header is redacted this way, cookie names included. |
-| URL headers | `Referer`, `X-Original-URI`, `X-Forwarded-Uri` and `X-Rewrite-URL` (any case): the values of query pairs with a sensitive name and the userinfo in the header's value are replaced by the placeholder, as in the target. The next request carries the previous URL in `Referer`; proxies and ingresses in front of the web server repeat the target in the others. |
+| URL headers | A header whose name is not sensitive and whose value, after leading spaces and tabs, starts with `/` and holds a `?`, or starts with `scheme://`: the values of query pairs with a sensitive name and the userinfo in its value are replaced by the placeholder, as in the target. The rule looks at the value, not the name: the next request carries the previous URL in `Referer`, and proxies and ingresses repeat the target in headers nobody can list in advance (`X-Original-URI`, `X-Original-URL`, `X-Forwarded-Uri`, `X-Rewrite-URL`, `X-Envoy-Original-Path`). |
 | Query value | The `raw` span of a `query` field with a sensitive name is replaced by the placeholder. The name stays. |
 | Userinfo | In an absolute-form target (`http://user:pw@host/...`), the bytes between `://` and the `@` before the first `/` are replaced by the placeholder. |
 | Form value | The `raw` span of a `form` field with a sensitive name, in the body. |
@@ -184,8 +191,9 @@ Data that did not become a named field cannot be checked by name, so:
     sent with the form type (jQuery's default), where the whole JSON
     becomes one form name, and names are never replaced. The part of the
     body the prefix would show is checked; a field beyond it is checked
-    when a finding needs its evidence or name, and such a field is treated
-    like a field of a withheld body. Amended in the W7a review, approved by
+    when a finding needs its evidence or name (a field over 64 KiB is not
+    scanned and counts as not split), and such a field is treated like a
+    field of a withheld body. Amended in the W7a review, approved by
     the team 1 lead.
 - **Finding names in a withheld body.** A finding on a body field of a
   withheld body stores its field name as the placeholder: the name was cut
@@ -195,10 +203,12 @@ Data that did not become a named field cannot be checked by name, so:
   spec 6.7 says, unredacted (see open questions).
 
 Known limits of name-based redaction, which follow from C5's splitting:
-a form or query whose pairs a backend separates with `;` (`a=1;password=x`)
-is one pair to C5, so `password` there is not found; a name longer than
-1024 bytes is matched in full (the decoded name field), though the field's
-own `name` is cut.
+
+- a form or query whose pairs a backend separates with `;`
+  (`a=1;password=x`) is one pair to C5, so `password` there is not found;
+- a form pair without `=` whose name holds a secret (`password:Secret`,
+  sent by scripts; browsers would encode the `:`) is a name, and names are
+  stored; a stricter form check would withhold too many real bodies.
 
 ### Evidence
 
@@ -219,7 +229,12 @@ query overflow, or lies beyond the body prefix. Never stored:
 - for a window of the overflow field that touches data the record hides: a
   pair of the query rest whose name is sensitive, or the line of a header
   that is not stored as received (a sensitive name, `Cookie`, a URL header
-  with replaced parts).
+  with replaced parts);
+- for any field of a withheld body, whatever the reason it was withheld: it
+  was withheld because where its secrets are cannot be told, so any window
+  into it, even the range alone, could hold one. The finding's class,
+  score and range still say what happened. Amended in the W7a second
+  review, approved by the team 1 lead.
 
 The evidence is a window of the field's **decoded** value (the bytes the
 engine scored, which is what `range` points into):
@@ -229,10 +244,9 @@ engine scored, which is what `range` points into):
   to 256 bytes, shifted to stay inside the value, and cut to the value when
   the value is shorter;
 - a window never widens into another redacted field. For a field whose
-  value holds other fields' data (the overflow field, a `body_raw` field),
-  and for every field of a withheld body (its names could not be read, so
-  a neighbouring value could be a secret), there is no widening: the window
-  is the range alone, cut to 256 bytes.
+  value holds other fields' data (the overflow field, a `body_raw` field
+  of a stored body), there is no widening: the window is the range alone,
+  cut to 256 bytes.
 
 `evidence_offset` is the window's start in the decoded value, so
 `range.start - evidence_offset` locates the range inside the evidence.
@@ -252,7 +266,7 @@ engine scored, which is what `range` points into):
 | Opening | At start, an existing database is first opened read-only: its schema version is read before anything can write to it, then `PRAGMA quick_check` runs for at most 500 ms (past that it is skipped, so a large store never delays readiness by much; a corrupt page found later fails its batch as `store_error`). An error that is not SQLite's corruption error (a permission, a lock) leaves the file alone and the store off. |
 | Corrupt database | A database that fails the check (or that SQLite reports as corrupt or not a database) is renamed to `events.db.corrupt-<time>` and a new one is created; the daemon logs an error. At most one corrupt file is kept (earlier ones are deleted), and its size counts against `max_bytes`; it is deleted instead when it is larger than half of `max_bytes`, and by retention once it is older than the labelled events' age bound. Events are diagnostic data, so they never stop the daemon (principle 4). |
 | Writer failure | If the writer thread panics, the batch it held and every event queued after are counted as `store_error`, their bytes leave the queue budget, the error is logged once, and the store stays off until the daemon restarts (events are counted, not queued). |
-| Stop | On stop, the daemon waits at most 2 s for queued events to be written and 5 s more for the writer to finish; events not written by then are counted as `store_error`, so a stalled disk never holds up the stop. |
+| Stop | On stop, after the listeners close, the daemon tells the writer to write what is queued and end, and waits at most 5 s for it on a blocking thread (never on a runtime worker). Events not written by then, and events recorded after it, are counted as `store_error`, so a stalled disk never holds up the stop. |
 | Write errors | A failed batch (disk full, I/O error) is dropped and counted (`reason="store_error"`), the error is logged at most once a minute, and the next batch tries again. Verdicts continue. This is spec 11.2 case 8; the W7a integration test fills the store's disk under load and checks that verdicts keep their latency and that every lost event is counted. |
 
 The store offers W7b (team 3) list with the C3 filters and cursor, get,

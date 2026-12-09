@@ -148,6 +148,7 @@ fn cases() -> Vec<Case> {
         );
     }
     big_json.extend_from_slice(b"{}]");
+    let long = "x".repeat(BIG);
     vec![
         Case {
             name: "form_login",
@@ -177,6 +178,37 @@ fn cases() -> Vec<Case> {
             name: "json_16m_capture_1m",
             tx: tx("/upload", "application/json", big_json),
             report: report(LocationKind::Json, "/0/a"),
+            capture: 1 << 20,
+        },
+        // One 16 MiB name (a hostile client): matching is capped, the body
+        // is withheld, the cost stays constant.
+        Case {
+            name: "long_name_form_16m",
+            tx: tx("/upload?q=1", form, long.clone().into_bytes()),
+            report: report(LocationKind::Query, "q"),
+            capture: 1 << 20,
+        },
+        Case {
+            name: "long_name_json_16m",
+            tx: tx(
+                "/upload?q=1",
+                "application/json",
+                format!("{{\"{long}\":1}}").into_bytes(),
+            ),
+            report: report(LocationKind::Query, "q"),
+            capture: 1 << 20,
+        },
+        Case {
+            name: "long_name_multipart_16m",
+            tx: tx(
+                "/upload?q=1",
+                "multipart/form-data; boundary=B",
+                format!(
+                    "--B\r\nContent-Disposition: form-data; name=\"{long}\"\r\n\r\nv\r\n--B--\r\n"
+                )
+                .into_bytes(),
+            ),
+            report: report(LocationKind::Query, "q"),
             capture: 1 << 20,
         },
     ]
