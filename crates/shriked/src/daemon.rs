@@ -5,6 +5,7 @@ use std::io;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::{Semaphore, watch};
@@ -12,6 +13,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::config::DaemonConfig;
 use crate::conn::{self, Limits, Shared};
+use crate::connections::Connections;
 use crate::id::IdGen;
 use crate::manager::{ConfigManager, WriteError, WriteResult};
 use crate::registry::Registry;
@@ -48,6 +50,8 @@ impl Default for Options {
 pub struct Daemon {
     manager: Arc<ConfigManager>,
     stats: Arc<Stats>,
+    connections: Arc<Connections>,
+    started_at: SystemTime,
     shutdown: watch::Sender<bool>,
     accept: Vec<JoinHandle<()>>,
     socket: PathBuf,
@@ -70,6 +74,7 @@ impl Daemon {
     /// Activates the configuration and starts listening. Must run on a
     /// multi-threaded tokio runtime with time and I/O enabled.
     pub async fn start(config: &DaemonConfig, options: Options) -> Result<Daemon, String> {
+        let started_at = SystemTime::now();
         state_fs::create_dir(&config.state_dir)?;
         let state_dir = config.state_dir.clone();
         let resources_dir = config.resources_dir.clone();
@@ -79,6 +84,10 @@ impl Daemon {
             sink,
             limits,
         } = options;
+        // Engine instances register their series in the registry the
+        // metrics endpoint reads (W6).
+        let stats = Arc::new(Stats::new(Arc::new(shrike_api::metrics::Registry::new())));
+        let registry = registry.with_metrics(Arc::clone(stats.registry()));
         let manager = tokio::task::spawn_blocking(move || {
             ConfigManager::open(&state_dir, &resources_dir, registry, defaults)
         })
@@ -94,7 +103,6 @@ impl Daemon {
             listeners.push(("tcp", Listener::Tcp(l)));
         }
 
-        let stats = Arc::new(Stats::default());
         let observers = Observers::start(Arc::clone(&stats))
             .map_err(|e| format!("cannot start the observe thread: {e}"))?;
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -108,6 +116,7 @@ impl Daemon {
             instance: config.instance.name.clone(),
             max_streams: config.connector.max_streams_per_connection,
             shutdown: shutdown_rx,
+            connections: Arc::new(Connections::default()),
         });
         let slots = Arc::new(Semaphore::new(limits.max_connections));
         let accept = listeners
@@ -132,6 +141,8 @@ impl Daemon {
         Ok(Daemon {
             manager,
             stats,
+            connections: Arc::clone(&shared.connections),
+            started_at,
             shutdown,
             accept,
             socket: config.connector.socket.clone(),
@@ -146,6 +157,16 @@ impl Daemon {
     /// The counters.
     pub fn stats(&self) -> &Arc<Stats> {
         &self.stats
+    }
+
+    /// The connected connectors.
+    pub fn connections(&self) -> &Arc<Connections> {
+        &self.connections
+    }
+
+    /// When the daemon started.
+    pub fn started_at(&self) -> SystemTime {
+        self.started_at
     }
 
     /// Re-reads the resource files, as on `SIGHUP`, and logs the result.
@@ -257,12 +278,13 @@ async fn accept_loop(
         let shared = Arc::clone(&shared);
         match io {
             Io::Unix(s) => conns.spawn(async move {
-                conn::serve(s, shared, name).await;
+                conn::serve(s, shared, name, None).await;
                 drop(permit);
             }),
             Io::Tcp(s) => conns.spawn(async move {
                 let _ = s.set_nodelay(true);
-                conn::serve(s, shared, name).await;
+                let peer = s.peer_addr().ok();
+                conn::serve(s, shared, name, peer).await;
                 drop(permit);
             }),
         };

@@ -32,7 +32,7 @@ use shrike_core::pipeline::{self, EngineEntry, Sites};
 
 use crate::config::read_limited;
 use crate::log::format_time;
-use crate::registry::{self, Registry};
+use crate::registry::Registry;
 use crate::resource::{self, EngineConfig, Kind, Origin, Resource};
 use crate::revision::{Cause, Change, Operation, Revision, RevisionStore};
 use crate::yaml;
@@ -562,6 +562,32 @@ impl ConfigManager {
         self.commit(&mut inner, set, Cause::Rollback, Some(n), dry_run, false)
     }
 
+    /// The engine instances of the active configuration that a policy
+    /// uses, by config name: config, engine kind, instance (for
+    /// `GET /v1/status` and `shrike_engine_health`).
+    pub fn engines(&self) -> Vec<(String, &'static str, Arc<dyn Engine>)> {
+        let inner = self.lock();
+        let mut used: Vec<&str> = inner
+            .set
+            .values()
+            .filter_map(|s| match &s.resource {
+                Resource::Policy(p) => Some(p.engines.iter().map(|e| e.config.as_str())),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        used.sort_unstable();
+        used.dedup();
+        used.into_iter()
+            .filter_map(|c| {
+                inner
+                    .engines
+                    .get(c)
+                    .map(|b| (c.to_owned(), b.kind, Arc::clone(&b.engine)))
+            })
+            .collect()
+    }
+
     /// The kept revisions, newest first.
     pub fn revisions(&self) -> Vec<Revision> {
         self.lock().revisions.list().cloned().collect()
@@ -735,7 +761,7 @@ impl ConfigManager {
             if !c.spec.is_object() {
                 continue; // reported by validate()
             }
-            let deps = registry::deps(&c.name, factory.kind());
+            let deps = self.registry.deps(&c.name, factory.kind());
             let built =
                 std::panic::catch_unwind(AssertUnwindSafe(|| factory.build(&c.spec, &deps)));
             match built {

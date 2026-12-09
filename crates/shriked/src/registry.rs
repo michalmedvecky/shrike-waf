@@ -1,25 +1,29 @@
 //! The engine factories compiled into this build (spec 4), and the
 //! dependencies handed to each build.
 //!
-//! The state store, the artifact store and the metrics registry given to
-//! engines are placeholders: none of the engines that exist yet uses them.
-//! The metrics registry comes with the local API and metrics (W6), the
-//! artifact store with the ML engine (W12), the state store with learning
-//! mode (M2). Each is one type here to replace.
+//! Engines register their metrics in the daemon's registry (W6), scoped to
+//! their engine config (contract C1). The state store and the artifact
+//! store given to engines are placeholders: none of the engines that exist
+//! yet uses them. The artifact store comes with the ML engine (W12), the
+//! state store with learning mode (M2). Each is one type here to replace.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+
+use shrike_api::metrics::EngineMetrics;
 
 use shrike_core::{
     Artifact, ArtifactRef, ArtifactStore, Counter, EngineDeps, EngineFactory, Gauge, Histogram,
     MetricsError, MetricsRegistry, StateStore, StoreError, is_valid_engine_kind,
 };
 
-/// The registered engine kinds.
+/// The registered engine kinds, and the metrics registry their instances
+/// register in.
 #[derive(Clone, Default)]
 pub struct Registry {
     factories: BTreeMap<&'static str, Arc<dyn EngineFactory>>,
+    metrics: Option<Arc<shrike_api::metrics::Registry>>,
 }
 
 impl fmt::Debug for Registry {
@@ -59,6 +63,27 @@ impl Registry {
         Ok(())
     }
 
+    /// Engine instances built from now on register their metrics in
+    /// `metrics`. Without it, their series are dropped.
+    pub fn with_metrics(mut self, metrics: Arc<shrike_api::metrics::Registry>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// The dependencies for building engine config `config` of kind `kind`.
+    pub(crate) fn deps(&self, config: &str, kind: &str) -> EngineDeps {
+        let metrics: Arc<dyn MetricsRegistry> = match &self.metrics {
+            Some(m) => Arc::new(EngineMetrics::new(Arc::clone(m), kind, config)),
+            None => Arc::new(NoMetrics),
+        };
+        EngineDeps {
+            state: Arc::new(NoState),
+            artifacts: Arc::new(NoArtifacts),
+            metrics,
+            span: tracing::info_span!("engine", config = config, engine = kind),
+        }
+    }
+
     /// The factory of `kind`.
     pub fn get(&self, kind: &str) -> Option<&Arc<dyn EngineFactory>> {
         self.factories.get(kind)
@@ -67,16 +92,6 @@ impl Registry {
     /// The registered kinds, sorted.
     pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
         self.factories.keys().copied()
-    }
-}
-
-/// The dependencies for building engine config `config` of kind `kind`.
-pub(crate) fn deps(config: &str, kind: &str) -> EngineDeps {
-    EngineDeps {
-        state: Arc::new(NoState),
-        artifacts: Arc::new(NoArtifacts),
-        metrics: Arc::new(NoMetrics),
-        span: tracing::info_span!("engine", config = config, engine = kind),
     }
 }
 
@@ -112,8 +127,8 @@ impl ArtifactStore for NoArtifacts {
     }
 }
 
-/// Placeholder until the metrics endpoint (W6): series are accepted and
-/// dropped.
+/// Used when no metrics registry was given (library users, tests): series
+/// are accepted and dropped.
 struct NoMetrics;
 
 struct Nop;

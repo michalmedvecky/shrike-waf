@@ -1,0 +1,33 @@
+[package]
+name = "shrike-api"
+description = "The local admin API and Prometheus metrics of shriked."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
+# - hyper (server, http1), hyper-util (tokio adapter only), http-body-util:
+#   HTTP/1.1 (spec 7.1). The standard Rust HTTP implementation on tokio, the
+#   runtime shriked already uses; hand-written HTTP parsing would be one more
+#   parser of hostile input to fuzz. hyper-util is needed because adapting
+#   tokio's I/O traits to hyper's needs `unsafe`, which the workspace denies.
+# - sha2: artifact digests (spec 6.6) and resource ETags (C3).
+# - shrike-core: the MetricsRegistry interface engines register through.
+# - tokio, bytes, serde, serde_json, tracing: already used by shriked.
+[dependencies]
+bytes = "1.12.2"
+http-body-util = "0.1"
+hyper = { version = "1", default-features = false, features = ["server", "http1"] }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = { version = "0.11", default-features = false }
+shrike-core = { path = "../shrike-core" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "fs", "macros"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

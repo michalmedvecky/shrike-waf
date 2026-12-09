@@ -1,9 +1,10 @@
 //! The `shriked` binary: starts from a minimal config, logs JSON lines,
-//! reloads on `SIGHUP`, and stops cleanly on `SIGTERM` (spec 6.1, 6.9).
+//! serves the admin API with a generated token, reloads on `SIGHUP`, and
+//! stops cleanly on `SIGTERM` (spec 6.1, 6.2, 6.9).
 
 mod common;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -57,13 +58,15 @@ async fn binary_serves_reloads_and_stops() {
     let resources = dir.join("resources");
     std::fs::create_dir_all(&resources).unwrap();
     let config = dir.join("shriked.yaml");
+    let token_file = dir.join("etc").join("api-token");
     std::fs::write(
         &config,
         format!(
-            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\n",
+            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\napi:\n  listen: 127.0.0.1:0\n  token_file: {}\n",
             socket.display(),
             resources.display(),
-            dir.join("state").display()
+            dir.join("state").display(),
+            token_file.display()
         ),
     )
     .unwrap();
@@ -97,6 +100,39 @@ async fn binary_serves_reloads_and_stops() {
     let mut c = Connector::connect(&socket).await;
     assert!(matches!(c.hello(1).await, In::HelloAck { version: 1, .. }));
     assert_eq!(c.get(1, "s").await.action(), Action::Allow);
+
+    // The admin API runs with a generated token (spec 6.2).
+    wait_for(&lines, &mut seen, "admin API listening");
+    let listen = seen
+        .iter()
+        .find(|l| l.contains("admin API listening"))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v["listen"].as_str().map(str::to_owned))
+        .unwrap();
+    let token = std::fs::read_to_string(&token_file).unwrap();
+    assert_eq!(token.trim().len(), 64);
+    use std::os::unix::fs::PermissionsExt;
+    let mode = std::fs::metadata(&token_file).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    let get = |path: &str, auth: &str| {
+        let mut s = std::net::TcpStream::connect(&listen).unwrap();
+        write!(
+            s,
+            "GET {path} HTTP/1.1\r\nHost: {listen}\r\n{auth}Connection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    assert!(get("/healthz", "").starts_with("HTTP/1.1 200"));
+    assert!(get("/v1/status", "").starts_with("HTTP/1.1 401"));
+    let status = get(
+        "/v1/status",
+        &format!("Authorization: Bearer {}\r\n", token.trim()),
+    );
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    assert!(!status.contains(token.trim()), "the API returned the token");
 
     // SIGHUP picks up the changed file.
     std::fs::write(resources.join("a.yaml"), site("block")).unwrap();
@@ -145,6 +181,7 @@ async fn binary_serves_reloads_and_stops() {
             !l.contains("SECRET-MARKER"),
             "request content in the log: {l}"
         );
+        assert!(!l.contains(token.trim()), "the token in the log: {l}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

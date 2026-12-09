@@ -17,7 +17,9 @@ resource.rs    typed resources (C3 shapes), validation, references
 revision.rs    revisions and their store on disk
 registry.rs    engine kinds compiled in, and their EngineDeps
 report.rs      ReportSink (events seam) and the observer thread
-stats.rs       atomic counters (metrics seam)
+stats.rs       counters and per-site metric series
+connections.rs open connector connections, for the API status
+api.rs         the admin API backend (shrike-api) over the parts above
 config.rs      shriked.yaml
 log.rs         JSON log lines and the panic hook
 ```
@@ -107,7 +109,6 @@ replaced.
 
 | Work package | Seam | Today |
 | --- | --- | --- |
-| W6 admin API and metrics | `Daemon::manager()` (`ConfigManager`), `Daemon::stats()` (`Stats`), `registry::deps` (`MetricsRegistry`) | No API listener. Metrics registry is a no-op. |
 | W7 event store | `Options::sink` (`ReportSink::record(&tx, &report)`) | `NoEvents`. The `events` section of `shriked.yaml` is validated but not used. |
 | W12 ML engine, artifacts | `Registry::register`, `registry::deps` (`ArtifactStore`, `StateStore`) | Artifact and state stores return errors. |
 | W3 normaliser | `Transaction::parsed()` in `shrike-core` | Empty view until W3 lands; no change needed here. |
@@ -154,3 +155,26 @@ itself:
 - The log level cannot be changed.
 - Release builds must turn off the `noop` feature
   (`--no-default-features`).
+
+## Admin API and metrics (W6)
+
+The HTTP side is the `shrike-api` crate; `api.rs` implements its `Backend`
+trait over `ConfigManager`, `Stats`, `Connections` and the engine registry.
+`main.rs` starts it after `Daemon::start` and stops it before
+`Daemon::stop`; the in-process tests start it with `api::start_with`.
+
+Metric series follow the lifetime of what they describe. `registry.rs`
+hands each engine instance an `EngineMetrics` scoped to its kind and
+config. `stats.rs` keeps per-site series (requests, durations, failures,
+decisions per policy entry) in a cache keyed by `Site` instance; a rebuilt
+Site takes over the series of the one it replaces, a removed Site's series
+are dropped at the next scrape after its last transaction. The request
+path records them in one call, `Stats::record`, at the end of each
+transaction; it takes no lock except on a Site instance's first
+transaction.
+
+API writes are serialised by one lock in `shrike-api`, so an `If-Match`
+check and the write it guards are atomic with respect to other API writes.
+A `SIGHUP` reload is not under that lock: a write can still be computed
+against a configuration a concurrent reload replaces, and the manager's own
+lock keeps the result consistent.

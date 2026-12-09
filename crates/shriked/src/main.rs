@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use shriked::config::{DEFAULT_PATH, WorkerThreads};
-use shriked::{Daemon, DaemonConfig, Options, log, notify};
+use shriked::{Daemon, DaemonConfig, Options, api, log, notify};
 use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "usage: shriked [--config <path>]\n       shriked --version\n";
@@ -87,6 +87,15 @@ async fn run(cfg: DaemonConfig) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // The admin API and metrics (W6).
+    let api = match api::start(&cfg, &daemon).await {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(error = e.as_str(), "shriked cannot start");
+            daemon.stop().await;
+            return ExitCode::FAILURE;
+        }
+    };
     notify::notify("READY=1");
     loop {
         tokio::select! {
@@ -100,6 +109,7 @@ async fn run(cfg: DaemonConfig) -> ExitCode {
         }
     }
     notify::notify("STOPPING=1");
+    api.stop().await;
     daemon.stop().await;
     ExitCode::SUCCESS
 }
