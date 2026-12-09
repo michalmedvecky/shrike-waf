@@ -764,7 +764,7 @@ The repository contains a `SECURITY.md` with a private reporting address and a s
 | Package | Contents |
 | --- | --- |
 | `shrike` | The `shriked` binary, the bundled inference runtime library, the systemd unit, default `shriked.yaml`, default resources, the built-in model, the `shrike` user and group. |
-| `shrike-nginx-<version>` | The module built for exactly one nginx version, and a configuration snippet that loads it. One package per supported nginx version; the package depends on that exact nginx version so a mismatch cannot be installed. |
+| `shrike-nginx-<version>` | The module built for exactly one nginx version, and a configuration snippet that loads it. One package per supported nginx version; the package depends on that nginx's module ABI (on Debian, the `nginx-abi-*` virtual package that Debian's nginx provides), so a mismatch cannot be installed. |
 
 Installing `shrike` starts the daemon in detect mode. Installing the module package adds the web server's user to the `shrike` group and prints the three lines to add to the nginx configuration. It does not edit the nginx configuration and does not reload nginx.
 

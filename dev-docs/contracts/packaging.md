@@ -20,9 +20,9 @@ The module package depends on the ABI that Debian's nginx package provides
 (`nginx-abi-1.22.1-7` on Debian 12, `nginx-abi-1.26.3-1` on Debian 13),
 not on an exact package revision: a Debian security update that keeps the
 ABI keeps the module installable, and an nginx with another ABI cannot be
-installed alongside it. This is how this contract reads spec 13.1's
-"depends on that exact nginx version"; a wording change ("depends on that
-nginx's module ABI") is proposed to the product owner.
+installed alongside it. Spec 13.1 says this since the product owner
+approved the wording change on 2026-12-09 (the module package depends on
+that nginx's module ABI, not on an exact nginx version).
 
 Every `shrike-nginx-<version>` installs the same module path. That is
 fine while one Debian release has one nginx; when W15 builds several

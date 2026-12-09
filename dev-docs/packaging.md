@@ -104,9 +104,8 @@ debhelper.
   adds `www-data` to the group `shrike` and prints the steps.
 - **The module package depends on `nginx-abi-*`**, the virtual package
   Debian's nginx provides for exactly this purpose, not on an exact nginx
-  revision. Spec 13.1 says "depends on that exact nginx version"; C9
-  records this reading, and the PR proposes the spec wording to the
-  product owner.
+  revision. Spec 13.1 was changed to say so, approved by the product
+  owner on 2026-12-09.
 
 ## Test
 
