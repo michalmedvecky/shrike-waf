@@ -26,10 +26,10 @@ this file.
 | `connector.socket` | `/run/shrike/shriked.sock` | a bare absolute path (no `unix:` prefix: the key names the transport), at most 100 bytes |
 | `connector.tcp_listen` | `null` | loopback address and port only |
 | `connector.max_streams_per_connection` | `4096` | 1 to 65536; sent in `HELLO_ACK` |
-| `api.listen` | `127.0.0.1:7480` | not served yet (W6) |
+| `api.listen` | `127.0.0.1:7480` | |
 | `api.auth` | `token` | `token` or `none`; a non-loopback `listen` needs `token` |
 | `api.token_file` | `/etc/shrike/api-token` | absolute path |
-| `api.tls` | `null` | `{cert_file, key_file}`, absolute paths; required for a non-loopback `listen` |
+| `api.tls` | `null` | `{cert_file, key_file}`, absolute paths; required for a non-loopback `listen`; not implemented yet, so a config that sets it fails at start |
 | `api.metrics_public` | `true` | |
 | `runtime.worker_threads` | `auto` | `auto` or 1 to 1024 |
 | `resources_dir` | `/etc/shrike/resources` | absolute path |

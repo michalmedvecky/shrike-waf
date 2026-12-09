@@ -17,7 +17,9 @@ resource.rs    typed resources (C3 shapes), validation, references
 revision.rs    revisions and their store on disk
 registry.rs    engine kinds compiled in, and their EngineDeps
 report.rs      ReportSink (events seam) and the observer thread
-stats.rs       atomic counters (metrics seam)
+stats.rs       counters and per-site metric series
+connections.rs open connector connections, for the API status
+api.rs         the admin API backend (shrike-api) over the parts above
 config.rs      shriked.yaml
 log.rs         JSON log lines and the panic hook
 ```
@@ -107,7 +109,6 @@ replaced.
 
 | Work package | Seam | Today |
 | --- | --- | --- |
-| W6 admin API and metrics | `Daemon::manager()` (`ConfigManager`), `Daemon::stats()` (`Stats`), `registry::deps` (`MetricsRegistry`) | No API listener. Metrics registry is a no-op. |
 | W7 event store | `Options::sink` (`ReportSink::record(&tx, &report)`) | `NoEvents`. The `events` section of `shriked.yaml` is validated but not used. |
 | W12 ML engine, artifacts | `Registry::register`, `registry::deps` (`ArtifactStore`, `StateStore`) | Artifact and state stores return errors. |
 | W3 normaliser | `Transaction::parsed()` in `shrike-core` | Empty view until W3 lands; no change needed here. |
@@ -154,3 +155,31 @@ itself:
 - The log level cannot be changed.
 - Release builds must turn off the `noop` feature
   (`--no-default-features`).
+
+## Admin API and metrics (W6)
+
+The HTTP side is the `shrike-api` crate; `api.rs` implements its `Backend`
+trait over `ConfigManager`, `Stats`, `Connections` and the engine registry.
+`main.rs` starts it after `Daemon::start` and stops it before
+`Daemon::stop`; the in-process tests start it with `api::start_with`.
+
+Metric series follow the lifetime of what they describe. `registry.rs`
+hands each engine instance an `EngineMetrics` scoped to its kind and
+config. `stats.rs` keeps per-site series (requests, durations, failures,
+decisions per policy entry) in a table keyed by `Site` instance. The
+manager calls `Stats::activate` with the new Sites before it publishes
+them, so the series exist (at zero) before the first transaction. A
+rebuilt Site registers the same labels while the instance it replaces still
+holds them, so its counters continue; a removed Site's series are dropped at
+the next activation or scrape after its last transaction. The request path
+records them in one call, `Stats::record`, at the end of each transaction:
+an `ArcSwap` load and a hash lookup by pointer, no lock. Measured on the dev
+VM (`stats::bench`, release build): about 90 ns per call on one thread; with
+four threads on one Site the shared series cache lines dominate (about
+0.9 us per call).
+
+API writes check `If-Match` and `If-None-Match` inside the manager's lock
+(`ConfigManager::put_if`, `delete_if`), so the check and the write are one
+step for every writer, including a client that disconnected meanwhile. A
+`SIGHUP` reload re-merges the api-origin resources unchanged, so it cannot
+overwrite an API write.

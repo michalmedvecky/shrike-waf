@@ -69,7 +69,7 @@ impl Observers {
     /// queue is full.
     pub fn submit(&self, observer: Observer, tx: Transaction) {
         if self.tx.try_send((observer, tx)).is_err() {
-            self.stats.observers_dropped.fetch_add(1, Ordering::Relaxed);
+            self.stats.log_phase_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 }

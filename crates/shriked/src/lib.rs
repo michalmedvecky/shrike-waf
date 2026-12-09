@@ -7,12 +7,14 @@
 //! change recorded as a revision (spec 6.5).
 //!
 //! The library form exists for the binary in `main.rs`, for the
-//! integration tests, and as the seams for the local API (W6, through
-//! [`ConfigManager`] and [`Stats`]) and the event store (W7, through
-//! [`ReportSink`]). See `dev-docs/daemon.md`.
+//! integration tests, and as the seams for the event store (W7, through
+//! [`ReportSink`]). The local API and metrics (W6) are the `shrike-api`
+//! crate, mounted by [`api::start`]. See `dev-docs/daemon.md`.
 
+pub mod api;
 pub mod config;
 mod conn;
+pub mod connections;
 mod daemon;
 mod id;
 pub mod log;
