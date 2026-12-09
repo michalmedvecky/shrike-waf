@@ -31,8 +31,10 @@ inbound packet on a public interface is dropped. Hetzner Cloud Firewalls do
 not filter the private network, which the servers of a run use to talk to
 each other.
 
-cloud-init on every server: user `shrike` with the agents' key only and
-passwordless sudo; root login and password login off. Gate hosts also get
+cloud-init on every server: login user `ops` with the agents' key only and
+passwordless sudo; root login and password login off. The login user is
+not `shrike`, because the `shrike` package creates that system user for
+the daemon (dev-docs/packaging.md). Gate hosts also get
 the distribution nginx (1.24.0, what the bench module is built for) with
 its service and the apt timers off, so that nothing else runs during a
 measurement.
