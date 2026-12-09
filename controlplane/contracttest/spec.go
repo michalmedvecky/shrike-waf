@@ -40,7 +40,10 @@ type Operation struct {
 	Method string
 	// Path is the path template, such as /v1/sites/{name}.
 	Path string
-	// Secured is false for operations with `security: []`.
+	// Secured is false for operations that may be called without a token:
+	// `security: []`, or a list holding the empty requirement `{}` (optional
+	// authentication, such as /healthz while api.metrics_public is true).
+	// The top-level `security` applies to every other operation.
 	Secured bool
 	// Request maps a request media type to its schema location.
 	Request map[string]string
@@ -145,8 +148,8 @@ func (s *Spec) index() error {
 			}
 			o := &Operation{ID: id, Method: strings.ToUpper(method), Path: path, Secured: true,
 				Request: map[string]string{}, Responses: map[string]*Response{}}
-			if sec, ok := op["security"].([]any); ok && len(sec) == 0 {
-				o.Secured = false
+			if sec, ok := op["security"]; ok {
+				o.Secured = requiresAuth(sec)
 			}
 			if rb, ok := op["requestBody"]; ok {
 				rbm, rbPtr, err := s.deref(rb, opPtr+"/requestBody")
@@ -187,6 +190,23 @@ func (s *Spec) index() error {
 		}
 	}
 	return nil
+}
+
+// requiresAuth reports whether an operation-level `security` list makes a
+// token mandatory: it does unless the list is empty or one of its
+// alternatives is the empty requirement `{}`, which OpenAPI defines as "no
+// authentication needed".
+func requiresAuth(security any) bool {
+	list, _ := security.([]any)
+	if len(list) == 0 {
+		return false
+	}
+	for _, req := range list {
+		if m, ok := req.(map[string]any); ok && len(m) == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // schemaPtr is the location of the `schema` of a media type or header

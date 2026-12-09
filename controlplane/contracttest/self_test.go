@@ -333,3 +333,36 @@ func TestSelfProblemTable(t *testing.T) {
 		}
 	}
 }
+
+// An operation whose security list is empty or holds the empty requirement
+// `{}` may be called without a token: the authentication step does not
+// expect 401 from it. Every other operation needs one.
+func TestSelfOptionalAuth(t *testing.T) {
+	for _, k := range []struct {
+		name     string
+		security string
+		want     bool
+	}{
+		{"no requirement", `[]`, false},
+		{"optional", `[{}, {"bearer": []}]`, false},
+		{"optional, empty last", `[{"bearer": []}, {}]`, false},
+		{"bearer only", `[{"bearer": []}]`, true},
+	} {
+		var v any
+		if err := json.Unmarshal([]byte(k.security), &v); err != nil {
+			t.Fatal(err)
+		}
+		if got := requiresAuth(v); got != k.want {
+			t.Errorf("%s: requiresAuth(%s) = %v, want %v", k.name, k.security, got, k.want)
+		}
+	}
+	// In the contract: health and metrics are optionally public, the rest
+	// needs the token (top-level security).
+	s := loadSpec(t)
+	for _, id := range s.OperationIDs() {
+		public := id == "getHealth" || id == "getMetrics"
+		if s.Ops[id].Secured == public {
+			t.Errorf("%s: Secured = %v", id, s.Ops[id].Secured)
+		}
+	}
+}

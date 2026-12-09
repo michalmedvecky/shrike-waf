@@ -37,8 +37,10 @@ for that status, the body validates against the schema (JSON Schema
 2020-12, formats and base64 content asserted), required headers are present
 and valid, and a problem's `status`, `type` and `title` match each other
 and the table of `Problem`. On top, the steps check behaviour the schemas
-cannot express: authentication on every operation (no token, wrong token,
-`WWW-Authenticate`), the failed-authentication rate limit and `Retry-After`,
+cannot express: authentication on every operation that requires a token
+(no token, wrong token, `WWW-Authenticate`; operations whose `security`
+list holds the empty requirement `{}`, such as `/healthz` and `/metrics`,
+are optionally public and are checked for 200 instead), the failed-authentication rate limit and `Retry-After`,
 the `Origin` and `Host` checks, pagination and `limit` bounds, create-only
 `PUT` with `If-None-Match: *`, `If-Match` and `412`, `ETag` stability across
 no-op writes, dry runs, unknown keys (`422` naming the key), malformed
