@@ -117,7 +117,10 @@ tf_setup() {
     esac
     TF_VAR_run="$run"
     TF_VAR_ssh_public_key_path="$key.pub"
+    # A JSON list for OpenTofu: the quotes are meant literally.
+    # shellcheck disable=SC2089,SC2090
     TF_VAR_ssh_allowed_cidrs="[\"$(echo "$cidrs" | sed 's/,/","/g')\"]"
+    # shellcheck disable=SC2090
     export TF_VAR_run TF_VAR_ssh_public_key_path TF_VAR_ssh_allowed_cidrs
     tf init -input=false -lockfile=readonly >/dev/null
     tf workspace select -or-create "$run" >/dev/null
@@ -287,6 +290,7 @@ run_gate() {
 # Attack lab only: fails unless the lab can neither resolve names nor
 # reach the internet. Writes the result to $1.
 isolation_check() {
+    # shellcheck disable=SC2016 # expands on the remote host
     rssh shrike-lab 'if getent hosts github.com >/dev/null 2>&1; then echo "dns: RESOLVES"; else echo "dns: no resolver (ok)"; fi
         if curl -sS -m 5 -o /dev/null https://1.1.1.1 2>/dev/null; then echo "internet: REACHABLE"; else echo "internet: unreachable (ok)"; fi
         echo "public addresses: $(ip -o addr show scope global | grep -v " 10\." | wc -l)"
@@ -336,6 +340,7 @@ run_lab() {
     # Placeholder until the recorders exist (X13 #53, attack lab #22): it
     # only describes the host.
     echo "== record on $host (placeholder)"
+    # shellcheck disable=SC2016 # expands on the remote host
     rssh "$host" 'mkdir -p ~/recordings && {
         echo "placeholder: no recorder yet"; date -u; uname -a; echo "vcpus: $(nproc)"; free -g | sed -n 2p
         } >~/recordings/PLACEHOLDER.txt'
