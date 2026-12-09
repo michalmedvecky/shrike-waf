@@ -34,6 +34,9 @@
 #   AWS_SECRET_ACCESS_KEY     object storage for `run benign|attack` (s3.env);
 #                             AWS_ENDPOINT_URL and AWS_DEFAULT_REGION are
 #                             accepted for S3_ENDPOINT and S3_REGION
+#   SHRIKE_SSH_EXTRA_CONFIG   ssh config file included before ~/.ssh/config,
+#                             for hosts outside the run such as the build VM
+#                             of `run gate` (BENCH_BUILD_HOST)
 #   SHRIKE_GATE_OUT           results folder of `run gate` (default
 #                             dev-docs/bench-results/hetzner-<type>-<location>/<date>)
 #   TF_VAR_<name>             any other variable of infra/hetzner/variables.tf
@@ -206,6 +209,9 @@ write_ssh_config() {
         echo "  ConnectTimeout 10"
         tf output -raw ssh_config
         echo "Match all"
+        if [ -n "${SHRIKE_SSH_EXTRA_CONFIG:-}" ]; then
+            echo "  Include $SHRIKE_SSH_EXTRA_CONFIG"
+        fi
         echo "  Include $HOME/.ssh/config"
     } >"$cfg"
 }

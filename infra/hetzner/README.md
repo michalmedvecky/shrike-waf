@@ -113,7 +113,8 @@ scripts/infra run attack --yes
   `known_hosts`, the user's `~/.ssh/config` for every other host), then
   calls `scripts/bench ref` with the private addresses of the pair. The
   build still happens on `BENCH_BUILD_HOST` (default `shrike-dev-u24`,
-  from `~/.ssh/config`). Results go to
+  from `~/.ssh/config` or a file named by `SHRIKE_SSH_EXTRA_CONFIG`).
+  Results go to
   `dev-docs/bench-results/hetzner-ccx33-nbg1/<date>/` (or
   `SHRIKE_GATE_OUT`), with `infra.txt` naming the server types and
   location. About 30 minutes.
