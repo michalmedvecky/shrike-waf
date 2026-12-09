@@ -10,8 +10,12 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 use shrike_api::metrics::{Encoder, Type};
-use shrike_api::{Auth, Backend, Precondition, Stored, ValidationError, WriteError, WriteResult};
+use shrike_api::{
+    Auth, Backend, LabelChange, LabelWritten, Precondition, Stored, ValidationError, WriteError,
+    WriteResult,
+};
 use shrike_core::{Engine, Health};
+use shrike_events::EventStore;
 
 use crate::config::{ApiAuth, DaemonConfig, Instance};
 use crate::connections::Connections;
@@ -213,6 +217,38 @@ fn health(engine: &Arc<dyn Engine>) -> Health {
 }
 
 impl Backend for DaemonBackend {
+    fn events(&self) -> Option<Arc<EventStore>> {
+        self.events.as_ref().and_then(|e| e.store().cloned())
+    }
+
+    fn label_exceptions(
+        &self,
+        change: LabelChange,
+        dry_run: bool,
+    ) -> Result<LabelWritten, WriteError> {
+        let mut derived = Vec::with_capacity(change.derived.len());
+        let mut errors = Vec::new();
+        for body in change.derived {
+            match parse(body, "") {
+                Ok(r) => derived.push(r),
+                Err(e) => errors.push(e),
+            }
+        }
+        if !errors.is_empty() {
+            return Err(WriteError::Invalid(errors));
+        }
+        let l = self
+            .manager
+            .label(derived, &change.previous, shrike_api::etag, dry_run)
+            .map_err(error)?;
+        Ok(LabelWritten {
+            result: result(l.result),
+            exceptions: l.exceptions,
+            kept: l.kept,
+            owned: l.owned,
+        })
+    }
+
     fn status(&self) -> Value {
         let connectors: Vec<Value> = self
             .connections

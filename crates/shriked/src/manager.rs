@@ -180,6 +180,19 @@ struct Stored {
     source: Option<(PathBuf, usize)>,
 }
 
+/// What [`ConfigManager::label`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Labelled {
+    /// The write.
+    pub result: WriteResult,
+    /// The derived exceptions created or replaced, in their API form.
+    pub exceptions: Vec<Value>,
+    /// The exceptions left unchanged because the operator owns them.
+    pub kept: Vec<String>,
+    /// The event's new bookkeeping: name and `ETag`.
+    pub owned: Vec<(String, String)>,
+}
+
 type Key = (Kind, String);
 type Set = BTreeMap<Key, Stored>;
 /// The runtime form of a set: its sites and its engine instances by config.
@@ -515,6 +528,98 @@ impl ConfigManager {
             }
             other => other,
         }
+    }
+
+    /// The configuration side of labelling an event (C3 `labelEvent`), as
+    /// one change set with cause `label`, under the configuration lock:
+    ///
+    /// - each exception in `previous` (name and `ETag` when an earlier label
+    ///   created it) whose `ETag` is unchanged is replaced by the derived
+    ///   exception of that name, or deleted when there is none;
+    /// - one that changed since is kept, and stays in the bookkeeping with
+    ///   its recorded `ETag`;
+    /// - a derived exception whose name another existing exception has is
+    ///   not created (that one is kept);
+    /// - the other derived exceptions are created.
+    ///
+    /// `etag` computes a resource's `ETag` from its API form.
+    pub fn label(
+        &self,
+        derived: Vec<Resource>,
+        previous: &[(String, String)],
+        etag: impl Fn(&Value) -> String,
+        dry_run: bool,
+    ) -> Result<Labelled, WriteError> {
+        let mut inner = self.lock();
+        let mut set = inner.set.clone();
+        let mut kept = Vec::new();
+        let mut owned = Vec::new();
+        for (name, tag) in previous {
+            let key = (Kind::Exception, name.clone());
+            match inner.set.get(&key) {
+                // Deleted by the operator since: forgotten.
+                None => {}
+                Some(s)
+                    if s.origin == Origin::Api && etag(&s.resource.to_json(s.origin)) == *tag =>
+                {
+                    set.remove(&key);
+                }
+                Some(_) => {
+                    kept.push(name.clone());
+                    owned.push((name.clone(), tag.clone()));
+                }
+            }
+        }
+        let mut exceptions = Vec::new();
+        let mut missing = Vec::new();
+        for resource in derived {
+            let key = (resource.kind(), resource.name().to_owned());
+            if kept.contains(&key.1) || exceptions.iter().any(|(k, _)| *k == key) {
+                continue;
+            }
+            if set.contains_key(&key) {
+                kept.push(key.1);
+                continue;
+            }
+            // The event names the site and configs it ran under; one renamed
+            // or deleted since cannot be scoped to, so say which.
+            for (kind, name, path) in resource.references() {
+                if !set.contains_key(&(kind, name.to_owned())) {
+                    missing.push(ValidationError {
+                        kind: Some(Kind::Exception),
+                        name: Some(key.1.clone()),
+                        path,
+                        message: format!(
+                            "the event ran under {} {name:?}, which no longer exists, so no exception can be scoped to it; label without create_exception, or write the exception by hand",
+                            kind.as_str()
+                        ),
+                        file: None,
+                        line: None,
+                    });
+                }
+            }
+            let json = resource.to_json(Origin::Api);
+            owned.push((key.1.clone(), etag(&json)));
+            set.insert(
+                key.clone(),
+                Stored {
+                    resource,
+                    origin: Origin::Api,
+                    source: None,
+                },
+            );
+            exceptions.push((key, json));
+        }
+        if !missing.is_empty() {
+            return Err(WriteError::Invalid(missing));
+        }
+        let result = self.commit(&mut inner, set, Cause::Label, None, dry_run, false)?;
+        Ok(Labelled {
+            result,
+            exceptions: exceptions.into_iter().map(|(_, v)| v).collect(),
+            kept,
+            owned,
+        })
     }
 
     /// Deletes one api-origin resource (`DELETE`).

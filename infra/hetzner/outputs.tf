@@ -16,7 +16,7 @@ output "ssh_config" {
     for name, s in hcloud_server.this : <<-EOT
     Host ${name}
       HostName ${local.servers[name].public ? s.ipv4_address : local.servers[name].ip}
-      User shrike
+      User ops
       IdentityFile ${trimsuffix(var.ssh_public_key_path, ".pub")}
       IdentitiesOnly yes
       ProxyJump ${local.servers[name].public ? "none" : "shrike-bastion"}

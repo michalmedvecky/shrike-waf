@@ -115,5 +115,6 @@ cargo test -p shriked
   load, invalid config, slow engine, panicking engine);
 - `tests/binary.rs`: the built binary with `SIGHUP`, `SIGTERM`, its log
   output and its generated API token;
-- `tests/api.rs`: every non-event operation of the admin API, each response
-  checked against `openapi.yaml` by `tests/contract`.
+- `tests/api.rs`: every operation of the admin API, the event operations
+  included, each response checked against `openapi.yaml` by
+  `tests/contract`.

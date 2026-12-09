@@ -4,9 +4,12 @@
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
+
+use shrike_events::EventStore;
 
 use crate::metrics::Encoder;
 
@@ -198,6 +201,35 @@ pub struct Engine {
     pub version: String,
 }
 
+/// What a label call asks of the configuration (C3 `labelEvent`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelChange {
+    /// The exceptions derived from the event, in the C3 `Exception` shape
+    /// (without `origin`); empty when the label creates none.
+    pub derived: Vec<Value>,
+    /// The exceptions earlier labels of the event created: name and `ETag`
+    /// when created.
+    pub previous: Vec<(String, String)>,
+}
+
+/// What a label call did to the configuration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LabelWritten {
+    /// The write result (exceptions created, updated or deleted).
+    pub result: WriteResult,
+    /// The derived exceptions created or replaced, as stored (or as they
+    /// would be, for a dry run).
+    pub exceptions: Vec<Value>,
+    /// Exceptions left unchanged because the operator owns them: earlier
+    /// labels' exceptions edited since, and existing exceptions with a
+    /// derived exception's name that no label of this event created.
+    pub kept: Vec<String>,
+    /// The event's new bookkeeping: name and current `ETag` of each
+    /// exception this event's labels own or created and the operator
+    /// edited since.
+    pub owned: Vec<(String, String)>,
+}
+
 /// The daemon as the API sees it.
 ///
 /// Methods that change or read the configuration may block (they take the
@@ -269,4 +301,22 @@ pub trait Backend: Send + Sync + 'static {
     /// Writes the daemon's metrics that are not in the registry the
     /// server was given (gauges read at scrape time).
     fn metrics(&self, enc: &mut Encoder);
+
+    /// The event store (C7), for the event endpoints; `None` when the
+    /// daemon runs without one or it is off (the endpoints then answer
+    /// `500`).
+    fn events(&self) -> Option<Arc<EventStore>>;
+
+    /// The configuration side of a label call, under the configuration
+    /// lock: each exception in `previous` whose current `ETag` (see
+    /// [`crate::etag`]) still equals the recorded one is replaced by the
+    /// derived exception of the same name or deleted; any other existing
+    /// exception with a derived name is kept unchanged; the remaining
+    /// derived exceptions are created. All of it is one change set (one
+    /// revision, cause `label`).
+    fn label_exceptions(
+        &self,
+        change: LabelChange,
+        dry_run: bool,
+    ) -> Result<LabelWritten, WriteError>;
 }

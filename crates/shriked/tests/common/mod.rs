@@ -218,6 +218,11 @@ pub fn encode(frame: &Frame<'_>) -> Vec<u8> {
 
 /// REQ_HEADERS for `GET /index.html` (or with a body) on `site`.
 pub fn req_headers(stream: u64, site: &str, has_body: bool) -> Vec<u8> {
+    req_headers_to(stream, site, has_body, b"/index.html?q=SECRET-MARKER")
+}
+
+/// [`req_headers`] with another request target.
+pub fn req_headers_to(stream: u64, site: &str, has_body: bool, target: &[u8]) -> Vec<u8> {
     let pairs: [(&[u8], &[u8]); 2] = [(b"Host", b"example.com"), (b"User-Agent", b"test")];
     encode(&Frame {
         stream_id: stream,
@@ -230,7 +235,7 @@ pub fn req_headers(stream: u64, site: &str, has_body: bool) -> Vec<u8> {
             server_port: 443,
             http_version: HttpVersion::Http11,
             method: if has_body { b"POST" } else { b"GET" },
-            target: b"/index.html?q=SECRET-MARKER",
+            target,
             content_length: if has_body { None } else { Some(0) },
             headers: Headers::from_pairs(&pairs),
         }),
@@ -348,6 +353,59 @@ impl Connector {
     pub async fn get(&mut self, stream: u64, site: &str) -> In {
         self.send(&req_headers(stream, site, false)).await;
         self.recv().await
+    }
+
+    /// Sends one GET of `target` and returns its verdict.
+    pub async fn get_target(&mut self, stream: u64, site: &str, target: &[u8]) -> In {
+        self.send(&req_headers_to(stream, site, false, target))
+            .await;
+        self.recv().await
+    }
+
+    /// Sends one request with `headers` (beside `Host`) and, if given, a
+    /// body in one frame when the daemon asks for it; returns the verdict.
+    pub async fn request(
+        &mut self,
+        stream: u64,
+        site: &str,
+        method: &[u8],
+        target: &[u8],
+        headers: &[(&[u8], &[u8])],
+        body: Option<&[u8]>,
+    ) -> In {
+        let mut pairs: Vec<(&[u8], &[u8])> = vec![(b"Host", b"example.com")];
+        pairs.extend_from_slice(headers);
+        self.send(&encode(&Frame {
+            stream_id: stream,
+            payload: Payload::ReqHeaders(ReqHeaders {
+                no_body: body.is_none(),
+                tls: false,
+                site: site.as_bytes(),
+                peer: Some("192.0.2.1:50000".parse().unwrap()),
+                client: Some("198.51.100.7:50001".parse().unwrap()),
+                server_port: 443,
+                http_version: HttpVersion::Http11,
+                method,
+                target,
+                content_length: Some(body.map_or(0, |b| b.len() as u64)),
+                headers: Headers::from_pairs(&pairs),
+            }),
+        }))
+        .await;
+        let first = self.recv().await;
+        match (body, &first) {
+            (
+                Some(b),
+                In::Verdict {
+                    action: proto::Action::NeedBody,
+                    ..
+                },
+            ) => {
+                self.send(&req_body(stream, b, true)).await;
+                self.recv().await
+            }
+            _ => first,
+        }
     }
 }
 
