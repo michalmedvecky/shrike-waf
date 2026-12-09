@@ -163,6 +163,9 @@ the product owner and the architect.
     become exceptions. The path match uses the decoded path the event record
     stores (C7); if it has a `.` or `..` segment or is not valid UTF-8, no
     exception is created and `exception_outcome` is `path_not_matchable`.
+    Exceptions a label created stay when retention deletes the event; with
+    the event's bookkeeping gone, they then behave as operator-owned (no
+    later label can replace or remove them).
 12. **Event decisions are per engine entry and phase.** Spec 3.4 has one
     decision per phase, so each entry carries `phase`, wraps the core
     `Decision` and has `failure_reason` when the engine produced none.
@@ -171,9 +174,15 @@ the product owner and the architect.
     `null` for address family 0 (a web server on a Unix socket). The
     `client` filter (IP or CIDR) and `group_by=client` use `address` only.
 14. **Redaction in the API (6.7).** A redacted header has `value: null` and
-    `redacted_bytes`; `target` is redacted like other parameters; bytes that
-    may not be UTF-8 use `_base64` fields (body prefix, header values, field
-    names), per the conventions' "Binary data" rule.
+    `redacted_bytes`; `target` is redacted like other parameters, with the
+    placeholder `__redacted_<n>__`; bytes that may not be UTF-8 use
+    `_base64` fields (body prefix, method, target, header names and values,
+    field names, summary group keys), per the conventions' "Binary data"
+    rule. The `path` filter and `group_by=path` work on the stored,
+    redacted target bytes. A finding whose
+    field is not readable in the event carries an evidence window
+    (`evidence_base64`, `evidence_offset`). The rules are contract C7
+    ([events.md](../events.md)).
 15. **An event's `site` is the Site that handled the request**, after the
     fallback to `default` (6.3 rule 4), so derived exceptions reference an
     existing Site.
@@ -213,6 +222,10 @@ the product owner and the architect.
   point 1. Team 1 implements the seeding in W6; packaging (C9) installs the
   defaults file.
 - Host check only for a loopback listen address (12.1), point 19.
+- Event additions from C7, point 14: `_base64` twins for `method`, `target`
+  and header names (so `method` and `target` are no longer always present),
+  the flag `body_withheld`, and the finding evidence fields. Approved by the
+  product owner with the merge of PR #74 (2026-12-09).
 
 ## Open points
 
@@ -224,8 +237,6 @@ the product owner and the architect.
   decided with team 1.
 - **Third origin in M5.** Spec 15.5 calls it `control-plane`; the
   conventions require `snake_case` (`control_plane`). To settle before M5.
-- **Redaction placeholder.** The text that replaces a redacted parameter in
-  `target` and the body belongs to the event record contract (C7, team 1).
 - **Dot segments in the normaliser.** Point 10 relies on the `path` field
   keeping `.` and `..` segments visible; to confirm with team 1 for spec 3.2.
 - **Lists have no filters** (for example exceptions by site). Additive later

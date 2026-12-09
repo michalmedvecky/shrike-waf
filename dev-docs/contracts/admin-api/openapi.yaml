@@ -1952,8 +1952,11 @@ components:
       in: query
       required: false
       description: |
-        Only events whose `target`, up to its query, starts with this prefix,
-        compared byte for byte on the target as received (not decoded).
+        Only events whose stored target (after redaction, contract C7), up
+        to its query, starts with this prefix, compared byte for byte (not
+        decoded). The prefix is the parameter's bytes after the usual URL
+        decoding of the query string, so a non-UTF-8 prefix can be sent
+        percent-encoded.
       schema:
         type: string
         minLength: 1
@@ -1971,7 +1974,9 @@ components:
           decision (verdict not `pass`, or at least one finding); otherwise
           the empty string. Reasons of `pass` decisions without findings
           are never counted.
-        - `path`: the target up to its query, as received.
+        - `path`: the stored target (after redaction, contract C7) up to
+          its query, as bytes; a key that is not valid UTF-8 is returned as
+          `key_base64`.
         - `client`: `client.address` (without port); the empty string when
           there is no client address.
         - `site`: the event's `site`.
@@ -2997,7 +3002,54 @@ components:
         The decisions with their findings are included, so a listing shows
         which field triggered and why.
       type: object
-      required: [id, time, site, client, peer, method, target, decisions, action, status, enforced_by, failure_reason, duration_ms, revision, flags, label]
+      # Exactly one of method and method_base64, and of target and
+      # target_base64, is present (conventions "Binary data"): the not
+      # clause forbids both of a pair and neither of a pair.
+      required: [id, time, site, client, peer, decisions, action, status, enforced_by, failure_reason, duration_ms, revision, flags, label]
+      not:
+        anyOf:
+          - type: object
+            additionalProperties: true
+            properties:
+              method: true
+              method_base64: true
+            required: [method, method_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              target: true
+              target_base64: true
+            required: [target, target_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              method: true
+              method_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    method: true
+                  required: [method]
+                - type: object
+                  properties:
+                    method_base64: true
+                  required: [method_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              target: true
+              target_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    target: true
+                  required: [target]
+                - type: object
+                  properties:
+                    target_base64: true
+                  required: [target_base64]
       properties:
         id:
           $ref: '#/components/schemas/Ulid'
@@ -3023,13 +3075,24 @@ components:
             - $ref: '#/components/schemas/SocketAddress'
             - type: 'null'
         method:
+          description: The request method as received, when it is valid UTF-8; otherwise `method_base64` is present instead.
           type: string
+        method_base64:
+          description: The request method's bytes, when they are not valid UTF-8.
+          type: string
+          contentEncoding: base64
         target:
           description: |
             The request target (path and query) as received, after
-            redaction: the values of query parameters whose names match the
-            redaction rules (spec 6.7) are replaced by the placeholder.
+            redaction: the values of query parameters with a sensitive name
+            are replaced by the placeholder `__redacted_<n>__` (contract C7).
+            Present when the redacted target is valid UTF-8; otherwise
+            `target_base64` is present instead.
           type: string
+        target_base64:
+          description: The redacted request target's bytes, when they are not valid UTF-8.
+          type: string
+          contentEncoding: base64
         decisions:
           description: One entry per engine entry and phase that ran, in the order they ran.
           type: array
@@ -3062,15 +3125,17 @@ components:
           description: |
             Flags of the transaction. Known values: `partial_parse` (the
             normaliser hit a limit), `would_block` (an engine in `detect`
-            mode returned `block`), `sampled` (stored by clean sampling).
-            More may be added; clients ignore unknown flags.
+            mode returned `block`), `sampled` (stored by clean sampling),
+            `body_withheld` (the body could not be redacted, so its prefix
+            is not stored; contract C7). More may be added; clients ignore
+            unknown flags.
           type: array
           items:
             type: string
         label:
           $ref: '#/components/schemas/Label'
     Event:
-      description: One event in full (spec 6.7). Redaction has already been applied.
+      description: One event in full (spec 6.7). Redaction has already been applied (contract C7). This is also the record of `shriked events export`.
       allOf:
         - $ref: '#/components/schemas/EventListItem'
         - type: object
@@ -3098,16 +3163,63 @@ components:
           maximum: 65535
     Header:
       description: |
-        One request header. Exactly one of `value` and `value_base64` is
-        present. `value` is the text when the bytes are valid UTF-8;
-        `value_base64` carries any other bytes. A redacted header (spec 6.7)
-        has `value: null` and `redacted_bytes`, the original length, so
+        One request header. Exactly one of `name` and `name_base64` is
+        present, and exactly one of `value` and `value_base64`. `name` and
+        `value` are the text when the bytes are valid UTF-8; the `_base64`
+        twins carry any other bytes. A redacted header (spec 6.7, contract
+        C7) has `value: null` and `redacted_bytes`, the original length, so
         clients can tell it from a real value.
       type: object
-      required: [name]
+      not:
+        anyOf:
+          - type: object
+            additionalProperties: true
+            properties:
+              name: true
+              name_base64: true
+            required: [name, name_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              value: true
+              value_base64: true
+            required: [value, value_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              name: true
+              name_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    name: true
+                  required: [name]
+                - type: object
+                  properties:
+                    name_base64: true
+                  required: [name_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              value: true
+              value_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    value: true
+                  required: [value]
+                - type: object
+                  properties:
+                    value_base64: true
+                  required: [value_base64]
       properties:
         name:
           type: string
+        name_base64:
+          type: string
+          contentEncoding: base64
         value:
           type: [string, 'null']
         value_base64:
@@ -3131,7 +3243,7 @@ components:
           format: int64
           minimum: 0
         prefix_base64:
-          description: The first `events.capture_body_bytes` bytes of the body after redaction, base64. Empty when there is no body.
+          description: The first `events.capture_body_bytes` bytes of the body after redaction, base64. Empty when there is no body, or when the body could not be redacted (flag `body_withheld`, contract C7).
           type: string
           contentEncoding: base64
     EngineDecision:
@@ -3192,9 +3304,18 @@ components:
             minLength: 1
             maxLength: 64
     Finding:
-      description: What triggered a decision.
+      description: |
+        What triggered a decision. In an event, `evidence_base64` and
+        `evidence_offset` are present together when the field's value is
+        not readable in full in the event (redacted, in a withheld body, or
+        beyond the body prefix): at most 256 bytes of the field's decoded
+        value around `range` (spec 6.7, contract C7). Never on class
+        `budget`.
       type: object
       required: [field, class, score, range]
+      dependentRequired:
+        evidence_base64: [evidence_offset]
+        evidence_offset: [evidence_base64]
       properties:
         field:
           $ref: '#/components/schemas/FieldRef'
@@ -3209,6 +3330,15 @@ components:
           $ref: '#/components/schemas/Score'
         range:
           $ref: '#/components/schemas/ByteRange'
+        evidence_base64:
+          description: The evidence window of the field's decoded value, base64.
+          type: string
+          contentEncoding: base64
+          maxLength: 344
+        evidence_offset:
+          description: Where the evidence window starts in the field's decoded value, in bytes.
+          type: integer
+          minimum: 0
     ByteRange:
       description: |
         A half-open byte range `[start, end)` in the field's decoded value;
@@ -3250,13 +3380,45 @@ components:
           type: integer
           minimum: 0
     EventGroup:
-      description: One group of a summary.
+      description: |
+        One group of a summary. Exactly one of `key` (valid UTF-8) and
+        `key_base64` (any other bytes, conventions "Binary data") is
+        present; only `group_by=path` can produce `key_base64`.
       type: object
-      required: [key, count]
+      required: [count]
+      # Exactly one of key and key_base64: the not clause forbids both and
+      # neither, as in EventListItem.
+      not:
+        anyOf:
+          - type: object
+            additionalProperties: true
+            properties:
+              key: true
+              key_base64: true
+            required: [key, key_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              key: true
+              key_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    key: true
+                  required: [key]
+                - type: object
+                  properties:
+                    key_base64: true
+                  required: [key_base64]
       properties:
         key:
           description: The value of the grouping dimension.
           type: string
+        key_base64:
+          description: The value of the grouping dimension, when its bytes are not valid UTF-8.
+          type: string
+          contentEncoding: base64
         count:
           type: integer
           minimum: 0

@@ -52,8 +52,17 @@ differences") becomes a new case here.
 | `partial_parse` | The expected flag. |
 | `fields` | The expected fields, in order. `kind` is the location kind name, `kind_id` its fixed numeric id (C1 `LocationKind::as_u8`, shared with the model's location tokens); `name`, `raw` and `decoded` are bytes. |
 
+**Spans (C5 G13, added with W7a).** Each field also gets a `span` key:
+`{"source": "target"}`, `{"source": "body"}` or
+`{"source": "header", "header": i}` (`i` the header's index in
+`request.headers`, skipped headers counted), plus `"raw": [start, end]`, the
+byte range of the field's raw bytes in that source, and for `json_name` and
+`multipart_filename` fields `"value": [start, end]` (C5 "Raw spans"). Ranges
+are half-open byte offsets. The Rust test checks spans; the Python test
+ignores them until the bindings expose spans.
+
 A test of a case checks that normalising the request gives exactly `fields`
-(all five keys, in order) and `partial_parse`, and that
+(all five keys, and `span` in the Rust test, in order) and `partial_parse`, and that
 `decode(kind, raw) == decoded` for every field. The Rust test also checks
 that a transaction that gets the body after its headers view was built ends
 with the same view.

@@ -31,6 +31,19 @@ package_upgrade: false
 %{ endif ~}
 
 write_files:
+  # The private network interface is often hot-plugged after cloud-init
+  # has written the network config, and then stays down. Configure every
+  # en* interface (eth0 keeps its name) with DHCP; runcmd applies it.
+  - path: /etc/netplan/60-shrike-private.yaml
+    permissions: "0600"
+    content: |
+      network:
+        version: 2
+        ethernets:
+          shrike-private:
+            match:
+              name: "en*"
+            dhcp4: true
   - path: /etc/ssh/sshd_config.d/10-shrike.conf
     content: |
       PermitRootLogin no
@@ -50,6 +63,7 @@ write_files:
 %{ endif ~}
 
 runcmd:
+  - netplan apply
   - systemctl try-reload-or-restart ssh
 %{ if role == "ref" ~}
   # Nothing else may run during a measurement (dev-docs/bench.md): the
