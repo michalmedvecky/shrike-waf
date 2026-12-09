@@ -224,13 +224,18 @@ the product owner and the architect.
 - Host check only for a loopback listen address (12.1), point 19.
 - Event additions from C7, point 14: `_base64` twins for `method`, `target`
   and header names (so `method` and `target` are no longer always present),
-  the flag `body_withheld`, and the finding evidence fields.
+  the flag `body_withheld`, and the finding evidence fields. Approved by the
+  product owner with the merge of PR #74 (2026-12-09).
 
 ## Open points
 
-- **Client generation smoke tests** (Go and Rust) are deferred to X8, which
-  picks the generators. If a generator cannot handle a construct used here,
-  X8 proposes a contract change before W6 depends on it.
+- ~~**Client generation smoke tests** (Go and Rust)~~ Done in X8: the Rust
+  client (`crates/shrike-admin-client`) and the Go client
+  (`controlplane/adminapi`) are generated from this file, every example here
+  is decoded by the Rust client's tests and validated by the contract suite's
+  self-tests (`controlplane/contracttest`), and `scripts/check clients` fails
+  when the committed clients are stale. Generator choices and the constructs
+  they drop are recorded in `dev-docs/decisions/0010-admin-api-clients.md`.
 - **Total size of uploaded artifacts.** Each upload is capped, but the store
   as a whole is not; a cap and its problem type (`413` or `507`) are to be
   decided with team 1.

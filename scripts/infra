@@ -234,6 +234,16 @@ wait_ready() {
         2) echo "infra: cloud-init on $1 finished with warnings (cloud-init status --long)" >&2 ;;
         *) rssh "$1" 'cloud-init status --long' >&2 || true; die "cloud-init failed on $1" ;;
     esac
+    # The private interface can appear after cloud-init ran netplan; apply
+    # it again until the private address is up.
+    ip="$(server_field "$1" private_ip)"
+    i=0
+    until rssh "$1" "ip -4 -o addr | grep -qF ' $ip/'"; do
+        i=$((i + 1))
+        [ "$i" -le 12 ] || die "$1 has no private address $ip after 1 minute"
+        rssh "$1" 'sudo netplan apply' >/dev/null 2>&1 || true
+        sleep 5
+    done
 }
 
 # Field $2 of server $1 from the `servers` output.

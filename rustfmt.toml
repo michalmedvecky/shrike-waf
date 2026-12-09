@@ -1,0 +1,4 @@
+# rustfmt settings for the whole repository. Explicit so that a personal
+# ~/.config/rustfmt/rustfmt.toml cannot change how files are formatted
+# (scripts/generate-clients formats generated.rs with this file).
+edition = "2024"
