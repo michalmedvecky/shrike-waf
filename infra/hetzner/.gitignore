@@ -1,0 +1,7 @@
+# Local state, plans and provider downloads. Never commit state: it holds
+# server addresses and the rendered cloud-init.
+/state/
+/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan

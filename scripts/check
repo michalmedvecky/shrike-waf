@@ -4,6 +4,7 @@
 # Usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]
 #        scripts/check openapi    (admin API lint; needs Node.js and npm)
 #        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
+#        scripts/check infra      (OpenTofu of infra/hetzner; needs tofu)
 #        scripts/check fuzz [seconds per target] [target...]
 #                          (targets: decode roundtrip normalise_request
 #                          normalise_json normalise_multipart; default all)
@@ -123,6 +124,19 @@ openapi() {
         tools/openapi/node_modules/.bin/redocly lint \
         --config dev-docs/contracts/admin-api/redocly.yaml \
         dev-docs/contracts/admin-api/openapi.yaml
+}
+
+infra() {
+    # OpenTofu for the ephemeral Hetzner machines (infra/hetzner). Needs
+    # OpenTofu (`tofu`; CI pins the version), so it is not part of `all`.
+    # No credentials and no cloud access: providers come from the committed
+    # lock file, the backend is not initialised.
+    d=infra/hetzner
+    tofu -chdir="$d" init -backend=false -input=false -lockfile=readonly >/dev/null
+    tofu -chdir="$d" fmt -check -recursive -diff
+    tofu -chdir="$d" validate
+    sh -n scripts/infra
+    if command -v shellcheck >/dev/null; then shellcheck scripts/infra; fi
 }
 
 FUZZ_TARGETS="decode roundtrip normalise_request normalise_json normalise_multipart"
@@ -311,7 +325,7 @@ fuzz_cmin() {
 
 usage() {
     echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]" >&2
-    echo "       scripts/check openapi|manifest" >&2
+    echo "       scripts/check openapi|manifest|infra" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
     echo "       scripts/check deny-prep" >&2
@@ -333,6 +347,7 @@ case "${1:-all}" in
     deny-prep) deny_prep ;;
     openapi) openapi ;;
     manifest) manifest ;;
+    infra) infra ;;
     nginx) nginx ;;
     nginx-asan) nginx_asan ;;
     *) usage ;;

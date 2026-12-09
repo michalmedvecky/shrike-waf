@@ -1,0 +1,69 @@
+#cloud-config
+# Rendered by main.tf for role "${role}".
+
+users:
+  - name: shrike
+    shell: /bin/bash
+    groups: [sudo]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "${ssh_public_key}"
+
+disable_root: true
+ssh_pwauth: false
+manage_etc_hosts: true
+
+%{ if internet ~}
+package_update: true
+%{ if role == "ref" ~}
+# nginx 1.24.0 from Ubuntu 24.04: the version the bench module is built for.
+packages: [nginx, curl]
+%{ endif ~}
+%{ if role == "bastion" ~}
+# Serves time to the attack lab, which has no other time source.
+packages: [chrony]
+%{ endif ~}
+%{ else ~}
+# No route to the internet: nothing to update or install.
+package_update: false
+package_upgrade: false
+%{ endif ~}
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-shrike.conf
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+%{ if role == "bastion" ~}
+  - path: /etc/chrony/conf.d/shrike.conf
+    content: |
+      allow ${network_range}
+%{ endif ~}
+%{ if role == "attack" ~}
+  - path: /etc/systemd/timesyncd.conf.d/shrike.conf
+    content: |
+      [Time]
+      NTP=${bastion_ip}
+      FallbackNTP=
+%{ endif ~}
+
+runcmd:
+  - systemctl try-reload-or-restart ssh
+%{ if role == "ref" ~}
+  # Nothing else may run during a measurement (dev-docs/bench.md): the
+  # bench starts its own nginx, and apt timers stay off for the short life
+  # of the server.
+  - systemctl disable --now nginx apt-daily.timer apt-daily-upgrade.timer unattended-upgrades
+%{ endif ~}
+%{ if role == "bastion" ~}
+  - systemctl restart chrony
+%{ endif ~}
+%{ if role == "attack" ~}
+  # No DNS resolver: DNS is an exfiltration path (infra/hetzner/README.md).
+  - systemctl disable --now systemd-resolved
+  - rm -f /etc/resolv.conf
+  - printf '# No resolver on the attack lab (infra/hetzner/README.md).\n' > /etc/resolv.conf
+  - systemctl restart systemd-timesyncd
+%{ endif ~}

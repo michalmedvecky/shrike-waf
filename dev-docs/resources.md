@@ -47,6 +47,7 @@ Known limits:
 | Reference machine to spec 11.4 (8 dedicated vCPUs with AVX2, 16 GB, nothing else running) | P2 (W9 gate run) | Performance gates P2, P3 | Open; the ref pair is used until then |
 | Self-hosted runners on the ref pair and the DGX Spark | P2 | Nightly benchmark and ARM64 runs (X5) | Ref pair ready, runners not registered yet |
 | DGX Spark job access and an encrypted volume for live data | P4 (W10) | Training, spec 10.5 | Requested 2026-12-02 |
+| Ephemeral Hetzner Cloud machines, created per run and destroyed after: reference pair (2 × CCX33) for the gate run, benign lab, attack lab without public IP, Object Storage for recordings ([infra/hetzner](../infra/hetzner/README.md), [#68](https://github.com/michalmedvecky/shrike-waf/issues/68)) | P2 (W9 gate run), X13, attack lab (#22) | Reference machine to spec 11.4; traffic recording | Project `shrike-dev` and bucket `shrike-dev` (nbg1) exist; credentials received 2026-12-09 and checked with a read-only plan. Nothing is created until the product owner gives the go for a run. About $20 a month at the usage in #68. Credentials stay in the product owner's `hcloud.env` and `s3.env` outside the repository |
 
 Self-hosted runners are only ever used for trusted workflows (pushes to
 `main`, schedules, and manual runs), never for pull requests from forks.
