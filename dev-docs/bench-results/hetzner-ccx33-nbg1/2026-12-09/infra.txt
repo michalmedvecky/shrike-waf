@@ -1,0 +1,5 @@
+provider: Hetzner Cloud
+location: nbg1
+shrike-ref-a: ccx33
+shrike-ref-b: ccx33
+image: ubuntu-24.04
