@@ -13,14 +13,14 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
-  {"kind": "json_name", "kind_id": 8, "name": "[\"a.b\"]", "raw": "a.b", "decoded": "a.b"},
-  {"kind": "json_name", "kind_id": 8, "name": "[\"a.b\"].c", "raw": "c", "decoded": "c"},
-  {"kind": "json", "kind_id": 7, "name": "[\"a.b\"].c", "raw": "1", "decoded": "1"},
-  {"kind": "json_name", "kind_id": 8, "name": "[\"\"]", "raw": "", "decoded": ""},
-  {"kind": "json", "kind_id": 7, "name": "[\"\"]", "raw": "2", "decoded": "2"},
-  {"kind": "json_name", "kind_id": 8, "name": "[\"q\\\"[\"]", "raw": "q\\\"[", "decoded": "q\"["},
-  {"kind": "json", "kind_id": 7, "name": "[\"q\\\"[\"]", "raw": "3", "decoded": "3"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api", "span": {"source": "target", "raw": [0, 4]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json", "span": {"source": "header", "header": 0, "raw": [0, 16]}},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"a.b\"]", "raw": "a.b", "decoded": "a.b", "span": {"source": "body", "raw": [2, 5], "value": [7, 16]}},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"a.b\"].c", "raw": "c", "decoded": "c", "span": {"source": "body", "raw": [9, 10], "value": [12, 15]}},
+  {"kind": "json", "kind_id": 7, "name": "[\"a.b\"].c", "raw": "1", "decoded": "1", "span": {"source": "body", "raw": [13, 14]}},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"\"]", "raw": "", "decoded": "", "span": {"source": "body", "raw": [18, 18], "value": [20, 23]}},
+  {"kind": "json", "kind_id": 7, "name": "[\"\"]", "raw": "2", "decoded": "2", "span": {"source": "body", "raw": [21, 22]}},
+  {"kind": "json_name", "kind_id": 8, "name": "[\"q\\\"[\"]", "raw": "q\\\"[", "decoded": "q\"[", "span": {"source": "body", "raw": [25, 29], "value": [31, 34]}},
+  {"kind": "json", "kind_id": 7, "name": "[\"q\\\"[\"]", "raw": "3", "decoded": "3", "span": {"source": "body", "raw": [32, 33]}}
  ]
 }

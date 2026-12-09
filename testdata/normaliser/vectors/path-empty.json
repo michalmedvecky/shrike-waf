@@ -11,6 +11,6 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "", "decoded": ""}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "", "decoded": "", "span": {"source": "target", "raw": [0, 0]}}
  ]
 }

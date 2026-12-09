@@ -13,8 +13,8 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
-  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\r\n--XyZ \nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--XyZ--", "decoded": "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\r\n--XyZ \nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--XyZ--"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload", "span": {"source": "target", "raw": [0, 7]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ", "span": {"source": "header", "header": 0, "raw": [0, 33]}},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\r\n--XyZ \nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--XyZ--", "decoded": "--XyZ\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\n\r\nhello\r\n--XyZ \nContent-Disposition: form-data; name=\"q\"\r\n\r\n' OR 1=1--\r\n--XyZ--", "span": {"source": "body", "raw": [0, 146]}}
  ]
 }

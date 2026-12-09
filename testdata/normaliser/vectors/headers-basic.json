@@ -29,12 +29,12 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
-  {"kind": "header", "kind_id": 3, "name": "User-Agent", "raw": "Mozilla/5.0", "decoded": "Mozilla/5.0"},
-  {"kind": "header", "kind_id": 3, "name": "Accept", "raw": "*/*", "decoded": "*/*"},
-  {"kind": "header", "kind_id": 3, "name": "Referer", "raw": "http://x/?q=%27", "decoded": "http://x/?q='"},
-  {"kind": "header", "kind_id": 3, "name": "x-custom", "raw": "a+b", "decoded": "a+b"},
-  {"kind": "header", "kind_id": 3, "name": "X-Dup", "raw": "1", "decoded": "1"},
-  {"kind": "header", "kind_id": 3, "name": "X-Dup", "raw": "2", "decoded": "2"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "header", "kind_id": 3, "name": "User-Agent", "raw": "Mozilla/5.0", "decoded": "Mozilla/5.0", "span": {"source": "header", "header": 1, "raw": [0, 11]}},
+  {"kind": "header", "kind_id": 3, "name": "Accept", "raw": "*/*", "decoded": "*/*", "span": {"source": "header", "header": 2, "raw": [0, 3]}},
+  {"kind": "header", "kind_id": 3, "name": "Referer", "raw": "http://x/?q=%27", "decoded": "http://x/?q='", "span": {"source": "header", "header": 12, "raw": [0, 15]}},
+  {"kind": "header", "kind_id": 3, "name": "x-custom", "raw": "a+b", "decoded": "a+b", "span": {"source": "header", "header": 13, "raw": [0, 3]}},
+  {"kind": "header", "kind_id": 3, "name": "X-Dup", "raw": "1", "decoded": "1", "span": {"source": "header", "header": 14, "raw": [0, 1]}},
+  {"kind": "header", "kind_id": 3, "name": "X-Dup", "raw": "2", "decoded": "2", "span": {"source": "header", "header": 15, "raw": [0, 1]}}
  ]
 }

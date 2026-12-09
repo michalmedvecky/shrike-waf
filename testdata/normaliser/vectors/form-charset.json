@@ -13,9 +13,9 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded; charset=ibm037", "decoded": "application/x-www-form-urlencoded; charset=ibm037"},
-  {"kind": "form_name", "kind_id": 6, "name": {"hex": "81"}, "raw": {"hex": "81"}, "decoded": {"hex": "81"}},
-  {"kind": "form", "kind_id": 5, "name": {"hex": "81"}, "raw": {"hex": "f1"}, "decoded": {"hex": "f1"}}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded; charset=ibm037", "decoded": "application/x-www-form-urlencoded; charset=ibm037", "span": {"source": "header", "header": 0, "raw": [0, 49]}},
+  {"kind": "form_name", "kind_id": 6, "name": {"hex": "81"}, "raw": {"hex": "81"}, "decoded": {"hex": "81"}, "span": {"source": "body", "raw": [0, 1]}},
+  {"kind": "form", "kind_id": 5, "name": {"hex": "81"}, "raw": {"hex": "f1"}, "decoded": {"hex": "f1"}, "span": {"source": "body", "raw": [2, 3]}}
  ]
 }

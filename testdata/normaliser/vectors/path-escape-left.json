@@ -11,6 +11,6 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/health/%2525252e%2525252e/admin", "decoded": "/health/%2e%2e/admin"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/health/%2525252e%2525252e/admin", "decoded": "/health/%2e%2e/admin", "span": {"source": "target", "raw": [0, 32]}}
  ]
 }

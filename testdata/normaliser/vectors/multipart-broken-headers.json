@@ -13,10 +13,10 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
-  {"kind": "multipart_name", "kind_id": 12, "name": "a", "raw": "a", "decoded": "a"},
-  {"kind": "multipart", "kind_id": 9, "name": "a", "raw": "1", "decoded": "1"},
-  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "--XyZ\r\nbroken line\r\n\r\n2\r\n--XyZ--", "decoded": "--XyZ\r\nbroken line\r\n\r\n2\r\n--XyZ--"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload", "span": {"source": "target", "raw": [0, 7]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ", "span": {"source": "header", "header": 0, "raw": [0, 33]}},
+  {"kind": "multipart_name", "kind_id": 12, "name": "a", "raw": "a", "decoded": "a", "span": {"source": "body", "raw": [44, 45]}},
+  {"kind": "multipart", "kind_id": 9, "name": "a", "raw": "1", "decoded": "1", "span": {"source": "body", "raw": [49, 50]}},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "--XyZ\r\nbroken line\r\n\r\n2\r\n--XyZ--", "decoded": "--XyZ\r\nbroken line\r\n\r\n2\r\n--XyZ--", "span": {"source": "body", "raw": [52, 84]}}
  ]
 }

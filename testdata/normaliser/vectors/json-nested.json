@@ -13,19 +13,19 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
-  {"kind": "json_name", "kind_id": 8, "name": "user", "raw": "user", "decoded": "user"},
-  {"kind": "json_name", "kind_id": 8, "name": "user.name", "raw": "name", "decoded": "name"},
-  {"kind": "json", "kind_id": 7, "name": "user.name", "raw": "O'Brien", "decoded": "O'Brien"},
-  {"kind": "json_name", "kind_id": 8, "name": "user.tags", "raw": "tags", "decoded": "tags"},
-  {"kind": "json", "kind_id": 7, "name": "user.tags[0]", "raw": "a", "decoded": "a"},
-  {"kind": "json", "kind_id": 7, "name": "user.tags[1]", "raw": "b", "decoded": "b"},
-  {"kind": "json_name", "kind_id": 8, "name": "user.age", "raw": "age", "decoded": "age"},
-  {"kind": "json_name", "kind_id": 8, "name": "user.ok", "raw": "ok", "decoded": "ok"},
-  {"kind": "json_name", "kind_id": 8, "name": "user.n", "raw": "n", "decoded": "n"},
-  {"kind": "json_name", "kind_id": 8, "name": "user.address", "raw": "address", "decoded": "address"},
-  {"kind": "json_name", "kind_id": 8, "name": "user.address[0].city", "raw": "city", "decoded": "city"},
-  {"kind": "json", "kind_id": 7, "name": "user.address[0].city", "raw": "X", "decoded": "X"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api", "span": {"source": "target", "raw": [0, 4]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json", "span": {"source": "header", "header": 0, "raw": [0, 16]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user", "raw": "user", "decoded": "user", "span": {"source": "body", "raw": [2, 6], "value": [8, 95]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user.name", "raw": "name", "decoded": "name", "span": {"source": "body", "raw": [10, 14], "value": [16, 25]}},
+  {"kind": "json", "kind_id": 7, "name": "user.name", "raw": "O'Brien", "decoded": "O'Brien", "span": {"source": "body", "raw": [17, 24]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user.tags", "raw": "tags", "decoded": "tags", "span": {"source": "body", "raw": [27, 31], "value": [33, 42]}},
+  {"kind": "json", "kind_id": 7, "name": "user.tags[0]", "raw": "a", "decoded": "a", "span": {"source": "body", "raw": [35, 36]}},
+  {"kind": "json", "kind_id": 7, "name": "user.tags[1]", "raw": "b", "decoded": "b", "span": {"source": "body", "raw": [39, 40]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user.age", "raw": "age", "decoded": "age", "span": {"source": "body", "raw": [44, 47], "value": [49, 50]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user.ok", "raw": "ok", "decoded": "ok", "span": {"source": "body", "raw": [52, 54], "value": [56, 60]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user.n", "raw": "n", "decoded": "n", "span": {"source": "body", "raw": [62, 63], "value": [65, 69]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user.address", "raw": "address", "decoded": "address", "span": {"source": "body", "raw": [71, 78], "value": [80, 94]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user.address[0].city", "raw": "city", "decoded": "city", "span": {"source": "body", "raw": [83, 87], "value": [89, 92]}},
+  {"kind": "json", "kind_id": 7, "name": "user.address[0].city", "raw": "X", "decoded": "X", "span": {"source": "body", "raw": [90, 91]}}
  ]
 }

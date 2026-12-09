@@ -6,7 +6,8 @@
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-pub(crate) fn encode(input: &[u8]) -> String {
+/// Encodes `input` as padded standard base64.
+pub fn encode(input: &[u8]) -> String {
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b = [
@@ -29,7 +30,7 @@ pub(crate) fn encode(input: &[u8]) -> String {
 /// Decodes canonical padded base64. Returns `None` for anything else,
 /// including non-zero trailing bits, so every byte string has exactly one
 /// accepted encoding.
-pub(crate) fn decode(input: &str) -> Option<Vec<u8>> {
+pub fn decode(input: &str) -> Option<Vec<u8>> {
     fn value(c: u8) -> Option<u32> {
         match c {
             b'A'..=b'Z' => Some(u32::from(c - b'A')),

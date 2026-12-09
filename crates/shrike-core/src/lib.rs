@@ -97,7 +97,7 @@ pub mod policy;
 pub mod store;
 pub mod transaction;
 
-mod base64;
+pub mod base64;
 
 /// Attribute macro for implementing [`Engine`], re-exported so that engine
 /// crates use the same version as this crate.
@@ -115,7 +115,8 @@ pub use engine::{
     EngineFactory, Health, Outcome, is_valid_engine_kind,
 };
 pub use normalised::{
-    Field, FieldRef, InvalidFieldRef, LocationKind, NORMALISER_VERSION, NormalisedView,
+    Field, FieldRef, FieldSpan, InvalidFieldRef, LocationKind, NORMALISER_VERSION, NormalisedView,
+    SpanSource,
 };
 pub use phase::{Phase, PhaseSet};
 pub use policy::{Action, FailMode, FailureReason, Mode};

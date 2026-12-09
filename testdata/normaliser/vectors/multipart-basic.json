@@ -13,11 +13,11 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
-  {"kind": "multipart_name", "kind_id": 12, "name": "title", "raw": "title", "decoded": "title"},
-  {"kind": "multipart", "kind_id": 9, "name": "title", "raw": "1%27 OR 1=1", "decoded": "1' OR 1=1"},
-  {"kind": "multipart_name", "kind_id": 12, "name": "file", "raw": "file", "decoded": "file"},
-  {"kind": "multipart_filename", "kind_id": 13, "name": "file", "raw": "shell%2ephp", "decoded": "shell.php"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload", "span": {"source": "target", "raw": [0, 7]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ", "span": {"source": "header", "header": 0, "raw": [0, 33]}},
+  {"kind": "multipart_name", "kind_id": 12, "name": "title", "raw": "title", "decoded": "title", "span": {"source": "body", "raw": [45, 50]}},
+  {"kind": "multipart", "kind_id": 9, "name": "title", "raw": "1%27 OR 1=1", "decoded": "1' OR 1=1", "span": {"source": "body", "raw": [55, 66]}},
+  {"kind": "multipart_name", "kind_id": 12, "name": "file", "raw": "file", "decoded": "file", "span": {"source": "body", "raw": [113, 117]}},
+  {"kind": "multipart_filename", "kind_id": 13, "name": "file", "raw": "shell%2ephp", "decoded": "shell.php", "span": {"source": "body", "raw": [130, 141], "value": [179, 207]}}
  ]
 }

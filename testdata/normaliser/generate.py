@@ -17,6 +17,7 @@ here, never in the JSON files: CI regenerates them and fails if they differ
 
 import json
 import pathlib
+import re
 import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -62,9 +63,115 @@ def j(v):
         return {"hex": data.hex()}
 
 
-def f(kind, name, raw, decoded=None):
-    """An expected field; `decoded` defaults to `raw`."""
-    return (kind, name, raw, raw if decoded is None else decoded)
+def f(kind, name, raw, decoded=None, value=None, span=None):
+    """An expected field; `decoded` defaults to `raw`.
+
+    `value`: for `json_name`, the text of the key's whole value as written;
+    for `multipart_filename`, the part's content (C5 "Raw spans"). `span`:
+    the raw span written out by hand as `(source, start, end)` or
+    `("header", index, start, end)`, for fields the locator below cannot
+    place (empty raw bytes, overflow fields outside the body).
+    """
+    return (kind, name, raw, raw if decoded is None else decoded, value, span)
+
+
+SKIPPED = {"host", "content-length", "connection", "accept-encoding",
+           "transfer-encoding", "keep-alive", "te", "trailer", "upgrade",
+           "proxy-connection"}
+TARGET_KINDS = {"path", "query_name", "query"}
+HEADER_KINDS = {"header", "cookie_name", "cookie"}
+
+
+def spans(target, headers, body, fields):
+    """The `span` of each field (README.md, "Spans").
+
+    Each field's raw bytes are located by a forward search in its source,
+    starting where the previous field of that source ended: the target for
+    path and query fields, the header the field belongs to (header fields
+    take the next header that is neither skipped nor a Cookie header, cookie
+    fields their Cookie header), the body for body fields. Searches are
+    anchored on the syntax around the bytes (quotes for JSON, `name=` and
+    `filename=` for multipart, the blank line before multipart content), so
+    that a short value is not found inside a longer one. Fields that cannot
+    be found this way carry their span written out by hand.
+    """
+    target, body = b(target), b(body)
+    hvals = [b(v) for _, v in headers]
+    hnames = [b(n).decode("latin-1").lower() for n, _ in headers]
+    out = []
+    t_cur, b_cur = 0, 0
+    hp, cookie, c_cur = 0, None, 0
+    for kind, _name, raw, _dec, value, hand in fields:
+        raw = b(raw)
+        span = {}
+        if hand is not None:
+            if hand[0] == "header":
+                _, idx, start, end = hand
+                span = {"source": "header", "header": idx}
+                if kind in ("cookie_name", "cookie"):
+                    cookie, c_cur, hp = idx, end, idx + 1
+            else:
+                source, start, end = hand
+                span = {"source": source}
+                if source == "target":
+                    t_cur = end
+                else:
+                    b_cur = end
+        elif kind in TARGET_KINDS:
+            assert raw or kind == "path", ("empty raw needs a hand span", kind)
+            start = 0 if kind == "path" else target.index(raw, t_cur)
+            end = start + len(raw)
+            t_cur = end
+            span = {"source": "target"}
+        elif kind == "header":
+            while hnames[hp] in SKIPPED or hnames[hp] == "cookie":
+                hp += 1
+            idx, start, end = hp, 0, len(hvals[hp])
+            hp, cookie = hp + 1, None
+            span = {"source": "header", "header": idx}
+        elif kind in HEADER_KINDS:
+            assert raw, ("empty raw needs a hand span", kind)
+            if cookie is None or hvals[cookie].find(raw, c_cur) < 0:
+                while hnames[hp] != "cookie":
+                    hp += 1
+                cookie, c_cur, hp = hp, 0, hp + 1
+            start = hvals[cookie].index(raw, c_cur)
+            end = c_cur = start + len(raw)
+            span = {"source": "header", "header": cookie}
+        else:
+            if kind in ("json", "json_name"):
+                start = body.index(b'"' + raw + b'"', b_cur) + 1
+            elif kind == "multipart_name":
+                m = re.compile(rb'[; ]name="?' + re.escape(raw)).search(body, b_cur)
+                start = m.end() - len(raw)
+            elif kind == "multipart_filename":
+                m = re.compile(rb'filename\*?="?' + re.escape(raw)).search(body, b_cur)
+                start = m.end() - len(raw)
+            elif kind == "multipart":
+                start = body.index(b"\r\n\r\n", b_cur) + 4
+                assert body.startswith(raw, start), raw
+            else:
+                assert raw, ("empty raw needs a hand span", kind)
+                start = body.index(raw, b_cur)
+            end = start + len(raw)
+            span = {"source": "body"}
+            b_cur = end
+        if kind == "multipart_filename":
+            # The content follows the part headers.
+            vs = body.index(b"\r\n\r\n", end) + 4
+            assert body.startswith(b(value), vs), value
+            span["value"] = [vs, vs + len(b(value))]
+        elif kind == "json_name" and value is not None:
+            # After the closing quote, spaces and the colon.
+            vs = end + 1
+            while body[vs:vs + 1] in (b" ", b"\t", b"\r", b"\n", b":"):
+                vs += 1
+            assert body.startswith(b(value), vs), value
+            span["value"] = [vs, vs + len(b(value))]
+        span["raw"] = [start, end]
+        span = {k: span[k] for k in ("source", "header", "raw", "value") if k in span}
+        out.append(span)
+    return out
 
 
 PATH_ROOT = f("path", "", "/")
@@ -79,6 +186,7 @@ def case(name, description, target, fields, headers=(), body=None,
     if body is None:
         method = "GET" if method == "POST" else method
     assert len(fields) <= MAX_FIELDS, name
+    field_spans = spans(target, headers, b"" if body is None else body, fields)
     CASES.append({
         "name": name,
         "description": description,
@@ -93,8 +201,8 @@ def case(name, description, target, fields, headers=(), body=None,
         "partial_parse": partial,
         "fields": [
             {"kind": k, "kind_id": KIND_IDS[k], "name": j(n), "raw": j(r),
-             "decoded": j(d)}
-            for k, n, r, d in fields
+             "decoded": j(d), "span": sp}
+            for (k, n, r, d, _v, _s), sp in zip(fields, field_spans)
         ],
     })
 
@@ -178,9 +286,9 @@ case("query-edge-pairs",
      "first = splits, and ; is not a separator",
      "/?flag&&a=&=v&b=1=2&c=1;d=2&",
      [PATH_ROOT,
-      f("query_name", "flag", "flag"), f("query", "flag", ""),
-      f("query_name", "a", "a"), f("query", "a", ""),
-      f("query_name", "", ""), f("query", "", "v"),
+      f("query_name", "flag", "flag"), f("query", "flag", "", span=("target", 6, 6)),
+      f("query_name", "a", "a"), f("query", "a", "", span=("target", 10, 10)),
+      f("query_name", "", "", span=("target", 11, 11)), f("query", "", "v"),
       f("query_name", "b", "b"), f("query", "b", "1=2"),
       f("query_name", "c", "c"), f("query", "c", "1;d=2")])
 case("query-empty", "a lone ? or only separators give no query fields",
@@ -225,7 +333,7 @@ case("cookies",
      "/",
      [PATH_ROOT, f("cookie_name", "a", "a"), f("cookie", "a", "1"),
       f("cookie_name", "b", "b"), f("cookie", "b", "%27x", "'x"),
-      f("cookie_name", "", ""), f("cookie", "", "c"),
+      f("cookie_name", "", "", span=("header", 0, 13, 13)), f("cookie", "", "c"),
       f("cookie_name", "e", "e"), f("cookie", "e", '"q"'),
       f("cookie_name", "f", "f"), f("cookie", "f", "g"),
       f("cookie_name", "p", "p"), f("cookie", "p", "a+b"),
@@ -252,7 +360,7 @@ case("form-body", "a urlencoded body gives form_name and form fields", "/login",
       f("form_name", "user", "user"), f("form", "user", "alice"),
       f("form_name", "comment", "comment"),
       f("form", "comment", "1%27+OR+1%3D1--", "1' OR 1=1--"),
-      f("form_name", "empty", "empty"), f("form", "empty", "")],
+      f("form_name", "empty", "empty"), f("form", "empty", "", span=("body", 41, 41))],
      headers=[FORM], body="user=alice&comment=1%27+OR+1%3D1--&empty=")
 case("form-content-type-case-and-params",
      "the media type compares without case; parameters are ignored", "/",
@@ -315,73 +423,92 @@ json_case("json-nested",
           "named by its path; numbers, booleans and null give no field",
           '{"user":{"name":"O\'Brien","tags":["a","b"],"age":3,"ok":true,'
           '"n":null,"address":[{"city":"X"}]}}',
-          [f("json_name", "user", "user"),
-           f("json_name", "user.name", "name"), f("json", "user.name", "O'Brien"),
-           f("json_name", "user.tags", "tags"),
+          [f("json_name", "user", "user",
+             value='{"name":"O\'Brien","tags":["a","b"],"age":3,"ok":true,'
+                   '"n":null,"address":[{"city":"X"}]}'),
+           f("json_name", "user.name", "name", value='"O\'Brien"'),
+           f("json", "user.name", "O'Brien"),
+           f("json_name", "user.tags", "tags", value='["a","b"]'),
            f("json", "user.tags[0]", "a"), f("json", "user.tags[1]", "b"),
-           f("json_name", "user.age", "age"), f("json_name", "user.ok", "ok"),
-           f("json_name", "user.n", "n"),
-           f("json_name", "user.address", "address"),
-           f("json_name", "user.address[0].city", "city"),
+           f("json_name", "user.age", "age", value="3"),
+           f("json_name", "user.ok", "ok", value="true"),
+           f("json_name", "user.n", "n", value="null"),
+           f("json_name", "user.address", "address", value='[{"city":"X"}]'),
+           f("json_name", "user.address[0].city", "city", value='"X"'),
            f("json", "user.address[0].city", "X")])
 json_case("json-escapes",
           "JSON escapes are resolved, surrogate pairs become UTF-8, then "
           "percent-decoding applies",
           '{"a":"\\u0027 OR 1=1--","b":"\\ud83d\\ude00","c":"%2527",'
           '"d":"\\"\\\\\\/\\n"}',
-          [f("json_name", "a", "a"), f("json", "a", "\\u0027 OR 1=1--", "' OR 1=1--"),
-           f("json_name", "b", "b"), f("json", "b", "\\ud83d\\ude00", "\U0001F600"),
-           f("json_name", "c", "c"), f("json", "c", "%2527", "'"),
-           f("json_name", "d", "d"), f("json", "d", '\\"\\\\\\/\\n', '"\\/\n')])
+          [f("json_name", "a", "a", value='"\\u0027 OR 1=1--"'),
+           f("json", "a", "\\u0027 OR 1=1--", "' OR 1=1--"),
+           f("json_name", "b", "b", value='"\\ud83d\\ude00"'),
+           f("json", "b", "\\ud83d\\ude00", "\U0001F600"),
+           f("json_name", "c", "c", value='"%2527"'), f("json", "c", "%2527", "'"),
+           f("json_name", "d", "d", value='"\\"\\\\\\/\\n"'),
+           f("json", "d", '\\"\\\\\\/\\n', '"\\/\n')])
 json_case("json-lone-surrogate",
           "a lone surrogate escape is kept literally and sets partial_parse",
           '{"a":"x\\udc00y"}',
-          [f("json_name", "a", "a"), f("json", "a", "x\\udc00y")], partial=True)
+          [f("json_name", "a", "a", value='"x\\udc00y"'), f("json", "a", "x\\udc00y")],
+          partial=True)
 json_case("json-duplicate-keys",
           "a repeated key in one object is kept and sets partial_parse",
           '{"a":"1","a":"2"}',
-          [f("json_name", "a", "a"), f("json", "a", "1"),
-           f("json_name", "a", "a"), f("json", "a", "2")], partial=True)
+          [f("json_name", "a", "a", value='"1"'), f("json", "a", "1"),
+           f("json_name", "a", "a", value='"2"'), f("json", "a", "2")], partial=True)
 json_case("json-same-key-different-objects",
           "the same key in different objects is not a duplicate",
           '{"x":{"a":"1"},"y":{"a":"2"}}',
-          [f("json_name", "x", "x"), f("json_name", "x.a", "a"), f("json", "x.a", "1"),
-           f("json_name", "y", "y"), f("json_name", "y.a", "a"), f("json", "y.a", "2")])
+          [f("json_name", "x", "x", value='{"a":"1"}'),
+           f("json_name", "x.a", "a", value='"1"'), f("json", "x.a", "1"),
+           f("json_name", "y", "y", value='{"a":"2"}'),
+           f("json_name", "y.a", "a", value='"2"'), f("json", "y.a", "2")])
 json_case("json-root-string", "a string at the root has an empty name",
           ' "abc" ', [f("json", "", "abc")])
 json_case("json-root-array", "array elements are named by index",
           '["a",["b"],{"c":"d"}]',
           [f("json", "[0]", "a"), f("json", "[1][0]", "b"),
-           f("json_name", "[2].c", "c"), f("json", "[2].c", "d")])
+           f("json_name", "[2].c", "c", value='"d"'), f("json", "[2].c", "d")])
 json_case("json-key-quoted",
           "a key holding . [ ] \" or \\, or an empty key, is written as "
           "[\"key\"] with \" and \\ escaped, so it cannot be mistaken for a "
           "nested path",
           '{"a.b":{"c":"1"},"":"2","q\\"[":"3"}',
-          [f("json_name", '["a.b"]', "a.b"), f("json_name", '["a.b"].c', "c"),
+          [f("json_name", '["a.b"]', "a.b", value='{"c":"1"}'),
+           f("json_name", '["a.b"].c', "c", value='"1"'),
            f("json", '["a.b"].c', "1"),
-           f("json_name", '[""]', ""), f("json", '[""]', "2"),
-           f("json_name", '["q\\"["]', 'q\\"[', 'q"['),
+           f("json_name", '[""]', "", value='"2"', span=("body", 18, 18)),
+           f("json", '[""]', "2"),
+           f("json_name", '["q\\"["]', 'q\\"[', 'q"[', value='"3"'),
            f("json", '["q\\"["]', "3")])
 json_case("json-key-nested",
           "plain keys are joined with dots: {\"a\":{\"b\":..}} is a.b, and "
           "{\"a.b\":..} is [\"a.b\"]",
           '{"a":{"b":"1"},"a.b":"2","x":[{"y.z":"3"}]}',
-          [f("json_name", "a", "a"), f("json_name", "a.b", "b"),
+          [f("json_name", "a", "a", value='{"b":"1"}'),
+           f("json_name", "a.b", "b", value='"1"'),
            f("json", "a.b", "1"),
-           f("json_name", '["a.b"]', "a.b"), f("json", '["a.b"]', "2"),
-           f("json_name", "x", "x"), f("json_name", 'x[0]["y.z"]', "y.z"),
+           f("json_name", '["a.b"]', "a.b", value='"2"'), f("json", '["a.b"]', "2"),
+           f("json_name", "x", "x", value='[{"y.z":"3"}]'),
+           f("json_name", 'x[0]["y.z"]', "y.z", value='"3"'),
            f("json", 'x[0]["y.z"]', "3")])
 json_case("json-scalars-no-fields",
           "valid numbers, booleans, null and empty containers give no field",
           '{"n":-1.5e+3,"t":true,"f":false,"z":null,"e":[],"o":{}}',
-          [f("json_name", "n", "n"), f("json_name", "t", "t"), f("json_name", "f", "f"),
-           f("json_name", "z", "z"), f("json_name", "e", "e"), f("json_name", "o", "o")])
+          [f("json_name", "n", "n", value="-1.5e+3"),
+           f("json_name", "t", "t", value="true"),
+           f("json_name", "f", "f", value="false"),
+           f("json_name", "z", "z", value="null"),
+           f("json_name", "e", "e", value="[]"),
+           f("json_name", "o", "o", value="{}")])
 json_case("json-malformed",
           "on a syntax error the data from the bad token on is one body_raw "
           "field and partial_parse is set",
           '{"a":"x", b}',
-          [f("json_name", "a", "a"), f("json", "a", "x"), f("body_raw", "", "b}")],
+          [f("json_name", "a", "a", value='"x"'), f("json", "a", "x"),
+           f("body_raw", "", "b}")],
           partial=True)
 json_case("json-truncated",
           "a string cut by a truncated body is kept whole in body_raw",
@@ -391,7 +518,7 @@ json_case("json-truncated",
 json_case("json-trailing-data",
           "data after the root value is one body_raw field",
           '{"a":"1"} {"b":"2"}',
-          [f("json_name", "a", "a"), f("json", "a", "1"),
+          [f("json_name", "a", "a", value='"1"'), f("json", "a", "1"),
            f("body_raw", "", '{"b":"2"}')], partial=True)
 json_case("json-control-character",
           "a raw control character inside a string is a syntax error",
@@ -399,7 +526,8 @@ json_case("json-control-character",
           [f("json_name", "a", "a"), f("body_raw", "", '"x\ty"}')], partial=True)
 json_case("json-invalid-utf8-kept",
           "bytes that are not UTF-8 inside a string are kept",
-          b'{"a":"\xff"}', [f("json_name", "a", "a"), f("json", "a", b"\xff")])
+          b'{"a":"\xff"}',
+          [f("json_name", "a", "a", value=b'"\xff"'), f("json", "a", b"\xff")])
 json_case("json-depth-32", "32 nested containers are split into fields",
           "[" * 32 + '"x"' + "]" * 32, [f("json", "[0]" * 32, "x")])
 json_case("json-depth-33",
@@ -408,7 +536,7 @@ json_case("json-depth-33",
           "[" * 33 + '"x"' + "]" * 33,
           [f("body_raw", "", '["x"' + "]" * 33)], partial=True)
 json_case("json-content-type-suffix", "a +json media type is JSON",
-          '{"a":"1"}', [f("json_name", "a", "a"), f("json", "a", "1")],
+          '{"a":"1"}', [f("json_name", "a", "a", value='"1"'), f("json", "a", "1")],
           content_type=("Content-Type", "application/merge-patch+json"))
 
 # --- multipart bodies -------------------------------------------------------
@@ -436,7 +564,8 @@ mp_case("multipart-basic",
         "<?php system($_GET['c']); ?>\r\n--XyZ--\r\n",
         [mp_name("title"), f("multipart", "title", "1%27 OR 1=1", "1' OR 1=1"),
          mp_name("file"),
-         f("multipart_filename", "file", "shell%2ephp", "shell.php")])
+         f("multipart_filename", "file", "shell%2ephp", "shell.php",
+           value="<?php system($_GET['c']); ?>")])
 mp_case("multipart-quoted-boundary",
         "a quoted boundary works; a blank preamble and epilogue are fine",
         "\r\n--a=b\r\ncontent-disposition: form-data; name=x\r\n"
@@ -523,14 +652,14 @@ mp_case("multipart-filename-star",
         "inspected too",
         "--XyZ\r\nContent-Disposition: form-data; name=f; "
         "filename*=UTF-8''x.php\r\n\r\n' OR 1=1--\r\n--XyZ--",
-        [mp_name("f"), f("multipart_filename", "f", "UTF-8''x.php"),
+        [mp_name("f"), f("multipart_filename", "f", "UTF-8''x.php", value="' OR 1=1--"),
          f("multipart", "f", "' OR 1=1--")], partial=True)
 mp_case("multipart-two-dispositions",
         "two Content-Disposition headers: the first gives name and filename, "
         "the content is inspected too, and partial_parse is set",
         "--XyZ\r\nContent-Disposition: form-data; name=q; filename=x\r\n"
         "Content-Disposition: form-data; name=q\r\n\r\n' OR 1=1--\r\n--XyZ--",
-        [mp_name("q"), f("multipart_filename", "q", "x"),
+        [mp_name("q"), f("multipart_filename", "q", "x", value="' OR 1=1--"),
          f("multipart", "q", "' OR 1=1--")], partial=True)
 mp_case("multipart-duplicate-names",
         "a repeated part name sets partial_parse (spec 12.1)",
@@ -559,7 +688,8 @@ mp_case("multipart-boundary-lookalike",
 mp_case("multipart-no-name",
         "a part without a name has an empty name and sets partial_parse",
         "--XyZ\r\nContent-Type: text/plain\r\n\r\nv\r\n--XyZ--",
-        [mp_name(""), f("multipart", "", "v")], partial=True)
+        [f("multipart_name", "", "", span=("body", 7, 7)), f("multipart", "", "v")],
+        partial=True)
 mp_case("multipart-broken-headers",
         "a part header line without a colon makes the rest one body_raw field",
         "--XyZ\r\nContent-Disposition: form-data; name=a\r\n\r\n1\r\n"
@@ -601,7 +731,9 @@ for i in range(n):
         rest = "&".join(f"p{k}=v" for k in range(i, n))
         break
     fields += [f("query_name", f"p{i}", f"p{i}"), f("query", f"p{i}", "v")]
-fields.append(f("body_raw", "", rest))
+target = "/?" + query
+fields.append(f("body_raw", "", rest,
+                span=("target", target.index(rest), len(target))))
 assert len(fields) == 510
 case("limit-query",
      "past the field limit the rest of the query is one body_raw field",
@@ -609,7 +741,8 @@ case("limit-query",
 
 hdrs = [(f"X-H{i}", "v") for i in range(n)]
 fields = [PATH_ROOT] + [header(k, v) for k, v in hdrs[:509]]
-fields.append(f("body_raw", "", "\r\n".join(f"{k}: {v}" for k, v in hdrs[509:])))
+fields.append(f("body_raw", "", "\r\n".join(f"{k}: {v}" for k, v in hdrs[509:]),
+                span=("header", 509, 0, 1)))
 assert len(fields) == MAX_FIELDS - 1
 case("limit-headers",
      "past the field limit the remaining headers are one body_raw field of "
@@ -618,7 +751,8 @@ case("limit-headers",
 
 hdrs = [FORM] + [(f"X-H{i}", "v") for i in range(n)]
 fields = [PATH_ROOT, FORM_H] + [header(f"X-H{i}", "v") for i in range(508)]
-fields.append(f("body_raw", "", "\r\n".join(f"X-H{i}: v" for i in range(508, n))))
+fields.append(f("body_raw", "", "\r\n".join(f"X-H{i}: v" for i in range(508, n)),
+                span=("header", 509, 0, 1)))
 fields.append(f("body_raw", "", "a=1&b=2"))
 assert len(fields) == MAX_FIELDS
 case("limit-headers-and-body",
@@ -643,10 +777,12 @@ leaves = 300
 body = "{" + ",".join(f'"k{i}":"v"' for i in range(leaves)) + "}"
 fields = [PATH_ROOT, JSON_H]
 for i in range(leaves):
-    fields.append(f("json_name", f"k{i}", f"k{i}"))
-    if len(fields) == MAX_FIELDS - 1:
+    if len(fields) == MAX_FIELDS - 2:
+        # The last key: its value does not fit, so it has no value span.
+        fields.append(f("json_name", f"k{i}", f"k{i}"))
         rest = '"v"' + "".join(f',"k{k}":"v"' for k in range(i + 1, leaves)) + "}"
         break
+    fields.append(f("json_name", f"k{i}", f"k{i}", value='"v"'))
     fields.append(f("json", f"k{i}", "v"))
 fields.append(f("body_raw", "", rest))
 assert len(fields) == MAX_FIELDS

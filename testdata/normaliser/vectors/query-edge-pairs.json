@@ -11,16 +11,16 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
-  {"kind": "query_name", "kind_id": 2, "name": "flag", "raw": "flag", "decoded": "flag"},
-  {"kind": "query", "kind_id": 1, "name": "flag", "raw": "", "decoded": ""},
-  {"kind": "query_name", "kind_id": 2, "name": "a", "raw": "a", "decoded": "a"},
-  {"kind": "query", "kind_id": 1, "name": "a", "raw": "", "decoded": ""},
-  {"kind": "query_name", "kind_id": 2, "name": "", "raw": "", "decoded": ""},
-  {"kind": "query", "kind_id": 1, "name": "", "raw": "v", "decoded": "v"},
-  {"kind": "query_name", "kind_id": 2, "name": "b", "raw": "b", "decoded": "b"},
-  {"kind": "query", "kind_id": 1, "name": "b", "raw": "1=2", "decoded": "1=2"},
-  {"kind": "query_name", "kind_id": 2, "name": "c", "raw": "c", "decoded": "c"},
-  {"kind": "query", "kind_id": 1, "name": "c", "raw": "1;d=2", "decoded": "1;d=2"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "query_name", "kind_id": 2, "name": "flag", "raw": "flag", "decoded": "flag", "span": {"source": "target", "raw": [2, 6]}},
+  {"kind": "query", "kind_id": 1, "name": "flag", "raw": "", "decoded": "", "span": {"source": "target", "raw": [6, 6]}},
+  {"kind": "query_name", "kind_id": 2, "name": "a", "raw": "a", "decoded": "a", "span": {"source": "target", "raw": [8, 9]}},
+  {"kind": "query", "kind_id": 1, "name": "a", "raw": "", "decoded": "", "span": {"source": "target", "raw": [10, 10]}},
+  {"kind": "query_name", "kind_id": 2, "name": "", "raw": "", "decoded": "", "span": {"source": "target", "raw": [11, 11]}},
+  {"kind": "query", "kind_id": 1, "name": "", "raw": "v", "decoded": "v", "span": {"source": "target", "raw": [12, 13]}},
+  {"kind": "query_name", "kind_id": 2, "name": "b", "raw": "b", "decoded": "b", "span": {"source": "target", "raw": [14, 15]}},
+  {"kind": "query", "kind_id": 1, "name": "b", "raw": "1=2", "decoded": "1=2", "span": {"source": "target", "raw": [16, 19]}},
+  {"kind": "query_name", "kind_id": 2, "name": "c", "raw": "c", "decoded": "c", "span": {"source": "target", "raw": [20, 21]}},
+  {"kind": "query", "kind_id": 1, "name": "c", "raw": "1;d=2", "decoded": "1;d=2", "span": {"source": "target", "raw": [22, 27]}}
  ]
 }

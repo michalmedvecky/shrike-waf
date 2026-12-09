@@ -5,6 +5,7 @@
 
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::ops::Range;
 
 use bytes::Bytes;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -393,24 +394,102 @@ impl fmt::Display for InvalidFieldRef {
 
 impl std::error::Error for InvalidFieldRef {}
 
+/// The part of the request a field's raw bytes come from (contract C5
+/// "Raw spans").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SpanSource {
+    /// The request target as received.
+    Target,
+    /// The value of the header with this index in received order, skipped
+    /// headers counted (the index of an event's `headers` array).
+    Header(usize),
+    /// The body as received.
+    Body,
+}
+
+/// Where a field's raw bytes are in the request (contract C5 "Raw spans"),
+/// for event redaction (contract C7), which replaces exactly these bytes.
+///
+/// Ranges are half-open byte offsets into the [`source`](Self::source).
+/// `Debug` prints offsets only, never request bytes.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct FieldSpan {
+    /// Where the bytes are.
+    pub source: SpanSource,
+    /// The field's raw bytes. For a `header` field the header's whole value;
+    /// for the overflow `body_raw` field (C5 "Limits"), from where it starts
+    /// to the end of its source.
+    pub raw: Range<usize>,
+    /// For `json_name`, the key's whole value as written (a string with its
+    /// quotes, a number, a literal, an object or an array), when the value
+    /// was read to its end. For `multipart_filename`, the part's content.
+    /// Otherwise `None`.
+    pub value: Option<Range<usize>>,
+}
+
+impl FieldSpan {
+    /// A span without a `value` range.
+    pub fn new(source: SpanSource, raw: Range<usize>) -> Self {
+        FieldSpan {
+            source,
+            raw,
+            value: None,
+        }
+    }
+}
+
 /// The normalised view of a request: its fields in request order (spec 3.2).
 ///
 /// Built by [`Transaction::parsed`](crate::Transaction::parsed) and shared by
 /// all engines. `Debug` prints fields as [`Field`] does, lengths only.
+///
+/// A view built by the normaliser also knows where each field's raw bytes are
+/// in the request ([`span`](Self::span)); a view built with
+/// [`new`](Self::new) has no spans.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NormalisedView {
     fields: Vec<Field>,
+    /// Empty, or one span per field.
+    spans: Vec<FieldSpan>,
     partial_parse: bool,
 }
 
 impl NormalisedView {
-    /// A view of `fields`. `partial_parse` is set when a limit was hit or the
-    /// input was ambiguous (spec 3.2, 12.1).
+    /// A view of `fields`, without spans. `partial_parse` is set when a limit
+    /// was hit or the input was ambiguous (spec 3.2, 12.1).
     pub fn new(fields: Vec<Field>, partial_parse: bool) -> Self {
         NormalisedView {
             fields,
+            spans: Vec::new(),
             partial_parse,
         }
+    }
+
+    /// A view with one span per field, as the normaliser builds it.
+    pub(crate) fn with_spans(
+        fields: Vec<Field>,
+        spans: Vec<FieldSpan>,
+        partial_parse: bool,
+    ) -> Self {
+        debug_assert_eq!(fields.len(), spans.len());
+        NormalisedView {
+            fields,
+            spans,
+            partial_parse,
+        }
+    }
+
+    /// The raw span of field `i` (contract C5 "Raw spans"). `None` when `i`
+    /// is out of range or the view was built with [`new`](Self::new), not
+    /// by the normaliser.
+    pub fn span(&self, i: usize) -> Option<FieldSpan> {
+        self.spans.get(i).cloned()
+    }
+
+    /// Every field's span, in field order; empty for a view built with
+    /// [`new`](Self::new).
+    pub(crate) fn spans(&self) -> &[FieldSpan] {
+        &self.spans
     }
 
     /// The fields, in request order.
@@ -620,6 +699,7 @@ mod tests {
         let view = NormalisedView::new(vec![f.clone()], true);
         assert_eq!(view.fields(), [f]);
         assert!(view.partial_parse());
+        assert_eq!(view.span(0), None, "a hand-built view has no spans");
     }
 
     #[test]

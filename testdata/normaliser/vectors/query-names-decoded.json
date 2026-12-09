@@ -11,10 +11,10 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
-  {"kind": "query_name", "kind_id": 2, "name": "a[]", "raw": "a%5B%5D", "decoded": "a[]"},
-  {"kind": "query", "kind_id": 1, "name": "a[]", "raw": "1", "decoded": "1"},
-  {"kind": "query_name", "kind_id": 2, "name": "b c", "raw": "b+c", "decoded": "b c"},
-  {"kind": "query", "kind_id": 1, "name": "b c", "raw": "2", "decoded": "2"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "query_name", "kind_id": 2, "name": "a[]", "raw": "a%5B%5D", "decoded": "a[]", "span": {"source": "target", "raw": [2, 9]}},
+  {"kind": "query", "kind_id": 1, "name": "a[]", "raw": "1", "decoded": "1", "span": {"source": "target", "raw": [10, 11]}},
+  {"kind": "query_name", "kind_id": 2, "name": "b c", "raw": "b+c", "decoded": "b c", "span": {"source": "target", "raw": [12, 15]}},
+  {"kind": "query", "kind_id": 1, "name": "b c", "raw": "2", "decoded": "2", "span": {"source": "target", "raw": [16, 17]}}
  ]
 }

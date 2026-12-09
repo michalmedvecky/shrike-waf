@@ -13,13 +13,13 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
-  {"kind": "json_name", "kind_id": 8, "name": "n", "raw": "n", "decoded": "n"},
-  {"kind": "json_name", "kind_id": 8, "name": "t", "raw": "t", "decoded": "t"},
-  {"kind": "json_name", "kind_id": 8, "name": "f", "raw": "f", "decoded": "f"},
-  {"kind": "json_name", "kind_id": 8, "name": "z", "raw": "z", "decoded": "z"},
-  {"kind": "json_name", "kind_id": 8, "name": "e", "raw": "e", "decoded": "e"},
-  {"kind": "json_name", "kind_id": 8, "name": "o", "raw": "o", "decoded": "o"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api", "span": {"source": "target", "raw": [0, 4]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json", "span": {"source": "header", "header": 0, "raw": [0, 16]}},
+  {"kind": "json_name", "kind_id": 8, "name": "n", "raw": "n", "decoded": "n", "span": {"source": "body", "raw": [2, 3], "value": [5, 12]}},
+  {"kind": "json_name", "kind_id": 8, "name": "t", "raw": "t", "decoded": "t", "span": {"source": "body", "raw": [14, 15], "value": [17, 21]}},
+  {"kind": "json_name", "kind_id": 8, "name": "f", "raw": "f", "decoded": "f", "span": {"source": "body", "raw": [23, 24], "value": [26, 31]}},
+  {"kind": "json_name", "kind_id": 8, "name": "z", "raw": "z", "decoded": "z", "span": {"source": "body", "raw": [33, 34], "value": [36, 40]}},
+  {"kind": "json_name", "kind_id": 8, "name": "e", "raw": "e", "decoded": "e", "span": {"source": "body", "raw": [42, 43], "value": [45, 47]}},
+  {"kind": "json_name", "kind_id": 8, "name": "o", "raw": "o", "decoded": "o", "span": {"source": "body", "raw": [49, 50], "value": [52, 54]}}
  ]
 }

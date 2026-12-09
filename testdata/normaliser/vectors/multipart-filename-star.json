@@ -13,10 +13,10 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ"},
-  {"kind": "multipart_name", "kind_id": 12, "name": "f", "raw": "f", "decoded": "f"},
-  {"kind": "multipart_filename", "kind_id": 13, "name": "f", "raw": "UTF-8''x.php", "decoded": "UTF-8''x.php"},
-  {"kind": "multipart", "kind_id": 9, "name": "f", "raw": "' OR 1=1--", "decoded": "' OR 1=1--"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/upload", "decoded": "/upload", "span": {"source": "target", "raw": [0, 7]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "multipart/form-data; boundary=XyZ", "decoded": "multipart/form-data; boundary=XyZ", "span": {"source": "header", "header": 0, "raw": [0, 33]}},
+  {"kind": "multipart_name", "kind_id": 12, "name": "f", "raw": "f", "decoded": "f", "span": {"source": "body", "raw": [44, 45]}},
+  {"kind": "multipart_filename", "kind_id": 13, "name": "f", "raw": "UTF-8''x.php", "decoded": "UTF-8''x.php", "span": {"source": "body", "raw": [57, 69], "value": [73, 83]}},
+  {"kind": "multipart", "kind_id": 9, "name": "f", "raw": "' OR 1=1--", "decoded": "' OR 1=1--", "span": {"source": "body", "raw": [73, 83]}}
  ]
 }
