@@ -34,11 +34,12 @@ this file.
 | `runtime.worker_threads` | `auto` | `auto` or 1 to 1024 |
 | `resources_dir` | `/etc/shrike/resources` | absolute path |
 | `state_dir` | `/var/lib/shrike` | absolute path |
-| `events.max_bytes` | `1073741824` | at least 1 MiB; not used yet (W7) |
+| `events.max_bytes` | `1073741824` | at least 1 MiB and at least 64 times `events.capture_body_bytes`, so that one event always fits; bytes in use by the event store, its WAL excluded (C7); not used yet (W7) |
 | `events.max_age_days` | `7` | 1 to 3650 |
 | `events.capture_body_bytes` | `8192` | at most 1 MiB |
 | `events.clean_sample_ratio` | `0.0` | 0 to 1 (renamed from `sample_clean_rate`, #41) |
-| `events.redaction` | `default` | only `default` |
+| `events.redaction` | `default` | `default` or `none`; `none` turns redaction and withholding off for lab and honeypot instances only, with an error log at every start and reload and the gauge `shrike_events_redaction_disabled` (C7, product owner decision 2026-12-09) |
+| `events.redact_names` | `[]` | extra sensitive-name strings, added to the default list of contract C7; each 1 to 64 printable ASCII characters, compared like the default list (ASCII case, `-` and `_` ignored); at most 64 entries. Spec 6.7 lets operators extend redaction, and application-specific secret names (`pin`, `iban`) cannot be listed in advance. Not parsed yet: W7a adds it. |
 
 YAML is read with strict booleans: only `true` and `false` are booleans, so
 `mode: off` stays the string `off`.
@@ -58,6 +59,11 @@ Not configurable; changing one is a change to this contract.
 | Size of a YAML file (config or resources) | 4 MiB | |
 | Revisions kept | 50 | C3 |
 | Observer (log phase) queue | 4096 | dropped and counted when full |
+| Event queue | 4096 events or 64 MiB of records, whichever is reached first; a record counts against the 64 MiB from the moment it is queued until its batch is committed or dropped | C7; dropped and counted when full |
+| Event writer batch | at most 512 events or 100 ms | C7 |
+| Event retention run | every 60 s, and when the store is full; deletes down to 90% of `events.max_bytes`, at most 1000 events per transaction | C7 |
+| Event store WAL | truncated to 64 MiB after each checkpoint (`journal_size_limit`) | C7 |
+| Event evidence window | 256 bytes | spec 6.7, C7 |
 
 ## Resource validation beyond C3
 

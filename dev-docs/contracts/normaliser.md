@@ -37,6 +37,7 @@ bind the implementations as written.
 | G10 | JSON: strict syntax, path names, key quoting, duplicate keys, the error fallback. | [JSON](#json) |
 | G11 | Multipart: strict framing, the whole-body fallback where parsers disagree, when a part counts as a file. | [Multipart](#multipart) |
 | G12 | The fields before the body take at most 511 slots; what the overflow field holds. | [Limits](#limits) |
+| G13 | The view reports where each field's raw bytes are in the request (spans), for event redaction (C7). | [Raw spans](#raw-spans) |
 
 **Divergences from the spec: none.** The first draft kept duplicate
 parameters without `partial_parse`, against spec 12.1; this version follows
@@ -397,6 +398,51 @@ Engines may treat it as a signal; events record it (spec 6.7). Team 2
 treats it, together with an unscored middle of a long `body_raw` field, as
 a signal in W12.
 
+## Raw spans
+
+Added for event redaction (contract C7, PR #74): redaction replaces bytes in
+the stored target, headers and body, and it must replace exactly the bytes
+the normaliser attributed to a field, never search for them or parse the
+request a second time (spec 12.1). (G13)
+
+For each field, by position, the view reports a **span**:
+
+- `source`: `target`, `header` with the header's index in received order,
+  or `body`. The index counts every header as received, skipped ones
+  included, so it is the same index as in an event's `headers` array;
+- `raw`: the byte range of the field's raw bytes in that source (the target
+  as received, the header's value, the body as received). `raw` of a field
+  equals those bytes exactly.
+- `value`: for `json_name` only, the range of the key's whole value as
+  written: a string with its quotes, a number, `true`, `false`, `null`, an
+  object or an array. JSON scalars that are not strings produce no field
+  (see Limits), so this is how their bytes are found. For
+  `multipart_filename` only, the range of the part's content, which is not
+  a field when the part is an unambiguous file. Otherwise absent.
+
+Fields whose bytes are not one contiguous range:
+
+- a `header` field: the whole value of its header;
+- the overflow field (Limits): the range from where it starts to the end of
+  that source (for an overflow that starts in the query, the rest of the
+  target); the headers it also holds keep their own header indexes;
+- a field the normaliser cut (a name over 1024 bytes): the span of the
+  bytes as received, before the cut.
+
+Spans can nest: a `json_name` field's `value` span holds the spans of the
+fields inside an object or array value. A consumer that replaces spans
+(event redaction) replaces the outermost span and ignores the spans inside
+it, so replacements never overlap.
+
+Spans change nothing engines or models see, so adding them does not raise
+`NORMALISER_VERSION`. The golden vectors gain a `span` key per field
+([`testdata/normaliser/README.md`](../../testdata/normaliser/README.md));
+the Rust test checks it, and the Python test ignores it until the bindings
+expose spans, which they do not until the training pipeline needs them.
+Spans are built for every request, on the request path: W7a re-runs
+`cargo bench -p shrike-core --bench normaliser` and reports the
+difference.
+
 ## Rust API
 
 In `shrike_core::normaliser` (rustdoc is the reference):
@@ -405,6 +451,7 @@ In `shrike_core::normaliser` (rustdoc is the reference):
 | --- | --- |
 | `normalise(&Request, &Bytes, BodyState) -> NormalisedView` | The view of a request from its parts; equal to `Transaction::parsed()` for the same request and body. Only the target, headers and body are read. |
 | `decode(LocationKind, &[u8]) -> Vec<u8>` | Decodes one value as the normaliser decodes a field of that kind. |
+| `NormalisedView::span(i) -> FieldSpan` | The raw span of field `i` ([Raw spans](#raw-spans)). `FieldSpan` and `SpanSource` are added to C1's `normalised` module; `Field` itself is unchanged. |
 | `MAX_FIELDS` (512), `MAX_JSON_DEPTH` (32), `MAX_DECODE_ROUNDS` (3) | The limits. |
 | `SKIPPED_HEADERS` | The skipped header names, lowercase. |
 
@@ -464,6 +511,9 @@ lead:
 5. **Python shape:** `kind` stays a str; ids are append-only (above).
 
 ## Changing this contract
+
+Raw spans (G13) were added with C7 (PR #74), approved by the team 1 and
+team 2 leads.
 
 Any change to the output raises `NORMALISER_VERSION`, regenerates the golden
 vectors and needs the approval of the team 2 lead (models must be retrained)
