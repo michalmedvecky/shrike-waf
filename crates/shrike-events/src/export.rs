@@ -307,36 +307,26 @@ fn truncate_socket(a: SocketAddr) -> SocketAddr {
 }
 
 /// Whether an obfuscated name (RFC 7239 `_...`) could be an address
-/// written another way: it holds an IPv4 dotted quad (with `.` or `-`
-/// between the numbers, as in `_198-51-100-7`), or what follows the `_`
-/// parses as an address once `-` is read as `:` (`_2001-db8--5`).
+/// written another way: it holds four or more runs of digits (any
+/// separators: `_198.51.100.7`, `_198_51_100_7`, `_198x51x100x7`), or what
+/// follows the `_` parses as an IPv6 address once each `-`, `_` and `.` is
+/// read as `:` (`_2001-db8--5`, `_2001_db8__5`, `_dead_beef__1`). Hex or
+/// other encodings of an address (`_c6336407`) are not recognised.
 fn address_like(name: &str) -> bool {
     let rest = &name[1..];
-    if rest.replace('-', ":").parse::<IpAddr>().is_ok() {
-        return true;
-    }
-    // Runs of digits with the one byte between consecutive runs.
-    let b = rest.as_bytes();
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i].is_ascii_digit() {
-            let start = i;
-            while i < b.len() && b[i].is_ascii_digit() {
-                i += 1;
-            }
-            runs.push((start, i));
-        } else {
-            i += 1;
+    let mut runs = 0;
+    let mut in_run = false;
+    for b in rest.bytes() {
+        if b.is_ascii_digit() && !in_run {
+            runs += 1;
         }
+        in_run = b.is_ascii_digit();
     }
-    let octet =
-        |(s, e): (usize, usize)| e - s <= 3 && rest[s..e].parse::<u16>().is_ok_and(|n| n <= 255);
-    runs.windows(4).any(|w| {
-        w.iter().all(|r| octet(*r))
-            && w.windows(2)
-                .all(|p| p[1].0 == p[0].1 + 1 && b".-".contains(&b[p[0].1]))
-    })
+    runs >= 4
+        || rest
+            .replace(['-', '_', '.'], ":")
+            .parse::<Ipv6Addr>()
+            .is_ok()
 }
 
 /// One node of a forwarding header (`192.0.2.7`, `192.0.2.7:443`,
@@ -372,28 +362,11 @@ fn truncate_node(node: &[u8]) -> Vec<u8> {
     placeholder(node.len()).into_bytes()
 }
 
-/// Splits `value` at `sep`, outside quoted strings when `quotes` is set
-/// (RFC 7230 `quoted-string`, with `\` escapes), applies `f` to each
-/// element without its surrounding spaces and tabs, and joins it back as it
-/// was.
-fn map_list(value: &[u8], sep: u8, quotes: bool, mut f: impl FnMut(&[u8]) -> Vec<u8>) -> Vec<u8> {
-    let mut parts = Vec::new();
-    let (mut start, mut quoted, mut escaped) = (0, false, false);
-    for (i, &b) in value.iter().enumerate() {
-        if escaped {
-            escaped = false;
-        } else if quoted && b == b'\\' {
-            escaped = true;
-        } else if quotes && b == b'"' {
-            quoted = !quoted;
-        } else if b == sep && !quoted {
-            parts.push(&value[start..i]);
-            start = i + 1;
-        }
-    }
-    parts.push(&value[start..]);
+/// Splits `value` at `sep`, applies `f` to each element without its
+/// surrounding spaces and tabs, and joins it back as it was.
+fn map_list(value: &[u8], sep: u8, mut f: impl FnMut(&[u8]) -> Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(value.len());
-    for (i, part) in parts.into_iter().enumerate() {
+    for (i, part) in value.split(|&b| b == sep).enumerate() {
         if i > 0 {
             out.push(sep);
         }
@@ -418,65 +391,118 @@ fn trim(part: &[u8]) -> (&[u8], &[u8], &[u8]) {
 
 /// A comma-separated list of nodes (`X-Forwarded-For` and the like).
 fn truncate_list(value: &[u8]) -> Vec<u8> {
-    map_list(value, b',', false, truncate_node)
+    map_list(value, b',', truncate_node)
 }
 
-/// `Forwarded` (RFC 7239): the `for` parameter of each element, quoted or
-/// not, is truncated like a node; other parameters stay. Elements and pairs
-/// are split outside quoted strings, and spaces around `=` are accepted
-/// (`for = 192.0.2.7`), which RFC 7239 does not allow but clients send. A
-/// quoted value is read with its escapes, truncated, and quoted again.
+/// `Forwarded` (RFC 7239): the `for` parameter of each element is truncated
+/// like a node; everything else stays as sent. The value is parsed
+/// strictly ([`forwarded`]); if it does not parse, the whole value is
+/// replaced by the placeholder, as any node that is not an address is.
 fn truncate_forwarded(value: &[u8]) -> Vec<u8> {
-    map_list(value, b',', true, |element| {
-        map_list(element, b';', true, |pair| {
-            let Some(eq) = pair.iter().position(|&b| b == b'=') else {
-                return pair.to_vec();
-            };
-            let (_, name, _) = trim(&pair[..eq]);
-            if !name.eq_ignore_ascii_case(b"for") {
-                return pair.to_vec();
-            }
-            let (lead, v, trail) = trim(&pair[eq + 1..]);
-            let mut out = pair[..=eq].to_vec();
-            out.extend_from_slice(lead);
-            match unquote(v) {
-                Some(inner) => {
-                    out.push(b'"');
-                    for b in truncate_node(&inner) {
-                        if b == b'"' || b == b'\\' {
-                            out.push(b'\\');
-                        }
-                        out.push(b);
-                    }
-                    out.push(b'"');
-                }
-                None => out.extend(truncate_node(v)),
-            }
-            out.extend_from_slice(trail);
-            out
-        })
-    })
+    forwarded(value).unwrap_or_else(|| placeholder(value.len()).into_bytes())
 }
 
-/// The content of a whole quoted string, escapes resolved; `None` if `v`
-/// is not one.
-fn unquote(v: &[u8]) -> Option<Vec<u8>> {
-    let inner = v.strip_prefix(b"\"")?.strip_suffix(b"\"")?;
-    let mut out = Vec::with_capacity(inner.len());
-    let mut escaped = false;
-    for &b in inner {
-        if escaped {
-            out.push(b);
-            escaped = false;
-        } else if b == b'\\' {
-            escaped = true;
-        } else if b == b'"' {
+/// Parses `Forwarded` as `pair *( ("," / ";") pair )` with empty elements
+/// allowed, `pair = token OWS "=" OWS ( quoted-string / value )`, and
+/// returns it with each `for` value truncated. A quoted string (RFC 7230,
+/// with `\` escapes) opens only as the first byte of a value; its content
+/// is truncated with escapes resolved and quoted again. An unquoted value
+/// is any run of visible bytes other than `"`, `,`, `;` and `=` (wider than
+/// RFC 7239's token, so `for=192.0.2.7:80` and `for=[2001:db8::1]` parse).
+/// Spaces around `=` are accepted (not RFC 7239, but sent). `None` if
+/// anything else is found.
+fn forwarded(v: &[u8]) -> Option<Vec<u8>> {
+    let ws = |b: u8| b == b' ' || b == b'\t';
+    let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let vchar = |b: u8| b > 0x20 && b != 0x7f && !b"\",;=".contains(&b);
+    let mut out = Vec::with_capacity(v.len());
+    let mut i = 0;
+    let skip_ws = |i: &mut usize, out: &mut Vec<u8>| {
+        while *i < v.len() && ws(v[*i]) {
+            out.push(v[*i]);
+            *i += 1;
+        }
+    };
+    loop {
+        skip_ws(&mut i, &mut out);
+        if i == v.len() {
+            return Some(out);
+        }
+        if v[i] == b',' || v[i] == b';' {
+            out.push(v[i]);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < v.len() && tchar(v[i]) {
+            i += 1;
+        }
+        if i == start {
             return None;
+        }
+        let is_for = v[start..i].eq_ignore_ascii_case(b"for");
+        out.extend_from_slice(&v[start..i]);
+        skip_ws(&mut i, &mut out);
+        if v.get(i) != Some(&b'=') {
+            return None;
+        }
+        out.push(b'=');
+        i += 1;
+        skip_ws(&mut i, &mut out);
+        if v.get(i) == Some(&b'"') {
+            let open = i;
+            let mut inner = Vec::new();
+            i += 1;
+            loop {
+                match *v.get(i)? {
+                    b'"' => break,
+                    b'\\' => {
+                        inner.push(*v.get(i + 1)?);
+                        i += 2;
+                    }
+                    b => {
+                        inner.push(b);
+                        i += 1;
+                    }
+                }
+            }
+            i += 1;
+            if is_for {
+                out.push(b'"');
+                for b in truncate_node(&inner) {
+                    if b == b'"' || b == b'\\' {
+                        out.push(b'\\');
+                    }
+                    out.push(b);
+                }
+                out.push(b'"');
+            } else {
+                out.extend_from_slice(&v[open..i]);
+            }
         } else {
-            out.push(b);
+            let start = i;
+            while i < v.len() && vchar(v[i]) {
+                i += 1;
+            }
+            if i == start {
+                return None;
+            }
+            if is_for {
+                out.extend(truncate_node(&v[start..i]));
+            } else {
+                out.extend_from_slice(&v[start..i]);
+            }
+        }
+        skip_ws(&mut i, &mut out);
+        match v.get(i) {
+            None => return Some(out),
+            Some(&b) if b == b',' || b == b';' => {
+                out.push(b);
+                i += 1;
+            }
+            Some(_) => return None,
         }
     }
-    (!escaped).then_some(out)
 }
 
 #[cfg(test)]
@@ -528,12 +554,19 @@ mod tests {
         assert_eq!(list("_gw.10.1.2.3"), "__redacted_12__");
         assert_eq!(list("_2001-db8-1-2--5"), "__redacted_16__");
         assert_eq!(list("_2001-db8--5"), "__redacted_12__");
+        // Any separators between the digit runs, and IPv6 with `_` or `.`
+        // (second review of #81).
+        assert_eq!(
+            list("_198_51_100_7, _198x51x100x7, _2001_db8__5, _dead_beef__1"),
+            "__redacted_13__, __redacted_13__, __redacted_12__, __redacted_13__"
+        );
         // Real obfuscated names stay, numbers in them included.
         assert_eq!(
             list("_hidden, _gw-1, _a1.b2, _10.1.2"),
             "_hidden, _gw-1, _a1.b2, _10.1.2"
         );
-        assert_eq!(list("_1.2.3.256"), "_1.2.3.256");
+        // Four digit runs are replaced, whatever their values.
+        assert_eq!(list("_1.2.3.256"), "__redacted_10__");
     }
 
     #[test]
@@ -549,6 +582,34 @@ mod tests {
         assert_eq!(
             fwd("for=unknown;host=example.com"),
             "for=unknown;host=example.com"
+        );
+    }
+
+    #[test]
+    fn forwarded_is_parsed_strictly() {
+        // A quote opens only at the start of a value; a stray one makes the
+        // value unparsable, and it is replaced whole (second review of
+        // #81: the proxy-appended address must not slip through).
+        assert_eq!(fwd(r#"host=a"b, for=198.51.100.7"#), "__redacted_26__");
+        assert_eq!(fwd(r#"proto=h"ttp;for=198.51.100.7"#), "__redacted_28__");
+        assert_eq!(fwd(r#"for=198.51.100.7, host="a"b""#), "__redacted_28__");
+        for bad in [
+            "for",
+            "=1.2.3.4",
+            "for=",
+            "for=1.2.3.4 x",
+            "f(r=1",
+            "for=a=b",
+        ] {
+            assert_eq!(fwd(bad), placeholder(bad.len()), "{bad}");
+        }
+        // Empty elements and pairs are allowed.
+        assert_eq!(fwd(" , for=198.51.100.7;; ,"), " , for=198.51.100.0;; ,");
+        assert_eq!(fwd(""), "");
+        // Other parameters stay byte for byte, quoted ones included.
+        assert_eq!(
+            fwd(r#"by="_p\"x";for=198.51.100.7;host=a.example"#),
+            r#"by="_p\"x";for=198.51.100.0;host=a.example"#
         );
     }
 
@@ -575,8 +636,8 @@ mod tests {
             fwd(r#"For= "[2001:db8:cafe::17]:4711""#),
             r#"For= "[2001:db8:cafe::]:4711""#
         );
-        // An unterminated quote is not an address: replaced.
-        assert_eq!(fwd(r#"for="198.51.100.7"#), "for=__redacted_13__");
+        // A value that does not parse is replaced whole.
+        assert_eq!(fwd(r#"for="198.51.100.7"#), "__redacted_17__");
         // An obfuscated name with an address in it.
         assert_eq!(fwd("for=_198.51.100.7"), "for=__redacted_13__");
     }

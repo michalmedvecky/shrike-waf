@@ -52,10 +52,11 @@ Recorder::record(tx, report)
   addresses (IPv4 /24, IPv6 /48) and drops every finding's evidence (C7
   product owner decisions 1 and 4).
   Truncation details (issue #79): 6to4 addresses are cut after the
-  embedded IPv4 /24; `Forwarded` is split outside quoted strings, accepts
-  spaces around `=`, and re-quotes a cut quoted value; an obfuscated name
-  that holds a dotted quad or parses as an address (`-` read as `:`) is
-  replaced. The manifest's `redaction.unredacted_count` counts events with
+  embedded IPv4 /24; `Forwarded` is parsed strictly (a quote opens only a
+  value; anything unparsable replaces the whole value), accepts spaces
+  around `=`, and re-quotes a cut quoted value; an obfuscated name with
+  four or more digit runs, or that parses as IPv6 with `-`, `_`, `.` read
+  as `:`, is replaced. The manifest's `redaction.unredacted_count` counts events with
   the flag `unredacted`.
 - `record.rs`: the C3 `Event` and its JSON (text or `_base64` twins).
 

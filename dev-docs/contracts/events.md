@@ -355,15 +355,21 @@ still validates it:
   cut the same way, keeping its form (`a.b.c.d`, `a.b.c.d:port`, IPv6,
   `[IPv6]` and `[IPv6]:port`) and the spacing around it. In `Forwarded`,
   the value of each `for` parameter (quoted or not) is cut; other
-  parameters stay. `Forwarded` is split at `,` and `;` outside quoted
-  strings only (RFC 7230 `quoted-string`, with `\` escapes), spaces
-  around `=` are accepted, and a quoted value is cut with its escapes
-  resolved and quoted again. A node that is `unknown` or an RFC 7239
-  obfuscated name (`_` then letters, digits, `.`, `_`, `-`) is kept, unless
-  the name holds an IPv4 dotted quad (`.` or `-` between the numbers) or
-  parses as an address once `-` is read as `:`; any other node that does
-  not parse as an address could still hide one, so it is replaced by the
-  placeholder for its length. Other headers are not touched (issue #79).
+  parameters stay. `Forwarded` is parsed strictly as `token "=" value`
+  pairs separated by `,` or `;` (empty elements allowed, spaces around
+  `=` accepted); a value is either a quoted string (RFC 7230, with `\`
+  escapes), which opens only as the first byte of the value, or a run of
+  visible bytes other than `"`, `,`, `;` and `=`. A quoted `for` value is
+  cut with its escapes resolved and quoted again. If the value does not
+  parse, the whole header value is replaced by the placeholder for its
+  length. A node that is `unknown` or an RFC 7239 obfuscated name (`_` then
+  letters, digits, `.`, `_`, `-`) is kept, unless the name holds four or
+  more runs of digits or parses as an IPv6 address once each `-`, `_` and
+  `.` is read as `:`; any other node that does not parse as an address
+  could still hide one, so it is replaced by the placeholder for its
+  length. Hex or other encodings of an address inside an obfuscated name
+  (`_c6336407`) are not recognised. Other headers are not touched
+  (issue #79).
 - **No evidence.** No finding carries `evidence_base64` or
   `evidence_offset`. Evidence is stored only where the field is not
   readable in the record, which is almost always a redacted or withheld
