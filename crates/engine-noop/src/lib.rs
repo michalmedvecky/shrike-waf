@@ -1,5 +1,7 @@
 //! Test engine with configurable delay and verdict (spec 4.2). Never shipped
-//! in release packages.
+//! in release packages. The internal capture package of P3 includes it, in
+//! detect mode with verdict `pass` (dev-docs/packaging.md); there, anyone
+//! with the API token can also set `delay_ms`, `error_rate` and `panic_rate`.
 //!
 //! It lets the pipeline, the protocol and the link be tested and benchmarked
 //! without a real engine. Its config `spec` (every key optional):
@@ -25,7 +27,7 @@
 //! The delay uses a tokio timer, so the engine needs a tokio runtime with
 //! the time driver, as the pipeline does. This is the one place that breaks
 //! the "runtime-agnostic" rule of contract C1, and it is acceptable for a
-//! test engine that is never shipped.
+//! test engine that is never shipped in release packages.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -74,7 +76,7 @@ impl EngineFactory for NoopFactory {
         json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "title": "noop engine config",
-            "description": "Test engine with a fixed verdict, a delay and injected failures. Never shipped.",
+            "description": "Test engine with a fixed verdict, a delay and injected failures. Never shipped in release packages.",
             "type": "object",
             "additionalProperties": false,
             "properties": {

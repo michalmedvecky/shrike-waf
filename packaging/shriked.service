@@ -1,0 +1,77 @@
+# The Shrike daemon (spec 6.1) with the hardening of spec 12.3. The package
+# test checks `systemd-analyze security shriked.service` stays at or below
+# 2.0 (dev-docs/packaging.md).
+[Unit]
+Description=Shrike WAF daemon
+Documentation=https://github.com/michalmedvecky/shrike-waf/tree/main/docs
+After=network.target
+
+[Service]
+Type=notify
+NotifyAccess=main
+ExecStart=/usr/sbin/shriked
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=1s
+# SIGTERM drains for up to 5 s (spec 6.1); leave room for the event store.
+TimeoutStopSec=15s
+LimitNOFILE=65536
+
+User=shrike
+Group=shrike
+# /run/shrike: the connector socket. nginx reaches it through the shrike
+# group (the module package adds www-data to it).
+RuntimeDirectory=shrike
+RuntimeDirectoryMode=0750
+# /var/lib/shrike: revisions and the event store.
+StateDirectory=shrike
+StateDirectoryMode=0700
+# The socket is created 0660 right after bind; the umask closes the gap
+# before chmod (dev-docs/daemon.md, known limits).
+UMask=0007
+
+# Privileges and capabilities: none.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateUsers=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+KeyringMode=private
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+
+# File system: read-only system, writes only to the state and runtime
+# directories above. /etc/shrike is read-only, so the package creates the
+# API token at install time.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+
+# Network: the connector socket (unix), the admin API on loopback. The
+# daemon makes no outbound connections (spec 6.1). A non-loopback
+# api.listen needs IPAddressAllow extended in a drop-in.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+IPAddressDeny=any
+IPAddressAllow=localhost
+
+# System calls.
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

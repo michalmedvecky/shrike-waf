@@ -11,5 +11,7 @@ Written and maintained by the teams (see [AGENTS.md](../AGENTS.md)).
   and exceptions (team 1).
 - `daemon.md`: how `shriked` serves connectors, activates configuration
   and keeps revisions (team 1).
+- `packaging.md`: the internal capture packages for Debian, how they are
+  built and tested (team 5).
 
 Each team may add its own folder, for example `dev-docs/daemon/`.
