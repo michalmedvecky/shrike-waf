@@ -2,3 +2,4 @@
 /tools/openapi/node_modules/
 /bindings/python/target/
 __pycache__/
+/tools/clientgen-rust/target/

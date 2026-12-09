@@ -1,0 +1,63 @@
+{
+  "achieved_rps": 9999.916666666666,
+  "body_bytes": 4096,
+  "connections": 128,
+  "drain_s": 0.0005353089999999838,
+  "duration_s": 60.0,
+  "elapsed_s": 70.000535309,
+  "kind": "shrike-bench run",
+  "label": "P3-10k-4096b-r2",
+  "latency_us": {
+    "count": 600000,
+    "max": 18016.726,
+    "mean": 509.73581011666664,
+    "min": 303.19,
+    "p50": 490.112,
+    "p90": 612.096,
+    "p99": 754.944,
+    "p99_9": 1033.984,
+    "p99_99": 13152.256
+  },
+  "max_queue": 18,
+  "measured": {
+    "bad_status": 0,
+    "due": 600000,
+    "errors": 0,
+    "io_errors": 0,
+    "ok": 600000,
+    "ok_in_window": 599995,
+    "timeouts": 0,
+    "unsent": 0
+  },
+  "method": "POST",
+  "rate": 10000,
+  "scenario": "P3",
+  "service_us": {
+    "count": 600000,
+    "max": 18016.547,
+    "mean": 508.55216007666667,
+    "min": 302.883,
+    "p50": 489.088,
+    "p90": 609.024,
+    "p99": 752.896,
+    "p99_9": 1033.472,
+    "p99_99": 13152.256
+  },
+  "started_unix": 1796804556,
+  "statuses": {},
+  "target": "10.68.1.11:8080",
+  "threads": 2,
+  "timeout_ms": 2000,
+  "total": {
+    "bad_status": 0,
+    "due": 700000,
+    "errors": 0,
+    "io_errors": 0,
+    "ok": 700000,
+    "ok_in_window": 699995,
+    "timeouts": 0,
+    "unsent": 0
+  },
+  "version": "0.0.0",
+  "warmup_s": 10.0
+}

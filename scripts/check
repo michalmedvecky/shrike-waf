@@ -5,6 +5,13 @@
 #        scripts/check openapi    (admin API lint; needs Node.js and npm)
 #        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
 #        scripts/check infra      (OpenTofu of infra/hetzner; needs tofu)
+#        scripts/check clients    (generated admin API clients are current; needs Go)
+#        scripts/check go         (controlplane/: vet, tests, contract suite
+#                                  self-tests, licences, advisories; needs Go
+#                                  and Python 3.11 or later)
+#        scripts/check contract URL [go test args]   (admin API contract suite against a
+#                                  running server; token in SHRIKE_API_TOKEN
+#                                  or SHRIKE_API_TOKEN_FILE; needs Go)
 #        scripts/check fuzz [seconds per target] [target...]
 #                          (targets: decode roundtrip normalise_request
 #                          normalise_json normalise_multipart; default all)
@@ -58,15 +65,27 @@ deny_prep() {
         echo "libfuzzer-sys reached the shipped workspace: it is licensed for fuzz/ only" >&2
         exit 1
     fi
-    # Config for fuzz/: deny.toml plus that one exception, so the exception
-    # never applies to the shipped workspace.
+    # The Rust client generator (tools/clientgen-rust) runs on developer
+    # machines and in CI only; what it writes is our code. One of its
+    # transitive dependencies, version-ranges, is MPL-2.0, which deny.toml
+    # does not allow. It is allowed for the generator only and must never
+    # reach the shipped workspace.
+    if grep -q '^version-ranges ' target/deny-tree.txt; then
+        echo "version-ranges reached the shipped workspace: it is allowed for tools/clientgen-rust only" >&2
+        exit 1
+    fi
+    # Configs for fuzz/ and tools/clientgen-rust: deny.toml plus their
+    # exceptions, so the exceptions never apply to the shipped workspace.
     python3 - <<'EOF'
 import pathlib
 s = pathlib.Path("deny.toml").read_text()
 assert "\nexceptions" not in s, "deny.toml has exceptions: merge the fuzz one by hand"
-exc = '[licenses]\nexceptions = [{ allow = ["NCSA"], crate = "libfuzzer-sys" }]\n'
 assert s.count("[licenses]\n") == 1
-pathlib.Path("target/fuzz-deny.toml").write_text(s.replace("[licenses]\n", exc))
+def write(name, exceptions):
+    exc = "[licenses]\nexceptions = [" + ", ".join(exceptions) + "]\n"
+    pathlib.Path("target/" + name).write_text(s.replace("[licenses]\n", exc))
+write("fuzz-deny.toml", ['{ allow = ["NCSA"], crate = "libfuzzer-sys" }'])
+write("clientgen-deny.toml", ['{ allow = ["MPL-2.0"], crate = "version-ranges" }'])
 EOF
 }
 deny() {
@@ -79,6 +98,9 @@ deny() {
     # connectors/nginx is its own workspace too (building it needs an nginx
     # tree); its dependencies follow deny.toml unchanged.
     cargo deny --manifest-path connectors/nginx/Cargo.toml --config deny.toml --locked check
+    # tools/clientgen-rust (generates the Rust admin API client) is its own
+    # workspace too, never shipped.
+    cargo deny --manifest-path tools/clientgen-rust/Cargo.toml --config target/clientgen-deny.toml --locked check
 }
 python_() {
     # Python bindings (contract C5): lint, build the extension module, and
@@ -135,6 +157,74 @@ openapi() {
         tools/openapi/node_modules/.bin/redocly lint \
         --config dev-docs/contracts/admin-api/redocly.yaml \
         dev-docs/contracts/admin-api/openapi.yaml
+}
+
+clients() {
+    # The committed admin API clients must be exactly what
+    # scripts/generate-clients writes from the contract (C3).
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    scripts/generate-clients "$tmp"
+    stale=0
+    diff -u crates/shrike-admin-client/src/generated.rs "$tmp/generated.rs" >&2 || stale=1
+    diff -u controlplane/adminapi/client.gen.go "$tmp/client.gen.go" >&2 || stale=1
+    if [ "$stale" -ne 0 ]; then
+        echo "the generated admin API clients are stale: run scripts/generate-clients and commit the result" >&2
+        exit 1
+    fi
+    cargo fmt --manifest-path tools/clientgen-rust/Cargo.toml --check
+    cargo clippy --manifest-path tools/clientgen-rust/Cargo.toml --target-dir target/clientgen-rust \
+        --all-targets --locked -- -D warnings
+}
+
+# Go licence check (spec 2.3): every module linked into the controlplane/
+# packages has a licence of deny.toml's allow list (read from it, so the two
+# cannot drift). Our own packages are Apache-2.0 (LICENSE at the root,
+# outside the Go module). Go advisories: govulncheck, the Go counterpart of
+# cargo-deny's advisory check; the nightly CI run covers new advisories.
+GO_LICENSES=github.com/google/go-licenses/v2@v2.0.1
+GOVULNCHECK=golang.org/x/vuln/cmd/govulncheck@v1.10.0
+
+go_() {
+    # controlplane/ (Go): format, vet, the generated client and the contract
+    # suite's self-tests (no server), and licences. Needs Go; go.mod names
+    # the toolchain, which Go downloads if needed.
+    cd controlplane
+    unformatted="$(gofmt -l .)"
+    if [ -n "$unformatted" ]; then
+        echo "gofmt needed: $unformatted" >&2
+        exit 1
+    fi
+    go mod verify >/dev/null
+    go vet ./...
+    go test -count=1 ./...
+    # go-licenses must be built by the same Go as the module, or it takes
+    # the standard library for a dependency without a licence.
+    toolchain="$(sed -n 's/^toolchain //p' go.mod)"
+    allowed="$(python3 -c 'import tomllib; print(",".join(tomllib.load(open("../deny.toml", "rb"))["licenses"]["allow"]))')"
+    GOTOOLCHAIN="$toolchain" go run "$GO_LICENSES" check ./... \
+        --allowed_licenses="$allowed" \
+        --ignore github.com/michalmedvecky/shrike-waf/controlplane
+    GOTOOLCHAIN="$toolchain" go run "$GOVULNCHECK" ./...
+    cd ..
+}
+
+contract() {
+    # The admin API contract suite (controlplane/contracttest) against a
+    # running server: the daemon now, the control plane gateway later. The
+    # token comes from SHRIKE_API_TOKEN or from the file named by
+    # SHRIKE_API_TOKEN_FILE (the daemon's api.token_file); it is never
+    # passed on a command line. Arguments after the URL go to `go test`, so
+    # one step can run alone: scripts/check contract URL -run 'TestLive/apply'
+    # (a filtered run does not check operation coverage).
+    url="${1:?usage: scripts/check contract URL [go test arguments]}"
+    shift
+    token="${SHRIKE_API_TOKEN:-}"
+    if [ -z "$token" ] && [ -n "${SHRIKE_API_TOKEN_FILE:-}" ]; then
+        token="$(cat "$SHRIKE_API_TOKEN_FILE")"
+    fi
+    cd controlplane
+    SHRIKE_API_URL="$url" SHRIKE_API_TOKEN="$token" go test -count=1 -v -run '^TestLive$' "$@" ./contracttest
 }
 
 infra() {
@@ -360,7 +450,8 @@ fuzz_cmin() {
 
 usage() {
     echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]" >&2
-    echo "       scripts/check openapi|manifest|infra" >&2
+    echo "       scripts/check openapi|manifest|infra|clients|go" >&2
+    echo "       scripts/check contract URL [go test arguments]" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
     echo "       scripts/check deny-prep" >&2
@@ -384,6 +475,9 @@ case "${1:-all}" in
     openapi) openapi ;;
     manifest) manifest ;;
     infra) infra ;;
+    clients) clients ;;
+    go) go_ ;;
+    contract) shift; contract "$@" ;;
     nginx) nginx ;;
     nginx-asan) nginx_asan ;;
     events-full-disk) events_full_disk ;;

@@ -1,0 +1,33 @@
+[package]
+name = "shrike-admin-client"
+description = "Rust client of the Shrike admin API, generated from its contract (C3)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
+# - serde, serde_json: request and response bodies; the generated types
+#   derive serde.
+# - regress: the generated types check string patterns (`Name`, `Ulid`, ...)
+#   on construction (typify's choice of regex engine).
+# - ureq (no default features, so no TLS stack and no compression): the
+#   blocking HTTP transport of `connect`. The local API listens on loopback
+#   without TLS by default (spec 6.2); TLS is added when a client needs a
+#   remote daemon or the gateway. Much smaller than reqwest, and needs no
+#   async runtime.
+[dependencies]
+regress = "0.12.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+ureq = { version = "3.6.0", default-features = false }
+
+# The tests decode every example of the contract with the generated types;
+# serde-saphyr reads the YAML (the same crate shriked uses).
+[dev-dependencies]
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
+
+[lints]
+workspace = true

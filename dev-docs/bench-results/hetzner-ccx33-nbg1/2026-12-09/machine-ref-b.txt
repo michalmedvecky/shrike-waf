@@ -1,0 +1,12 @@
+host: shrike-ref-b
+date: 2026-12-09T08:08:52Z
+os: Ubuntu 24.04.5 LTS
+kernel: 6.8.0-155-generic
+cpu: AMD EPYC-Milan Processor
+vcpus: 8
+memory: 30.6 GiB
+hypervisor: kvm
+avx2: yes
+load average: 0.16 0.09 0.03
+steal: 0.00% of cpu time since boot
+nginx: nginx/1.24.0 (Ubuntu)
