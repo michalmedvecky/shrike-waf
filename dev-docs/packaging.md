@@ -96,8 +96,10 @@ debhelper.
   exists with uid 1000 or more or with a login shell, postinst fails with a
   message: the daemon parses hostile input and must not run as a person's
   or an admin's account, and the module package would put `www-data` in
-  that account's group. An existing system user without a group of its own
-  gets one.
+  that account's group. A group `shrike` with gid 1000 or more is refused
+  the same way (renaming a user with `usermod -l` leaves its group behind);
+  an existing system group is used for the new account. An existing system
+  user without a group of its own gets one.
 - **The module is not enabled by the package** (spec 13.1). The package
   adds `www-data` to the group `shrike` and prints the steps.
 - **The module package depends on `nginx-abi-*`**, the virtual package
@@ -160,6 +162,16 @@ account path ran: no `shrike` account existed before the install.
 
 On the VMs themselves, which have a login account `shrike`, postinst
 refuses as intended, and a purge removes the half-configured package.
+
+The rename path ran in fresh Debian 12 and 13 containers. A login user
+`shrike` (uid 1000, group `shrike` gid 1000) was refused; after
+`usermod -l ops shrike` alone the leftover group was refused, with a
+message naming `groupmod -n`; after `groupmod -n ops shrike` the install
+succeeded with a new system account and group (`ops` untouched), and the
+full test passed. On Debian 12 also: an existing system group `shrike`
+without a user was used for the new account, and a group `shrike` with
+gid 1500 and no user was refused. Do not rename the login account on the
+dev VMs themselves; agents log in as `shrike` there.
 
 The recorded event of a request through nginx carries the body prefix,
 both noop decisions in detect mode, action `allow` and the flag `sampled`.

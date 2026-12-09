@@ -4,10 +4,19 @@ set -e
 
 if [ "$1" = configure ]; then
     # The unprivileged system user and group of the daemon (spec 6.1). Kept
-    # on purge, as Debian policy asks. An existing account named shrike is
-    # used only if it is a system account without a login shell: the daemon
-    # parses hostile input and must not run as a person's or an admin's
-    # account.
+    # on purge, as Debian policy asks. An existing account or group named
+    # shrike is used only if it is a system one (id below 1000, and for the
+    # account no login shell): the daemon parses hostile input and must not
+    # run as a person's or an admin's account, and the module package puts
+    # www-data in the group.
+    if getent group shrike >/dev/null; then
+        gid="$(getent group shrike | cut -d: -f3)"
+        if [ "$gid" -ge 1000 ]; then
+            echo "shrike: the existing group 'shrike' (gid $gid) is not a system group." >&2
+            echo "shrike: rename it (groupmod -n NEWNAME shrike) and install again." >&2
+            exit 1
+        fi
+    fi
     if getent passwd shrike >/dev/null; then
         uid="$(getent passwd shrike | cut -d: -f3)"
         shell="$(getent passwd shrike | cut -d: -f7)"
@@ -17,9 +26,13 @@ if [ "$1" = configure ]; then
         esac
         if [ "$uid" -ge 1000 ] || [ "$login" = yes ]; then
             echo "shrike: the existing account 'shrike' (uid $uid, shell $shell) is a login account." >&2
-            echo "shrike: shriked must run as a system account of its own; rename that account and install again." >&2
+            echo "shrike: rename it and its group (usermod -l NEWNAME shrike && groupmod -n NEWNAME shrike) and install again." >&2
             exit 1
         fi
+    elif getent group shrike >/dev/null; then
+        # A system group without the user: the user joins it.
+        adduser --system --ingroup shrike --quiet --home /var/lib/shrike --no-create-home \
+            --gecos "Shrike WAF daemon" shrike
     else
         adduser --system --group --quiet --home /var/lib/shrike --no-create-home \
             --gecos "Shrike WAF daemon" shrike

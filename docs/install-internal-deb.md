@@ -17,12 +17,27 @@ Debian 13; everything else on this page is the same.
 
 ## Before you start
 
-- nginx is Debian's package (`apt install nginx`), not nginx.org's.
-- No login account on the host is called `shrike`. The package creates a
-  system account of that name for the daemon and refuses to install if a
-  login account already has it.
+- You need root through `sudo`, Debian's nginx (`apt install nginx`, not
+  nginx.org's package), and up to 1 GiB of free disk in `/var/lib` for the
+  event store. Nothing listens beyond the host: the admin API is on
+  `127.0.0.1:7480` and nginx talks to the daemon over a local socket.
+- No login account or group on the host is called `shrike`. The package
+  creates a system account and group of that name for the daemon and
+  refuses to install if a login account or a non-system group already has
+  the name. To free the name, rename both (here to `ops`):
+
+  ```sh
+  sudo usermod -l ops shrike && sudo groupmod -n ops shrike
+  ```
+
+  The home directory keeps its path; add `-d /home/ops -m` to the
+  `usermod` command to move it too. Do this from another account, not
+  while logged in as `shrike`.
 
 ## 1. Install
+
+In the directory holding the two files (use their full names if it holds
+files of other versions too):
 
 ```sh
 sudo apt install ./shrike_*_amd64.deb ./shrike-nginx-1.22.1_*_amd64.deb
@@ -94,8 +109,10 @@ shrike_requests_total{site="default",action="fail_open"} 0
 
 `connector_connections{kind="unix"}` counts nginx worker processes
 connected to the daemon. `requests_total{...action="allow"}` and
-`events_written_total` go up with every request. If they stay at 0, see
-[If it does not work](#if-it-does-not-work).
+`events_written_total` go up with every request. Events are written in
+batches, so `events_written_total` can lag a request by up to a second:
+if it shows 0, wait a second and read it again. If the counters stay at 0,
+see [If it does not work](#if-it-does-not-work).
 
 ## 4. Read the recorded requests
 
@@ -106,6 +123,18 @@ and by the `shrike` account):
 TOKEN=$(sudo cat /etc/shrike/api-token)
 curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7480/v1/status
 ```
+
+It proves the token works and shows what runs. Expected (shortened; one
+`connectors` entry per nginx worker):
+
+```json
+{"connectors":[{"kind":"unix","pid":1234,"streams_in_flight":0}],
+ "engines":[{"config":"capture","engine":"noop","phases":["request_headers","request_body"],"state":"ready"}],
+ "instance":{"labels":{},"name":"web-01"},"revision":1,"version":"0.0.0"}
+```
+
+`engines` must show `capture` with `"state":"ready"`. A `401` answer means
+the token is wrong.
 
 This build has no API endpoints for events yet. To read the recorded events
 or move them off the machine, export them. Client addresses are truncated,
@@ -132,7 +161,7 @@ inspection and are not recorded (fail open). Start it again with
 | Symptom | Cause and fix |
 | --- | --- |
 | `apt install` says `shrike-nginx-1.22.1 : Depends: nginx-abi-1.22.1-7 but it is not installable` | nginx is not installed, it is nginx.org's package rather than Debian's, or the module package is for another Debian release. Install Debian's nginx, or use the module package built for this release (1.22.1 on Debian 12, 1.26.3 on Debian 13). |
-| `apt install` stops with `the existing account 'shrike' ... is a login account` | Rename that account (`usermod -l`), then install again. |
+| `apt install` stops with `the existing account 'shrike' ... is a login account` or `the existing group 'shrike' ... is not a system group` | Rename the account and its group as in [Before you start](#before-you-start) (`usermod -l ops shrike && groupmod -n ops shrike`), or only the group (`groupmod -n ops shrike`), then install again. |
 | `nginx -t` says the module is `not binary compatible`, or `version 1022001 instead of ...` | The module was built for another nginx. Use the module package for this Debian release, and keep nginx at Debian's version. |
 | `requests_total` and `events_written_total` stay at 0 | nginx does not reach the daemon and lets requests pass. Check that `id -nG www-data` lists `shrike`; reload nginx (step 2); check that `shrike on;` is in the `http` block; look for `shrike` in `/var/log/nginx/error.log`. |
 | `requests_total` goes up but `events_written_total` does not | Look at `journalctl -u shriked` for event store errors, and at `shrike_events_dropped_total` in `/metrics`. Check free disk space in `/var/lib/shrike`. |
@@ -159,7 +188,9 @@ users send requests.
 
 ## Upgrade
 
-Install a newer pair of files the same way. The token, the events and your
+Install a newer pair of files the same way, from a directory that holds
+only the new pair (or with the full file names), so that the glob does not
+also pick up the old files. The token, the events and your
 edited configuration are kept, and the daemon restarts. Reload nginx to
 load the new module:
 

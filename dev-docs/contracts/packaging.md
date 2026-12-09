@@ -58,7 +58,9 @@ plane credentials later) are `shrike:shrike` 0600.
 - **`shrike` install** creates the system user and group `shrike` (kept on
   purge). An existing system account `shrike` (uid below 1000, no login
   shell) is used, and gets a group of its own if it has none; an existing
-  login account `shrike` makes the install fail with a message. It sets the
+  system group `shrike` (gid below 1000) is used for a new account. An
+  existing login account `shrike`, or a group `shrike` with gid 1000 or
+  more, makes the install fail with a message naming the rename commands. It sets the
   modes above, creates the API token if none exists (an existing one gets
   owner `shrike` and mode 0600 again), enables and starts
   `shriked.service`. The daemon runs in detect mode: the
