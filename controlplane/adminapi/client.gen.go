@@ -745,7 +745,7 @@ type ArtifactRef = string
 
 // Body The request body as captured.
 type Body struct {
-	// PrefixBase64 The first `events.capture_body_bytes` bytes of the body after redaction, base64. Empty when there is no body.
+	// PrefixBase64 The first `events.capture_body_bytes` bytes of the body after redaction, base64. Empty when there is no body, or when the body could not be redacted (flag `body_withheld`, contract C7).
 	PrefixBase64 []byte `json:"prefix_base64"`
 
 	// SizeBytes The full body size when known (from the received body or `Content-Length`), otherwise `null`.
@@ -965,7 +965,7 @@ type EngineModePatch struct {
 // EngineSchema A JSON Schema (draft 2020-12) document.
 type EngineSchema = map[string]any
 
-// Event One event in full (spec 6.7). Redaction has already been applied.
+// Event One event in full (spec 6.7). Redaction has already been applied (contract C7). This is also the record of `shriked events export`.
 type Event struct {
 	// Action The final outcome of a transaction.
 	Action Action `json:"action"`
@@ -994,8 +994,10 @@ type Event struct {
 
 	// Flags Flags of the transaction. Known values: `partial_parse` (the
 	// normaliser hit a limit), `would_block` (an engine in `detect`
-	// mode returned `block`), `sampled` (stored by clean sampling).
-	// More may be added; clients ignore unknown flags.
+	// mode returned `block`), `sampled` (stored by clean sampling),
+	// `body_withheld` (the body could not be redacted, so its prefix
+	// is not stored; contract C7). More may be added; clients ignore
+	// unknown flags.
 	Flags []string `json:"flags"`
 
 	// Headers Request headers in received order with original case.
@@ -1010,8 +1012,13 @@ type Event struct {
 	Id Ulid `json:"id"`
 
 	// Label An operator's classification of an event.
-	Label  Label  `json:"label"`
-	Method string `json:"method"`
+	Label Label `json:"label"`
+
+	// Method The request method as received, when it is valid UTF-8; otherwise `method_base64` is present instead.
+	Method *string `json:"method,omitempty"`
+
+	// MethodBase64 The request method's bytes, when they are not valid UTF-8.
+	MethodBase64 *[]byte `json:"method_base64,omitempty"`
 
 	// Peer The socket peer of the web server's connection to its client;
 	// `null` when the connector sent none (address family 0).
@@ -1031,9 +1038,14 @@ type Event struct {
 	Status *int `json:"status"`
 
 	// Target The request target (path and query) as received, after
-	// redaction: the values of query parameters whose names match the
-	// redaction rules (spec 6.7) are replaced by the placeholder.
-	Target string `json:"target"`
+	// redaction: the values of query parameters with a sensitive name
+	// are replaced by the placeholder `__redacted_<n>__` (contract C7).
+	// Present when the redacted target is valid UTF-8; otherwise
+	// `target_base64` is present instead.
+	Target *string `json:"target,omitempty"`
+
+	// TargetBase64 The redacted request target's bytes, when they are not valid UTF-8.
+	TargetBase64 *[]byte `json:"target_base64,omitempty"`
 
 	// Time When the daemon received the request headers.
 	//
@@ -1041,12 +1053,17 @@ type Event struct {
 	Time Timestamp `json:"time"`
 }
 
-// EventGroup One group of a summary.
+// EventGroup One group of a summary. Exactly one of `key` (valid UTF-8) and
+// `key_base64` (any other bytes, conventions "Binary data") is
+// present; only `group_by=path` can produce `key_base64`.
 type EventGroup struct {
 	Count int `json:"count"`
 
 	// Key The value of the grouping dimension.
-	Key string `json:"key"`
+	Key *string `json:"key,omitempty"`
+
+	// KeyBase64 The value of the grouping dimension, when its bytes are not valid UTF-8.
+	KeyBase64 *[]byte `json:"key_base64,omitempty"`
 }
 
 // EventList A page of events. The server may return fewer than `limit` items with
@@ -1088,8 +1105,10 @@ type EventListItem struct {
 
 	// Flags Flags of the transaction. Known values: `partial_parse` (the
 	// normaliser hit a limit), `would_block` (an engine in `detect`
-	// mode returned `block`), `sampled` (stored by clean sampling).
-	// More may be added; clients ignore unknown flags.
+	// mode returned `block`), `sampled` (stored by clean sampling),
+	// `body_withheld` (the body could not be redacted, so its prefix
+	// is not stored; contract C7). More may be added; clients ignore
+	// unknown flags.
 	Flags []string `json:"flags"`
 
 	// Id A ULID in canonical form: 26 Crockford base32 characters in upper
@@ -1101,8 +1120,13 @@ type EventListItem struct {
 	Id Ulid `json:"id"`
 
 	// Label An operator's classification of an event.
-	Label  Label  `json:"label"`
-	Method string `json:"method"`
+	Label Label `json:"label"`
+
+	// Method The request method as received, when it is valid UTF-8; otherwise `method_base64` is present instead.
+	Method *string `json:"method,omitempty"`
+
+	// MethodBase64 The request method's bytes, when they are not valid UTF-8.
+	MethodBase64 *[]byte `json:"method_base64,omitempty"`
 
 	// Peer The socket peer of the web server's connection to its client;
 	// `null` when the connector sent none (address family 0).
@@ -1122,9 +1146,14 @@ type EventListItem struct {
 	Status *int `json:"status"`
 
 	// Target The request target (path and query) as received, after
-	// redaction: the values of query parameters whose names match the
-	// redaction rules (spec 6.7) are replaced by the placeholder.
-	Target string `json:"target"`
+	// redaction: the values of query parameters with a sensitive name
+	// are replaced by the placeholder `__redacted_<n>__` (contract C7).
+	// Present when the redacted target is valid UTF-8; otherwise
+	// `target_base64` is present instead.
+	Target *string `json:"target,omitempty"`
+
+	// TargetBase64 The redacted request target's bytes, when they are not valid UTF-8.
+	TargetBase64 *[]byte `json:"target_base64,omitempty"`
 
 	// Time When the daemon received the request headers.
 	//
@@ -1272,12 +1301,23 @@ type FieldRef struct {
 	NameBase64 *[]byte      `json:"name_base64,omitempty"`
 }
 
-// Finding What triggered a decision.
+// Finding What triggered a decision. In an event, `evidence_base64` and
+// `evidence_offset` are present together when the field's value is
+// not readable in full in the event (redacted, in a withheld body, or
+// beyond the body prefix): at most 256 bytes of the field's decoded
+// value around `range` (spec 6.7, contract C7). Never on class
+// `budget`.
 type Finding struct {
 	// Class The attack class, such as `sqli` or `xss`. Class `budget` marks
 	// the first field an engine could not inspect (core C1); it is not
 	// evidence and never becomes an exception.
 	Class string `json:"class"`
+
+	// EvidenceBase64 The evidence window of the field's decoded value, base64.
+	EvidenceBase64 *[]byte `json:"evidence_base64,omitempty"`
+
+	// EvidenceOffset Where the evidence window starts in the field's decoded value, in bytes.
+	EvidenceOffset *int `json:"evidence_offset,omitempty"`
 
 	// Field A request field by location kind and name: the parameter, header,
 	// cookie or JSON path name. Exactly one of `name` (valid UTF-8) and
@@ -1300,13 +1340,15 @@ type Finding struct {
 	Score Score `json:"score"`
 }
 
-// Header One request header. Exactly one of `value` and `value_base64` is
-// present. `value` is the text when the bytes are valid UTF-8;
-// `value_base64` carries any other bytes. A redacted header (spec 6.7)
-// has `value: null` and `redacted_bytes`, the original length, so
+// Header One request header. Exactly one of `name` and `name_base64` is
+// present, and exactly one of `value` and `value_base64`. `name` and
+// `value` are the text when the bytes are valid UTF-8; the `_base64`
+// twins carry any other bytes. A redacted header (spec 6.7, contract
+// C7) has `value: null` and `redacted_bytes`, the original length, so
 // clients can tell it from a real value.
 type Header struct {
-	Name          string  `json:"name"`
+	Name          *string `json:"name,omitempty"`
+	NameBase64    *[]byte `json:"name_base64,omitempty"`
 	RedactedBytes *int    `json:"redacted_bytes,omitempty"`
 	Value         *string `json:"value"`
 	ValueBase64   *[]byte `json:"value_base64,omitempty"`
@@ -2297,8 +2339,11 @@ type ListEventsParams struct {
 	// Client Only events whose `client.address` equals this IP address or lies in this CIDR range. The port is not compared.
 	Client *ClientFilter `form:"client,omitempty" json:"client,omitempty"`
 
-	// Path Only events whose `target`, up to its query, starts with this prefix,
-	// compared byte for byte on the target as received (not decoded).
+	// Path Only events whose stored target (after redaction, contract C7), up
+	// to its query, starts with this prefix, compared byte for byte (not
+	// decoded). The prefix is the parameter's bytes after the usual URL
+	// decoding of the query string, so a non-UTF-8 prefix can be sent
+	// percent-encoded.
 	Path *PathFilter `form:"path,omitempty" json:"path,omitempty"`
 
 	// Cursor Opaque cursor from a previous page's `next_cursor`. Valid only with
@@ -2320,7 +2365,9 @@ type GetEventSummaryParams struct {
 	//   decision (verdict not `pass`, or at least one finding); otherwise
 	//   the empty string. Reasons of `pass` decisions without findings
 	//   are never counted.
-	// - `path`: the target up to its query, as received.
+	// - `path`: the stored target (after redaction, contract C7) up to
+	//   its query, as bytes; a key that is not valid UTF-8 is returned as
+	//   `key_base64`.
 	// - `client`: `client.address` (without port); the empty string when
 	//   there is no client address.
 	// - `site`: the event's `site`.
@@ -2358,8 +2405,11 @@ type GetEventSummaryParams struct {
 	// Client Only events whose `client.address` equals this IP address or lies in this CIDR range. The port is not compared.
 	Client *ClientFilter `form:"client,omitempty" json:"client,omitempty"`
 
-	// Path Only events whose `target`, up to its query, starts with this prefix,
-	// compared byte for byte on the target as received (not decoded).
+	// Path Only events whose stored target (after redaction, contract C7), up
+	// to its query, starts with this prefix, compared byte for byte (not
+	// decoded). The prefix is the parameter's bytes after the usual URL
+	// decoding of the query string, so a non-UTF-8 prefix can be sent
+	// percent-encoded.
 	Path *PathFilter `form:"path,omitempty" json:"path,omitempty"`
 
 	// Limit Maximum number of items (or groups) to return. A value above 1000 is

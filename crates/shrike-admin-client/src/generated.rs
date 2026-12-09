@@ -150,7 +150,7 @@ pub mod types {
     #[doc = "The request body as captured."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Body {
-        #[doc = "The first `events.capture_body_bytes` bytes of the body after redaction, base64. Empty when there is no body."]
+        #[doc = "The first `events.capture_body_bytes` bytes of the body after redaction, base64. Empty when there is no body, or when the body could not be redacted (flag `body_withheld`, contract C7)."]
         pub prefix_base64: ::std::string::String,
         #[doc = "The full body size when known (from the received body or `Content-Length`), otherwise `null`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
@@ -845,7 +845,7 @@ pub mod types {
             Self(value)
         }
     }
-    #[doc = "One event in full (spec 6.7). Redaction has already been applied."]
+    #[doc = "One event in full (spec 6.7). Redaction has already been applied (contract C7). This is also the record of `shriked events export`."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Event {
         pub action: Action,
@@ -863,13 +863,18 @@ pub mod types {
         #[doc = "Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub failure_reason: ::std::option::Option<FailureReason>,
-        #[doc = "Flags of the transaction. Known values: `partial_parse` (the\nnormaliser hit a limit), `would_block` (an engine in `detect`\nmode returned `block`), `sampled` (stored by clean sampling).\nMore may be added; clients ignore unknown flags.\n"]
+        #[doc = "Flags of the transaction. Known values: `partial_parse` (the\nnormaliser hit a limit), `would_block` (an engine in `detect`\nmode returned `block`), `sampled` (stored by clean sampling),\n`body_withheld` (the body could not be redacted, so its prefix\nis not stored; contract C7). More may be added; clients ignore\nunknown flags.\n"]
         pub flags: ::std::vec::Vec<::std::string::String>,
         #[doc = "Request headers in received order with original case."]
         pub headers: ::std::vec::Vec<Header>,
         pub id: Ulid,
         pub label: Label,
-        pub method: ::std::string::String,
+        #[doc = "The request method as received, when it is valid UTF-8; otherwise `method_base64` is present instead."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub method: ::std::option::Option<::std::string::String>,
+        #[doc = "The request method's bytes, when they are not valid UTF-8."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub method_base64: ::std::option::Option<::std::string::String>,
         #[doc = "The socket peer of the web server's connection to its client;\n`null` when the connector sent none (address family 0).\n"]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub peer: ::std::option::Option<SocketAddress>,
@@ -880,17 +885,25 @@ pub mod types {
         #[doc = "The HTTP status the connector was told to send when `action` is `block` or `fail_closed`; otherwise `null`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub status: ::std::option::Option<i64>,
-        #[doc = "The request target (path and query) as received, after\nredaction: the values of query parameters whose names match the\nredaction rules (spec 6.7) are replaced by the placeholder.\n"]
-        pub target: ::std::string::String,
+        #[doc = "The request target (path and query) as received, after\nredaction: the values of query parameters with a sensitive name\nare replaced by the placeholder `__redacted_<n>__` (contract C7).\nPresent when the redacted target is valid UTF-8; otherwise\n`target_base64` is present instead.\n"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub target: ::std::option::Option<::std::string::String>,
+        #[doc = "The redacted request target's bytes, when they are not valid UTF-8."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub target_base64: ::std::option::Option<::std::string::String>,
         #[doc = "When the daemon received the request headers."]
         pub time: Timestamp,
     }
-    #[doc = "One group of a summary."]
+    #[doc = "One group of a summary. Exactly one of `key` (valid UTF-8) and\n`key_base64` (any other bytes, conventions \"Binary data\") is\npresent; only `group_by=path` can produce `key_base64`.\n"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct EventGroup {
         pub count: u64,
         #[doc = "The value of the grouping dimension."]
-        pub key: ::std::string::String,
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub key: ::std::option::Option<::std::string::String>,
+        #[doc = "The value of the grouping dimension, when its bytes are not valid UTF-8."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub key_base64: ::std::option::Option<::std::string::String>,
     }
     #[doc = "A page of events. The server may return fewer than `limit` items with\na non-null `next_cursor` to keep a page within its memory budget.\n"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -915,11 +928,16 @@ pub mod types {
         #[doc = "Why the fail mode was applied; `null` unless `action` is `fail_open` or `fail_closed`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub failure_reason: ::std::option::Option<FailureReason>,
-        #[doc = "Flags of the transaction. Known values: `partial_parse` (the\nnormaliser hit a limit), `would_block` (an engine in `detect`\nmode returned `block`), `sampled` (stored by clean sampling).\nMore may be added; clients ignore unknown flags.\n"]
+        #[doc = "Flags of the transaction. Known values: `partial_parse` (the\nnormaliser hit a limit), `would_block` (an engine in `detect`\nmode returned `block`), `sampled` (stored by clean sampling),\n`body_withheld` (the body could not be redacted, so its prefix\nis not stored; contract C7). More may be added; clients ignore\nunknown flags.\n"]
         pub flags: ::std::vec::Vec<::std::string::String>,
         pub id: Ulid,
         pub label: Label,
-        pub method: ::std::string::String,
+        #[doc = "The request method as received, when it is valid UTF-8; otherwise `method_base64` is present instead."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub method: ::std::option::Option<::std::string::String>,
+        #[doc = "The request method's bytes, when they are not valid UTF-8."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub method_base64: ::std::option::Option<::std::string::String>,
         #[doc = "The socket peer of the web server's connection to its client;\n`null` when the connector sent none (address family 0).\n"]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub peer: ::std::option::Option<SocketAddress>,
@@ -930,8 +948,12 @@ pub mod types {
         #[doc = "The HTTP status the connector was told to send when `action` is `block` or `fail_closed`; otherwise `null`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub status: ::std::option::Option<i64>,
-        #[doc = "The request target (path and query) as received, after\nredaction: the values of query parameters whose names match the\nredaction rules (spec 6.7) are replaced by the placeholder.\n"]
-        pub target: ::std::string::String,
+        #[doc = "The request target (path and query) as received, after\nredaction: the values of query parameters with a sensitive name\nare replaced by the placeholder `__redacted_<n>__` (contract C7).\nPresent when the redacted target is valid UTF-8; otherwise\n`target_base64` is present instead.\n"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub target: ::std::option::Option<::std::string::String>,
+        #[doc = "The redacted request target's bytes, when they are not valid UTF-8."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub target_base64: ::std::option::Option<::std::string::String>,
         #[doc = "When the daemon received the request headers."]
         pub time: Timestamp,
     }
@@ -1465,11 +1487,17 @@ pub mod types {
                 })
         }
     }
-    #[doc = "What triggered a decision."]
+    #[doc = "What triggered a decision. In an event, `evidence_base64` and\n`evidence_offset` are present together when the field's value is\nnot readable in full in the event (redacted, in a withheld body, or\nbeyond the body prefix): at most 256 bytes of the field's decoded\nvalue around `range` (spec 6.7, contract C7). Never on class\n`budget`.\n"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Finding {
         #[doc = "The attack class, such as `sqli` or `xss`. Class `budget` marks\nthe first field an engine could not inspect (core C1); it is not\nevidence and never becomes an exception.\n"]
         pub class: FindingClass,
+        #[doc = "The evidence window of the field's decoded value, base64."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub evidence_base64: ::std::option::Option<FindingEvidenceBase64>,
+        #[doc = "Where the evidence window starts in the field's decoded value, in bytes."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub evidence_offset: ::std::option::Option<u64>,
         pub field: FieldRef,
         pub range: ByteRange,
         pub score: Score,
@@ -1523,10 +1551,62 @@ pub mod types {
                 })
         }
     }
-    #[doc = "One request header. Exactly one of `value` and `value_base64` is\npresent. `value` is the text when the bytes are valid UTF-8;\n`value_base64` carries any other bytes. A redacted header (spec 6.7)\nhas `value: null` and `redacted_bytes`, the original length, so\nclients can tell it from a real value.\n"]
-    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    #[doc = "The evidence window of the field's decoded value, base64."]
+    #[derive(:: serde :: Serialize, Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+    #[serde(transparent)]
+    pub struct FindingEvidenceBase64(::std::string::String);
+    impl ::std::ops::Deref for FindingEvidenceBase64 {
+        type Target = ::std::string::String;
+        fn deref(&self) -> &::std::string::String {
+            &self.0
+        }
+    }
+    impl ::std::convert::From<FindingEvidenceBase64> for ::std::string::String {
+        fn from(value: FindingEvidenceBase64) -> Self {
+            value.0
+        }
+    }
+    impl ::std::str::FromStr for FindingEvidenceBase64 {
+        type Err = self::error::ConversionError;
+        fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+            ::std::convert::TryFrom::try_from(value)
+        }
+    }
+    impl ::std::convert::TryFrom<&str> for FindingEvidenceBase64 {
+        type Error = self::error::ConversionError;
+        fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
+            if value.chars().count() > 344usize {
+                return Err("longer than 344 characters".into());
+            }
+            Ok(Self(value.to_string()))
+        }
+    }
+    impl ::std::convert::TryFrom<::std::string::String> for FindingEvidenceBase64 {
+        type Error = self::error::ConversionError;
+        fn try_from(
+            value: ::std::string::String,
+        ) -> ::std::result::Result<Self, self::error::ConversionError> {
+            ::std::convert::TryFrom::try_from(value.as_str())
+        }
+    }
+    impl<'de> ::serde::Deserialize<'de> for FindingEvidenceBase64 {
+        fn deserialize<D>(deserializer: D) -> ::std::result::Result<Self, D::Error>
+        where
+            D: ::serde::Deserializer<'de>,
+        {
+            ::std::convert::TryFrom::try_from(::std::string::String::deserialize(deserializer)?)
+                .map_err(|e: self::error::ConversionError| {
+                    <D::Error as ::serde::de::Error>::custom(e.to_string())
+                })
+        }
+    }
+    #[doc = "One request header. Exactly one of `name` and `name_base64` is\npresent, and exactly one of `value` and `value_base64`. `name` and\n`value` are the text when the bytes are valid UTF-8; the `_base64`\ntwins carry any other bytes. A redacted header (spec 6.7, contract\nC7) has `value: null` and `redacted_bytes`, the original length, so\nclients can tell it from a real value.\n"]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug, Default)]
     pub struct Header {
-        pub name: ::std::string::String,
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub name: ::std::option::Option<::std::string::String>,
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub name_base64: ::std::option::Option<::std::string::String>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub redacted_bytes: ::std::option::Option<u64>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
