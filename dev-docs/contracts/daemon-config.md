@@ -34,11 +34,12 @@ this file.
 | `runtime.worker_threads` | `auto` | `auto` or 1 to 1024 |
 | `resources_dir` | `/etc/shrike/resources` | absolute path |
 | `state_dir` | `/var/lib/shrike` | absolute path |
-| `events.max_bytes` | `1073741824` | at least 1 MiB; not used yet (W7) |
+| `events.max_bytes` | `1073741824` | at least 1 MiB; bytes in use by the event store (C7); not used yet (W7) |
 | `events.max_age_days` | `7` | 1 to 3650 |
 | `events.capture_body_bytes` | `8192` | at most 1 MiB |
 | `events.clean_sample_ratio` | `0.0` | 0 to 1 (renamed from `sample_clean_rate`, #41) |
 | `events.redaction` | `default` | only `default` |
+| `events.redact_names` | `[]` | extra sensitive-name strings, added to the default list of contract C7; each 1 to 64 printable ASCII characters, compared without regard to case; at most 64 entries. Spec 6.7 lets operators extend redaction, and application-specific secret names (`pin`, `iban`) cannot be listed in advance. Not parsed yet: W7a adds it. |
 
 YAML is read with strict booleans: only `true` and `false` are booleans, so
 `mode: off` stays the string `off`.
@@ -58,6 +59,11 @@ Not configurable; changing one is a change to this contract.
 | Size of a YAML file (config or resources) | 4 MiB | |
 | Revisions kept | 50 | C3 |
 | Observer (log phase) queue | 4096 | dropped and counted when full |
+| Event queue | 4096 events or 64 MiB of records, whichever is reached first | C7; dropped and counted when full |
+| Event writer batch | at most 512 events or 100 ms | C7 |
+| Event retention run | every 60 s, and when the store is full; deletes down to 90% of `events.max_bytes` | C7 |
+| Event evidence window | 256 bytes | spec 6.7, C7 |
+| Default `--until` of `shriked events export` | now minus 1 minute | C7 |
 
 ## Resource validation beyond C3
 
