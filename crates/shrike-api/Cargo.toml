@@ -16,6 +16,7 @@ publish.workspace = true
 #   tokio's I/O traits to hyper's needs `unsafe`, which the workspace denies.
 # - sha2: artifact digests (spec 6.6) and resource ETags (C3).
 # - shrike-core: the MetricsRegistry interface engines register through.
+# - shrike-events: the event store the event endpoints read (W7b, C7).
 # - tokio, bytes, serde, serde_json, tracing: already used by shriked.
 [dependencies]
 bytes = "1.12.2"
@@ -26,6 +27,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = { version = "0.11", default-features = false }
 shrike-core = { path = "../shrike-core" }
+shrike-events = { path = "../shrike-events" }
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "net", "io-util", "time", "sync", "fs", "macros"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 
