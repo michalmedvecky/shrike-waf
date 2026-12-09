@@ -29,7 +29,7 @@
 #                             for example 203.0.113.7/32 (required for plan,
 #                             up and run; may also be set in hcloud.env)
 #   SHRIKE_SSH_KEY            private key (default ~/.ssh/shrike_agents_ed25519);
-#                             its .pub is installed for the user shrike
+#                             its .pub is installed for the login user ops
 #   S3_ENDPOINT, S3_BUCKET, S3_REGION, AWS_ACCESS_KEY_ID,
 #   AWS_SECRET_ACCESS_KEY     object storage for `run benign|attack` (s3.env);
 #                             AWS_ENDPOINT_URL and AWS_DEFAULT_REGION are

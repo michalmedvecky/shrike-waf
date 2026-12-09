@@ -9,8 +9,10 @@ The local admin API and the Prometheus metrics of `shriked` (spec 6.8,
 The crate is HTTP only. It knows nothing about resources, revisions or the
 pipeline: it calls a [`Backend`](src/backend.rs) trait that `shriked`
 implements in `crates/shriked/src/api.rs` (shriked depends on this crate,
-so the trait points the other way). The event endpoints (`/v1/events*`)
-belong to the event store (W7) and answer 404 until it lands.
+so the trait points the other way). The event endpoints (`/v1/events*`,
+W7b) read the event store of contract C7 (`shrike_events::EventStore`,
+from `Backend::events`) and write derived exceptions through
+`Backend::label_exceptions`.
 
 ## Parts
 
@@ -20,6 +22,7 @@ handlers.rs    routing, query parameters, ETags, preconditions, bodies
 auth.rs        token file, bearer check, rate limit, Host check
 problem.rs     RFC 9457 problem bodies (the C3 problem types)
 backend.rs     the Backend trait and the types it exchanges
+events.rs      the event endpoints: filters, list, get, summary, label
 artifacts.rs   uploaded and packaged artifacts on disk
 metrics.rs     the metrics registry and the text format 0.0.4 encoder
 process.rs     process_* metrics, read from /proc (Linux only)
@@ -90,7 +93,47 @@ cargo test -p shrike-api      # unit tests: encoder, auth, queries, ETags
 cargo test -p shriked --test api
 ```
 
-`crates/shriked/tests/api.rs` runs every non-event operation of C3 against
-a daemon with the `noop` engine and checks each response (status, media
-type, required headers, body schema) against `openapi.yaml`; it fails if an
-operation is never exercised.
+`crates/shriked/tests/api.rs` runs every operation of C3 against a daemon
+with the `noop` engine and an event store, and checks each response
+(status, media type, required headers, body schema) against
+`openapi.yaml`; it fails if an operation is never exercised. The event
+operations are in `event_endpoints` (every filter, the cursor, each
+summary dimension, labelling with exception creation, replacement,
+operator-owned exceptions and removal).
+
+## Event endpoints
+
+- **List** (`GET /v1/events`): newest first by `time`, then `id`. The
+  cursor carries the last `(time, id)`, the resolved `since` and `until`
+  of the first page (so `since=1h` keeps its window while paging), and a
+  digest of the filters as sent; it is refused with other filters. A page
+  ends at `limit` or at the 8 MiB memory budget (`PAGE_BUDGET`), whichever
+  comes first; reading stops at the budget. Rows are read without headers
+  and body, on the store's read-only connection.
+- **Get** (`GET /v1/events/{id}`): the stored record with the `ETag` the
+  store keeps for it (it changes only with the label). The id must be the
+  canonical upper-case ULID.
+- **Summary** (`GET /v1/events/summary`): `since` defaults to `24h` and
+  `until` to now; both are returned resolved. Keys are cut to their first
+  512 bytes; at most `limit` groups. A `path` key that is not UTF-8 is
+  `key_base64`.
+- **Label** (`POST /v1/events/{id}/label`): under the store's labelling
+  lock (label calls are serialised), `If-Match` is checked against the
+  event's `ETag` (`412`). With `legit` and `create_exception`, one
+  exception per distinct field of an allow-listed kind (never `body_raw`)
+  named by the findings (header names in lower case; `budget` findings and
+  fields whose stored name is a redaction placeholder left out), on the
+  event's method and exact decoded path, with `configs` the configs that
+  named the field. The backend (`ConfigManager::label`, under the
+  configuration lock) replaces or deletes the exceptions earlier labels
+  created that are unchanged since (by `ETag`), keeps any other existing
+  exception of a derived name (`kept_exceptions`), and creates the rest,
+  in one revision with cause `label`; a site or config that no longer
+  exists is a `422` naming it. Order: the change is computed as a dry
+  run, the label is stored with the bookkeeping it will leave, the change
+  is committed, and if that fails the old label, its `ETag` and the
+  bookkeeping are put back (C3). Findings on names at the 1024-byte cut
+  are not derived either (they are stored uncut only under
+  `events.redaction: none`).
+- Without an event store (none configured, or it could not open) every
+  event operation answers `500` saying so.

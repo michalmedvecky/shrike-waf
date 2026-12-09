@@ -29,6 +29,14 @@ pub const DELETE_CHUNK: usize = 1000;
 /// The WAL is truncated to this after each checkpoint (C4).
 pub const JOURNAL_SIZE_LIMIT: i64 = 64 << 20;
 
+/// The memory budget of one page of `GET /v1/events` (C3 "Pagination"):
+/// a page ends once its list items add up to this many bytes of JSON.
+pub const PAGE_BUDGET: usize = 8 << 20;
+
+/// Summary keys longer than this are grouped by their first this many
+/// bytes (C3 `getEventSummary`), so no group key is unbounded.
+pub const SUMMARY_KEY_BYTES: usize = 512;
+
 const SCHEMA: &str = "
 CREATE TABLE events (
     id BLOB NOT NULL UNIQUE,
@@ -731,12 +739,20 @@ impl Filter {
         (w.join(" AND "), v)
     }
 
-    /// A short digest of the filters, so a cursor is valid only with the
-    /// filters it was issued for.
-    fn digest(&self) -> u64 {
+    /// A short digest of the filters as the client sent them (`sent`) and
+    /// of the filters other than the times, so a cursor is valid only with
+    /// the filters it was issued for. The times are left out: a relative
+    /// `since=1h` resolves differently on every page, and the cursor
+    /// carries the times of its first page instead.
+    fn digest(&self, sent: &str) -> u64 {
         // FNV-1a over the Debug form: stable within one daemon build, which
         // is all a cursor needs.
-        let s = format!("{self:?}");
+        let rest = Filter {
+            since_ms: None,
+            until_ms: None,
+            ..self.clone()
+        };
+        let s = format!("{sent:?}{rest:?}");
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for b in s.bytes() {
             h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
@@ -748,11 +764,20 @@ impl Filter {
 /// One page of `GET /v1/events`.
 #[derive(Debug, Clone)]
 pub struct EventPage {
-    /// The events, newest first (by `time`, then `id`), without headers and
-    /// body; serialize them with [`Event::to_list_item_json`].
+    /// The events, newest first (by `time`, then `id`), read without
+    /// headers and body; serialize them with [`Event::to_list_item_json`].
     pub items: Vec<Event>,
     /// The cursor of the next page, or `None` at the end.
     pub next_cursor: Option<String>,
+}
+
+/// Where a cursor points: after `(t, id)`, with the times of the page
+/// that issued the first cursor.
+struct Cursor {
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    t: i64,
+    id: [u8; 16],
 }
 
 /// The dimension of a summary (C3 `group_by`).
@@ -854,7 +879,13 @@ fn etag(version: i64) -> String {
 /// The read side of the store, for the event endpoints (W7b) and the
 /// export. Methods block on SQLite; call them from a blocking thread.
 pub struct EventStore {
+    /// Get and set-label: short statements.
     conn: Mutex<Connection>,
+    /// A read-only connection for list and summary, which may scan long
+    /// ranges: in WAL mode it neither blocks nor waits for the writer or
+    /// `conn`.
+    reader: Mutex<Connection>,
+    labelling: Mutex<()>,
 }
 
 impl fmt::Debug for EventStore {
@@ -892,8 +923,11 @@ impl EventStore {
             .map_err(other)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(other)?;
+        let reader = reader(path).map_err(other)?;
         Ok(EventStore {
             conn: Mutex::new(conn),
+            reader: Mutex::new(reader),
+            labelling: Mutex::new(()),
         })
     }
 
@@ -917,9 +951,21 @@ impl EventStore {
         if version > SCHEMA_VERSION {
             return Err(OpenError::TooNew(version));
         }
+        let reader = reader(path).map_err(other)?;
         Ok(EventStore {
             conn: Mutex::new(conn),
+            reader: Mutex::new(reader),
+            labelling: Mutex::new(()),
         })
+    }
+
+    /// A lock that serialises labelling (C3 `labelEvent`): the caller holds
+    /// it from reading the event to storing the label and its exceptions,
+    /// so two labels of one event cannot interleave. Reads do not take it.
+    pub fn labelling(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.labelling
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
@@ -928,54 +974,102 @@ impl EventStore {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Events matching `filter`, newest first, at most `limit` (1 to 1000).
+    fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Events matching `filter`, newest first, at most `limit` (1 to 1000),
+    /// in a page of at most [`PAGE_BUDGET`] bytes, with a cursor bound to
+    /// no `sent` filters: for tests and tools. The API uses
+    /// [`list_page`](Self::list_page).
+    #[doc(hidden)]
     pub fn list(
         &self,
         filter: &Filter,
         cursor: Option<&str>,
         limit: usize,
     ) -> Result<EventPage, StoreError> {
+        self.list_page(filter, "", cursor, limit, PAGE_BUDGET)
+    }
+
+    /// Events matching `filter`, newest first, at most `limit` (1 to 1000).
+    ///
+    /// `sent` is the filters as the client sent them (the query string
+    /// without `cursor` and `limit`), so a relative `since` is the same
+    /// filter on every page. With a `cursor`, the times of `filter` are
+    /// replaced by those the cursor carries: the window of the first page
+    /// stays fixed. The page ends early, with a cursor, once its items
+    /// (read without headers and body) add up to `budget` bytes of JSON;
+    /// it holds at least one item. Rows are pulled one by one and reading
+    /// stops there, so memory stays within `budget` plus two items.
+    pub fn list_page(
+        &self,
+        filter: &Filter,
+        sent: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        budget: usize,
+    ) -> Result<EventPage, StoreError> {
+        Ok(self.list_counted(filter, sent, cursor, limit, budget)?.0)
+    }
+
+    /// [`list_page`](Self::list_page), and the number of rows it read.
+    pub(crate) fn list_counted(
+        &self,
+        filter: &Filter,
+        sent: &str,
+        cursor: Option<&str>,
+        limit: usize,
+        budget: usize,
+    ) -> Result<(EventPage, usize), StoreError> {
         let limit = limit.clamp(1, 1000);
-        let (mut where_, mut values) = filter.sql();
-        let digest = filter.digest();
+        let digest = filter.digest(sent);
+        let mut filter = filter.clone();
+        let mut after = None;
         if let Some(c) = cursor {
-            let (t, id) = decode_cursor(c, digest).ok_or(StoreError::BadCursor)?;
-            values.push(rusqlite::types::Value::Integer(t));
-            values.push(rusqlite::types::Value::Blob(id.to_vec()));
-            let (a, b) = (values.len() - 1, values.len());
-            where_ = format!("{where_} AND (time_ms < ?{a} OR (time_ms = ?{a} AND id < ?{b}))");
+            let c = decode_cursor(c, digest).ok_or(StoreError::BadCursor)?;
+            filter.since_ms = c.since_ms;
+            filter.until_ms = c.until_ms;
+            after = Some((c.t, c.id.to_vec()));
         }
+        let (where_, values) = keyset(&filter, after.as_ref());
+        // `CAST AS TEXT`: a BLOB argument would be read as JSONB. One row
+        // more than `limit`, to know whether a next page exists.
         let sql = format!(
-            "SELECT time_ms, id, label, record FROM events WHERE {where_} ORDER BY time_ms DESC, id DESC LIMIT {}",
+            "SELECT time_ms, id, label, json_remove(CAST(record AS TEXT), '$.headers', '$.body') \
+             FROM events WHERE {where_} ORDER BY time_ms DESC, id DESC LIMIT {}",
             limit + 1
         );
-        let conn = self.conn();
+        let conn = self.reader();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            let t: i64 = r.get(0)?;
-            let id: Vec<u8> = r.get(1)?;
-            let label: String = r.get(2)?;
-            let record: Vec<u8> = r.get(3)?;
-            Ok((t, id, read_event(&record, &label)?))
-        })?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
         let mut items = Vec::new();
-        let mut last = None;
+        let mut size = 0usize;
+        let mut last: Option<(i64, Vec<u8>)> = None;
         let mut more = false;
-        for row in rows {
-            let (t, id, e) = row?;
-            if items.len() == limit {
+        let mut read = 0usize;
+        while let Some(r) = rows.next()? {
+            read += 1;
+            if items.len() == limit || (!items.is_empty() && size >= budget) {
                 more = true;
                 break;
             }
-            last = Some((t, id));
-            items.push(e);
+            let label: String = r.get(2)?;
+            let record = r.get_ref(3)?.as_bytes().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into())
+            })?;
+            size += record.len();
+            items.push(read_event(record, &label)?);
+            last = Some((r.get(0)?, r.get(1)?));
         }
         let next_cursor = if more {
-            last.map(|(t, id)| encode_cursor(t, &id, digest))
+            last.map(|(t, id)| encode_cursor(&filter, t, &id, digest))
         } else {
             None
         };
-        Ok(EventPage { items, next_cursor })
+        Ok((EventPage { items, next_cursor }, read))
     }
 
     /// One event in full.
@@ -1009,7 +1103,11 @@ impl EventStore {
     }
 
     /// Counts of the matching events grouped by `group_by`, the largest
-    /// `limit` groups first.
+    /// `limit` groups first (ties by key). Keys are cut to
+    /// [`SUMMARY_KEY_BYTES`]. One `GROUP BY` in one read transaction on the
+    /// read-only connection: SQLite groups in its own bounded cache and
+    /// temporary files, and a top-`limit` sort, so memory does not grow
+    /// with the number of distinct keys, and labels do not wait for it.
     pub fn summary(
         &self,
         group_by: GroupBy,
@@ -1023,31 +1121,34 @@ impl EventStore {
             GroupBy::Client => "CAST(client AS BLOB)",
             GroupBy::Site => "CAST(site AS BLOB)",
         };
-        let conn = self.conn();
-        let sql = format!(
-            "SELECT {key} AS k, count(*) AS n FROM events WHERE {where_} GROUP BY k ORDER BY n DESC, k"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let mut groups = Vec::new();
-        let mut total = 0u64;
-        let mut other = 0u64;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, i64>(1)?))
-        })?;
-        for row in rows {
-            let (k, n) = row?;
-            let n = u64::try_from(n).unwrap_or(0);
-            total += n;
-            if groups.len() < limit {
-                groups.push(Group { key: k, count: n });
-            } else {
-                other += n;
-            }
-        }
+        let limit = limit.clamp(1, 1000);
+        let mut conn = self.reader();
+        let tx = conn.transaction()?;
+        let total: i64 = tx.query_row(
+            &format!("SELECT count(*) FROM events WHERE {where_}"),
+            rusqlite::params_from_iter(values.iter()),
+            |r| r.get(0),
+        )?;
+        let groups = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT coalesce(substr({key}, 1, {SUMMARY_KEY_BYTES}), x'') AS k, count(*) AS n FROM events \
+                 WHERE {where_} GROUP BY k ORDER BY n DESC, k LIMIT {limit}"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                Ok(Group {
+                    key: r.get(0)?,
+                    count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
+                })
+            })?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        tx.finish()?;
+        let total = u64::try_from(total).unwrap_or(0);
+        let shown: u64 = groups.iter().map(|g| g.count).sum();
         Ok(Summary {
             total,
             groups,
-            other_count: other,
+            other_count: total.saturating_sub(shown),
         })
     }
 
@@ -1103,6 +1204,46 @@ impl EventStore {
         }
         tx.commit()?;
         Ok(etag(v))
+    }
+
+    /// Puts back a label, its version and its bookkeeping exactly as they
+    /// were (`etag` as [`get`](Self::get) returned it), after a label call
+    /// whose exception change failed: the event's `ETag` is then what it
+    /// was before the call.
+    pub fn restore_label(
+        &self,
+        id: TransactionId,
+        label: Label,
+        etag: &str,
+        exceptions: &[LabelException],
+    ) -> Result<(), LabelError> {
+        let v: i64 = etag
+            .strip_prefix("\"l")
+            .and_then(|r| r.strip_suffix('"'))
+            .and_then(|n| n.parse().ok())
+            .ok_or(LabelError::PreconditionFailed)?;
+        let mut conn = self.conn();
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let key = id.to_bytes();
+        let n = tx.execute(
+            "UPDATE events SET label = ?1, label_version = ?2 WHERE id = ?3",
+            params![label.as_str(), v, &key[..]],
+        )?;
+        if n == 0 {
+            return Err(LabelError::NotFound);
+        }
+        tx.execute(
+            "DELETE FROM label_exceptions WHERE event_id = ?1",
+            [&key[..]],
+        )?;
+        for e in exceptions {
+            tx.execute(
+                "INSERT OR REPLACE INTO label_exceptions (event_id, name, etag) VALUES (?1, ?2, ?3)",
+                params![&key[..], e.name, e.etag],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     /// The newest commit time in the store, if it holds any event.
@@ -1166,10 +1307,54 @@ fn label_exceptions(conn: &Connection, id: TransactionId) -> rusqlite::Result<Ve
     rows.collect()
 }
 
-fn encode_cursor(t: i64, id: &[u8], digest: u64) -> String {
-    let mut raw = Vec::with_capacity(32);
+/// The read-only connection of an [`EventStore`]. Temporary data of the
+/// summary's grouping goes to files, not memory.
+fn reader(path: &Path) -> rusqlite::Result<Connection> {
+    let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    c.busy_timeout(std::time::Duration::from_secs(5))?;
+    c.pragma_update(None, "temp_store", "FILE")?;
+    Ok(c)
+}
+
+/// `filter`'s `WHERE` clause, and rows after `after` in `list` order.
+fn keyset(
+    filter: &Filter,
+    after: Option<&(i64, Vec<u8>)>,
+) -> (String, Vec<rusqlite::types::Value>) {
+    let (mut where_, mut values) = filter.sql();
+    if let Some((t, id)) = after {
+        values.push(rusqlite::types::Value::Integer(*t));
+        values.push(rusqlite::types::Value::Blob(id.clone()));
+        let (a, b) = (values.len() - 1, values.len());
+        where_ = format!("{where_} AND (time_ms < ?{a} OR (time_ms = ?{a} AND id < ?{b}))");
+    }
+    (where_, values)
+}
+
+fn push_time(raw: &mut Vec<u8>, t: Option<i64>) {
+    raw.push(u8::from(t.is_some()));
+    raw.extend_from_slice(&t.unwrap_or(0).to_be_bytes());
+}
+
+fn read_time(raw: &[u8]) -> Option<Option<i64>> {
+    let t = i64::from_be_bytes(raw[1..9].try_into().ok()?);
+    match raw[0] {
+        0 => Some(None),
+        1 => Some(Some(t)),
+        _ => None,
+    }
+}
+
+/// Cursor layout: `t`, `id`, `since`, `until` (each a presence byte and
+/// eight bytes), the filter digest; base64url without padding.
+const CURSOR_LEN: usize = 8 + 16 + 9 + 9 + 8;
+
+fn encode_cursor(filter: &Filter, t: i64, id: &[u8], digest: u64) -> String {
+    let mut raw = Vec::with_capacity(CURSOR_LEN);
     raw.extend_from_slice(&t.to_be_bytes());
     raw.extend_from_slice(id);
+    push_time(&mut raw, filter.since_ms);
+    push_time(&mut raw, filter.until_ms);
     raw.extend_from_slice(&digest.to_be_bytes());
     base64::encode(&raw)
         .trim_end_matches('=')
@@ -1177,18 +1362,21 @@ fn encode_cursor(t: i64, id: &[u8], digest: u64) -> String {
         .replace('/', "_")
 }
 
-fn decode_cursor(c: &str, digest: u64) -> Option<(i64, [u8; 16])> {
+fn decode_cursor(c: &str, digest: u64) -> Option<Cursor> {
     let mut s = c.replace('-', "+").replace('_', "/");
     while !s.len().is_multiple_of(4) {
         s.push('=');
     }
     let raw = base64::decode(&s)?;
-    if raw.len() != 32 || raw[24..] != digest.to_be_bytes() {
+    if raw.len() != CURSOR_LEN || raw[CURSOR_LEN - 8..] != digest.to_be_bytes() {
         return None;
     }
-    let t = i64::from_be_bytes(raw[..8].try_into().ok()?);
-    let id: [u8; 16] = raw[8..24].try_into().ok()?;
-    Some((t, id))
+    Some(Cursor {
+        t: i64::from_be_bytes(raw[..8].try_into().ok()?),
+        id: raw[8..24].try_into().ok()?,
+        since_ms: read_time(&raw[24..33])?,
+        until_ms: read_time(&raw[33..42])?,
+    })
 }
 
 #[cfg(test)]

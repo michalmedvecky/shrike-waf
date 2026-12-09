@@ -75,15 +75,32 @@ are synchronous, so call them from `spawn_blocking`.
 
 | C3 operation | Call |
 | --- | --- |
-| `GET /v1/events` | `list(&Filter, cursor, limit) -> EventPage` (newest first, `next_cursor`; `StoreError::BadCursor` for a cursor from other filters) |
+| `GET /v1/events` | `list_page(&Filter, sent, cursor, limit, budget) -> EventPage` (newest first, `next_cursor`; `StoreError::BadCursor` for a cursor from other filters; `list` is the same with no `sent` and `PAGE_BUDGET`) |
 | `GET /v1/events/{id}` | `get(id) -> Option<StoredEvent>` (event, `etag`, `label_exceptions`, `decoded_path`, `normaliser_version`) |
 | `GET /v1/events/summary` | `summary(GroupBy, &Filter, limit) -> Summary` |
-| `POST /v1/events/{id}/label` | `set_label(id, Label, if_match, &[LabelException]) -> etag` (`LabelError::NotFound`, `PreconditionFailed`) |
+| `POST /v1/events/{id}/label` | `labelling()` (a lock held for the whole label call), `set_label(id, Label, if_match, &[LabelException]) -> etag` (`LabelError::NotFound`, `PreconditionFailed`) |
 | label bookkeeping | `label_exceptions(id)` |
 
 `Filter` holds the C3 filters (`since_ms`, `until_ms`, `site`, `action`,
 `engine`, `reason`, `label`, `min_score`, `client` as a `ClientFilter`
 prefix, `path` as decoded bytes); `time::parse_filter` reads C3 times.
+
+Paging: a cursor carries the position, the resolved `since` and `until`
+of the first page, and a digest of the filters as the client sent them
+(`sent`) and of the other filters. On later pages the store takes the
+times from the cursor, so `since=1h` keeps the window of its first page.
+A page ends at `limit` or once its items add up to `budget` bytes
+(`PAGE_BUDGET`, 8 MiB, for the API), whichever comes first; rows are
+pulled one at a time and reading stops there, so a page never holds more
+than the budget plus two items. List rows are read without headers and
+body (`json_remove` in SQL). List and summary run on a second, read-only
+connection, so a long read never holds up `get` or `set_label` (WAL lets
+it read beside the writer). The summary is one `GROUP BY` in one read
+transaction, with keys cut to `SUMMARY_KEY_BYTES` (512) and at most
+`limit` (1000) groups returned: SQLite groups in its bounded cache and
+temporary files (`temp_store = FILE`), not in the daemon's memory.
+`restore_label` puts a label back with its version, for a label call
+whose exception change failed.
 `Event::to_json()` and `to_list_item_json()` give the C3 `Event` and
 `EventListItem` bodies.
 
