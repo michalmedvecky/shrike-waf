@@ -29,6 +29,16 @@ connector:
   socket: /tmp/shrike/shriked.sock
 resources_dir: /tmp/shrike/resources
 state_dir: /tmp/shrike/state
+api:
+  token_file: /tmp/shrike/api-token
+```
+
+The admin API listens on `127.0.0.1:7480`. On first start it writes a
+random token to `api.token_file` (mode 0600):
+
+```sh
+curl -H "Authorization: Bearer $(cat /tmp/shrike/api-token)" http://127.0.0.1:7480/v1/status
+curl http://127.0.0.1:7480/metrics
 ```
 
 A resource file with a `noop` engine, for trying the protocol before the
@@ -65,13 +75,15 @@ previous manifest's `until`. Exit codes: 0 success, 1 error, 2 usage error.
 ## Library
 
 The crate is also a library, used by `main.rs`, by the integration tests
-and, later, by the admin API (W6) and the event store (W7):
+and, later, by the event store (W7). The admin API (W6) is mounted from
+`api.rs`; its HTTP side is the [shrike-api](../shrike-api) crate.
 
 | Item | Use |
 | --- | --- |
 | `Daemon::start(&config, Options)` | Starts the listeners; `reload()`, `stop()`, `manager()`, `stats()`. |
 | `ConfigManager` | Resources and revisions: `list`, `get`, `put`, `apply`, `delete`, `reload`, `rollback`, `revisions`. The seam for the resource endpoints of the API. |
-| `Stats` | Atomic counters (verdicts, failures, connections). The seam for metrics. |
+| `Stats` | Counters and per-site metric series, exported at `/metrics`. |
+| `api::start` | Starts the admin API on `api.listen` (spec 7.2, C3). |
 | `ReportSink` | Receives every finished transaction with its `Report`. The seam for the event store. |
 | `events::Events` | The event store of a running daemon ([shrike-events](../shrike-events)): `sink()`, `store()` for the event endpoints (W7b), `counters()` for metrics (W6). |
 | `Registry` | Engine kinds compiled in. `Registry::builtin()` has `noop` with the default feature. |
@@ -93,5 +105,7 @@ cargo test -p shriked
   graceful stop;
 - `tests/failures.rs`: failure cases 4 to 7 of spec 11.2 (config swap under
   load, invalid config, slow engine, panicking engine);
-- `tests/binary.rs`: the built binary with `SIGHUP`, `SIGTERM` and its log
-  output.
+- `tests/binary.rs`: the built binary with `SIGHUP`, `SIGTERM`, its log
+  output and its generated API token;
+- `tests/api.rs`: every non-event operation of the admin API, each response
+  checked against `openapi.yaml` by `tests/contract`.

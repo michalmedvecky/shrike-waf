@@ -10,12 +10,13 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::net::SocketAddr;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use arc_swap::ArcSwap;
 use bytes::{Bytes, BytesMut};
@@ -30,6 +31,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::AbortHandle;
 
+use crate::connections::{Connections, Registered};
 use crate::id::IdGen;
 use crate::report::{Observers, ReportSink};
 use crate::stats::Stats;
@@ -75,6 +77,7 @@ pub(crate) struct Shared {
     pub instance: String,
     pub max_streams: u32,
     pub shutdown: watch::Receiver<bool>,
+    pub connections: Arc<Connections>,
 }
 
 /// Frames waiting for the writer, per connection. Verdicts are small; a
@@ -118,11 +121,18 @@ enum End {
 }
 
 /// Serves one connection until it ends.
-pub(crate) async fn serve<S>(io: S, shared: Arc<Shared>, listener: &'static str)
-where
+pub(crate) async fn serve<S>(
+    io: S,
+    shared: Arc<Shared>,
+    listener: &'static str,
+    peer: Option<SocketAddr>,
+) where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    shared.stats.connections.fetch_add(1, Ordering::Relaxed);
+    shared
+        .stats
+        .connections_of(listener)
+        .fetch_add(1, Ordering::Relaxed);
     let (rd, wr) = tokio::io::split(io);
     let (out, out_rx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
     let writer = tokio::spawn(write_loop(wr, out_rx, shared.limits.frame_timeout));
@@ -133,6 +143,10 @@ where
         done: Arc::new(Notify::new()),
         last_stream: 0,
         hello: None,
+        listener,
+        peer,
+        accepted: SystemTime::now(),
+        registered: None,
     };
     let end = conn.read_loop(rd).await;
     // Streams still running have nobody to answer to (or the connection
@@ -188,7 +202,10 @@ where
     {
         writer.abort();
     }
-    shared.stats.connections.fetch_sub(1, Ordering::Relaxed);
+    shared
+        .stats
+        .connections_of(listener)
+        .fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Writes queued frames. A write that makes no progress for `stall` (the
@@ -227,6 +244,11 @@ struct Conn {
     last_stream: u64,
     /// The connector kind and version from HELLO, once received.
     hello: Option<String>,
+    listener: &'static str,
+    peer: Option<SocketAddr>,
+    accepted: SystemTime,
+    /// The entry in the list of connectors (`GET /v1/status`), from HELLO.
+    registered: Option<Registered>,
 }
 
 fn encode(frame: &Frame<'_>) -> Option<Vec<u8>> {
@@ -391,6 +413,14 @@ impl Conn {
                 "connector connected"
             );
             self.hello = Some(name);
+            let streams = Arc::clone(&self.streams);
+            self.registered = Some(self.shared.connections.register(
+                self.listener,
+                (self.listener == "unix" && h.pid != 0).then_some(h.pid),
+                self.peer,
+                self.accepted,
+                Box::new(move || lock(&streams).len()),
+            ));
             return None;
         }
         match frame.payload {
@@ -411,7 +441,7 @@ impl Conn {
                 if lock(&self.streams).len() >= self.shared.max_streams as usize {
                     self.shared
                         .stats
-                        .failures_overloaded
+                        .streams_overloaded
                         .fetch_add(1, Ordering::Relaxed);
                     self.send_error(id, ErrorCode::OVERLOADED, b"stream limit reached")
                         .await;
@@ -639,7 +669,6 @@ impl StreamCtx {
         let id = tx.id().to_bytes();
         let Some(mut run) = active.start(tx.site(), &tx, received) else {
             stats.unknown_site.fetch_add(1, Ordering::Relaxed);
-            stats.count(Action::Allow, None);
             self.send_verdict(Verdict {
                 action: proto::Action::Allow,
                 status: 0,
@@ -651,6 +680,7 @@ impl StreamCtx {
             .await;
             return;
         };
+        let mut body_wait = Duration::ZERO;
         let outcome = match run.request_headers(&tx).await {
             Step::Done(o) => o,
             Step::NeedBody { max_bytes } => {
@@ -667,7 +697,10 @@ impl StreamCtx {
                 // The pipeline pauses the deadline until the body arrives
                 // (spec 3.6); `body_wait` bounds the gap between frames.
                 let idle = self.shared.limits.body_wait;
-                match collect_body(&mut body_rx, max_bytes, idle).await {
+                let waiting = Instant::now();
+                let body = collect_body(&mut body_rx, max_bytes, idle).await;
+                body_wait = waiting.elapsed();
+                match body {
                     Body::Done(body, state) => run.request_body(&mut tx, body, state).await,
                     // The connection is gone; nobody waits for a verdict.
                     Body::Gone => return,
@@ -677,13 +710,9 @@ impl StreamCtx {
         };
         drop(body_rx);
         self.send_verdict(verdict(&outcome, &run, id)).await;
-        stats.count(outcome.action, outcome.failure);
+        let site = Arc::clone(run.site());
         let (report, observer) = run.finish();
-        if report.foreign_reasons > 0 {
-            stats
-                .foreign_reasons
-                .fetch_add(u64::from(report.foreign_reasons), Ordering::Relaxed);
-        }
+        stats.record(&site, &report, body_wait);
         self.shared.sink.record(&tx, &report);
         if !observer.is_empty() {
             self.shared.observers.submit(observer, tx);

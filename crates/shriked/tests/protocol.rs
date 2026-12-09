@@ -165,10 +165,7 @@ async fn slow_body_does_not_spend_the_deadline() {
         ),
         "{v:?}"
     );
-    assert_eq!(
-        d.daemon().stats().failures_deadline.load(Ordering::Relaxed),
-        0
-    );
+    assert_eq!(d.daemon().stats().failures("deadline"), 0);
     d.stop().await;
 }
 
@@ -442,7 +439,7 @@ async fn connector_that_stops_reading_is_disconnected() {
     )
     .await;
     let t = Instant::now();
-    while d.daemon().stats().connections.load(Ordering::Relaxed) > 0 {
+    while d.daemon().stats().connections() > 0 {
         assert!(
             t.elapsed() < Duration::from_secs(3),
             "connection still open"
@@ -528,9 +525,7 @@ async fn connector_disconnects_mid_stream() {
     drop(c);
     let stats = d.daemon().stats().clone();
     let t = Instant::now();
-    while stats.streams_in_flight.load(Ordering::Relaxed) != 0
-        || stats.connections.load(Ordering::Relaxed) != 0
-    {
+    while stats.streams_in_flight.load(Ordering::Relaxed) != 0 || stats.connections() != 0 {
         assert!(t.elapsed() < Duration::from_secs(2), "streams {:?}", stats);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

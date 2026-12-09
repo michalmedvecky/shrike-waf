@@ -5,7 +5,7 @@ use std::process::ExitCode;
 
 use shriked::config::{DEFAULT_PATH, WorkerThreads};
 use shriked::events::{Events, export_command};
-use shriked::{Daemon, DaemonConfig, Options, log, notify};
+use shriked::{Daemon, DaemonConfig, Options, api, log, notify};
 use tokio::signal::unix::{SignalKind, signal};
 
 const USAGE: &str = "usage: shriked [--config <path>]\n       shriked events export --out DIR [--since TIME] [--until TIME] [--config FILE] [--output json]\n       shriked --version\n";
@@ -89,17 +89,24 @@ async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
         tracing::error!("cannot install signal handlers");
         return ExitCode::FAILURE;
     };
+    // Start order: configuration, event store (already started, in
+    // `main`), admin API, connectors. Stop order is the reverse.
     let options = Options {
         sink: events.sink(),
         ..Options::default()
     };
-    let daemon = match Daemon::start(&cfg, options).await {
+    let mut daemon = match Daemon::open(&cfg, options).await {
         Ok(d) => d,
-        Err(e) => {
-            tracing::error!(error = e.as_str(), "shriked cannot start");
-            return ExitCode::FAILURE;
-        }
+        Err(e) => return cannot_start(&e, None, None, events).await,
     };
+    // The admin API and metrics (W6).
+    let api = match api::start(&cfg, &daemon).await {
+        Ok(a) => a,
+        Err(e) => return cannot_start(&e, Some(daemon), None, events).await,
+    };
+    if let Err(e) = daemon.listen().await {
+        return cannot_start(&e, Some(daemon), Some(api), events).await;
+    }
     notify::notify("READY=1");
     loop {
         tokio::select! {
@@ -113,11 +120,35 @@ async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
         }
     }
     notify::notify("STOPPING=1");
-    daemon.stop().await;
+    stop(Some(daemon), Some(api), events).await;
+    ExitCode::SUCCESS
+}
+
+/// Logs why the daemon cannot start, stops what did start, and fails.
+async fn cannot_start(
+    error: &str,
+    daemon: Option<Daemon>,
+    api: Option<shrike_api::Server>,
+    events: Events,
+) -> ExitCode {
+    tracing::error!(error, "shriked cannot start");
+    stop(daemon, api, events).await;
+    ExitCode::FAILURE
+}
+
+/// Stops in the reverse of the start order: connectors (with the drain),
+/// then the admin API, then the event store, last, off the runtime's
+/// worker threads because it waits for the writer thread.
+async fn stop(daemon: Option<Daemon>, api: Option<shrike_api::Server>, events: Events) {
+    if let Some(daemon) = daemon {
+        daemon.stop().await;
+    }
+    if let Some(api) = api {
+        api.stop().await;
+    }
     let _ =
         tokio::task::spawn_blocking(move || events.shutdown(shrike_events::queue::SHUTDOWN_WAIT))
             .await;
-    ExitCode::SUCCESS
 }
 
 /// Spec 2.4: on x86-64, a CPU without AVX2 is refused at start.

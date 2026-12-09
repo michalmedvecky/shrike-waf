@@ -245,6 +245,49 @@ fn dry_run_validates_without_activating() {
 }
 
 #[test]
+fn conditional_writes_see_the_current_resource_under_the_lock() {
+    let env = Env::new();
+    let m = env.open();
+    let shop = json!({"kind": "Site", "name": "shop", "policy": "default"});
+    // The check sees what get() returns, and None for a missing resource.
+    let mut seen = None;
+    m.put_if(res(shop.clone()), false, |cur| {
+        seen = Some(cur);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(seen, Some(None));
+    let stored = m.get(Kind::Site, "shop").unwrap().0;
+    let revision = m.revision();
+    // A rejecting check changes nothing.
+    let changed = json!({"kind": "Site", "name": "shop", "policy": "default", "deadline_ms": 5});
+    let e = m
+        .put_if(res(changed), false, |cur| {
+            assert_eq!(cur.as_ref(), Some(&stored));
+            Err("stale".into())
+        })
+        .unwrap_err();
+    assert_eq!(e, WriteError::PreconditionFailed("stale".into()));
+    assert_eq!(m.get(Kind::Site, "shop").unwrap().0, stored);
+    let e = m
+        .delete_if(Kind::Site, "shop", false, |_| Err("stale".into()))
+        .unwrap_err();
+    assert_eq!(e, WriteError::PreconditionFailed("stale".into()));
+    assert_eq!(m.revision(), revision);
+    // A missing resource is NotFound before the check is asked.
+    assert!(matches!(
+        m.delete_if(Kind::Site, "nope", false, |_| panic!("asked")),
+        Err(WriteError::NotFound { .. })
+    ));
+    m.delete_if(Kind::Site, "shop", false, |cur| {
+        assert_eq!(cur, stored);
+        Ok(())
+    })
+    .unwrap();
+    assert!(m.get(Kind::Site, "shop").is_none());
+}
+
+#[test]
 fn delete_checks_references() {
     let env = Env::new();
     let m = env.open();

@@ -18,7 +18,9 @@ revision.rs    revisions and their store on disk
 registry.rs    engine kinds compiled in, and their EngineDeps
 report.rs      ReportSink (events seam) and the observer thread
 events.rs      the event store wiring (shrike-events) and `events export`
-stats.rs       atomic counters (metrics seam)
+stats.rs       counters and per-site metric series
+connections.rs open connector connections, for the API status
+api.rs         the admin API backend (shrike-api) over the parts above
 config.rs      shriked.yaml
 log.rs         JSON log lines and the panic hook
 ```
@@ -108,7 +110,6 @@ replaced.
 
 | Work package | Seam | Today |
 | --- | --- | --- |
-| W6 admin API and metrics | `Daemon::manager()` (`ConfigManager`), `Daemon::stats()` (`Stats`), `registry::deps` (`MetricsRegistry`) | No API listener. Metrics registry is a no-op. |
 | W7b event endpoints | `events::Events::store()` (`shrike_events::EventStore`: `list`, `get`, `summary`, `set_label`, `label_exceptions`) and `events::Events::counters()` for W6 metrics | W7a records events: `main.rs` starts `Events` and passes `Events::sink()` as `Options::sink`. Library users and tests keep `NoEvents` unless they pass a sink. |
 | W12 ML engine, artifacts | `Registry::register`, `registry::deps` (`ArtifactStore`, `StateStore`) | Artifact and state stores return errors. |
 | W3 normaliser | `Transaction::parsed()` in `shrike-core` | Empty view until W3 lands; no change needed here. |
@@ -155,3 +156,40 @@ itself:
 - The log level cannot be changed.
 - Release builds must turn off the `noop` feature
   (`--no-default-features`).
+
+## Admin API and metrics (W6)
+
+The HTTP side is the `shrike-api` crate; `api.rs` implements its `Backend`
+trait over `ConfigManager`, `Stats`, `Connections` and the engine registry.
+The in-process tests start it with `api::start_with`.
+
+Start and stop order (`main.rs`): the configuration file, then the event
+store (`Events::start`), then `Daemon::open` (resources and engines, no
+listener yet), then the admin API, then `Daemon::listen` (the connector
+listeners), then `READY=1`. The stop order is the reverse: the connectors
+with their drain (`Daemon::stop`), the admin API, and the event store last,
+through `spawn_blocking` because `Events::shutdown` waits for the writer
+thread (at most 5 s). A start failure stops what already started, in the
+same order. Library users and tests call `Daemon::start`, which is `open`
+then `listen`.
+
+Metric series follow the lifetime of what they describe. `registry.rs`
+hands each engine instance an `EngineMetrics` scoped to its kind and
+config. `stats.rs` keeps per-site series (requests, durations, failures,
+decisions per policy entry) in a table keyed by `Site` instance. The
+manager calls `Stats::activate` with the new Sites before it publishes
+them, so the series exist (at zero) before the first transaction. A
+rebuilt Site registers the same labels while the instance it replaces still
+holds them, so its counters continue; a removed Site's series are dropped at
+the next activation or scrape after its last transaction. The request path
+records them in one call, `Stats::record`, at the end of each transaction:
+an `ArcSwap` load and a hash lookup by pointer, no lock. Measured on the dev
+VM (`stats::bench`, release build): about 90 ns per call on one thread; with
+four threads on one Site the shared series cache lines dominate (about
+0.9 us per call).
+
+API writes check `If-Match` and `If-None-Match` inside the manager's lock
+(`ConfigManager::put_if`, `delete_if`), so the check and the write are one
+step for every writer, including a client that disconnected meanwhile. A
+`SIGHUP` reload re-merges the api-origin resources unchanged, so it cannot
+overwrite an API write.

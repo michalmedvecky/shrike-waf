@@ -110,6 +110,9 @@ connector:
   socket: $dir/s.sock
 resources_dir: $dir/resources
 state_dir: $dir/state
+api:
+  listen: 127.0.0.1:0
+  token_file: $dir/api-token
 EOF
             "$SHRIKED" --config "$dir/shriked.yaml" >"$dir/shriked.log" 2>&1 </dev/null &
             echo $! >"$dir/shriked.pid"
