@@ -91,7 +91,11 @@ ln -sf /etc/nginx/sites-available/lab.conf /etc/nginx/sites-enabled/lab.conf
 rm -f /etc/nginx/sites-enabled/default
 python3 "$LAB/personas/gen_static.py" "$LAB/static"
 nginx -t
-systemctl reload nginx
+# Restart, not reload: the package's default site holds *:80, and a reload
+# cannot bind 127.0.0.1:80 next to it (the old configuration would stay).
+systemctl restart nginx
+[ "$(curl -s -o /dev/null -w '%{http_code}' http://www.lab.test/robots.txt)" = 200 ] ||
+    die "nginx does not serve the lab's virtual hosts"
 
 # --- WordPress ----------------------------------------------------------------
 log "WordPress"
