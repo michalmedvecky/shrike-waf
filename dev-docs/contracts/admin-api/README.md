@@ -169,10 +169,12 @@ the product owner and the architect.
     label excluding it would let any later request on the path skip
     inspection (amended after the review of #78, approved by the team 1
     lead; it narrows behaviour). Findings of class `budget` (a field the
-    engine could not inspect) never become exceptions. Label calls are
+    engine could not inspect) never become exceptions, nor do names at the
+    1024-byte cut (under `events.redaction: none` they are stored cut, and
+    an exception would match every name with that prefix). Label calls are
     serialised; the label is stored before the exceptions are activated
-    and put back if activating fails, so a failure never leaves label-made
-    exceptions without their bookkeeping. The path match uses the decoded path the event record
+    and put back, with its `ETag`, if activating fails, so a failure never
+    leaves label-made exceptions without their bookkeeping. The path match uses the decoded path the event record
     stores (C7); if it has a `.` or `..` segment or is not valid UTF-8, no
     exception is created and `exception_outcome` is `path_not_matchable`.
     Exceptions a label created stay when retention deletes the event; with

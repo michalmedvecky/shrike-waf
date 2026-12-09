@@ -1863,7 +1863,8 @@ async fn labels_never_exclude_the_raw_body() {
 
 /// The label is stored before the exceptions are committed; if the commit
 /// then fails, the old label and bookkeeping are put back (review of #78,
-/// N1). The commit is made to fail by a read-only revisions directory.
+/// N1), with the same `ETag` (second review). The commit is made to fail
+/// by a read-only revisions directory.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_exception_change_puts_the_old_label_back() {
     use std::os::unix::fs::PermissionsExt;
@@ -1903,18 +1904,10 @@ async fn a_failed_exception_change_puts_the_old_label_back() {
     let name = format!("event-{}-query-8e35c2cd", id.to_ascii_lowercase());
     assert_eq!(api.get(&format!("/v1/exceptions/{name}")).await.status, 404);
 
-    // With the directory writable again, the same label goes through; the
-    // old ETag no longer matches (the label changed twice), so it is 412.
-    let r = api
-        .send_with(
-            "POST",
-            &format!("/v1/events/{id}/label"),
-            &[("If-Match", &etag)],
-            &json!({"label": "legit", "create_exception": true}),
-        )
-        .await;
-    assert_eq!(r.status, 412, "{}", r.text());
-    let etag = after.header("etag").unwrap().to_owned();
+    // The failed call is invisible: the ETag is the one from before, so
+    // the same request with the same If-Match goes through once the
+    // directory is writable again.
+    assert_eq!(after.header("etag"), Some(etag.as_str()));
     let r = api
         .send_with(
             "POST",

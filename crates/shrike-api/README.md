@@ -108,14 +108,15 @@ operator-owned exceptions and removal).
   of the first page (so `since=1h` keeps its window while paging), and a
   digest of the filters as sent; it is refused with other filters. A page
   ends at `limit` or at the 8 MiB memory budget (`PAGE_BUDGET`), whichever
-  comes first. Rows are read without headers and body, in chunks under
-  short store locks, and encoded outside them.
+  comes first; reading stops at the budget. Rows are read without headers
+  and body, on the store's read-only connection.
 - **Get** (`GET /v1/events/{id}`): the stored record with the `ETag` the
   store keeps for it (it changes only with the label). The id must be the
   canonical upper-case ULID.
 - **Summary** (`GET /v1/events/summary`): `since` defaults to `24h` and
-  `until` to now; both are returned resolved. A `path` key that is not
-  UTF-8 is `key_base64`.
+  `until` to now; both are returned resolved. Keys are cut to their first
+  512 bytes; at most `limit` groups. A `path` key that is not UTF-8 is
+  `key_base64`.
 - **Label** (`POST /v1/events/{id}/label`): under the store's labelling
   lock (label calls are serialised), `If-Match` is checked against the
   event's `ETag` (`412`). With `legit` and `create_exception`, one
@@ -130,7 +131,9 @@ operator-owned exceptions and removal).
   in one revision with cause `label`; a site or config that no longer
   exists is a `422` naming it. Order: the change is computed as a dry
   run, the label is stored with the bookkeeping it will leave, the change
-  is committed, and if that fails the old label and bookkeeping are put
-  back (C3).
+  is committed, and if that fails the old label, its `ETag` and the
+  bookkeeping are put back (C3). Findings on names at the 1024-byte cut
+  are not derived either (they are stored uncut only under
+  `events.redaction: none`).
 - Without an event store (none configured, or it could not open) every
   event operation answers `500` saying so.

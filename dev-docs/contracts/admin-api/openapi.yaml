@@ -108,9 +108,12 @@ info:
     maximum 1000) and return `{"items": [...], "next_cursor": "..."}`.
     `next_cursor` is `null` on the last page. A page may hold fewer items
     than `limit` while `next_cursor` is not `null`: the server cuts pages at
-    a fixed memory budget (events with many findings are large). Clients
-    stop only when `next_cursor` is `null`. A cursor is valid only with the
-    same filters it was issued for.
+    a fixed memory budget (events with many findings are large; for
+    `GET /v1/events` the budget is 8 MiB of list items, and a page holds at
+    least one item). Clients stop only when `next_cursor` is `null`. A
+    cursor is valid only with the same filters it was issued for; an event
+    cursor also keeps the time window of its first page, so a relative
+    `since` does not move while paging.
 
     ## Errors
 
@@ -1505,7 +1508,10 @@ paths:
         Counts the events that match the filters (the same filters as
         `GET /v1/events`), grouped by `group_by`, largest group first. At
         most `limit` groups are returned; the events in the remaining groups
-        are counted in `other_count`. `since` defaults to `24h`.
+        are counted in `other_count`. `since` defaults to `24h`. Keys longer
+        than 512 bytes are grouped by their first 512 bytes, which is the
+        `key` returned. The counts are one consistent snapshot of the
+        store.
       tags: [events]
       parameters:
         - $ref: '#/components/parameters/GroupBy'
@@ -1650,8 +1656,11 @@ paths:
         class `budget` name a field the engine could not inspect, not
         evidence, so they produce no exception either. Neither do fields
         whose stored name is a redaction placeholder (`__redacted_<n>__`,
-        C7), which would match nothing. An event with only such findings
-        has `exception_outcome: no_findings`. If the
+        C7), which would match nothing, nor fields whose name is within 4
+        bytes of the 1024-byte limit names are cut to (C5): the full name
+        was longer, so the exception would match every name with that
+        prefix. An event with only such findings has
+        `exception_outcome: no_findings`. If the
         decoded path contains a `.` or `..` segment, or is not valid UTF-8,
         no `match.path` could ever match it (see `PathMatch`), so no
         exception is created and `exception_outcome` is
@@ -1679,9 +1688,9 @@ paths:
         the label with the bookkeeping the change will leave, then
         activates the change. If activating fails, the old label and
         bookkeeping are put back and the response is the error (a `500` for
-        a storage failure); the event's `ETag` then differs from before. So
-        a failure never leaves exceptions active without the label that
-        created them.
+        a storage failure); the event's `ETag` is then the same as before
+        the call. So a failure never leaves exceptions active without the
+        label that created them.
 
         If the event has no findings, no exception is created and
         `exception_outcome` is `no_findings`. `create_exception: true` with

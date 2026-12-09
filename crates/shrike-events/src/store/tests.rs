@@ -617,10 +617,10 @@ fn list_items_are_read_without_headers_and_body() {
 }
 
 #[test]
-fn reads_span_several_chunks() {
+fn long_reads_count_every_row() {
     let dir = TempDir::new("chunks");
     let (mut w, s) = open(&dir, 1 << 30);
-    let n = READ_CHUNK * 2 + 7;
+    let n: usize = 2007;
     let rows: Vec<Queued> = (0..n)
         .map(|i| row((i % 256) as u8, 1_000 + i as i64, "203.0.113.7", i % 3 == 0))
         .collect();
@@ -641,4 +641,116 @@ fn reads_span_several_chunks() {
         cursor = p.next_cursor;
     }
     assert_eq!(total, n);
+}
+
+/// A row like [`row`] whose findings are many and long-named, so its list
+/// item is large (review of #78, R1: findings and names are unbounded).
+fn wide_row(n: u8, time_ms: i64) -> Queued {
+    let mut id = [0u8; 16];
+    id[..6].copy_from_slice(&time_ms.to_be_bytes()[2..]);
+    id[15] = n;
+    let t = tx("/big?q=1", &[("Host", "x")], b"", BodyState::None);
+    let findings = (0..60)
+        .map(|i| {
+            finding(
+                LocationKind::Query,
+                &format!("{i:03}{}", "n".repeat(900)),
+                0..1,
+            )
+        })
+        .collect();
+    let mut r = Redactor::new(&[], 8192).event(&t, &report(findings), false);
+    r.event.id = TransactionId::from_bytes(id);
+    r.event.time_ms = time_ms;
+    Queued::new(&r, NORMALISER_VERSION)
+}
+
+#[test]
+fn the_budget_stops_reading_rows() {
+    let dir = TempDir::new("bigrows");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let rows: Vec<Queued> = (0..40).map(|n| wide_row(n, 1_000 + i64::from(n))).collect();
+    w.insert(&rows).unwrap();
+    let one = s.list(&Filter::default(), None, 1).unwrap().items[0]
+        .to_list_item_json()
+        .len();
+    assert!(one > 50_000, "a large item: {one} bytes");
+    // A budget of three items and a bit, `limit=1000`: four items per page,
+    // and one row read beyond them (to know a next page exists), not 1000.
+    let budget = 3 * one + 1;
+    let mut seen = 0;
+    let mut cursor = None;
+    loop {
+        let (p, read) = s
+            .list_counted(&Filter::default(), "", cursor.as_deref(), 1000, budget)
+            .unwrap();
+        assert!(
+            read <= p.items.len() + 1,
+            "read {read} rows for {}",
+            p.items.len()
+        );
+        assert!(p.items.len() <= 4);
+        seen += p.items.len();
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(seen, 40);
+}
+
+#[test]
+fn summary_keys_are_cut() {
+    let dir = TempDir::new("longkeys");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let long = |tail: &str| format!("/{}{tail}", "a".repeat(600));
+    let rows: Vec<Queued> = (0..3u8)
+        .map(|n| {
+            let t = tx(
+                &long(&n.to_string()),
+                &[("Host", "x")],
+                b"",
+                BodyState::None,
+            );
+            let mut r = Redactor::new(&[], 8192).event(&t, &report(vec![]), false);
+            r.event.id = TransactionId::from_bytes({
+                let mut id = [0u8; 16];
+                id[15] = n;
+                id[5] = 1;
+                id
+            });
+            r.event.time_ms = 2_000 + i64::from(n);
+            Queued::new(&r, NORMALISER_VERSION)
+        })
+        .collect();
+    w.insert(&rows).unwrap();
+    let sum = s.summary(GroupBy::Path, &Filter::default(), 10).unwrap();
+    assert_eq!(sum.total, 3);
+    assert_eq!(sum.groups.len(), 1, "one group: the first 512 bytes");
+    assert_eq!(sum.groups[0].key.len(), SUMMARY_KEY_BYTES);
+    assert_eq!(sum.groups[0].count, 3);
+}
+
+#[test]
+fn restoring_a_label_restores_its_etag() {
+    let dir = TempDir::new("restore");
+    let (mut w, s) = open(&dir, 1 << 30);
+    w.insert(&[row(1, 1_000, "203.0.113.7", true)]).unwrap();
+    let id = s.list(&Filter::default(), None, 1).unwrap().items[0].id;
+    let before = s.get(id).unwrap().unwrap();
+    let kept = [LabelException {
+        name: "x".into(),
+        etag: "\"e1\"".into(),
+    }];
+    s.set_label(id, Label::Legit, None, &kept).unwrap();
+    assert_ne!(s.get(id).unwrap().unwrap().etag, before.etag);
+    s.restore_label(id, Label::None, &before.etag, &[]).unwrap();
+    let after = s.get(id).unwrap().unwrap();
+    assert_eq!(after.etag, before.etag);
+    assert_eq!(after.event.label, Label::None);
+    assert!(after.label_exceptions.is_empty());
+    assert!(matches!(
+        s.restore_label(id, Label::None, "W/\"x\"", &[]),
+        Err(LabelError::PreconditionFailed)
+    ));
 }

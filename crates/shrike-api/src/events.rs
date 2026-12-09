@@ -500,7 +500,11 @@ fn restore(
     stored: &StoredEvent,
     previous: &[(String, String)],
 ) {
-    if let Err(e) = store.set_label(id, stored.event.label, None, &bookkeeping(previous)) {
+    // The old label, version and bookkeeping exactly: a failed call leaves
+    // the event's `ETag` as it was.
+    if let Err(e) =
+        store.restore_label(id, stored.event.label, &stored.etag, &bookkeeping(previous))
+    {
         tracing::error!(
             event = %id,
             error = %e,
@@ -527,6 +531,15 @@ fn is_placeholder(name: &[u8]) -> bool {
     name.strip_prefix(b"__redacted_")
         .and_then(|r| r.strip_suffix(b"__"))
         .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+}
+
+/// Whether a stored field name is at (or within 4 bytes of) the 1024-byte
+/// limit C5 cuts names to: the full name was longer, so an exception on
+/// the cut name would match every name with that prefix. Redaction already
+/// stores such names as placeholders; under `events.redaction: none` it
+/// does not, so they are left out here too.
+fn unchecked(name: &[u8]) -> bool {
+    name.len() + 4 > shrike_events::redact::MAX_NAME
 }
 
 /// Whether a decoded path can be an exact `match.path` (C3 `PathMatch`):
@@ -590,6 +603,7 @@ pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
             let kind = f.field.kind();
             if f.class == Finding::BUDGET_CLASS
                 || is_placeholder(name)
+                || unchecked(name)
                 || !DERIVABLE.contains(&kind)
             {
                 continue;
@@ -826,6 +840,23 @@ mod tests {
                 "{kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn names_at_the_length_limit_are_never_derived() {
+        let cut = "n".repeat(1021);
+        let d = json!([decision(
+            "ml-a",
+            json!([
+                finding("json", &cut, "sqli"),
+                finding("query", &"m".repeat(1020), "sqli")
+            ])
+        )]);
+        let (outcome, derived) = derive(&stored(d, b"/search"));
+        assert_eq!((outcome, derived.len()), (Outcome::Created, 1));
+        assert_eq!(derived[0]["match"]["field"]["kind"], "query");
+        let only = json!([decision("ml-a", json!([finding("json", &cut, "sqli")]))]);
+        assert_eq!(derive(&stored(only, b"/search")).0, Outcome::NoFindings);
     }
 
     #[test]
