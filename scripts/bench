@@ -1,0 +1,363 @@
+#!/bin/sh
+# Link benchmark of spec 11.4 (scenarios P1 to P3) with shrike-bench.
+# Method and how to read the results: dev-docs/bench.md.
+#
+# Usage:
+#   scripts/bench smoke                   all on this host, low rate,
+#                                         correctness only (CI)
+#   scripts/bench ref [OUTDIR]            from a workstation: build on the
+#                                         build VM, deploy to the ref pair,
+#                                         run P1 to P3, write the report
+#   scripts/bench server-start DIR SCENARIO LISTEN UPSTREAM
+#   scripts/bench server-stop DIR
+#   scripts/bench server-counts DIR       access-log counts as JSON
+#   scripts/bench machine                 description of this host
+#   scripts/bench cpu-split SECONDS       CPU used by nginx workers, shriked
+#                                         and the host over SECONDS
+#
+# The server-* commands run nginx (and shriked for P2, P3) on the host
+# under test; `ref` calls them over ssh. Binaries default to the layout of
+# a built repository (or of the deployed copy, which has the same layout):
+#   BENCH_NGINX    nginx binary              (/usr/sbin/nginx)
+#   BENCH_MODULE   the connector module      (target/nginx/module/release/libngx_http_shrike_module.so)
+#   BENCH_SHRIKED  the daemon                (target/release/shriked)
+#   BENCH_BIN      shrike-bench              (target/release/shrike-bench)
+# Tuning knobs, each with a reason in dev-docs/bench.md:
+#   BENCH_NGINX_WORKERS (auto), BENCH_SHRIKE_TIMEOUT (1s),
+#   BENCH_DEADLINE_MS (20, the default site deadline; the smoke uses 1000)
+set -eu
+root="$(cd "$(dirname "$0")/.." && pwd)"
+NGINX="${BENCH_NGINX:-/usr/sbin/nginx}"
+MODULE="${BENCH_MODULE:-$root/target/nginx/module/release/libngx_http_shrike_module.so}"
+SHRIKED="${BENCH_SHRIKED:-$root/target/release/shriked}"
+BIN="${BENCH_BIN:-$root/target/release/shrike-bench}"
+
+die() { echo "bench: $*" >&2; exit 1; }
+
+# Waits up to $2 tenths of a second for command $1 to succeed.
+wait_for() {
+    i=0
+    while ! eval "$1" >/dev/null 2>&1; do
+        i=$((i + 1))
+        [ "$i" -le "$2" ] || return 1
+        sleep 0.1
+    done
+}
+
+# Stops process with the PID in file $1 with signal $2, waiting up to 10 s.
+stop_pid() {
+    [ -f "$1" ] || return 0
+    pid="$(cat "$1")"
+    # nginx removes its own pid file on exit; removing it first makes it
+    # log an alert.
+    if kill -"$2" "$pid" 2>/dev/null; then
+        wait_for "! kill -0 $pid" 100 || { kill -KILL "$pid" 2>/dev/null || true; }
+    fi
+    rm -f "$1"
+}
+
+server_stop() {
+    dir="$1"
+    stop_pid "$dir/nginx.pid" QUIT
+    stop_pid "$dir/shriked.pid" TERM
+}
+
+write_resources() {
+    # $1: scenario, $2: file. P2: the no-op engine on headers only.
+    # P3: the no-op engine declares the body phase, so the daemon asks the
+    # module for the body (NEED_BODY) up to the policy's limit.
+    case "$1" in
+        P2) phases="[request_headers]"; policy_body="" ;;
+        P3) phases="[request_headers, request_body]"; policy_body="body: {inspect: true, max_bytes: 131072}" ;;
+        *) die "no resources for scenario $1" ;;
+    esac
+    cat >"$2" <<EOF
+kind: EngineConfig
+name: noop
+engine: noop
+spec: {verdict: allow, phases: $phases}
+---
+kind: Policy
+name: default
+$policy_body
+engines:
+  - {config: noop, mode: detect}
+---
+kind: Site
+name: default
+policy: default
+deadline_ms: ${BENCH_DEADLINE_MS:-20}
+EOF
+}
+
+server_start() {
+    dir="$1" scenario="$2" listen="$3" upstream="$4"
+    mkdir -p "$dir"
+    dir="$(cd "$dir" && pwd)"
+    server_stop "$dir"
+    rm -rf "$dir/state" "$dir/resources" "$dir"/*.log "$dir/s.sock"
+    load_module="" shrike_conf=""
+    log_format='$status - -'
+    case "$scenario" in
+        P1) ;;
+        P2|P3)
+            [ -x "$SHRIKED" ] || die "no shriked at $SHRIKED (BENCH_SHRIKED)"
+            [ -f "$MODULE" ] || die "no module at $MODULE (BENCH_MODULE)"
+            mkdir -p "$dir/resources"
+            write_resources "$scenario" "$dir/resources/bench.yaml"
+            cat >"$dir/shriked.yaml" <<EOF
+connector:
+  socket: $dir/s.sock
+resources_dir: $dir/resources
+state_dir: $dir/state
+EOF
+            "$SHRIKED" --config "$dir/shriked.yaml" >"$dir/shriked.log" 2>&1 </dev/null &
+            echo $! >"$dir/shriked.pid"
+            wait_for "[ -S '$dir/s.sock' ]" 100 || { cat "$dir/shriked.log" >&2; die "shriked did not start"; }
+            load_module="load_module $MODULE;"
+            shrike_conf="shrike on; shrike_socket unix:$dir/s.sock; shrike_timeout ${BENCH_SHRIKE_TIMEOUT:-1s};"
+            log_format='$status $shrike_action $shrike_reason'
+            ;;
+        *) die "unknown scenario $scenario (P1, P2, P3)" ;;
+    esac
+    mkdir -p "$dir/tmp"
+    cat >"$dir/nginx.conf" <<EOF
+# Written by scripts/bench for scenario $scenario.
+$load_module
+worker_processes ${BENCH_NGINX_WORKERS:-auto};
+worker_rlimit_nofile 65536;
+pid $dir/nginx.pid;
+error_log $dir/error.log warn;
+events { worker_connections 16384; }
+http {
+    client_body_temp_path $dir/tmp/body;
+    proxy_temp_path $dir/tmp/proxy;
+    fastcgi_temp_path $dir/tmp/fastcgi;
+    uwsgi_temp_path $dir/tmp/uwsgi;
+    scgi_temp_path $dir/tmp/scgi;
+    log_format bench '$log_format';
+    map \$request_uri \$bench_log { /__ready 0; default 1; }
+    access_log $dir/access.log bench buffer=64k flush=1s if=\$bench_log;
+    keepalive_requests 100000000;
+    keepalive_timeout 300s;
+    client_body_buffer_size 64k;
+    upstream stub {
+        server $upstream;
+        keepalive 1024;
+        keepalive_requests 100000000;
+        keepalive_timeout 300s;
+    }
+    $shrike_conf
+    server {
+        listen $listen backlog=4096;
+        location / {
+            proxy_pass http://stub;
+            proxy_http_version 1.1;
+            proxy_set_header Connection "";
+        }
+        location = /__ready { return 204; }
+    }
+}
+EOF
+    "$NGINX" -p "$dir" -c "$dir/nginx.conf" -e "$dir/error.log" ||
+        { cat "$dir/error.log" >&2 2>/dev/null; die "nginx did not start"; }
+    port="${listen##*:}"
+    wait_for "curl -fsS -o /dev/null http://127.0.0.1:$port/__ready" 100 || die "nginx is not answering on $listen"
+    # Let every worker open its connection to the daemon.
+    sleep 1
+}
+
+server_counts() {
+    dir="$1"
+    alerts="$(grep -cE '\[(alert|emerg|crit)\]' "$dir/error.log" 2>/dev/null || true)"
+    awk -v alerts="${alerts:-0}" '
+        function obj(a,  k, s, sep) { s = "{"; sep = ""; for (k in a) { s = s sep "\"" k "\": " a[k]; sep = ", " } return s "}" }
+        { n++; st[$1]++; ac[$2]++; re[$3]++ }
+        END { printf "{\"lines\": %d, \"statuses\": %s, \"actions\": %s, \"reasons\": %s, \"error_log_alerts\": %d}\n", n, obj(st), obj(ac), obj(re), alerts }
+    ' "$dir/access.log"
+}
+
+machine() {
+    echo "host: $(hostname)"
+    echo "date: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    if [ -r /etc/os-release ]; then echo "os: $(. /etc/os-release && echo "$PRETTY_NAME")"; fi
+    echo "kernel: $(uname -r)"
+    echo "cpu: $(sed -n 's/^model name[[:space:]]*: //p' /proc/cpuinfo | head -1)"
+    echo "vcpus: $(nproc)"
+    echo "memory: $(awk '/^MemTotal/ {printf "%.1f GiB", $2 / 1048576}' /proc/meminfo)"
+    echo "hypervisor: $(systemd-detect-virt 2>/dev/null || echo unknown)"
+    grep -qw avx2 /proc/cpuinfo && echo "avx2: yes" || echo "avx2: no"
+    echo "load average: $(cut -d' ' -f1-3 /proc/loadavg)"
+    echo "steal: $(awk '/^cpu / {t = 0; for (i = 2; i <= NF; i++) t += $i; printf "%.2f%% of cpu time since boot", 100 * $9 / t}' /proc/stat)"
+    if [ -x "$NGINX" ]; then echo "nginx: $("$NGINX" -v 2>&1 | sed 's/^nginx version: //')"; fi
+}
+
+cpu_split() {
+    # Run on the host under test in the middle of a load run. Per process
+    # group (nginx workers, shriked) in vCPUs, and the host's split.
+    secs="$1"
+    snap() {
+        awk '/^cpu / {print "host", $2+$3, $4, $7+$8, $5+$6, $9}' /proc/stat
+        for p in $(pgrep -f 'nginx: worker'); do awk '{print "nginx", $14, $15}' "/proc/$p/stat"; done
+        for p in $(pgrep -x shriked); do awk '{print "shriked", $14, $15}' "/proc/$p/stat"; done
+    }
+    t0="$(snap)"
+    sleep "$secs"
+    t1="$(snap)"
+    printf '%s\n--\n%s\n' "$t0" "$t1" | awk -v hz="$(getconf CLK_TCK)" -v secs="$secs" '
+        $1 == "--" { second = 1; next }
+        $1 == "host" { if (second) { u=$2-u; s=$3-s; i=$4-i; d=$5-d; st=$6-st } else { u=$2; s=$3; i=$4; d=$5; st=$6 } next }
+        { k = $1; if (second) { pu[k] += $2; ps[k] += $3 } else { pu[k] -= $2; ps[k] -= $3 } }
+        END {
+            t = u + s + i + d + st
+            printf "host: user %.0f%% system %.0f%% irq+softirq %.0f%% idle %.0f%% steal %.0f%% (of %.0f vCPU)\n", 100*u/t, 100*s/t, 100*i/t, 100*d/t, 100*st/t, t/hz/secs
+            for (k in pu) printf "%s: user %.2f system %.2f vCPU\n", k, pu[k]/hz/secs, ps[k]/hz/secs
+        }'
+}
+
+# Fails unless JSON file $1 satisfies the Python expression $2 (`r` is the
+# parsed file).
+check_json() {
+    python3 -I -c 'import json, sys
+r = json.load(open(sys.argv[1]))
+if not eval(sys.argv[2]):
+    sys.exit(sys.argv[1] + ": failed: " + sys.argv[2] + "\n" + json.dumps(r, indent=1)[:3000])' "$1" "$2"
+}
+
+smoke() {
+    [ -x "$BIN" ] || die "no shrike-bench at $BIN (BENCH_BIN)"
+    # Shared CI runners stall now and then, and shriked is a debug build
+    # there: a stall over the default 20 ms site deadline would show as a
+    # daemon reason and fail the check below with no code change. The smoke
+    # checks correctness, not latency.
+    BENCH_DEADLINE_MS="${BENCH_DEADLINE_MS:-1000}"
+    export BENCH_DEADLINE_MS
+    tmp="$(mktemp -d /tmp/sb.XXXXXX)" # short: the daemon socket path is limited
+    "$BIN" upstream --listen 127.0.0.1:18081 2>"$tmp/upstream.log" &
+    up=$!
+    trap 'kill $up 2>/dev/null || true; for s in P1 P2 P3; do server_stop "$tmp/$s"; done' EXIT
+    for s in P1 P2 P3; do
+        body=0
+        [ "$s" = P3 ] && body=4096
+        server_start "$tmp/$s" "$s" 127.0.0.1:18080 127.0.0.1:18081
+        "$BIN" load --target 127.0.0.1:18080 --rate "${BENCH_SMOKE_RATE:-200}" --warmup 1 --duration 3 \
+            --connections 8 --threads 1 --body-bytes "$body" --scenario "$s" --label "$s-smoke" \
+            --out "$tmp/$s.json"
+        server_stop "$tmp/$s"
+        server_counts "$tmp/$s" >"$tmp/$s.server.json"
+        check_json "$tmp/$s.json" 'r["total"]["errors"] == 0 and r["total"]["ok"] == r["total"]["due"] > 0'
+        due="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["total"]["due"])' "$tmp/$s.json")"
+        check_json "$tmp/$s.server.json" "r['lines'] == $due and r['statuses'] == {'200': $due} and r['error_log_alerts'] == 0"
+        if [ "$s" = P1 ]; then
+            check_json "$tmp/$s.server.json" "r['actions'] == {'-': $due}"
+        else
+            # Every request went through the daemon and was allowed by it:
+            # no fail-open, no daemon-side failure reason.
+            check_json "$tmp/$s.server.json" "r['actions'] == {'allow': $due} and r['reasons'] == {'-': $due}"
+        fi
+    done
+    "$BIN" report --out "$tmp/report.json" --markdown "$tmp/report.md" "$tmp"/P?.json
+    cat "$tmp/report.md"
+    rm -rf "$tmp"
+    echo "bench smoke: ok"
+}
+
+# --- ref: the two-host run, from a workstation -----------------------------
+
+ref() {
+    out="${1:-$root/dev-docs/bench-results/shrike-ref-pair/$(date -u +%Y-%m-%d)}"
+    # SSH destinations: host names from ~/.ssh/config (user, key and jump
+    # host live there, see dev-docs/resources.md), or any user@host.
+    build="${BENCH_BUILD_HOST:-shrike-dev-u24}"
+    host_a="${BENCH_HOST_A:-shrike-ref-a}" # nginx + shriked
+    host_b="${BENCH_HOST_B:-shrike-ref-b}" # load generator + stub upstream
+    repeats="${BENCH_REPEATS:-3}"
+    warmup="${BENCH_WARMUP:-10}"
+    duration="${BENCH_DURATION:-60}"
+    # shellcheck disable=SC2086 # BENCH_SSH_OPTS is a word list
+    s() { h="$1"; shift; ssh -o BatchMode=yes ${BENCH_SSH_OPTS:-} "$h" "$@"; }
+    a() { s "$host_a" "$@"; }
+    b() { s "$host_b" "$@"; }
+    # Addresses the two hosts reach each other on: their first address,
+    # unless given.
+    addr_a="${BENCH_ADDR_A:-$(a 'hostname -I | cut -d" " -f1')}"
+    addr_b="${BENCH_ADDR_B:-$(b 'hostname -I | cut -d" " -f1')}"
+
+    sha="$(git -C "$root" rev-parse HEAD)"
+    git -C "$root" diff --quiet HEAD || echo "bench: uncommitted changes are not deployed (building $sha)" >&2
+    mkdir -p "$out"
+
+    echo "== build $sha on $build"
+    git -C "$root" archive HEAD | s "$build" 'mkdir -p ~/bench-build && tar -x -C ~/bench-build'
+    # BENCH_BUILD_ENV: shell assignments for the build host, such as
+    # NGINX_CC_OPT where the -dev packages are not installed.
+    s "$build" "cd ~/bench-build && . ~/.cargo/env && ${BENCH_BUILD_ENV:-:} &&
+        cargo build --release --locked -j 2 -p shriked -p shrike-bench &&
+        CARGO_BUILD_JOBS=2 scripts/check nginx-release"
+    files="scripts/bench target/release/shriked target/release/shrike-bench target/nginx/module/release/libngx_http_shrike_module.so"
+    for h in "$host_a" "$host_b"; do
+        echo "== deploy to $h"
+        # shellcheck disable=SC2086 # a word list
+        s "$build" "cd ~/bench-build && tar -c $files" | s "$h" 'mkdir -p ~/bench && tar -x -C ~/bench'
+    done
+
+    a '~/bench/scripts/bench machine' >"$out/machine-ref-a.txt"
+    b '~/bench/scripts/bench machine' >"$out/machine-ref-b.txt"
+    # Nothing else may run during a measurement. The 1-minute load average
+    # still counts the build and the copy for a while: wait up to 5 minutes
+    # for it to fall below 0.5.
+    for h in a b; do
+        n=0
+        while load="$($h 'cut -d" " -f1 /proc/loadavg')" && awk -v l="$load" 'BEGIN { exit !(l > 0.5) }'; do
+            [ "${BENCH_FORCE:-0}" != 1 ] || break
+            n=$((n + 1))
+            [ "$n" -le 30 ] || die "ref-$h is not idle (load $load); nothing else may run during a measurement (BENCH_FORCE=1 to override)"
+            sleep 10
+        done
+    done
+
+    echo "== stub upstream on $host_b ($addr_b), nginx on $host_a ($addr_a)"
+    # Separate commands: `a && b & ...` would background a subshell that
+    # keeps ssh's output open.
+    up="$(b 'mkdir -p ~/bench/out; rm -f ~/bench/out/*.json;
+        nohup ~/bench/target/release/shrike-bench upstream --listen 0.0.0.0:8081 >~/bench/upstream.log 2>&1 </dev/null &
+        echo $!')"
+    trap 'b "kill $up" 2>/dev/null || true; a "~/bench/scripts/bench server-stop ~/bench/run" 2>/dev/null || true' EXIT
+
+    # Interleaved, so that drift of the shared host hits every scenario.
+    r=1
+    while [ "$r" -le "$repeats" ]; do
+        for run in "P1 20000 0" "P2 20000 0" "P1 40000 0" "P2 40000 0" "P1 10000 4096" "P3 10000 4096"; do
+            # shellcheck disable=SC2086 # a word list
+            set -- $run
+            label="$1-$(($2 / 1000))k-$3b-r$r"
+            echo "== $label"
+            a "~/bench/scripts/bench server-start ~/bench/run $1 0.0.0.0:8080 $addr_b:8081"
+            b "~/bench/target/release/shrike-bench load --target $addr_a:8080 --rate $2 --body-bytes $3 \
+                --warmup $warmup --duration $duration --scenario $1 --label $label --out ~/bench/out/$label.json"
+            a "~/bench/scripts/bench server-stop ~/bench/run && ~/bench/scripts/bench server-counts ~/bench/run" \
+                >"$out/$label.server.json"
+            b "cat ~/bench/out/$label.json" >"$out/$label.json"
+        done
+        r=$((r + 1))
+    done
+    echo "$sha" >"$out/commit.txt"
+
+    echo "== report"
+    (cd "$root" && cargo run --release --locked -q -p shrike-bench -- report \
+        --machine "shrike-ref-a (nginx, shriked)=$out/machine-ref-a.txt" \
+        --machine "shrike-ref-b (load generator, stub upstream)=$out/machine-ref-b.txt" \
+        --out "$out/report.json" --markdown "$out/report.md" "$out"/P*-r*[0-9].json)
+    cat "$out/report.md"
+}
+
+case "${1:-}" in
+    smoke) smoke ;;
+    ref) shift; ref "$@" ;;
+    server-start) [ $# -eq 5 ] || die "usage: server-start DIR SCENARIO LISTEN UPSTREAM"; server_start "$2" "$3" "$4" "$5" ;;
+    server-stop) [ $# -eq 2 ] || die "usage: server-stop DIR"; server_stop "$2" ;;
+    server-counts) [ $# -eq 2 ] || die "usage: server-counts DIR"; server_counts "$2" ;;
+    machine) machine ;;
+    cpu-split) [ $# -eq 2 ] || die "usage: cpu-split SECONDS"; cpu_split "$2" ;;
+    *) sed -n '2,27p' "$0" >&2; exit 2 ;;
+esac
