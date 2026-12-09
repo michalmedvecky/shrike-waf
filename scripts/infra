@@ -1,0 +1,438 @@
+#!/bin/sh
+# Ephemeral Hetzner Cloud machines: create them for a run, delete them after.
+# What it creates, cost, credentials and isolation: infra/hetzner/README.md.
+#
+# Usage:
+#   scripts/infra plan RUN                show what `up RUN` would create
+#   scripts/infra up RUN [--yes]          create the machines of RUN
+#   scripts/infra down RUN [--yes]        destroy the machines of RUN
+#   scripts/infra run gate [--yes]        up, W9 gate run (scripts/bench ref)
+#                                         with the new hosts, down
+#   scripts/infra run benign [--yes]      up, record (placeholder), upload
+#   scripts/infra run attack [--yes]      the recordings to S3, down
+#   scripts/infra reap [--dry-run|--yes]  delete shrike resources older than
+#                                         12 hours (dry run by default)
+#   scripts/infra ssh-config RUN          ssh config entries of a live RUN
+#
+# RUN is gate, benign or attack. Every command that creates or deletes
+# prints exactly what it will do (the OpenTofu plan, or the list of
+# resources) and stops there unless --yes is given. `run` always destroys
+# what it created, also when a step fails or it is interrupted.
+#
+# Environment. Credentials are read from the environment only, never from
+# the command line or the repository:
+#   SHRIKE_INFRA_ENV_DIR      folder outside the repository holding hcloud.env
+#                             and s3.env (shell assignments); both are sourced
+#                             if present, without printing them
+#   HCLOUD_TOKEN              Hetzner Cloud API token (from hcloud.env)
+#   SHRIKE_SSH_ALLOWED_CIDRS  networks allowed to reach SSH, comma-separated,
+#                             for example 203.0.113.7/32 (required for plan,
+#                             up and run; may also be set in hcloud.env)
+#   SHRIKE_SSH_KEY            private key (default ~/.ssh/shrike_agents_ed25519);
+#                             its .pub is installed for the user shrike
+#   S3_ENDPOINT, S3_BUCKET, S3_REGION, AWS_ACCESS_KEY_ID,
+#   AWS_SECRET_ACCESS_KEY     object storage for `run benign|attack` (s3.env);
+#                             AWS_ENDPOINT_URL and AWS_DEFAULT_REGION are
+#                             accepted for S3_ENDPOINT and S3_REGION
+#   SHRIKE_SSH_EXTRA_CONFIG   ssh config file included before ~/.ssh/config,
+#                             for hosts outside the run such as the build VM
+#                             of `run gate` (BENCH_BUILD_HOST)
+#   SHRIKE_GATE_OUT           results folder of `run gate` (default
+#                             dev-docs/bench-results/hetzner-<type>-<location>/<date>)
+#   TF_VAR_<name>             any other variable of infra/hetzner/variables.tf
+#
+# Tools: tofu (OpenTofu), ssh, python3; hcloud for `reap`; rclone for
+# `run benign|attack`.
+set -eu
+set +x # never trace: the credential files are sourced below
+root="$(cd "$(dirname "$0")/.." && pwd -P)"
+tfdir="$root/infra/hetzner"
+RUNS="gate benign attack"
+REAP_HOURS=12
+
+die() { echo "infra: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed ($2)"; }
+tf() { tofu -chdir="$tfdir" "$@"; }
+
+usage() { sed -n '2,20p' "$0" >&2; exit 2; }
+
+check_run() {
+    case " $RUNS " in
+        *" $1 "*) ;;
+        *) die "unknown run '$1' (gate, benign, attack)" ;;
+    esac
+}
+
+# Sources hcloud.env and s3.env from SHRIKE_INFRA_ENV_DIR. Their values are
+# never printed.
+load_env() {
+    d="${SHRIKE_INFRA_ENV_DIR:-}"
+    [ -n "$d" ] || return 0
+    [ -d "$d" ] || die "SHRIKE_INFRA_ENV_DIR is not a folder: $d"
+    d="$(cd "$d" && pwd -P)"
+    case "$d/" in
+        "$root/"*) die "SHRIKE_INFRA_ENV_DIR is inside the repository; keep credential files outside it" ;;
+    esac
+    for f in hcloud.env s3.env; do
+        if [ -f "$d/$f" ]; then
+            set -a
+            # shellcheck disable=SC1090 # the product owner's file
+            . "$d/$f"
+            set +a
+        fi
+    done
+    # s3.env may use the AWS CLI names instead of ours.
+    S3_ENDPOINT="${S3_ENDPOINT:-${AWS_ENDPOINT_URL:-}}"
+    S3_REGION="${S3_REGION:-${AWS_DEFAULT_REGION:-}}"
+}
+
+need_token() {
+    [ -n "${HCLOUD_TOKEN:-}" ] ||
+        die "HCLOUD_TOKEN is not set: put it in hcloud.env and set SHRIKE_INFRA_ENV_DIR (infra/hetzner/README.md)"
+}
+
+need_s3() {
+    for v in S3_ENDPOINT S3_BUCKET AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY; do
+        eval "[ -n \"\${$v:-}\" ]" || die "$v is not set: put it in s3.env (infra/hetzner/README.md)"
+    done
+    need rclone "uploads the recordings: https://rclone.org/install/"
+}
+
+# Prepares OpenTofu for run $1: provider install from the lock file, the
+# run's own workspace (state/<run>/terraform.tfstate) and the variables.
+# $2: "destroy" when the values only need to be well formed.
+tf_setup() {
+    run="$1"
+    check_run "$run"
+    need tofu "https://opentofu.org/docs/intro/install/"
+    need python3 "used to read OpenTofu output"
+    load_env
+    key="${SHRIKE_SSH_KEY:-$HOME/.ssh/shrike_agents_ed25519}"
+    [ -f "$key.pub" ] || die "no public key at $key.pub (SHRIKE_SSH_KEY)"
+    cidrs="${SHRIKE_SSH_ALLOWED_CIDRS:-}"
+    if [ -z "$cidrs" ]; then
+        # Destroying does not use the value; it only has to be valid.
+        [ "${2:-}" = destroy ] || die "SHRIKE_SSH_ALLOWED_CIDRS is not set (for example your public address as x.x.x.x/32)"
+        cidrs=192.0.2.0/32
+    fi
+    case "$cidrs" in
+        *[!0-9a-fA-F.:/,]*) die "SHRIKE_SSH_ALLOWED_CIDRS may hold only CIDRs separated by commas" ;;
+    esac
+    TF_VAR_run="$run"
+    TF_VAR_ssh_public_key_path="$key.pub"
+    # A JSON list for OpenTofu: the quotes are meant literally.
+    # shellcheck disable=SC2089,SC2090
+    TF_VAR_ssh_allowed_cidrs="[\"$(echo "$cidrs" | sed 's/,/","/g')\"]"
+    # shellcheck disable=SC2090
+    export TF_VAR_run TF_VAR_ssh_public_key_path TF_VAR_ssh_allowed_cidrs
+    tf init -input=false -lockfile=readonly >/dev/null
+    tf workspace select -or-create "$run" >/dev/null
+    mkdir -p "$tfdir/state/$run"
+}
+
+# Number of resources in the state of run $1 (0 if it has none).
+state_count() {
+    f="$tfdir/state/$1/terraform.tfstate"
+    [ -f "$f" ] || { echo 0; return; }
+    python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1])).get("resources", [])))' "$f"
+}
+
+# Hetzner rejects a second SSH key with the same fingerprint: one run at a
+# time.
+only_run() {
+    for r in $RUNS; do
+        [ "$r" = "$1" ] && continue
+        [ "$(state_count "$r")" -eq 0 ] ||
+            die "run $r still has resources; destroy them first: scripts/infra down $r --yes"
+    done
+}
+
+cmd_plan() {
+    tf_setup "$1"
+    need_token
+    tf plan -input=false
+}
+
+# Creates run $1. $2: 1 to apply, anything else to show the plan only.
+cmd_up() {
+    tf_setup "$1"
+    need_token
+    only_run "$1"
+    plan="state/$1/up.tfplan"
+    echo "== up $1: OpenTofu will create exactly the resources below in the Hetzner Cloud project of HCLOUD_TOKEN"
+    tf plan -input=false -out="$plan"
+    if [ "$2" != 1 ]; then
+        rm -f "$tfdir/$plan"
+        echo "Nothing was created. Re-run with --yes to create the resources listed above."
+        return 0
+    fi
+    tf apply -input=false "$plan"
+    rm -f "$tfdir/$plan"
+    tf output servers
+}
+
+# Destroys run $1. $2: 1 to apply, anything else to show the plan only.
+cmd_down() {
+    tf_setup "$1" destroy
+    need_token
+    plan="state/$1/down.tfplan"
+    echo "== down $1: OpenTofu will delete exactly the resources below"
+    tf plan -destroy -input=false -out="$plan"
+    if [ "$2" != 1 ]; then
+        rm -f "$tfdir/$plan"
+        echo "Nothing was deleted. Re-run with --yes to delete the resources listed above."
+        return 0
+    fi
+    tf apply -input=false "$plan"
+    rm -f "$tfdir/$plan"
+    echo "== run $1: destroyed ($(state_count "$1") resources left in state)"
+}
+
+cmd_ssh_config() {
+    tf_setup "$1" destroy
+    tf output -raw ssh_config
+}
+
+# --- run: create, use, always destroy ---------------------------------------
+
+# Writes $work/ssh_config: the run's hosts with a known_hosts file of their
+# own, then the user's ~/.ssh/config for every other host (such as the
+# build host of scripts/bench).
+write_ssh_config() {
+    cfg="$work/ssh_config"
+    names="$(tf output -json servers | python3 -I -c 'import json, sys; print(" ".join(sorted(json.load(sys.stdin))))')"
+    {
+        echo "Host $names"
+        echo "  UserKnownHostsFile $work/known_hosts"
+        echo "  StrictHostKeyChecking accept-new"
+        echo "  BatchMode yes"
+        echo "  ConnectTimeout 10"
+        tf output -raw ssh_config
+        echo "Match all"
+        if [ -n "${SHRIKE_SSH_EXTRA_CONFIG:-}" ]; then
+            echo "  Include $SHRIKE_SSH_EXTRA_CONFIG"
+        fi
+        echo "  Include $HOME/.ssh/config"
+    } >"$cfg"
+}
+
+rssh() { ssh -F "$cfg" "$@"; }
+
+# Waits until host $1 answers SSH and cloud-init has finished.
+wait_ready() {
+    echo "== waiting for $1"
+    i=0
+    until rssh "$1" true 2>/dev/null; do
+        i=$((i + 1))
+        [ "$i" -le 60 ] || die "$1 does not answer SSH after 5 minutes"
+        sleep 5
+    done
+    st=0
+    rssh "$1" 'cloud-init status --wait' >/dev/null || st=$?
+    case "$st" in
+        0) ;;
+        2) echo "infra: cloud-init on $1 finished with warnings (cloud-init status --long)" >&2 ;;
+        *) rssh "$1" 'cloud-init status --long' >&2 || true; die "cloud-init failed on $1" ;;
+    esac
+}
+
+# Field $2 of server $1 from the `servers` output.
+server_field() {
+    tf output -json servers | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]][sys.argv[2]])' "$1" "$2"
+}
+
+# EXIT trap of `run`: always destroys the run, in a subshell so that a
+# failure there is reported instead of ending the trap early.
+cleanup() {
+    st=$?
+    trap - EXIT INT TERM
+    echo "== down $run (always, at the end of a run)"
+    if ! (cmd_down "$run" 1); then
+        echo "infra: DESTROY FAILED: servers of run $run may still exist and cost money." >&2
+        echo "infra: retry: scripts/infra down $run --yes; check: scripts/infra reap" >&2
+        st=1
+    fi
+    rm -rf "$work"
+    exit "$st"
+}
+
+start_run() {
+    run="$1"
+    only_run "$run"
+    work="$(mktemp -d "${TMPDIR:-/tmp}/shrike-infra.XXXXXX")"
+    trap cleanup EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    cmd_up "$run" 1
+    write_ssh_config
+}
+
+run_gate() {
+    [ -x "$root/scripts/bench" ] || die "scripts/bench is not in this checkout (W9, PR #67)"
+    if [ "$1" != 1 ]; then
+        echo "run gate --yes will: create the gate run below (2 servers), run 'scripts/bench ref' against them"
+        echo "(build on \${BENCH_BUILD_HOST:-shrike-dev-u24}), write the results locally, then destroy everything."
+        cmd_up gate 0
+        exit 0
+    fi
+    start_run gate
+    wait_ready shrike-ref-a
+    wait_ready shrike-ref-b
+    type="$(server_field shrike-ref-a type)"
+    loc="$(server_field shrike-ref-a location)"
+    out="${SHRIKE_GATE_OUT:-$root/dev-docs/bench-results/hetzner-$type-$loc/$(date -u +%Y-%m-%d)}"
+    mkdir -p "$out"
+    printf 'provider: Hetzner Cloud\nlocation: %s\nshrike-ref-a: %s\nshrike-ref-b: %s\nimage: %s\n' \
+        "$loc" "$type" "$(server_field shrike-ref-b type)" "${TF_VAR_image:-ubuntu-24.04}" >"$out/infra.txt"
+    # The two hosts talk over the private network; ssh reaches them through
+    # the config written above (BENCH_SSH_OPTS is split into words).
+    BENCH_SSH_OPTS="-F $cfg ${BENCH_SSH_OPTS:-}" \
+        BENCH_ADDR_A="$(server_field shrike-ref-a private_ip)" \
+        BENCH_ADDR_B="$(server_field shrike-ref-b private_ip)" \
+        "$root/scripts/bench" ref "$out"
+    echo "== results: $out"
+}
+
+# Attack lab only: fails unless the lab can neither resolve names nor
+# reach the internet. Writes the result to $1.
+isolation_check() {
+    # shellcheck disable=SC2016 # expands on the remote host
+    rssh shrike-lab 'if getent hosts github.com >/dev/null 2>&1; then echo "dns: RESOLVES"; else echo "dns: no resolver (ok)"; fi
+        if curl -sS -m 5 -o /dev/null https://1.1.1.1 2>/dev/null; then echo "internet: REACHABLE"; else echo "internet: unreachable (ok)"; fi
+        echo "public addresses: $(ip -o addr show scope global | grep -v " 10\." | wc -l)"
+        echo "ntp synchronised: $(timedatectl show -p NTPSynchronized --value)"' >"$1"
+    cat "$1"
+    if grep -q -e RESOLVES -e REACHABLE "$1" || ! grep -q '^public addresses: 0$' "$1"; then
+        die "the attack lab is not isolated (above); stopping"
+    fi
+}
+
+upload() {
+    # rclone remote from the environment only; env_auth reads
+    # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+    RCLONE_CONFIG_SHRIKES3_TYPE=s3
+    RCLONE_CONFIG_SHRIKES3_PROVIDER=Other
+    RCLONE_CONFIG_SHRIKES3_ENV_AUTH=true
+    RCLONE_CONFIG_SHRIKES3_ENDPOINT="$S3_ENDPOINT"
+    RCLONE_CONFIG_SHRIKES3_REGION="${S3_REGION:-nbg1}"
+    RCLONE_CONFIG_SHRIKES3_NO_CHECK_BUCKET=true
+    export RCLONE_CONFIG_SHRIKES3_TYPE RCLONE_CONFIG_SHRIKES3_PROVIDER RCLONE_CONFIG_SHRIKES3_ENV_AUTH \
+        RCLONE_CONFIG_SHRIKES3_ENDPOINT RCLONE_CONFIG_SHRIKES3_REGION RCLONE_CONFIG_SHRIKES3_NO_CHECK_BUCKET
+    echo "== upload $1 to s3://$S3_BUCKET/$2/"
+    rclone copy "$1" "shrikes3:$S3_BUCKET/$2"
+}
+
+run_lab() {
+    r="$1"
+    load_env
+    need_s3
+    if [ "$2" != 1 ]; then
+        echo "run $r --yes will: create the $r run below, record (placeholder), copy the recordings"
+        echo "to target/infra/, upload them to s3://$S3_BUCKET/recordings/$r/<time>/, then destroy everything."
+        cmd_up "$r" 0
+        exit 0
+    fi
+    start_run "$r"
+    host=shrike-benign
+    if [ "$r" = attack ]; then
+        host=shrike-lab
+        wait_ready shrike-bastion
+    fi
+    wait_ready "$host"
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    local_dir="$root/target/infra/$r-$stamp"
+    mkdir -p "$local_dir"
+    [ "$r" != attack ] || isolation_check "$local_dir/isolation.txt"
+    # Placeholder until the recorders exist (X13 #53, attack lab #22): it
+    # only describes the host.
+    echo "== record on $host (placeholder)"
+    # shellcheck disable=SC2016 # expands on the remote host
+    rssh "$host" 'mkdir -p ~/recordings && {
+        echo "placeholder: no recorder yet"; date -u; uname -a; echo "vcpus: $(nproc)"; free -g | sed -n 2p
+        } >~/recordings/PLACEHOLDER.txt'
+    rssh "$host" 'tar -C ~/recordings -c .' | tar -x -C "$local_dir"
+    upload "$local_dir" "recordings/$r/$stamp"
+    echo "== local copy: $local_dir"
+}
+
+# --- reap -------------------------------------------------------------------
+
+# Prints "kind id name created run" for every resource of kind $1 labelled
+# shrike-run and created more than REAP_HOURS ago (by Hetzner's own
+# creation time, not the label).
+reap_list() {
+    hcloud "$1" list -l shrike-run -o json | python3 -I -c '
+import datetime, json, sys
+kind, hours = sys.argv[1], float(sys.argv[2])
+now = datetime.datetime.now(datetime.timezone.utc)
+for r in json.load(sys.stdin) or []:
+    created = datetime.datetime.fromisoformat(r["created"].replace("Z", "+00:00"))
+    if (now - created).total_seconds() > hours * 3600:
+        print(kind, r["id"], r["name"], created.strftime("%Y-%m-%dT%H:%M:%SZ"), r["labels"].get("shrike-run", "?"))
+' "$1" "$REAP_HOURS"
+}
+
+cmd_reap() {
+    need hcloud "https://github.com/hetznercloud/cli"
+    need python3 "reads hcloud output"
+    load_env
+    need_token
+    found="$(for k in server firewall network ssh-key; do reap_list "$k"; done)"
+    if [ -z "$found" ]; then
+        echo "reap: no shrike resource older than $REAP_HOURS hours"
+        return 0
+    fi
+    echo "reap: resources labelled shrike-run older than $REAP_HOURS hours (kind id name created run):"
+    echo "$found" | sed 's/^/  /'
+    if [ "$1" != 1 ]; then
+        echo "Dry run: nothing was deleted. Re-run with --yes to delete exactly the resources listed above."
+        return 0
+    fi
+    # Servers first: a firewall or network in use cannot be deleted.
+    st=0
+    echo "$found" | while read -r kind id name _; do
+        echo "== delete $kind $name ($id)"
+        hcloud "$kind" delete "$id" || { echo "reap: could not delete $kind $name ($id)" >&2; exit 1; }
+    done || st=1
+    echo "reap: done. The local state of the affected runs is stale; the next 'scripts/infra down RUN --yes' cleans it."
+    return "$st"
+}
+
+# --- arguments --------------------------------------------------------------
+
+yes=0
+dry=0
+for a in "$@"; do
+    case "$a" in
+        --yes) yes=1 ;;
+        --dry-run) dry=1 ;;
+    esac
+done
+args=""
+for a in "$@"; do
+    case "$a" in
+        --yes|--dry-run) ;;
+        -*) die "unknown option $a" ;;
+        *) args="$args $a" ;;
+    esac
+done
+# shellcheck disable=SC2086 # plain words
+set -- $args
+[ "$yes" = 0 ] || [ "$dry" = 0 ] || die "--yes and --dry-run exclude each other"
+
+case "${1:-}" in
+    plan) [ $# -eq 2 ] || usage; cmd_plan "$2" ;;
+    up) [ $# -eq 2 ] || usage; cmd_up "$2" "$yes" ;;
+    down) [ $# -eq 2 ] || usage; cmd_down "$2" "$yes" ;;
+    ssh-config) [ $# -eq 2 ] || usage; cmd_ssh_config "$2" ;;
+    run)
+        [ $# -eq 2 ] || usage
+        case "$2" in
+            gate) tf_setup gate; run_gate "$yes" ;;
+            benign|attack) tf_setup "$2"; run_lab "$2" "$yes" ;;
+            *) check_run "$2" ;;
+        esac
+        ;;
+    reap) [ $# -eq 1 ] || usage; cmd_reap "$yes" ;;
+    *) usage ;;
+esac
