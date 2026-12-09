@@ -383,7 +383,7 @@ fn check_if_match(cond: &IfMatch, current: Option<&Stored>, what: &str) -> Resul
         (IfMatch::Tags(_), None) => false,
         (IfMatch::Tags(tags), Some(c)) => {
             let e = etag(&c.value);
-            tags.iter().any(|t| *t == e)
+            tags.contains(&e)
         }
     };
     if ok {
