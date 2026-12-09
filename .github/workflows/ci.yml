@@ -158,6 +158,11 @@ jobs:
         with:
           key: ${{ matrix.check }}
       - run: scripts/check ${{ matrix.check }}
+      # Spec 11.4 link benchmark, P1 to P3 at a low rate: correctness of the
+      # benchmark setup only, never a gate (shared runners).
+      - name: link benchmark smoke run
+        if: matrix.check == 'nginx'
+        run: scripts/check bench-smoke
 
   python:
     # Contract C5: the Python bindings return the golden normaliser vectors,

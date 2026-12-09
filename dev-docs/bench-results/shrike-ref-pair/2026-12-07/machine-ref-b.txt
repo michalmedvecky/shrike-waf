@@ -1,0 +1,12 @@
+host: shrike-ref-b
+date: 2026-12-07T18:41:56Z
+os: Ubuntu 24.04.5 LTS
+kernel: 6.8.0-151-generic
+cpu: Intel(R) Xeon(R) Silver 4210R CPU @ 2.40GHz
+vcpus: 4
+memory: 7.7 GiB
+hypervisor: kvm
+avx2: yes
+load average: 0.19 0.41 0.20
+steal: 0.00% of cpu time since boot
+nginx: nginx/1.24.0 (Ubuntu)

@@ -40,6 +40,23 @@ Known limits:
 - `shrike-lab` has no time source (its clock drifts) and can still resolve
   DNS through the hypervisor.
 
+### SSH access
+
+Scripts that reach the VMs (for example `scripts/bench ref`) use the VM
+names as SSH host names and leave user, key and jump host to
+`~/.ssh/config`. One block per VM, with your own key path and your own
+name for the hypervisor:
+
+```
+Host shrike-ref-a
+    HostName 192.168.122.31
+    User shrike
+    IdentityFile ~/.ssh/<agents key>
+    IdentitiesOnly yes
+    ProxyJump <hypervisor>
+# the same for shrike-ref-b (.32), shrike-dev-u24 (.33), shrike-dev-d12 (.34), ...
+```
+
 ## Requested, not yet available
 
 | Resource | Needed by | For | Status |

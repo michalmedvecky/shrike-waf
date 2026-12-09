@@ -1,0 +1,19 @@
+== P1 40000 rps body 0 (ref-a)
+host: user 13% system 26% irq+softirq 18% idle 44% steal 0% (of 4 vCPU)
+nginx: user 0.52 system 1.45 vCPU
+P1: 40000 rps for 30 s: ok 1200000 errors 0 achieved 40000 rps; latency p50 210 µs p99 817 µs p99.9 1437 µs max 4688 µs; max queue 571
+== P2 20000 rps body 0 (ref-a)
+host: user 20% system 32% irq+softirq 8% idle 41% steal 0% (of 4 vCPU)
+shriked: user 0.30 system 0.36 vCPU
+nginx: user 0.50 system 1.04 vCPU
+P2: 20000 rps for 30 s: ok 600000 errors 0 achieved 20000 rps; latency p50 284 µs p99 486 µs p99.9 824 µs max 5248 µs; max queue 143
+== P2 40000 rps body 0 (ref-a)
+host: user 33% system 44% irq+softirq 12% idle 12% steal 0% (of 4 vCPU)
+shriked: user 0.50 system 0.41 vCPU
+nginx: user 0.81 system 1.75 vCPU
+P2: 40000 rps for 30 s: ok 1200000 errors 0 achieved 40000 rps; latency p50 514 µs p99 1752 µs p99.9 2969 µs max 7749 µs; max queue 968
+== P3 10000 rps body 4096 (ref-a)
+host: user 12% system 23% irq+softirq 11% idle 54% steal 0% (of 4 vCPU)
+shriked: user 0.27 system 0.37 vCPU
+nginx: user 0.25 system 0.84 vCPU
+P3: 10000 rps for 30 s: ok 300000 errors 0 achieved 10000 rps; latency p50 358 µs p99 547 µs p99.9 1414 µs max 6016 µs; max queue 3
