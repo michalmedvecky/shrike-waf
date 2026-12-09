@@ -13,11 +13,11 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded", "decoded": "application/x-www-form-urlencoded"},
-  {"kind": "form_name", "kind_id": 6, "name": "a", "raw": "a", "decoded": "a"},
-  {"kind": "form", "kind_id": 5, "name": "a", "raw": "1", "decoded": "1"},
-  {"kind": "form_name", "kind_id": 6, "name": "a", "raw": "a", "decoded": "a"},
-  {"kind": "form", "kind_id": 5, "name": "a", "raw": "2", "decoded": "2"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded", "decoded": "application/x-www-form-urlencoded", "span": {"source": "header", "header": 0, "raw": [0, 33]}},
+  {"kind": "form_name", "kind_id": 6, "name": "a", "raw": "a", "decoded": "a", "span": {"source": "body", "raw": [0, 1]}},
+  {"kind": "form", "kind_id": 5, "name": "a", "raw": "1", "decoded": "1", "span": {"source": "body", "raw": [2, 3]}},
+  {"kind": "form_name", "kind_id": 6, "name": "a", "raw": "a", "decoded": "a", "span": {"source": "body", "raw": [4, 5]}},
+  {"kind": "form", "kind_id": 5, "name": "a", "raw": "2", "decoded": "2", "span": {"source": "body", "raw": [6, 7]}}
  ]
 }

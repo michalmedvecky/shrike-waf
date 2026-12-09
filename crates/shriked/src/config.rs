@@ -203,8 +203,19 @@ pub struct Events {
     pub capture_body_bytes: u32,
     /// Fraction of clean requests stored.
     pub clean_sample_ratio: f64,
-    /// The redaction rule set; only `default` exists.
+    /// The redaction rule set: `default`, or `none` for lab and honeypot
+    /// instances only (C7 product owner decision 5).
     pub redaction: String,
+    /// Extra sensitive-name strings, added to the default list of contract
+    /// C7.
+    pub redact_names: Vec<String>,
+}
+
+impl Events {
+    /// `events.redaction: none`: nothing is redacted or withheld.
+    pub fn redaction_off(&self) -> bool {
+        self.redaction == "none"
+    }
 }
 
 impl Default for Events {
@@ -215,6 +226,7 @@ impl Default for Events {
             capture_body_bytes: 8192,
             clean_sample_ratio: 0.0,
             redaction: "default".into(),
+            redact_names: Vec::new(),
         }
     }
 }
@@ -389,9 +401,32 @@ impl DaemonConfig {
         if !(0.0..=1.0).contains(&r) {
             return Err("events.clean_sample_ratio must be from 0 to 1".into());
         }
-        if self.events.redaction != "default" {
+        if self.events.max_bytes < 64 * u64::from(self.events.capture_body_bytes) {
             return Err(format!(
-                "events.redaction {:?} is unknown (the only rule set is default)",
+                "events.max_bytes {} must be at least 64 times events.capture_body_bytes ({}), so that one event always fits",
+                self.events.max_bytes,
+                64 * u64::from(self.events.capture_body_bytes)
+            ));
+        }
+        if self.events.redact_names.len() > 64 {
+            return Err("events.redact_names holds at most 64 entries".into());
+        }
+        for n in &self.events.redact_names {
+            if n.is_empty() || n.len() > 64 || !n.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
+            {
+                return Err(format!(
+                    "events.redact_names entry {n:?} must be 1 to 64 printable ASCII characters"
+                ));
+            }
+            if n.bytes().all(|b| b == b'-' || b == b'_') {
+                return Err(format!(
+                    "events.redact_names entry {n:?} is empty once - and _ are removed"
+                ));
+            }
+        }
+        if !matches!(self.events.redaction.as_str(), "default" | "none") {
+            return Err(format!(
+                "events.redaction {:?} is unknown (use default, or none on a lab or honeypot instance)",
                 self.events.redaction
             ));
         }
@@ -499,7 +534,34 @@ events:
         assert!(e.0.contains("instance.name"), "{e}");
         let e = parse("runtime: {worker_threads: 0}\n").unwrap_err();
         assert!(e.0.contains("line 1"), "{e}");
-        let e = parse("events: {redaction: none}\n").unwrap_err();
+        let e = parse("events: {redaction: off}\n").unwrap_err();
         assert!(e.0.contains("events.redaction"), "{e}");
+        assert!(
+            !parse("events: {redaction: default}\n")
+                .unwrap()
+                .events
+                .redaction_off()
+        );
+        assert!(
+            parse("events: {redaction: none}\n")
+                .unwrap()
+                .events
+                .redaction_off()
+        );
+        assert!(!DaemonConfig::default().events.redaction_off());
+        let c = parse("events: {redact_names: [pin, iban]}\n").unwrap();
+        assert_eq!(c.events.redact_names, ["pin", "iban"]);
+        for bad in ["[\"\"]", "[\"_-\"]", "[\"caf\u{e9}\"]"] {
+            let e = parse(&format!("events: {{redact_names: {bad}}}\n")).unwrap_err();
+            assert!(e.0.contains("events.redact_names"), "{bad}: {e}");
+        }
+        let many = (0..65)
+            .map(|i| format!("n{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let e = parse(&format!("events: {{redact_names: [{many}]}}\n")).unwrap_err();
+        assert!(e.0.contains("at most 64"), "{e}");
+        let e = parse("events: {max_bytes: 1048576, capture_body_bytes: 32768}\n").unwrap_err();
+        assert!(e.0.contains("64 times"), "{e}");
     }
 }

@@ -19,6 +19,7 @@
 #        scripts/check deny-prep               (used by the CI deny job)
 #        scripts/check nginx                   (nginx connector end to end; Linux)
 #        scripts/check nginx-asan              (the same under AddressSanitizer)
+#        scripts/check events-full-disk        (event store on a full disk; Linux, sudo)
 #        scripts/check nginx-release           (release build of the module, for benchmarks)
 #        scripts/check bench-smoke             (link benchmark smoke run; after `nginx`)
 #
@@ -113,6 +114,14 @@ python_() {
     lib=bindings/python/target/release/libshrike_core_py
     if [ -f "$lib.so" ]; then cp "$lib.so" "$pytmp/shrike_core.abi3.so"; else cp "$lib.dylib" "$pytmp/shrike_core.abi3.so"; fi
     PYTHONPATH="$pytmp" python3 -B -m unittest discover -s bindings/python/tests -t bindings/python/tests
+}
+events_full_disk() {
+    # Spec 11.2 case 8 (C7 "Write errors"): the event store's filesystem
+    # fills under load. Mounts a small tmpfs for the test (Linux, sudo).
+    dir="$(mktemp -d)"
+    sudo mount -t tmpfs -o "size=8m,uid=$(id -u),gid=$(id -g),mode=0700" tmpfs "$dir"
+    trap 'sudo umount "$dir"; rmdir "$dir"' EXIT
+    SHRIKE_EVENTS_FULL_DISK_DIR="$dir" cargo test --locked -p shrike-events --test full_disk -- --nocapture
 }
 golden() {
     # The golden frames must be exactly what generate.py writes
@@ -447,6 +456,7 @@ usage() {
     echo "       scripts/check fuzz-cmin [target...]" >&2
     echo "       scripts/check deny-prep" >&2
     echo "       scripts/check nginx|nginx-asan|nginx-release|bench-smoke" >&2
+    echo "       scripts/check events-full-disk" >&2
     exit 2
 }
 
@@ -470,6 +480,7 @@ case "${1:-all}" in
     contract) shift; contract "$@" ;;
     nginx) nginx ;;
     nginx-asan) nginx_asan ;;
+    events-full-disk) events_full_disk ;;
     nginx-release) nginx_release ;;
     bench-smoke) bench_smoke ;;
     *) usage ;;

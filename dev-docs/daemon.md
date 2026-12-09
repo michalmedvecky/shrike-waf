@@ -17,6 +17,7 @@ resource.rs    typed resources (C3 shapes), validation, references
 revision.rs    revisions and their store on disk
 registry.rs    engine kinds compiled in, and their EngineDeps
 report.rs      ReportSink (events seam) and the observer thread
+events.rs      the event store wiring (shrike-events) and `events export`
 stats.rs       counters and per-site metric series
 connections.rs open connector connections, for the API status
 api.rs         the admin API backend (shrike-api) over the parts above
@@ -109,7 +110,7 @@ replaced.
 
 | Work package | Seam | Today |
 | --- | --- | --- |
-| W7 event store | `Options::sink` (`ReportSink::record(&tx, &report)`) | `NoEvents`. The `events` section of `shriked.yaml` is validated but not used. |
+| W7b event endpoints | `events::Events::store()` (`shrike_events::EventStore`: `list`, `get`, `summary`, `set_label`, `label_exceptions`) and `events::Events::counters()` for W6 metrics | W7a records events: `main.rs` starts `Events` and passes `Events::sink()` as `Options::sink`. Library users and tests keep `NoEvents` unless they pass a sink. |
 | W12 ML engine, artifacts | `Registry::register`, `registry::deps` (`ArtifactStore`, `StateStore`) | Artifact and state stores return errors. |
 | W3 normaliser | `Transaction::parsed()` in `shrike-core` | Empty view until W3 lands; no change needed here. |
 
@@ -160,8 +161,17 @@ itself:
 
 The HTTP side is the `shrike-api` crate; `api.rs` implements its `Backend`
 trait over `ConfigManager`, `Stats`, `Connections` and the engine registry.
-`main.rs` starts it after `Daemon::start` and stops it before
-`Daemon::stop`; the in-process tests start it with `api::start_with`.
+The in-process tests start it with `api::start_with`.
+
+Start and stop order (`main.rs`): the configuration file, then the event
+store (`Events::start`), then `Daemon::open` (resources and engines, no
+listener yet), then the admin API, then `Daemon::listen` (the connector
+listeners), then `READY=1`. The stop order is the reverse: the connectors
+with their drain (`Daemon::stop`), the admin API, and the event store last,
+through `spawn_blocking` because `Events::shutdown` waits for the writer
+thread (at most 5 s). A start failure stops what already started, in the
+same order. Library users and tests call `Daemon::start`, which is `open`
+then `listen`.
 
 Metric series follow the lifetime of what they describe. `registry.rs`
 hands each engine instance an `EngineMetrics` scoped to its kind and

@@ -13,8 +13,8 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
-  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "[\"x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]", "decoded": "[\"x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api", "span": {"source": "target", "raw": [0, 4]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json", "span": {"source": "header", "header": 0, "raw": [0, 16]}},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "[\"x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]", "decoded": "[\"x\"]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]", "span": {"source": "body", "raw": [32, 69]}}
  ]
 }

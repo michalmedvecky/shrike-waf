@@ -15,6 +15,7 @@ use shrike_core::{Engine, Health};
 
 use crate::config::{ApiAuth, DaemonConfig, Instance};
 use crate::connections::Connections;
+use crate::events::Events;
 use crate::manager::{self, ConfigManager};
 use crate::resource::{Kind, Origin, Resource};
 use crate::revision::{Cause, Operation};
@@ -34,9 +35,14 @@ pub const COMMIT: &str = match option_env!("SHRIKE_COMMIT") {
 /// Starts the admin API for `daemon` as `config.api` says (spec 6.2):
 /// reads or generates the token, listens on `api.listen`. TLS for the API
 /// is not in this build, so `api.tls` is refused (and with it any
-/// non-loopback `api.listen`, which needs TLS).
-pub async fn start(config: &DaemonConfig, daemon: &Daemon) -> Result<shrike_api::Server, String> {
-    start_with(config, daemon, PathBuf::from(BUILTIN_ARTIFACTS_DIR)).await
+/// non-loopback `api.listen`, which needs TLS). `events` is the event
+/// store, when the daemon runs one.
+pub async fn start(
+    config: &DaemonConfig,
+    daemon: &Daemon,
+    events: Option<Events>,
+) -> Result<shrike_api::Server, String> {
+    start_with(config, daemon, events, PathBuf::from(BUILTIN_ARTIFACTS_DIR)).await
 }
 
 /// [`start`] with packaged artifacts read from `builtin_artifacts_dir`
@@ -44,6 +50,7 @@ pub async fn start(config: &DaemonConfig, daemon: &Daemon) -> Result<shrike_api:
 pub async fn start_with(
     config: &DaemonConfig,
     daemon: &Daemon,
+    events: Option<Events>,
     builtin_artifacts_dir: PathBuf,
 ) -> Result<shrike_api::Server, String> {
     if config.api.tls.is_some() {
@@ -69,6 +76,7 @@ pub async fn start_with(
         connections: Arc::clone(daemon.connections()),
         started_at: daemon.started_at(),
         instance: config.instance.clone(),
+        events,
     });
     shrike_api::serve(
         shrike_api::Config {
@@ -90,6 +98,7 @@ struct DaemonBackend {
     connections: Arc<Connections>,
     started_at: SystemTime,
     instance: Instance,
+    events: Option<Events>,
 }
 
 fn api_kind(k: Kind) -> shrike_api::Kind {
@@ -348,6 +357,11 @@ impl Backend for DaemonBackend {
     }
 
     fn reload(&self, dry_run: bool) -> Result<WriteResult, WriteError> {
+        if let Some(events) = &self.events
+            && !dry_run
+        {
+            events.warn_if_unredacted();
+        }
         let r = self.manager.reload(dry_run);
         if let Err(e) = &r {
             tracing::error!(error = %e, "reload through the API rejected; the running configuration stays");
@@ -495,6 +509,44 @@ impl Backend for DaemonBackend {
             "Requests whose site name resolved to no Site and no default Site; allowed.",
             Type::Counter,
             get(&s.unknown_site),
+        );
+        // The event store (C8 "Event store"); zero without one.
+        let counters = self.events.as_ref().map(|e| e.counters());
+        let ev = |f: fn(&shrike_events::Counters) -> &std::sync::atomic::AtomicU64| {
+            counters.map_or(0.0, |c| get(f(c)))
+        };
+        one(
+            enc,
+            "shrike_events_written_total",
+            "Events committed to the store.",
+            Type::Counter,
+            ev(|c| &c.written),
+        );
+        enc.family(
+            "shrike_events_dropped_total",
+            "Events lost: the queue was full, or the batch could not be written.",
+            Type::Counter,
+        );
+        enc.sample(
+            "shrike_events_dropped_total",
+            &[("reason", "queue_full")],
+            ev(|c| &c.dropped_queue_full),
+        );
+        enc.sample(
+            "shrike_events_dropped_total",
+            &[("reason", "store_error")],
+            ev(|c| &c.dropped_store_error),
+        );
+        one(
+            enc,
+            "shrike_events_redaction_disabled",
+            "1 while events.redaction is none (lab and honeypot instances only), else 0.",
+            Type::Gauge,
+            if self.events.as_ref().is_some_and(Events::redaction_off) {
+                1.0
+            } else {
+                0.0
+            },
         );
     }
 }

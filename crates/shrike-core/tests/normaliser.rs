@@ -10,8 +10,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use shrike_core::normaliser::{self, MAX_FIELDS, decode};
 use shrike_core::{
-    BodyState, Bytes, Client, Header, HttpVersion, LocationKind, NORMALISER_VERSION, Request,
-    Transaction, TransactionId,
+    BodyState, Bytes, Client, FieldSpan, Header, HttpVersion, LocationKind, NORMALISER_VERSION,
+    NormalisedView, Request, SpanSource, Transaction, TransactionId,
 };
 
 fn dir() -> PathBuf {
@@ -160,6 +160,73 @@ fn golden_vectors() {
         for f in view.fields() {
             assert_eq!(decode(f.kind, &f.raw), f.decoded.to_vec(), "{name}: decode");
             assert_eq!(LocationKind::from_u8(f.kind.as_u8()), Some(f.kind));
+        }
+        check_spans(&name, &v, &request, &body, &view);
+    }
+}
+
+/// The span of a golden field as a `FieldSpan`.
+fn expected_span(v: &Value) -> FieldSpan {
+    let range = |r: &Value| {
+        let r = r.as_array().unwrap();
+        r[0].as_u64().unwrap() as usize..r[1].as_u64().unwrap() as usize
+    };
+    let source = match v["source"].as_str().unwrap() {
+        "target" => SpanSource::Target,
+        "body" => SpanSource::Body,
+        "header" => SpanSource::Header(v["header"].as_u64().unwrap() as usize),
+        s => panic!("bad span source {s}"),
+    };
+    FieldSpan {
+        source,
+        raw: range(&v["raw"]),
+        value: v.get("value").map(range),
+    }
+}
+
+/// Spans (C5 "Raw spans"): equal to the vector's, and each one's bytes are
+/// the field's raw bytes, except for a header field (the whole value) and the
+/// overflow field (from where it starts to the end of its source).
+fn check_spans(name: &str, v: &Value, request: &Request, body: &Bytes, view: &NormalisedView) {
+    let want: Vec<FieldSpan> = v["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| expected_span(&f["span"]))
+        .collect();
+    let got: Vec<FieldSpan> = (0..view.fields().len())
+        .map(|i| view.span(i).expect("the normaliser builds spans"))
+        .collect();
+    assert_eq!(want, got, "{name}: spans");
+    assert_eq!(view.span(view.fields().len()), None);
+    for (f, span) in view.fields().iter().zip(&got) {
+        let source: &[u8] = match span.source {
+            SpanSource::Target => &request.target,
+            SpanSource::Header(i) => &request.headers[i].value,
+            SpanSource::Body => body,
+        };
+        let bytes = &source[span.raw.clone()];
+        let overflow = f.kind == LocationKind::BodyRaw && span.raw.end == source.len();
+        if overflow {
+            // In the headers, the overflow data starts with `name: `.
+            let skip = match span.source {
+                SpanSource::Header(i) => request.headers[i].name.len() + 2,
+                _ => 0,
+            };
+            assert!(f.raw[skip..].starts_with(bytes), "{name}: overflow span");
+        } else {
+            assert_eq!(bytes, &f.raw[..], "{name}: span bytes of {:?}", f.kind);
+        }
+        if let Some(value) = &span.value {
+            assert!(value.end <= source.len(), "{name}: value span");
+            assert!(
+                matches!(
+                    f.kind,
+                    LocationKind::JsonName | LocationKind::MultipartFilename
+                ),
+                "{name}: value span on {:?}",
+                f.kind
+            );
         }
     }
 }

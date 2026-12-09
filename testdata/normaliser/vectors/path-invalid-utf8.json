@@ -11,6 +11,6 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": {"hex": "2ffffe256333253238"}, "decoded": {"hex": "2ffffec328"}}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": {"hex": "2ffffe256333253238"}, "decoded": {"hex": "2ffffec328"}, "span": {"source": "target", "raw": [0, 9]}}
  ]
 }

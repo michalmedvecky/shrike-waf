@@ -66,6 +66,20 @@ Logs are JSON lines on standard output. Exit codes: 0 after a clean stop,
 1 when it cannot start (the reason is on standard error or in the log),
 2 for a wrong command line.
 
+`shriked events export --out DIR [--since TIME] [--until TIME] [--config FILE] [--output json]`
+writes the event store's events committed in the range to a new directory
+(`manifest.json` and `events.jsonl.gz`, contract C7). TIME is RFC 3339 or a
+duration back from now (`24h`). Chain exports with `--since` set to the
+previous manifest's `until`. Client addresses are truncated to their
+network (IPv4 /24, IPv6 /48), also in `X-Forwarded-For`, `X-Real-IP`,
+`True-Client-IP`, `CF-Connecting-IP` and `Forwarded`, and findings carry no
+evidence. Exit codes: 0 success, 1 error, 2 usage error.
+
+`events.redaction: none` stores events without redaction or withholding.
+It is only for lab and honeypot instances where no real user's data flows:
+the daemon logs an error at every start and reload while it is set, and
+the gauge `shrike_events_redaction_disabled` reads 1.
+
 ## Library
 
 The crate is also a library, used by `main.rs`, by the integration tests
@@ -79,6 +93,7 @@ and, later, by the event store (W7). The admin API (W6) is mounted from
 | `Stats` | Counters and per-site metric series, exported at `/metrics`. |
 | `api::start` | Starts the admin API on `api.listen` (spec 7.2, C3). |
 | `ReportSink` | Receives every finished transaction with its `Report`. The seam for the event store. |
+| `events::Events` | The event store of a running daemon ([shrike-events](../shrike-events)): `sink()`, `store()` for the event endpoints (W7b), `counters()` for metrics (W6). |
 | `Registry` | Engine kinds compiled in. `Registry::builtin()` has `noop` with the default feature. |
 
 ## Features

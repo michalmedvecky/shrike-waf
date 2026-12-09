@@ -53,8 +53,10 @@ pub struct Daemon {
     connections: Arc<Connections>,
     started_at: SystemTime,
     shutdown: watch::Sender<bool>,
+    shared: Arc<Shared>,
     accept: Vec<JoinHandle<()>>,
     socket: PathBuf,
+    tcp_listen: Option<std::net::SocketAddr>,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -71,9 +73,19 @@ enum Listener {
 }
 
 impl Daemon {
-    /// Activates the configuration and starts listening. Must run on a
-    /// multi-threaded tokio runtime with time and I/O enabled.
+    /// Activates the configuration and starts listening: [`Daemon::open`]
+    /// then [`Daemon::listen`]. Must run on a multi-threaded tokio runtime
+    /// with time and I/O enabled.
     pub async fn start(config: &DaemonConfig, options: Options) -> Result<Daemon, String> {
+        let mut daemon = Daemon::open(config, options).await?;
+        daemon.listen().await?;
+        Ok(daemon)
+    }
+
+    /// Activates the configuration without listening for connectors yet,
+    /// so the admin API can start first (start order: configuration, event
+    /// store, API, connectors). [`Daemon::listen`] opens the listeners.
+    pub async fn open(config: &DaemonConfig, options: Options) -> Result<Daemon, String> {
         let started_at = SystemTime::now();
         state_fs::create_dir(&config.state_dir)?;
         let state_dir = config.state_dir.clone();
@@ -95,14 +107,6 @@ impl Daemon {
         .map_err(|e| format!("loading the configuration failed: {e}"))??;
         let manager = Arc::new(manager);
 
-        let mut listeners = vec![("unix", Listener::Unix(bind_unix(&config.connector.socket)?))];
-        if let Some(addr) = config.connector.tcp_listen {
-            let l = TcpListener::bind(addr)
-                .await
-                .map_err(|e| format!("cannot listen on connector.tcp_listen {addr}: {e}"))?;
-            listeners.push(("tcp", Listener::Tcp(l)));
-        }
-
         let observers = Observers::start(Arc::clone(&stats))
             .map_err(|e| format!("cannot start the observe thread: {e}"))?;
         let (shutdown, shutdown_rx) = watch::channel(false);
@@ -118,35 +122,57 @@ impl Daemon {
             shutdown: shutdown_rx,
             connections: Arc::new(Connections::default()),
         });
-        let slots = Arc::new(Semaphore::new(limits.max_connections));
-        let accept = listeners
-            .into_iter()
-            .map(|(name, l)| {
-                tokio::spawn(accept_loop(
-                    l,
-                    name,
-                    Arc::clone(&shared),
-                    Arc::clone(&slots),
-                ))
-            })
-            .collect();
-        tracing::info!(
-            version = env!("CARGO_PKG_VERSION"),
-            instance = config.instance.name.as_str(),
-            socket = %config.connector.socket.display(),
-            revision = manager.revision(),
-            engines = manager.registry().kinds().collect::<Vec<_>>().join(","),
-            "shriked started"
-        );
         Ok(Daemon {
             manager,
             stats,
             connections: Arc::clone(&shared.connections),
             started_at,
             shutdown,
-            accept,
+            shared,
+            accept: Vec::new(),
             socket: config.connector.socket.clone(),
+            tcp_listen: config.connector.tcp_listen,
         })
+    }
+
+    /// Opens the connector listeners and starts accepting connections.
+    /// Calling it again does nothing.
+    pub async fn listen(&mut self) -> Result<(), String> {
+        if !self.accept.is_empty() {
+            return Ok(());
+        }
+        let mut listeners = vec![("unix", Listener::Unix(bind_unix(&self.socket)?))];
+        if let Some(addr) = self.tcp_listen {
+            let l = match TcpListener::bind(addr).await {
+                Ok(l) => l,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&self.socket);
+                    return Err(format!("cannot listen on connector.tcp_listen {addr}: {e}"));
+                }
+            };
+            listeners.push(("tcp", Listener::Tcp(l)));
+        }
+        let slots = Arc::new(Semaphore::new(self.shared.limits.max_connections));
+        self.accept = listeners
+            .into_iter()
+            .map(|(name, l)| {
+                tokio::spawn(accept_loop(
+                    l,
+                    name,
+                    Arc::clone(&self.shared),
+                    Arc::clone(&slots),
+                ))
+            })
+            .collect();
+        tracing::info!(
+            version = env!("CARGO_PKG_VERSION"),
+            instance = self.shared.instance.as_str(),
+            socket = %self.socket.display(),
+            revision = self.manager.revision(),
+            engines = self.manager.registry().kinds().collect::<Vec<_>>().join(","),
+            "shriked started"
+        );
+        Ok(())
     }
 
     /// The configuration manager (the seam for the local API, W6).
@@ -195,10 +221,13 @@ impl Daemon {
     pub async fn stop(self) {
         tracing::info!("stopping");
         let _ = self.shutdown.send(true);
+        let listened = !self.accept.is_empty();
         for task in self.accept {
             let _ = task.await;
         }
-        let _ = std::fs::remove_file(&self.socket);
+        if listened {
+            let _ = std::fs::remove_file(&self.socket);
+        }
         tracing::info!(
             in_flight = self
                 .stats

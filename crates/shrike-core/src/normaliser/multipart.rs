@@ -31,7 +31,7 @@ use std::ops::Range;
 
 use bytes::Bytes;
 
-use super::{Out, Seen, charset_known, is_ows, trim};
+use super::{Out, Seen, body_span, charset_known, is_ows, trim};
 use crate::normalised::LocationKind;
 
 /// A parameter of a header value such as `form-data; name="a"`: the ranges
@@ -230,11 +230,11 @@ fn blank(s: &[u8]) -> bool {
 /// `partial_parse`.
 pub(super) fn parse(body: &Bytes, boundary: &[u8], complete: bool, out: &mut Out) {
     let b: &[u8] = body;
-    let start_len = out.fields.len();
+    let start_len = out.len();
     // The whole body as one `body_raw` field, dropping any part fields.
     let whole = |out: &mut Out| {
-        out.fields.truncate(start_len);
-        out.overflow(body.clone());
+        out.truncate(start_len);
+        out.overflow(body.clone(), body_span(0..b.len()));
     };
     if loose_delimiter(b, boundary) {
         whole(out);
@@ -298,7 +298,7 @@ pub(super) fn parse(body: &Bytes, boundary: &[u8], complete: bool, out: &mut Out
             return;
         }
         None => {
-            out.overflow(body.clone());
+            out.overflow(body.clone(), body_span(0..b.len()));
             return;
         }
     };
@@ -306,7 +306,7 @@ pub(super) fn parse(body: &Bytes, boundary: &[u8], complete: bool, out: &mut Out
     let mut names = Seen::default();
     loop {
         let Some(part) = headers(b, p) else {
-            out.overflow(body.slice(part_start..));
+            out.overflow(body.slice(part_start..), body_span(part_start..b.len()));
             return;
         };
         if part.malformed || part.encoded {
@@ -323,16 +323,35 @@ pub(super) fn parse(body: &Bytes, boundary: &[u8], complete: bool, out: &mut Out
             _ => 2,
         };
         if out.room() < need {
-            out.overflow(body.slice(part_start..));
+            out.overflow(body.slice(part_start..), body_span(part_start..b.len()));
             return;
         }
-        let raw_name = part.name.map_or_else(Bytes::new, |r| body.slice(r));
-        let name = out.push_name(LocationKind::MultipartName, raw_name, &mut names);
+        // A part without a name has an empty span where its headers start.
+        let name_range = part.name.unwrap_or(p..p);
+        let name = out.push_name(
+            LocationKind::MultipartName,
+            body.slice(name_range.clone()),
+            &mut names,
+            body_span(name_range),
+        );
+        let content = part.content..end;
         if let Some(r) = part.filename {
-            out.push(LocationKind::MultipartFilename, name.clone(), body.slice(r));
+            let mut span = body_span(r.clone());
+            span.value = Some(content.clone());
+            out.push(
+                LocationKind::MultipartFilename,
+                name.clone(),
+                body.slice(r),
+                span,
+            );
         }
         if !file_only {
-            out.push(LocationKind::Multipart, name, body.slice(part.content..end));
+            out.push(
+                LocationKind::Multipart,
+                name,
+                body.slice(content.clone()),
+                body_span(content),
+            );
         }
         match following {
             Some(After::Open(n)) => {

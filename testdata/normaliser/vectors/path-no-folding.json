@@ -11,6 +11,6 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/%41%61/e%CC%81/%C3%A9", "decoded": "/Aa/e\u0301/\u00e9"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/%41%61/e%CC%81/%C3%A9", "decoded": "/Aa/e\u0301/\u00e9", "span": {"source": "target", "raw": [0, 22]}}
  ]
 }

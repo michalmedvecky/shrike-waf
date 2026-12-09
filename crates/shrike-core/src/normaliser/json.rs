@@ -14,7 +14,7 @@ use std::io::Write as _;
 
 use bytes::Bytes;
 
-use super::{MAX_JSON_DEPTH, Out, decode_bytes};
+use super::{MAX_JSON_DEPTH, Out, body_span, decode_bytes};
 use crate::normalised::{FieldRef, LocationKind};
 
 struct Container {
@@ -27,6 +27,9 @@ struct Container {
     path_utf8: bool,
     /// Decoded keys seen so far (objects): a duplicate sets `partial_parse`.
     keys: HashSet<Vec<u8>>,
+    /// The `json_name` field whose value this container is, and where the
+    /// container starts: its span's `value` is set when it closes.
+    owner: Option<(usize, usize)>,
 }
 
 #[derive(Clone, Copy)]
@@ -106,7 +109,7 @@ fn scan_number(b: &[u8], start: usize) -> Option<usize> {
 /// Splits a JSON body into fields.
 pub(super) fn parse(body: &Bytes, out: &mut Out) {
     if let Err(at) = parse_inner(body, out) {
-        out.overflow(body.slice(at..));
+        out.overflow(body.slice(at..), body_span(at..body.len()));
     }
 }
 
@@ -117,11 +120,15 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
     let mut path = Path::default();
     let mut state = Expect::Value;
     let mut pos = 0;
+    // The `json_name` field whose value comes next.
+    let mut key: Option<usize> = None;
     loop {
         pos = skip_ws(b, pos);
         match state {
             Expect::Value => {
                 let c = *b.get(pos).ok_or(pos)?;
+                let owner = key.take();
+                let start = pos;
                 match c {
                     b'{' | b'[' => {
                         if stack.len() == MAX_JSON_DEPTH {
@@ -134,6 +141,7 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
                             path_len: path.bytes.len(),
                             path_utf8: path.utf8,
                             keys: HashSet::new(),
+                            owner: owner.map(|i| (i, start)),
                         });
                         pos += 1;
                         state = if array {
@@ -148,8 +156,17 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
                             return Err(pos);
                         }
                         let name = path.name(out);
-                        out.push(LocationKind::Json, name, body.slice(pos + 1..end - 1));
+                        let raw = pos + 1..end - 1;
+                        out.push(
+                            LocationKind::Json,
+                            name,
+                            body.slice(raw.clone()),
+                            body_span(raw),
+                        );
                         pos = end;
+                        if let Some(i) = owner {
+                            out.set_value_span(i, start..pos);
+                        }
                         state = Expect::AfterValue;
                     }
                     b't' | b'f' | b'n' => {
@@ -162,10 +179,16 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
                             return Err(pos);
                         }
                         pos += lit.len();
+                        if let Some(i) = owner {
+                            out.set_value_span(i, start..pos);
+                        }
                         state = Expect::AfterValue;
                     }
                     _ => {
                         pos = scan_number(b, pos).ok_or(pos)?;
+                        if let Some(i) = owner {
+                            out.set_value_span(i, start..pos);
+                        }
                         state = Expect::AfterValue;
                     }
                 }
@@ -173,7 +196,7 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
             Expect::FirstKey | Expect::Key => {
                 if matches!(state, Expect::FirstKey) && b.get(pos) == Some(&b'}') {
                     pos += 1;
-                    close(&mut stack, &mut path);
+                    close(&mut stack, &mut path, out, pos);
                     state = Expect::AfterValue;
                     continue;
                 }
@@ -184,19 +207,27 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
                 if out.room() == 0 {
                     return Err(pos);
                 }
-                let raw = body.slice(pos + 1..end - 1);
-                let (key, ambiguous) = decode_bytes(LocationKind::JsonName, &raw);
+                let raw_range = pos + 1..end - 1;
+                let raw = body.slice(raw_range.clone());
+                let (decoded, ambiguous) = decode_bytes(LocationKind::JsonName, &raw);
                 if ambiguous {
                     out.set_partial();
                 }
                 let top = stack.last_mut().expect("a key is inside an object");
-                if !top.keys.insert(key.to_vec()) {
+                if !top.keys.insert(decoded.to_vec()) {
                     out.set_partial();
                 }
                 path.reset(top);
-                path.push_key(&key);
+                path.push_key(&decoded);
                 let name = path.name(out);
-                out.push_decoded(LocationKind::JsonName, name, raw, key);
+                key = Some(out.len());
+                out.push_decoded(
+                    LocationKind::JsonName,
+                    name,
+                    raw,
+                    decoded,
+                    body_span(raw_range),
+                );
                 pos = skip_ws(b, end);
                 if b.get(pos) != Some(&b':') {
                     return Err(pos);
@@ -207,7 +238,7 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
             Expect::FirstValue => {
                 if b.get(pos) == Some(&b']') {
                     pos += 1;
-                    close(&mut stack, &mut path);
+                    close(&mut stack, &mut path, out, pos);
                     state = Expect::AfterValue;
                 } else {
                     element_path(&mut stack, &mut path);
@@ -232,7 +263,7 @@ fn parse_inner(body: &Bytes, out: &mut Out) -> Result<(), usize> {
                     }
                     Some(&c) if c == close_byte => {
                         pos += 1;
-                        close(&mut stack, &mut path);
+                        close(&mut stack, &mut path, out, pos);
                     }
                     _ => return Err(pos),
                 }
@@ -315,9 +346,13 @@ impl Path {
     }
 }
 
-fn close(stack: &mut Vec<Container>, path: &mut Path) {
+/// Closes the innermost container, which ends just before `end`.
+fn close(stack: &mut Vec<Container>, path: &mut Path, out: &mut Out, end: usize) {
     if let Some(c) = stack.pop() {
         path.reset(&c);
+        if let Some((i, start)) = c.owner {
+            out.set_value_span(i, start..end);
+        }
     }
 }
 

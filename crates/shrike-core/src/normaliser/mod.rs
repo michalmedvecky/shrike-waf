@@ -34,13 +34,14 @@ mod json;
 mod multipart;
 
 use std::collections::HashSet;
+use std::ops::Range;
 
 use bytes::Bytes;
 
 pub use decode::decode;
 use decode::decode_bytes;
 
-use crate::normalised::{Field, FieldRef, LocationKind, NormalisedView};
+use crate::normalised::{Field, FieldRef, FieldSpan, LocationKind, NormalisedView, SpanSource};
 use crate::transaction::{BodyState, Header, Request};
 
 /// The most fields a view holds, the `body_raw` field for data past the
@@ -94,21 +95,25 @@ pub(crate) fn build(
 ) -> NormalisedView {
     let mut out = Out::new();
     match headers_view {
-        Some(view) => {
+        Some(view) if view.spans().len() == view.fields().len() => {
             out.fields.extend_from_slice(view.fields());
+            out.spans.extend_from_slice(view.spans());
             out.partial = view.partial_parse();
         }
-        None => header_part(request, &mut out),
+        // A view built by hand has no spans: build the header part anew.
+        Some(_) | None => header_part(request, &mut out),
     }
     if body_state != BodyState::None && !body.is_empty() {
         body_part(request, body, body_state, &mut out);
     }
-    NormalisedView::new(out.fields, out.partial)
+    NormalisedView::with_spans(out.fields, out.spans, out.partial)
 }
 
 /// The fields being collected.
 pub(super) struct Out {
     fields: Vec<Field>,
+    /// One span per field (contract C5 "Raw spans").
+    spans: Vec<FieldSpan>,
     partial: bool,
     /// Ordinary fields are added while fewer than this many fields exist;
     /// the overflow `body_raw` field may take one more slot.
@@ -119,6 +124,7 @@ impl Out {
     fn new() -> Self {
         Out {
             fields: Vec::with_capacity(16),
+            spans: Vec::with_capacity(16),
             partial: false,
             limit: MAX_FIELDS - 2,
         }
@@ -133,12 +139,28 @@ impl Out {
         self.partial = true;
     }
 
+    /// How many fields exist.
+    pub(super) fn len(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Drops the fields from `len` on.
+    pub(super) fn truncate(&mut self, len: usize) {
+        self.fields.truncate(len);
+        self.spans.truncate(len);
+    }
+
+    /// Sets the `value` range of field `i`'s span.
+    pub(super) fn set_value_span(&mut self, i: usize, value: Range<usize>) {
+        self.spans[i].value = Some(value);
+    }
+
     /// Adds a field whose value is decoded here. `name` is already decoded
     /// and is cut to [`FieldRef::MAX_NAME_BYTES`] here.
-    pub(super) fn push(&mut self, kind: LocationKind, name: Bytes, raw: Bytes) {
+    pub(super) fn push(&mut self, kind: LocationKind, name: Bytes, raw: Bytes, span: FieldSpan) {
         let (decoded, ambiguous) = decode_bytes(kind, &raw);
         self.partial |= ambiguous;
-        self.push_decoded(kind, name, raw, decoded);
+        self.push_decoded(kind, name, raw, decoded, span);
     }
 
     pub(super) fn push_decoded(
@@ -147,7 +169,10 @@ impl Out {
         mut name: Bytes,
         raw: Bytes,
         decoded: Bytes,
+        span: FieldSpan,
     ) {
+        debug_assert!(span.raw.start <= span.raw.end);
+        self.spans.push(span);
         let len = FieldRef::truncated_name_len(&name);
         if len < name.len() {
             self.partial = true;
@@ -165,22 +190,29 @@ impl Out {
     /// `multipart_name`) from its raw bytes: named by its decoded value, which
     /// is returned. A name already in `seen` sets `partial_parse`: duplicate
     /// parameters are ambiguous input (spec 12.1).
-    pub(super) fn push_name(&mut self, kind: LocationKind, raw: Bytes, seen: &mut Seen) -> Bytes {
+    pub(super) fn push_name(
+        &mut self,
+        kind: LocationKind,
+        raw: Bytes,
+        seen: &mut Seen,
+        span: FieldSpan,
+    ) -> Bytes {
         let (decoded, ambiguous) = decode_bytes(kind, &raw);
         self.partial |= ambiguous;
         if !seen.insert(decoded.clone()) {
             self.partial = true;
         }
-        self.push_decoded(kind, decoded.clone(), raw, decoded.clone());
+        self.push_decoded(kind, decoded.clone(), raw, decoded.clone(), span);
         decoded
     }
 
     /// Adds the `body_raw` field for data that was not split into fields
-    /// (left out when empty) and sets `partial_parse`.
-    pub(super) fn overflow(&mut self, raw: Bytes) {
+    /// (left out when empty) and sets `partial_parse`. `span` covers the
+    /// data from where it starts to the end of its source.
+    pub(super) fn overflow(&mut self, raw: Bytes, span: FieldSpan) {
         self.partial = true;
         if !raw.is_empty() {
-            self.push(LocationKind::BodyRaw, Bytes::new(), raw);
+            self.push(LocationKind::BodyRaw, Bytes::new(), raw, span);
         }
     }
 }
@@ -222,51 +254,57 @@ fn is_skipped(name: &[u8]) -> bool {
 fn header_part(request: &Request, out: &mut Out) {
     let target = &request.target;
     let q = target.iter().position(|&b| b == b'?');
+    let path_end = q.unwrap_or(target.len());
     out.push(
         LocationKind::Path,
         Bytes::new(),
-        target.slice(..q.unwrap_or(target.len())),
+        target.slice(..path_end),
+        FieldSpan::new(SpanSource::Target, 0..path_end),
     );
 
     // Once the limit is hit, the rest of the query and the remaining headers
-    // are collected here and become one `body_raw` field.
-    let mut rest: Option<Vec<u8>> = None;
+    // are collected here and become one `body_raw` field, whose span starts
+    // where the rest starts.
+    let mut rest: Option<(Vec<u8>, FieldSpan)> = None;
     if let Some(q) = q {
         let query = target.slice(q + 1..);
         let kinds = (LocationKind::QueryName, LocationKind::Query);
-        if let Some(at) = parameters(&query, kinds, out) {
-            rest = Some(query[at..].to_vec());
+        if let Some(at) = parameters(&query, kinds, (SpanSource::Target, q + 1), out) {
+            let span = FieldSpan::new(SpanSource::Target, q + 1 + at..target.len());
+            rest = Some((query[at..].to_vec(), span));
         }
     }
     // Cookie names seen in every `Cookie` header.
     let mut cookie_names = Seen::default();
-    for header in &request.headers {
+    for (i, header) in request.headers.iter().enumerate() {
         if is_skipped(&header.name) {
             continue;
         }
-        if let Some(buf) = rest.as_mut() {
+        if let Some((buf, _)) = rest.as_mut() {
             append_header(buf, &header.name, &header.value);
             continue;
         }
+        let whole = FieldSpan::new(SpanSource::Header(i), 0..header.value.len());
         if header.name.eq_ignore_ascii_case(b"cookie") {
-            if let Some(at) = cookies(&header.value, &mut cookie_names, out) {
+            if let Some(at) = cookies(&header.value, i, &mut cookie_names, out) {
                 let mut buf = Vec::new();
                 append_header(&mut buf, &header.name, &header.value[at..]);
-                rest = Some(buf);
+                let span = FieldSpan::new(SpanSource::Header(i), at..header.value.len());
+                rest = Some((buf, span));
             }
         } else if out.room() == 0 {
             let mut buf = Vec::new();
             append_header(&mut buf, &header.name, &header.value);
-            rest = Some(buf);
+            rest = Some((buf, whole));
         } else {
             let Header { name, value } = header;
             let (decoded_name, ambiguous) = decode_bytes(LocationKind::Header, name);
             out.partial |= ambiguous;
-            out.push(LocationKind::Header, decoded_name, value.clone());
+            out.push(LocationKind::Header, decoded_name, value.clone(), whole);
         }
     }
-    if let Some(buf) = rest {
-        out.overflow(Bytes::from(buf));
+    if let Some((buf, span)) = rest {
+        out.overflow(Bytes::from(buf), span);
     }
 }
 
@@ -285,10 +323,12 @@ fn append_header(buf: &mut Vec<u8>, name: &[u8], value: &[u8]) {
 /// Pairs are separated by `&` only; empty pairs are skipped; a pair without
 /// `=` has an empty value. Each pair gives a name field and a value field,
 /// both named by the decoded name; a repeated name sets `partial_parse`.
+/// `(source, base)` says where `src` starts in the request, for the spans.
 /// Returns the offset of the first pair that did not fit, if any.
 fn parameters(
     src: &Bytes,
     (name_kind, value_kind): (LocationKind, LocationKind),
+    (source, base): (SpanSource, usize),
     out: &mut Out,
 ) -> Option<usize> {
     let mut seen = Seen::default();
@@ -303,11 +343,14 @@ fn parameters(
                 return Some(start);
             }
             let (name, value) = match src[start..end].iter().position(|&b| b == b'=') {
-                Some(eq) => (src.slice(start..start + eq), src.slice(start + eq + 1..end)),
-                None => (src.slice(start..end), Bytes::new()),
+                Some(eq) => (start..start + eq, start + eq + 1..end),
+                None => (start..end, end..end),
             };
-            let decoded_name = out.push_name(name_kind, name, &mut seen);
-            out.push(value_kind, decoded_name, value);
+            let span = |r: &Range<usize>| FieldSpan::new(source, base + r.start..base + r.end);
+            let name_span = span(&name);
+            let decoded_name = out.push_name(name_kind, src.slice(name), &mut seen, name_span);
+            let value_span = span(&value);
+            out.push(value_kind, decoded_name, src.slice(value), value_span);
         }
         start = end + 1;
     }
@@ -334,8 +377,9 @@ fn trim(s: &[u8], mut start: usize, mut end: usize) -> (usize, usize) {
 /// pairs separated by `;`, spaces and tabs around names and values trimmed,
 /// a pair without `=` is a value with an empty name (RFC 6265bis). A name in
 /// `seen` (from this or an earlier `Cookie` header) sets `partial_parse`.
-/// Returns the offset of the first pair that did not fit, if any.
-fn cookies(value: &Bytes, seen: &mut Seen, out: &mut Out) -> Option<usize> {
+/// `index` is the header's index, for the spans. Returns the offset of the
+/// first pair that did not fit, if any.
+fn cookies(value: &Bytes, index: usize, seen: &mut Seen, out: &mut Out) -> Option<usize> {
     let mut start = 0;
     while start < value.len() {
         let end = value[start..]
@@ -351,12 +395,21 @@ fn cookies(value: &Bytes, seen: &mut Seen, out: &mut Out) -> Option<usize> {
                 Some(eq) => {
                     let (ns, ne) = trim(value, s, s + eq);
                     let (vs, ve) = trim(value, s + eq + 1, e);
-                    (value.slice(ns..ne), value.slice(vs..ve))
+                    (ns..ne, vs..ve)
                 }
-                None => (Bytes::new(), value.slice(s..e)),
+                None => (s..s, s..e),
             };
-            let decoded_name = out.push_name(LocationKind::CookieName, name, seen);
-            out.push(LocationKind::Cookie, decoded_name, val);
+            let source = SpanSource::Header(index);
+            let name_span = FieldSpan::new(source, name.clone());
+            let decoded_name =
+                out.push_name(LocationKind::CookieName, value.slice(name), seen, name_span);
+            let val_span = FieldSpan::new(source, val.clone());
+            out.push(
+                LocationKind::Cookie,
+                decoded_name,
+                value.slice(val),
+                val_span,
+            );
         }
         start = end + 1;
     }
@@ -487,6 +540,71 @@ fn multipart_boundary(value: &Bytes, semi: usize) -> BodyKind {
     BodyKind::Multipart(value.slice(p.value.clone()))
 }
 
+/// Whether the body's bytes are what the backend reads as text: no
+/// `Content-Encoding` other than `identity`, and every `Content-Type` has a
+/// known charset (or none) and parameters that parse (C5 "Body"). When this
+/// is false and the request has a body, the normaliser sets `partial_parse`
+/// and splits the bytes as they are, so names in them may not be the names
+/// the backend sees. Event redaction (contract C7) withholds such bodies.
+pub fn body_coding_known(request: &Request) -> bool {
+    request.headers.iter().all(|h| {
+        if h.name.eq_ignore_ascii_case(b"content-encoding") {
+            let (s, e) = trim(&h.value, 0, h.value.len());
+            h.value[s..e].eq_ignore_ascii_case(b"identity")
+        } else if h.name.eq_ignore_ascii_case(b"content-type") {
+            charset_known(&h.value)
+        } else {
+            true
+        }
+    })
+}
+
+/// Whether any of the request's `Content-Type` headers has a media type for
+/// which `pred` holds, cut as C5 "Body" cuts it (at `;`) or where PHP cuts
+/// it (`;`, `,`, space or tab).
+fn any_media_type(request: &Request, pred: impl Fn(&[u8]) -> bool) -> bool {
+    request
+        .headers
+        .iter()
+        .filter(|h| h.name.eq_ignore_ascii_case(b"content-type"))
+        .any(|h| {
+            let v = &h.value;
+            let (s, _) = trim(v, 0, v.len());
+            let cut = |stops: &[u8]| {
+                let end = v[s..]
+                    .iter()
+                    .position(|b| stops.contains(b))
+                    .map_or(v.len(), |i| s + i);
+                let (s, e) = trim(v, s, end);
+                &v[s..e]
+            };
+            pred(cut(b";")) || pred(cut(b"; ,\t"))
+        })
+}
+
+/// Whether the request's `Content-Type` (any of them, when there are
+/// several) names a body the normaliser splits by names: a form, JSON or
+/// `multipart/form-data`, compared as C5 "Body" does, with the media type
+/// also cut where PHP cuts it (`;`, `,`, space or tab).
+pub fn body_has_names(request: &Request) -> bool {
+    any_media_type(request, |media| {
+        media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+            || media.eq_ignore_ascii_case(b"application/json")
+            || media.eq_ignore_ascii_case(b"multipart/form-data")
+            || (media.len() > 5
+                && media[media.len() - 5..].eq_ignore_ascii_case(b"+json")
+                && media.contains(&b'/'))
+    })
+}
+
+/// Whether the request's `Content-Type` (any of them) is
+/// `application/x-www-form-urlencoded`, cut as [`body_has_names`] cuts it.
+pub fn body_is_form(request: &Request) -> bool {
+    any_media_type(request, |media| {
+        media.eq_ignore_ascii_case(b"application/x-www-form-urlencoded")
+    })
+}
+
 /// The body's fields.
 fn body_part(request: &Request, body: &Bytes, state: BodyState, out: &mut Out) {
     out.limit = MAX_FIELDS - 1;
@@ -506,8 +624,8 @@ fn body_part(request: &Request, body: &Bytes, state: BodyState, out: &mut Out) {
     match body_kind(request) {
         BodyKind::Form => {
             let kinds = (LocationKind::FormName, LocationKind::Form);
-            if let Some(at) = parameters(body, kinds, out) {
-                out.overflow(body.slice(at..));
+            if let Some(at) = parameters(body, kinds, (SpanSource::Body, 0), out) {
+                out.overflow(body.slice(at..), body_span(at..body.len()));
             }
         }
         BodyKind::Json => json::parse(body, out),
@@ -515,12 +633,27 @@ fn body_part(request: &Request, body: &Bytes, state: BodyState, out: &mut Out) {
             multipart::parse(body, &boundary, state == BodyState::Complete, out);
         }
         // The fields before the body never take the last slot.
-        BodyKind::Raw => out.push(LocationKind::BodyRaw, Bytes::new(), body.clone()),
+        BodyKind::Raw => out.push(
+            LocationKind::BodyRaw,
+            Bytes::new(),
+            body.clone(),
+            body_span(0..body.len()),
+        ),
         BodyKind::Ambiguous => {
             out.set_partial();
-            out.push(LocationKind::BodyRaw, Bytes::new(), body.clone());
+            out.push(
+                LocationKind::BodyRaw,
+                Bytes::new(),
+                body.clone(),
+                body_span(0..body.len()),
+            );
         }
     }
+}
+
+/// A span in the body.
+pub(super) fn body_span(raw: Range<usize>) -> FieldSpan {
+    FieldSpan::new(SpanSource::Body, raw)
 }
 
 #[cfg(test)]

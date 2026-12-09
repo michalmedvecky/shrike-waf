@@ -13,13 +13,13 @@
  },
  "partial_parse": false,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/login", "decoded": "/login"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded", "decoded": "application/x-www-form-urlencoded"},
-  {"kind": "form_name", "kind_id": 6, "name": "user", "raw": "user", "decoded": "user"},
-  {"kind": "form", "kind_id": 5, "name": "user", "raw": "alice", "decoded": "alice"},
-  {"kind": "form_name", "kind_id": 6, "name": "comment", "raw": "comment", "decoded": "comment"},
-  {"kind": "form", "kind_id": 5, "name": "comment", "raw": "1%27+OR+1%3D1--", "decoded": "1' OR 1=1--"},
-  {"kind": "form_name", "kind_id": 6, "name": "empty", "raw": "empty", "decoded": "empty"},
-  {"kind": "form", "kind_id": 5, "name": "empty", "raw": "", "decoded": ""}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/login", "decoded": "/login", "span": {"source": "target", "raw": [0, 6]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded", "decoded": "application/x-www-form-urlencoded", "span": {"source": "header", "header": 0, "raw": [0, 33]}},
+  {"kind": "form_name", "kind_id": 6, "name": "user", "raw": "user", "decoded": "user", "span": {"source": "body", "raw": [0, 4]}},
+  {"kind": "form", "kind_id": 5, "name": "user", "raw": "alice", "decoded": "alice", "span": {"source": "body", "raw": [5, 10]}},
+  {"kind": "form_name", "kind_id": 6, "name": "comment", "raw": "comment", "decoded": "comment", "span": {"source": "body", "raw": [11, 18]}},
+  {"kind": "form", "kind_id": 5, "name": "comment", "raw": "1%27+OR+1%3D1--", "decoded": "1' OR 1=1--", "span": {"source": "body", "raw": [19, 34]}},
+  {"kind": "form_name", "kind_id": 6, "name": "empty", "raw": "empty", "decoded": "empty", "span": {"source": "body", "raw": [35, 40]}},
+  {"kind": "form", "kind_id": 5, "name": "empty", "raw": "", "decoded": "", "span": {"source": "body", "raw": [41, 41]}}
  ]
 }

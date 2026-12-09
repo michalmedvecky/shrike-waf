@@ -13,8 +13,8 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded,x", "decoded": "application/x-www-form-urlencoded,x"},
-  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "a=1", "decoded": "a=1"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/x-www-form-urlencoded,x", "decoded": "application/x-www-form-urlencoded,x", "span": {"source": "header", "header": 0, "raw": [0, 35]}},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "a=1", "decoded": "a=1", "span": {"source": "body", "raw": [0, 3]}}
  ]
 }

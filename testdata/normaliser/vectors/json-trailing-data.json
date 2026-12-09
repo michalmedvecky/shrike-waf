@@ -13,10 +13,10 @@
  },
  "partial_parse": true,
  "fields": [
-  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api"},
-  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json"},
-  {"kind": "json_name", "kind_id": 8, "name": "a", "raw": "a", "decoded": "a"},
-  {"kind": "json", "kind_id": 7, "name": "a", "raw": "1", "decoded": "1"},
-  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "{\"b\":\"2\"}", "decoded": "{\"b\":\"2\"}"}
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api", "span": {"source": "target", "raw": [0, 4]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json", "span": {"source": "header", "header": 0, "raw": [0, 16]}},
+  {"kind": "json_name", "kind_id": 8, "name": "a", "raw": "a", "decoded": "a", "span": {"source": "body", "raw": [2, 3], "value": [5, 8]}},
+  {"kind": "json", "kind_id": 7, "name": "a", "raw": "1", "decoded": "1", "span": {"source": "body", "raw": [6, 7]}},
+  {"kind": "body_raw", "kind_id": 10, "name": "", "raw": "{\"b\":\"2\"}", "decoded": "{\"b\":\"2\"}", "span": {"source": "body", "raw": [10, 19]}}
  ]
 }

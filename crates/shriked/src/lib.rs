@@ -8,14 +8,16 @@
 //!
 //! The library form exists for the binary in `main.rs`, for the
 //! integration tests, and as the seams for the event store (W7, through
-//! [`ReportSink`]). The local API and metrics (W6) are the `shrike-api`
-//! crate, mounted by [`api::start`]. See `dev-docs/daemon.md`.
+//! [`ReportSink`] and [`events::Events`]). The local API and metrics (W6)
+//! are the `shrike-api` crate, mounted by [`api::start`]. See
+//! `dev-docs/daemon.md`.
 
 pub mod api;
 pub mod config;
 mod conn;
 pub mod connections;
 mod daemon;
+pub mod events;
 mod id;
 pub mod log;
 pub mod manager;

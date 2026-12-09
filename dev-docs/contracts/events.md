@@ -74,15 +74,19 @@ return and the export does not contain as event fields:
 
 - **`stored_at`**: the commit time of the event's batch, in milliseconds,
   taken inside the write transaction that inserts the batch (a retried
-  batch gets a new value), and never lower than the previous batch's value
-  (so a clock step back cannot reorder it). Export ranges use it (below).
+  batch gets a new value), and always above the previous batch's value:
+  the wall clock, or the previous value plus one when the clock is behind
+  it (so a clock step back cannot reorder it). Export ranges use it
+  (below).
 - **The normaliser version**: `NORMALISER_VERSION` (C5) of the daemon that
   wrote the event. A finding's `field` and `range` mean something only for
   the normaliser version that produced them, and the store outlives daemon
   upgrades. The export manifest lists the versions it contains.
 - **The decoded path**: the bytes of the normalised `path` field (C5). The
   label endpoint derives `match.path` from it (C3 README point 11). The path
-  is never redacted.
+  is not redacted, except the userinfo of an absolute-form target, which C5
+  keeps in the `path` field: it is replaced in the decoded path by the same
+  rule as in the target (below).
 - **Label bookkeeping**: for each exception a label created, its name and
   its `ETag` at creation, so that a later label replaces only unmodified
   exceptions (C3 `labelEvent`). Deleted with the event; the exceptions
@@ -93,6 +97,13 @@ return and the export does not contain as event fields:
 Redaction runs once, in `ReportSink::record`, before the event is queued
 (spec 6.7). Nothing unredacted is queued, stored, returned by the API or
 exported. It is never undone.
+
+With `events.redaction: none` (C4; lab and honeypot instances only,
+product owner decision 5 below) nothing in this section applies except
+"Evidence": no name is sensitive, no userinfo or URL value is replaced, no
+body is withheld, and the body prefix holds every byte up to
+`capture_body_bytes`. The evidence rules stay as they are, and exports still
+truncate addresses and drop evidence.
 
 ### Sensitive names
 
@@ -114,29 +125,38 @@ confirmed by the product owner on 2026-12-09. So one rule covers
 they match `monkey` and `shopping` and would destroy evidence. Matching is
 on the decoded name (C5), so `pass%77ord` is sensitive.
 
+A name longer than 1024 bytes (C1's name limit) is not matched: it is
+**unchecked**, like data that did not become a named field. A query value
+under it is replaced, a header with such a name is redacted, a form, JSON
+or multipart body holding one is withheld, and a finding naming it stores
+the placeholder as its field name. This keeps the cost of matching
+constant per field: redaction costs the body prefix plus a constant per
+field and per finding, whatever the body holds.
+
 ### How bytes are found
 
 Redaction never parses the request. It replaces the raw spans the
 normaliser reports for each field (C5 "Raw spans"), so it acts on exactly
 the bytes the engines saw as that field (spec 12.1). When spans nest (a
 sensitive JSON key whose value is an object), the outermost span is
-replaced and the spans inside it are ignored. The one exception is
-`Referer`, whose query is split with the normaliser's own query code (C5
-"Query and form parameters"), not a second parser.
+replaced and the spans inside it are ignored. The one exception is the
+URL headers (below), whose value is split with the normaliser's own target
+code (C5 "Query and form parameters"), not a second parser.
 
 ### What is replaced
 
 | Where | Rule |
 | --- | --- |
 | Header | A header with a sensitive name keeps its name; its value becomes `value: null` and `redacted_bytes` (the original length). The whole `Cookie` header is redacted this way, cookie names included. |
-| `Referer` | The values of query pairs with a sensitive name in the header's value are replaced by the placeholder, as in the target: the next request carries the previous URL there. |
+| URL headers | A header whose name is not sensitive and whose value, after leading spaces and tabs, starts with `/` and holds a `?`, or starts with `scheme://`: the values of query pairs with a sensitive name and the userinfo in its value are replaced by the placeholder, as in the target. The rule looks at the value, not the name: the next request carries the previous URL in `Referer`, and proxies and ingresses repeat the target in headers nobody can list in advance (`X-Original-URI`, `X-Original-URL`, `X-Forwarded-Uri`, `X-Rewrite-URL`, `X-Envoy-Original-Path`). |
 | Query value | The `raw` span of a `query` field with a sensitive name is replaced by the placeholder. The name stays. |
 | Userinfo | In an absolute-form target (`http://user:pw@host/...`), the bytes between `://` and the `@` before the first `/` are replaced by the placeholder. |
 | Form value | The `raw` span of a `form` field with a sensitive name, in the body. |
 | JSON | The `value` span of a `json_name` field with a sensitive key (the key itself, not the path to it, is matched) is replaced by the placeholder as a JSON string: a string keeps its quotes and loses its content; a number, literal, object or array becomes `"<placeholder>"` whole. |
 | Multipart text part | The content of a part with a sensitive `name` is replaced by the placeholder; its part headers stay. |
 | Multipart file part | The content of every file part that has no `multipart` field (an unambiguous file, which no engine inspects; C5 gives it `multipart_name` and `multipart_filename` fields only) is replaced by the placeholder, whatever its name. Its part headers, the filename included, stay: the filename is a field engines score. |
-| Path, names, separators | Never replaced. |
+| Path, names, separators | Never replaced (the userinfo above aside). |
+| Absent and empty values | Nothing to hide, so no placeholder: `?password` and `?token=` stay as they are, so a record read back has the same names. |
 
 The **placeholder** is `__redacted_<n>__`, where `<n>` is the decimal number
 of raw bytes it replaced (for example `__redacted_12__`). It uses only
@@ -171,11 +191,32 @@ Data that did not become a named field cannot be checked by name, so:
   - the request has a `Content-Encoding` other than `identity` (C5 splits
     the coded bytes as usual, so a gzip login form would show no names);
   - the charset is one C5 flags (outside utf-8, us-ascii, iso-8859-1), in
-    which `password` is not the ASCII bytes `password`.
+    which `password` is not the ASCII bytes `password`;
+  - a form body (`application/x-www-form-urlencoded`) holds a byte that a
+    form serializer always percent-encodes: `"`, `{`, `}`, `<`, space, CR
+    or LF. Such a body was not written as a form; the common case is JSON
+    sent with the form type (jQuery's default), where the whole JSON
+    becomes one form name, and names are never replaced. The part of the
+    body the prefix would show is checked; a field beyond it is checked
+    when a finding needs its evidence or name (a field over 64 KiB is not
+    scanned and counts as not split), and such a field is treated like a
+    field of a withheld body. Amended in the W7a review, approved by
+    the team 1 lead.
+- **Finding names in a withheld body.** A finding on a body field of a
+  withheld body stores its field name as the placeholder: the name was cut
+  from data that could not be read, so it can hold values.
 - **Any other media type** (XML, plain text, binary, no `Content-Type`) is
   one `body_raw` field by design (C5). It has no names, so it is stored as
   spec 6.7 says, unredacted (product owner decision 2026-12-09: kept, so
   that XXE and similar evidence reaches training).
+
+Known limits of name-based redaction, which follow from C5's splitting:
+
+- a form or query whose pairs a backend separates with `;`
+  (`a=1;password=x`) is one pair to C5, so `password` there is not found;
+- a form pair without `=` whose name holds a secret (`password:Secret`,
+  sent by scripts; browsers would encode the `:`) is a name, and names are
+  stored; a stricter form check would withhold too many real bodies.
 
 ### Evidence
 
@@ -187,7 +228,21 @@ query overflow, or lies beyond the body prefix. Never stored:
 
 - for findings of class `budget` (the field was not inspected);
 - for `cookie` and `cookie_name` fields, and for headers whose name contains
-  `authorization`: a window there is most of a live credential.
+  `authorization`: a window there is most of a live credential;
+- for a header whose value redaction changed in part (a URL header with a
+  replaced query value or userinfo): the decoded value would show the
+  replaced bytes again;
+- for the `path` field when the target's userinfo was replaced, for the
+  same reason;
+- for a window of the overflow field that touches data the record hides: a
+  pair of the query rest whose name is sensitive, or the line of a header
+  that is not stored as received (a sensitive name, `Cookie`, a URL header
+  with replaced parts);
+- for any field of a withheld body, whatever the reason it was withheld: it
+  was withheld because where its secrets are cannot be told, so any window
+  into it, even the range alone, could hold one. The finding's class,
+  score and range still say what happened. Amended in the W7a second
+  review, approved by the team 1 lead.
 
 The evidence is a window of the field's **decoded** value (the bytes the
 engine scored, which is what `range` points into):
@@ -197,9 +252,9 @@ engine scored, which is what `range` points into):
   to 256 bytes, shifted to stay inside the value, and cut to the value when
   the value is shorter;
 - a window never widens into another redacted field. For a field whose
-  value holds other fields' data (the overflow field, the `body_raw` of a
-  withheld body), there is no widening: the window is the range alone, cut
-  to 256 bytes.
+  value holds other fields' data (the overflow field, a `body_raw` field
+  of a stored body), there is no widening: the window is the range alone,
+  cut to 256 bytes.
 
 `evidence_offset` is the window's start in the decoded value, so
 `range.start - evidence_offset` locates the range inside the evidence.
@@ -210,13 +265,16 @@ engine scored, which is what `range` points into):
 | --- | --- |
 | Location | SQLite database `state_dir/events/events.db` (with its WAL), owned by `shrike`, mode 0600, directory 0700. |
 | Writer | One dedicated thread; inserts in batches of at most 512 events or 100 ms, whichever comes first. |
-| Queue | Bounded: 4096 events and 64 MiB of records, whichever is reached first (C4 fixed limits). A record's bytes count against the 64 MiB from `try_send` until its batch is committed or dropped, so records the writer holds are inside the budget. When full, `ReportSink::record` drops the event and counts it (`shrike_events_dropped_total{reason="queue_full"}`, C8). The request path never waits. |
+| Queue | Bounded: 4096 events in the channel (plus the batch of at most 512 the writer holds) and 64 MiB of records in both, whichever is reached first (C4 fixed limits). A record's bytes count against the 64 MiB from `try_send` until its batch is committed or dropped, so records the writer holds are inside the budget. When full, `ReportSink::record` drops the event and counts it (`shrike_events_dropped_total{reason="queue_full"}`, C8). The request path never waits. |
 | Size bound | `events.max_bytes` (C4): the bytes of the database file in use (pages in use times page size, so space freed by deletes counts as free). `PRAGMA max_page_count` caps the file at the same size. The WAL is outside `max_bytes`; `PRAGMA journal_size_limit` truncates it to 64 MiB after each checkpoint, and exports never hold a read transaction long (below), so a reader cannot pin it. |
 | Large events | An event that alone does not fit in the store is dropped as `store_error`. C4 requires `max_bytes` to be at least 64 times `capture_body_bytes`, so this happens only for events with very many findings. |
 | Age bound | `events.max_age_days` (C4) for events with label `none`; twice that for labelled events (`legit`, `attack`), from `time`. |
 | Retention | Every 60 s, and whenever an insert fails because the cap is reached: delete events past their age, then, while in use is above 90% of `max_bytes`, the oldest unlabelled events, then the oldest labelled ones. Deletes run in transactions of at most 1000 events, so the writer never stalls long enough to fill the queue. A batch that hit the cap is retried once after retention; only then is it dropped as `store_error`. The 10% margin keeps retention from running on every batch. |
 | Schema version | `PRAGMA user_version`. A newer daemon migrates forward at start. A database with a version newer than the daemon knows (a downgrade) is left untouched and the store stays off: events are dropped and counted, verdicts continue. |
-| Corrupt database | At start, a database that fails `PRAGMA quick_check` is renamed to `events.db.corrupt-<time>` and a new one is created; the daemon logs an error. Events are diagnostic data, so they never stop the daemon (principle 4). |
+| Opening | At start, an existing database is first opened read-only: its schema version is read before anything can write to it, then `PRAGMA quick_check` runs for at most 500 ms (past that it is skipped, so a large store never delays readiness by much; a corrupt page found later fails its batch as `store_error`). An error that is not SQLite's corruption error (a permission, a lock) leaves the file alone and the store off. |
+| Corrupt database | A database that fails the check (or that SQLite reports as corrupt or not a database) is renamed to `events.db.corrupt-<time>` and a new one is created; the daemon logs an error. At most one corrupt file is kept (earlier ones are deleted), and its size counts against `max_bytes`; it is deleted instead when it is larger than half of `max_bytes`, and by retention once it is older than the labelled events' age bound. Events are diagnostic data, so they never stop the daemon (principle 4). |
+| Writer failure | If the writer thread panics, the batch it held and every event queued after are counted as `store_error`, their bytes leave the queue budget, the error is logged once, and the store stays off until the daemon restarts (events are counted, not queued). |
+| Stop | On stop, after the listeners close, the daemon tells the writer to write what is queued and end, and waits at most 5 s for it on a blocking thread (never on a runtime worker). Events not written by then, and events recorded after it, are counted as `store_error`, so a stalled disk never holds up the stop. |
 | Write errors | A failed batch (disk full, I/O error) is dropped and counted (`reason="store_error"`), the error is logged at most once a minute, and the next batch tries again. Verdicts continue. This is spec 11.2 case 8; the W7a integration test fills the store's disk under load and checks that verdicts keep their latency and that every lost event is counted. |
 
 The store offers W7b (team 3) list with the C3 filters and cursor, get,
@@ -245,7 +303,13 @@ moves the directory.
   one minute, which covers the queue and a batch in progress; a later
   `--until` is clamped to now minus one minute. Together with `stored_at`
   being taken inside the inserting transaction, no batch can commit below
-  `until` after the export has read past it. The next
+  `until` after the export has read past it. `until` is also clamped to the
+  newest `stored_at` in the store plus one: the writer commits every later
+  batch at that value or above, so a wall clock that steps back after the
+  export (a VM that boots before NTP syncs) cannot open a gap. The one case
+  this does not cover is retention deleting the newest events and the
+  daemon restarting before the next batch; retention deletes the oldest
+  events first, so that needs a store emptied by retention. The next
   export with `--since` equal to this `until` picks up from there, so
   exports chained this way never overlap and never leave a gap.
 - **Short reads.** The export reads in chunks of at most 1000 events, each
@@ -273,8 +337,28 @@ DIR/
 **`events.jsonl.gz`** is gzip-compressed JSON Lines: one C3 `Event` per
 line, compact, UTF-8, each line ending in `\n`, in commit order (`stored_at`,
 then `id`), which is close to but not exactly `time` order. The label is
-the one at export time. Each event is exactly what `GET /v1/events/{id}`
-returns, so the C3 schema validates it.
+the one at export time. Each event is what `GET /v1/events/{id}` returns,
+with two changes (product owner decisions 1 and 4, below), so the C3 schema
+still validates it:
+
+- **Addresses truncated.** `client.address` and `peer.address` are cut to
+  their network: IPv4 /24 and IPv6 /48, host bits zeroed; an IPv4-mapped
+  IPv6 address is cut as IPv4. Ports are kept: they name no host. In the
+  values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP` and
+  `CF-Connecting-IP` (names without case), each comma-separated node is
+  cut the same way, keeping its form (`a.b.c.d`, `a.b.c.d:port`, IPv6,
+  `[IPv6]` and `[IPv6]:port`) and the spacing around it. In `Forwarded`,
+  the value of each `for=` parameter (quoted or not) is cut; other
+  parameters stay. A node that is `unknown` or an RFC 7239 obfuscated name
+  (`_` then letters, digits, `.`, `_`, `-`) is kept; any other node that
+  does not parse as an address could still hide one, so it is replaced by
+  the placeholder for its length. Other headers are not touched.
+- **No evidence.** No finding carries `evidence_base64` or
+  `evidence_offset`. Evidence is stored only where the field is not
+  readable in the record, which is almost always a redacted or withheld
+  field; the few other cases (a field beyond the body prefix, the query
+  overflow) are dropped too, so that an export never needs a per-field
+  judgement.
 
 **`manifest.json`**:
 
@@ -324,7 +408,8 @@ value replaced by the placeholder for its `redacted_bytes`) and the bytes
 of `prefix_base64` as the body. Pass body state `truncated` when the prefix
 is shorter than `size_bytes`, `complete` when it is not, and no body when
 `body.state` is `none` or the flag `body_withheld` is set. Findings whose
-field is then missing or unreadable carry `evidence_*`, as promised above.
+field is then missing or unreadable carry no evidence in an export (above):
+the pipeline uses their class, score and range only.
 
 ### Versioning
 
