@@ -1952,8 +1952,11 @@ components:
       in: query
       required: false
       description: |
-        Only events whose `target`, up to its query, starts with this prefix,
-        compared byte for byte on the target as received (not decoded).
+        Only events whose stored target (after redaction, contract C7), up
+        to its query, starts with this prefix, compared byte for byte (not
+        decoded). The prefix is the parameter's bytes after the usual URL
+        decoding of the query string, so a non-UTF-8 prefix can be sent
+        percent-encoded.
       schema:
         type: string
         minLength: 1
@@ -1971,7 +1974,9 @@ components:
           decision (verdict not `pass`, or at least one finding); otherwise
           the empty string. Reasons of `pass` decisions without findings
           are never counted.
-        - `path`: the target up to its query, as received.
+        - `path`: the stored target (after redaction, contract C7) up to
+          its query, as bytes; a key that is not valid UTF-8 is returned as
+          `key_base64`.
         - `client`: `client.address` (without port); the empty string when
           there is no client address.
         - `site`: the event's `site`.
@@ -3308,6 +3313,9 @@ components:
         `budget`.
       type: object
       required: [field, class, score, range]
+      dependentRequired:
+        evidence_base64: [evidence_offset]
+        evidence_offset: [evidence_base64]
       properties:
         field:
           $ref: '#/components/schemas/FieldRef'
@@ -3372,13 +3380,45 @@ components:
           type: integer
           minimum: 0
     EventGroup:
-      description: One group of a summary.
+      description: |
+        One group of a summary. Exactly one of `key` (valid UTF-8) and
+        `key_base64` (any other bytes, conventions "Binary data") is
+        present; only `group_by=path` can produce `key_base64`.
       type: object
-      required: [key, count]
+      required: [count]
+      # Exactly one of key and key_base64: the not clause forbids both and
+      # neither, as in EventListItem.
+      not:
+        anyOf:
+          - type: object
+            additionalProperties: true
+            properties:
+              key: true
+              key_base64: true
+            required: [key, key_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              key: true
+              key_base64: true
+            not:
+              anyOf:
+                - type: object
+                  properties:
+                    key: true
+                  required: [key]
+                - type: object
+                  properties:
+                    key_base64: true
+                  required: [key_base64]
       properties:
         key:
           description: The value of the grouping dimension.
           type: string
+        key_base64:
+          description: The value of the grouping dimension, when its bytes are not valid UTF-8.
+          type: string
+          contentEncoding: base64
         count:
           type: integer
           minimum: 0

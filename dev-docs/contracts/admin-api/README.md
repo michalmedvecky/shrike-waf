@@ -163,6 +163,9 @@ the product owner and the architect.
     become exceptions. The path match uses the decoded path the event record
     stores (C7); if it has a `.` or `..` segment or is not valid UTF-8, no
     exception is created and `exception_outcome` is `path_not_matchable`.
+    Exceptions a label created stay when retention deletes the event; with
+    the event's bookkeeping gone, they then behave as operator-owned (no
+    later label can replace or remove them).
 12. **Event decisions are per engine entry and phase.** Spec 3.4 has one
     decision per phase, so each entry carries `phase`, wraps the core
     `Decision` and has `failure_reason` when the engine produced none.
@@ -174,7 +177,9 @@ the product owner and the architect.
     `redacted_bytes`; `target` is redacted like other parameters, with the
     placeholder `__redacted_<n>__`; bytes that may not be UTF-8 use
     `_base64` fields (body prefix, method, target, header names and values,
-    field names), per the conventions' "Binary data" rule. A finding whose
+    field names, summary group keys), per the conventions' "Binary data"
+    rule. The `path` filter and `group_by=path` work on the stored,
+    redacted target bytes. A finding whose
     field is not readable in the event carries an evidence window
     (`evidence_base64`, `evidence_offset`). The rules are contract C7
     ([events.md](../events.md)).

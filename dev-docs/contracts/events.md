@@ -59,7 +59,7 @@ One event is one C3 `Event` object. Where each value comes from:
 | `site` | The resolved Site (C1 "Site", C3 README point 15). |
 | `client`, `peer` | `Client::address`, `Client::peer` (C1 point 15); `null` for address family 0. Not redacted (see open questions). |
 | `method` / `method_base64` | The method as received. Text when valid UTF-8, else base64 (conventions "Binary data"); exactly one is present. |
-| `target` / `target_base64` | The request target as received, redacted (below). Text when valid UTF-8, else base64; exactly one is present. |
+| `target` / `target_base64` | The request target as received, redacted (below). Text when valid UTF-8, else base64; exactly one is present. The API's `path` filter and `group_by=path` work on these stored bytes. |
 | `headers` | Every request header in received order and original case, redacted (below). Name as `name` or `name_base64`, value as `value` or `value_base64`. |
 | `body` | `state` and `size_bytes` from the transaction; `prefix_base64` is the redacted body cut to `events.capture_body_bytes`. |
 | `decisions` | One `EngineDecision` per engine entry and phase that ran, in run order (C3 README point 12), with findings. A finding may carry evidence (below). |
@@ -69,18 +69,24 @@ One event is one C3 `Event` object. Where each value comes from:
 | `flags` | `partial_parse` (normaliser), `would_block` (a `detect`-mode `block`), `sampled` (clean sampling), `body_withheld` (below). Readers ignore unknown flags. |
 | `label` | `none` when written; set later through `POST /v1/events/{id}/label`. |
 
-The store keeps three things beside the `Event` that the API does not
-return and the export does not contain:
+The store keeps four things beside the `Event` that the API does not
+return and the export does not contain as event fields:
 
-- **`stored_at`**: when the event's batch was committed, in milliseconds,
-  never lower than the previous batch's value (so a clock step back cannot
-  reorder it). Export ranges use it (below).
+- **`stored_at`**: the commit time of the event's batch, in milliseconds,
+  taken inside the write transaction that inserts the batch (a retried
+  batch gets a new value), and never lower than the previous batch's value
+  (so a clock step back cannot reorder it). Export ranges use it (below).
+- **The normaliser version**: `NORMALISER_VERSION` (C5) of the daemon that
+  wrote the event. A finding's `field` and `range` mean something only for
+  the normaliser version that produced them, and the store outlives daemon
+  upgrades. The export manifest lists the versions it contains.
 - **The decoded path**: the bytes of the normalised `path` field (C5). The
   label endpoint derives `match.path` from it (C3 README point 11). The path
   is never redacted.
 - **Label bookkeeping**: for each exception a label created, its name and
   its `ETag` at creation, so that a later label replaces only unmodified
-  exceptions (C3 `labelEvent`). Deleted with the event.
+  exceptions (C3 `labelEvent`). Deleted with the event; the exceptions
+  themselves stay and then behave as operator-owned (C3 README point 11).
 
 ## Redaction
 
@@ -112,7 +118,9 @@ on the decoded name (C5), so `pass%77ord` is sensitive.
 
 Redaction never parses the request. It replaces the raw spans the
 normaliser reports for each field (C5 "Raw spans"), so it acts on exactly
-the bytes the engines saw as that field (spec 12.1). The one exception is
+the bytes the engines saw as that field (spec 12.1). When spans nest (a
+sensitive JSON key whose value is an object), the outermost span is
+replaced and the spans inside it are ignored. The one exception is
 `Referer`, whose query is split with the normaliser's own query code (C5
 "Query and form parameters"), not a second parser.
 
@@ -127,7 +135,7 @@ the bytes the engines saw as that field (spec 12.1). The one exception is
 | Form value | The `raw` span of a `form` field with a sensitive name, in the body. |
 | JSON | The `value` span of a `json_name` field with a sensitive key (the key itself, not the path to it, is matched) is replaced by the placeholder as a JSON string: a string keeps its quotes and loses its content; a number, literal, object or array becomes `"<placeholder>"` whole. |
 | Multipart text part | The content of a part with a sensitive `name` is replaced by the placeholder; its part headers stay. |
-| Multipart file part | The content of every part that C5 gives only a `multipart_filename` field (an unambiguous file, which no engine inspects) is replaced by the placeholder, whatever its name. Its part headers, the filename included, stay: the filename is a field engines score. |
+| Multipart file part | The content of every file part that has no `multipart` field (an unambiguous file, which no engine inspects; C5 gives it `multipart_name` and `multipart_filename` fields only) is replaced by the placeholder, whatever its name. Its part headers, the filename included, stay: the filename is a field engines score. |
 | Path, names, separators | Never replaced. |
 
 The **placeholder** is `__redacted_<n>__`, where `<n>` is the decimal number
@@ -135,7 +143,9 @@ of raw bytes it replaced (for example `__redacted_12__`). It uses only
 unreserved characters, so it reads the same in a query, a form, a cookie, a
 header and a JSON string, and every decoding round of C5 leaves it as it is.
 The training pipeline recognises a field whose decoded value matches
-`^__redacted_[0-9]+__$` and treats it as redacted.
+`^__redacted_[0-9]+__$` and treats it as redacted. A client can send that
+text itself, so the placeholder is never proof that redaction happened; a
+faked one only makes the pipeline drop a field (a loss, not a leak).
 
 Redaction comes first, then the body is cut to `capture_body_bytes`.
 Redaction stops once it has produced `capture_body_bytes` of body output,
@@ -232,7 +242,9 @@ moves the directory.
   filters (RFC 3339, or a duration back from now such as `24h`).
 - `--since` defaults to the oldest event. `--until` defaults to now minus
   one minute, which covers the queue and a batch in progress; a later
-  `--until` is treated as now. The next
+  `--until` is clamped to now minus one minute. Together with `stored_at`
+  being taken inside the inserting transaction, no batch can commit below
+  `until` after the export has read past it. The next
   export with `--since` equal to this `until` picks up from there, so
   exports chained this way never overlap and never leave a gap.
 - **Short reads.** The export reads in chunks of at most 1000 events, each
@@ -241,6 +253,9 @@ moves the directory.
   times are above `until` by then, so no event is missed or read twice. An
   event deleted by retention during the export is simply absent. The WAL
   stays bounded because no read transaction is held for long.
+- **Re-exports.** Exporting a range that overlaps an earlier export is
+  allowed, for example to pick up labels set since. `id` identifies an
+  event across exports, and the newest export's `label` wins.
 - `DIR` must not exist; it is created with mode 0700 and its files with
   0600. A failed export removes `DIR`.
 - Exit codes and messages follow the conventions; `--output json` prints the
@@ -272,6 +287,7 @@ returns, so the C3 schema validates it.
   "since": "2026-12-02T10:00:00.000Z",
   "until": "2026-12-09T09:59:00.000Z",
   "event_count": 184220,
+  "normaliser_versions": [2],
   "data": {
     "file": "events.jsonl.gz",
     "size_bytes": 52841177,
@@ -286,12 +302,28 @@ returns, so the C3 schema validates it.
 - `since` and `until` are commit times (`stored_at`). `since` is the given
   value, else the commit time of the oldest exported event, else equal to
   `until` when nothing was exported; it always has a value.
+- `normaliser_versions` lists, in increasing order, the distinct normaliser
+  versions (C5) of the exported events. When it holds more than one value,
+  the pipeline must not use the findings of events from a version other
+  than its own `shrike_core.NORMALISER_VERSION` against fields it
+  re-normalises.
 - The manifest does not list the sensitive names: the configuration is read
   at start only (C4), so events in one export may have been redacted under
   different lists. Readers need only the placeholder pattern.
 - The training `ingest` stage checks `sha256` and `event_count` before it
   reads anything (spec 10.2) and refuses a `format_version` it does not
   know.
+
+### Reading a record back into fields
+
+The intended way for the training pipeline (W10 `extract`) to rebuild the
+fields of an exported event: call `shrike_core.normalise` (C5 "Python
+bindings") with the method, the target, the headers (a redacted header's
+value replaced by the placeholder for its `redacted_bytes`) and the bytes
+of `prefix_base64` as the body. Pass body state `truncated` when the prefix
+is shorter than `size_bytes`, `complete` when it is not, and no body when
+`body.state` is `none` or the flag `body_withheld` is set. Findings whose
+field is then missing or unreadable carry `evidence_*`, as promised above.
 
 ### Versioning
 
@@ -345,8 +377,10 @@ For the lead to confirm. Each fills a gap in spec 6.7, 7.2, 7.3 or 10.5.
     `max_bytes`, in deletes of at most 1000 events; one retry of a batch
     that hit the cap; WAL outside `max_bytes`, capped by
     `journal_size_limit`.
-11. Export ranges use the internal commit time `stored_at`, read in short
-    chunks; `--until` defaults to one minute ago.
+11. Export ranges use the internal commit time `stored_at`, taken inside
+    the inserting transaction, read in short chunks; `--until` defaults to
+    and is clamped to one minute ago. Overlapping re-exports are allowed;
+    the newest label wins.
 12. Export is a directory with a gzip JSON Lines file and a manifest with
     its SHA-256; gzip rather than zstd so that the pipeline needs only the
     Python standard library. **Spec 10.5 rule 1 says "to a file"**: this
@@ -354,6 +388,9 @@ For the lead to confirm. Each fills a gap in spec 6.7, 7.2, 7.3 or 10.5.
 13. One new key, `events.redact_names`, because spec 6.7 lets operators
     extend the rule set and application-specific secret names cannot be
     listed in advance.
+14. The normaliser version is an internal column per event, listed in the
+    manifest as `normaliser_versions`, not an `Event` field (team 3's
+    preference: it keeps the API smaller).
 
 ## Open questions for the product owner
 

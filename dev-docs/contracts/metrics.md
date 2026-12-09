@@ -12,7 +12,10 @@ here is not exposed; adding one is a change to this contract.
 ## Rules
 
 - **Format.** Prometheus text exposition format 0.0.4 at `GET /metrics`
-  (C3), served by `shrike-api` (W6) from the daemon's registry.
+  (C3), served by `shrike-api` (W6) from the daemon's registry. Note for
+  W6: 0.0.4 is required, not OpenMetrics text, so the client crate must be
+  one that emits it (the Rust `prometheus-client` crate emits only
+  OpenMetrics).
 - **Names.** `shrike_` + `snake_case`; counters end in `_total`, durations
   are `_seconds`, sizes `_bytes` (conventions). Engine metrics are
   `shrike_<kind>_...` (C1 "Metrics lifecycle").
@@ -96,7 +99,8 @@ place.
 
 ## Process
 
-The standard process metrics of the Prometheus client, unprefixed:
+Linux only (the MVP's platforms). The standard process metrics of the
+Prometheus client, unprefixed:
 `process_resident_memory_bytes`, `process_virtual_memory_bytes`,
 `process_cpu_seconds_total`, `process_open_fds`, `process_max_fds`,
 `process_start_time_seconds`. The memory gate and scenarios P6 and P7 of

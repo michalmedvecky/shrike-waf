@@ -408,7 +408,8 @@ request a second time (spec 12.1). (G13)
 For each field, by position, the view reports a **span**:
 
 - `source`: `target`, `header` with the header's index in received order,
-  or `body`;
+  or `body`. The index counts every header as received, skipped ones
+  included, so it is the same index as in an event's `headers` array;
 - `raw`: the byte range of the field's raw bytes in that source (the target
   as received, the header's value, the body as received). `raw` of a field
   equals those bytes exactly.
@@ -428,10 +429,19 @@ Fields whose bytes are not one contiguous range:
 - a field the normaliser cut (a name over 1024 bytes): the span of the
   bytes as received, before the cut.
 
+Spans can nest: a `json_name` field's `value` span holds the spans of the
+fields inside an object or array value. A consumer that replaces spans
+(event redaction) replaces the outermost span and ignores the spans inside
+it, so replacements never overlap.
+
 Spans change nothing engines or models see, so adding them does not raise
-`NORMALISER_VERSION`; the golden vectors gain the spans and both
-implementations check them. The Python bindings do not expose spans until
-the training pipeline needs them.
+`NORMALISER_VERSION`. The golden vectors gain a `span` key per field
+([`testdata/normaliser/README.md`](../../testdata/normaliser/README.md));
+the Rust test checks it, and the Python test ignores it until the bindings
+expose spans, which they do not until the training pipeline needs them.
+Spans are built for every request, on the request path: W7a re-runs
+`cargo bench -p shrike-core --bench normaliser` and reports the
+difference.
 
 ## Rust API
 
@@ -502,8 +512,8 @@ lead:
 
 ## Changing this contract
 
-Raw spans (G13) were added with C7 (PR #74): approved by the team 1 lead,
-**pending the team 2 lead's approval**.
+Raw spans (G13) were added with C7 (PR #74), approved by the team 1 and
+team 2 leads.
 
 Any change to the output raises `NORMALISER_VERSION`, regenerates the golden
 vectors and needs the approval of the team 2 lead (models must be retrained)
