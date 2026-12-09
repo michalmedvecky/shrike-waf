@@ -218,6 +218,11 @@ pub fn encode(frame: &Frame<'_>) -> Vec<u8> {
 
 /// REQ_HEADERS for `GET /index.html` (or with a body) on `site`.
 pub fn req_headers(stream: u64, site: &str, has_body: bool) -> Vec<u8> {
+    req_headers_to(stream, site, has_body, b"/index.html?q=SECRET-MARKER")
+}
+
+/// [`req_headers`] with another request target.
+pub fn req_headers_to(stream: u64, site: &str, has_body: bool, target: &[u8]) -> Vec<u8> {
     let pairs: [(&[u8], &[u8]); 2] = [(b"Host", b"example.com"), (b"User-Agent", b"test")];
     encode(&Frame {
         stream_id: stream,
@@ -230,7 +235,7 @@ pub fn req_headers(stream: u64, site: &str, has_body: bool) -> Vec<u8> {
             server_port: 443,
             http_version: HttpVersion::Http11,
             method: if has_body { b"POST" } else { b"GET" },
-            target: b"/index.html?q=SECRET-MARKER",
+            target,
             content_length: if has_body { None } else { Some(0) },
             headers: Headers::from_pairs(&pairs),
         }),
@@ -347,6 +352,13 @@ impl Connector {
     /// Sends one GET and returns its verdict.
     pub async fn get(&mut self, stream: u64, site: &str) -> In {
         self.send(&req_headers(stream, site, false)).await;
+        self.recv().await
+    }
+
+    /// Sends one GET of `target` and returns its verdict.
+    pub async fn get_target(&mut self, stream: u64, site: &str, target: &[u8]) -> In {
+        self.send(&req_headers_to(stream, site, false, target))
+            .await;
         self.recv().await
     }
 }

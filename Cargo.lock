@@ -665,6 +665,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shrike-core",
+ "shrike-events",
  "tokio",
  "tracing",
 ]

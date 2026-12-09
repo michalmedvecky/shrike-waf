@@ -110,7 +110,7 @@ replaced.
 
 | Work package | Seam | Today |
 | --- | --- | --- |
-| W7b event endpoints | `events::Events::store()` (`shrike_events::EventStore`: `list`, `get`, `summary`, `set_label`, `label_exceptions`) and `events::Events::counters()` for W6 metrics | W7a records events: `main.rs` starts `Events` and passes `Events::sink()` as `Options::sink`. Library users and tests keep `NoEvents` unless they pass a sink. |
+| W7b event endpoints | `api::start(config, daemon, Some(events))`: the backend hands `Events::store()` to `shrike-api` and implements `label_exceptions` with `ConfigManager::label` | Served. `main.rs` starts `Events`, passes `Events::sink()` as `Options::sink` and the `Events` to the API. Library users and tests keep `NoEvents` and pass `None` unless they want events; the event operations then answer `500`. |
 | W12 ML engine, artifacts | `Registry::register`, `registry::deps` (`ArtifactStore`, `StateStore`) | Artifact and state stores return errors. |
 | W3 normaliser | `Transaction::parsed()` in `shrike-core` | Empty view until W3 lands; no change needed here. |
 

@@ -1,5 +1,5 @@
 //! Request handling: the forgery checks, authentication, routing, and one
-//! function per operation of C3 (except the event operations, W7).
+//! function per operation of C3 (the event operations are in `events.rs`).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -31,8 +31,8 @@ const BODY_IDLE: Duration = Duration::from_secs(30);
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
 
-type Resp = Response<Full<Bytes>>;
-type Result<T> = std::result::Result<T, Problem>;
+pub(crate) type Resp = Response<Full<Bytes>>;
+pub(crate) type Result<T> = std::result::Result<T, Problem>;
 
 /// Handles one request. Never fails: every error is a problem response.
 pub(crate) async fn handle(st: Arc<State>, req: Request<Incoming>, peer: SocketAddr) -> Resp {
@@ -51,7 +51,7 @@ fn no_content() -> Resp {
     r
 }
 
-fn response(status: u16, content_type: &str, body: Vec<u8>) -> Resp {
+pub(crate) fn response(status: u16, content_type: &str, body: Vec<u8>) -> Resp {
     let mut r = Response::new(Full::new(Bytes::from(body)));
     *r.status_mut() = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     if let Ok(v) = HeaderValue::from_str(content_type) {
@@ -62,12 +62,12 @@ fn response(status: u16, content_type: &str, body: Vec<u8>) -> Resp {
     r
 }
 
-fn json_response(status: u16, v: &Value) -> Resp {
+pub(crate) fn json_response(status: u16, v: &Value) -> Resp {
     let body = serde_json::to_vec(v).unwrap_or_default();
     response(status, "application/json", body)
 }
 
-fn with_etag(mut r: Resp, etag: &str) -> Resp {
+pub(crate) fn with_etag(mut r: Resp, etag: &str) -> Resp {
     if let Ok(v) = HeaderValue::from_str(etag) {
         r.headers_mut().insert(header::ETAG, v);
     }
@@ -85,11 +85,11 @@ fn problem(p: &Problem) -> Resp {
     r
 }
 
-fn write_result(r: &WriteResult) -> Value {
+pub(crate) fn write_result(r: &WriteResult) -> Value {
     serde_json::to_value(r).unwrap_or(Value::Null)
 }
 
-fn write_error(e: WriteError) -> Problem {
+pub(crate) fn write_error(e: WriteError) -> Problem {
     match e {
         WriteError::Invalid(errors) => {
             let n = errors.len();
@@ -157,7 +157,7 @@ fn write_error(e: WriteError) -> Problem {
     }
 }
 
-async fn blocking<T, F>(f: F) -> Result<T>
+pub(crate) async fn blocking<T, F>(f: F) -> Result<T>
 where
     T: Send + 'static,
     F: FnOnce() -> T + Send + 'static,
@@ -170,9 +170,16 @@ where
 // --- Request parts ----------------------------------------------------------
 
 /// The query string, decoded, with every parameter used at most once.
-struct Query(Vec<(String, String)>);
+/// Values are bytes: only the parameters in [`BYTE_PARAMS`] may be other
+/// than UTF-8 ([`Query::only`] refuses the rest).
+pub(crate) struct Query(Vec<(String, Vec<u8>)>);
 
-fn percent_decode(s: &str) -> Option<String> {
+/// Query parameters whose value may be any bytes: the event `path` filter
+/// compares stored bytes, so a non-UTF-8 prefix is sent percent-encoded
+/// (C3 `PathFilter`).
+const BYTE_PARAMS: &[&str] = &["path"];
+
+fn percent_decode(s: &str) -> Option<Vec<u8>> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
@@ -193,15 +200,16 @@ fn percent_decode(s: &str) -> Option<String> {
             }
         }
     }
-    String::from_utf8(out).ok()
+    Some(out)
 }
 
 impl Query {
     fn parse(q: Option<&str>) -> Result<Self> {
-        let mut pairs: Vec<(String, String)> = Vec::new();
+        let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
         for part in q.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
             let (k, v) = part.split_once('=').unwrap_or((part, ""));
-            let (Some(k), Some(v)) = (percent_decode(k), percent_decode(v)) else {
+            let k = percent_decode(k).and_then(|k| String::from_utf8(k).ok());
+            let (Some(k), Some(v)) = (k, percent_decode(v)) else {
                 return Err(Problem::bad_request(
                     "the query string is not valid percent-encoded UTF-8",
                 ));
@@ -216,8 +224,18 @@ impl Query {
         Ok(Query(pairs))
     }
 
-    /// Fails on any parameter not in `allowed`.
-    fn only(&self, allowed: &[&str]) -> Result<()> {
+    /// Fails on any parameter not in `allowed`, and on a value that is not
+    /// UTF-8 for a parameter that needs text.
+    pub(crate) fn only(&self, allowed: &[&str]) -> Result<()> {
+        if let Some((k, _)) = self
+            .0
+            .iter()
+            .find(|(k, v)| !BYTE_PARAMS.contains(&k.as_str()) && std::str::from_utf8(v).is_err())
+        {
+            return Err(Problem::bad_request(format!(
+                "query parameter {k} is not valid percent-encoded UTF-8"
+            )));
+        }
         if let Some((k, _)) = self.0.iter().find(|(k, _)| !allowed.contains(&k.as_str())) {
             let expected = if allowed.is_empty() {
                 "this operation takes none".to_owned()
@@ -231,14 +249,22 @@ impl Query {
         Ok(())
     }
 
-    fn get(&self, name: &str) -> Option<&str> {
+    /// A text parameter; call [`Query::only`] first, which refuses values
+    /// that are not UTF-8.
+    pub(crate) fn get(&self, name: &str) -> Option<&str> {
+        self.get_bytes(name)
+            .map(|v| std::str::from_utf8(v).unwrap_or(""))
+    }
+
+    /// A parameter's bytes.
+    pub(crate) fn get_bytes(&self, name: &str) -> Option<&[u8]> {
         self.0
             .iter()
             .find(|(k, _)| k == name)
-            .map(|(_, v)| v.as_str())
+            .map(|(_, v)| v.as_slice())
     }
 
-    fn dry_run(&self) -> Result<bool> {
+    pub(crate) fn dry_run(&self) -> Result<bool> {
         match self.get("dry_run") {
             None | Some("false") => Ok(false),
             Some("true") => Ok(true),
@@ -248,7 +274,7 @@ impl Query {
         }
     }
 
-    fn limit(&self) -> Result<usize> {
+    pub(crate) fn limit(&self) -> Result<usize> {
         let Some(v) = self.get("limit") else {
             return Ok(DEFAULT_LIMIT);
         };
@@ -310,7 +336,7 @@ fn parse_cursor(c: &str, tag: &str) -> Option<String> {
 }
 
 /// RFC 1123 label (C3 `Name`).
-fn is_name(s: &str) -> bool {
+pub(crate) fn is_name(s: &str) -> bool {
     let b = s.as_bytes();
     !b.is_empty()
         && b.len() <= 63
@@ -353,13 +379,13 @@ pub(crate) fn etag(value: &Value) -> String {
     format!("\"{}\"", hex(&digest[..16]))
 }
 
-enum IfMatch {
+pub(crate) enum IfMatch {
     Absent,
     Any,
     Tags(Vec<String>),
 }
 
-fn if_match(req: &Request<Incoming>) -> Result<IfMatch> {
+pub(crate) fn if_match(req: &Request<Incoming>) -> Result<IfMatch> {
     let Some(v) = req.headers().get(header::IF_MATCH) else {
         return Ok(IfMatch::Absent);
     };
@@ -462,7 +488,7 @@ fn content_length(req: &Request<Incoming>) -> Option<u64> {
 }
 
 /// Reads a JSON body of at most 1 MiB.
-async fn read_json(req: Request<Incoming>) -> Result<Value> {
+pub(crate) async fn read_json(req: Request<Incoming>) -> Result<Value> {
     content_type_is(&req, "application/json")?;
     if content_length(&req).is_some_and(|n| n > MAX_JSON_BYTES as u64) {
         return Err(too_large(MAX_JSON_BYTES as u64));
@@ -486,7 +512,7 @@ async fn read_json(req: Request<Incoming>) -> Result<Value> {
         .map_err(|e| Problem::bad_request(format!("the request body is not valid JSON: {e}")))
 }
 
-fn invalid(path: &str, message: impl Into<String>) -> Problem {
+pub(crate) fn invalid(path: &str, message: impl Into<String>) -> Problem {
     write_error(WriteError::Invalid(vec![
         crate::backend::ValidationError::new(path, message),
     ]))
@@ -519,7 +545,7 @@ pub(crate) fn format_time(t: SystemTime) -> String {
 
 // --- Routing ----------------------------------------------------------------
 
-fn method_not_allowed(allowed: &[Method]) -> Problem {
+pub(crate) fn method_not_allowed(allowed: &[Method]) -> Problem {
     let list: Vec<&str> = allowed.iter().map(Method::as_str).collect();
     Problem::new(
         ProblemType::MethodNotAllowed,
@@ -716,9 +742,7 @@ async fn route(st: &Arc<State>, req: Request<Incoming>, peer: SocketAddr) -> Res
             let config = name_param(config, "config")?;
             patch_mode(st, &q, name, config, req).await
         }
-        ["v1", "events", ..] => Err(Problem::not_found(
-            "events are not available in this build: the event store is not part of it yet",
-        )),
+        ["v1", "events", rest @ ..] => crate::events::route(st, rest, &m, &q, req).await,
         ["v1", seg] if kind_of(seg).is_some() => {
             allow(&m, &[M::GET])?;
             q.only(&["cursor", "limit"])?;
@@ -766,7 +790,7 @@ async fn route(st: &Arc<State>, req: Request<Incoming>, peer: SocketAddr) -> Res
 }
 
 /// Fails with `405` unless the method is one of `allowed`.
-fn allow(m: &Method, allowed: &[Method]) -> Result<()> {
+pub(crate) fn allow(m: &Method, allowed: &[Method]) -> Result<()> {
     if allowed.contains(m) {
         Ok(())
     } else {
@@ -1263,6 +1287,12 @@ mod tests {
         assert!(q.only(&["limit", "cursor"]).is_err());
         assert!(Query::parse(Some("a=1&a=2")).is_err());
         assert!(Query::parse(Some("a=%zz")).is_err());
+        // Bytes that are not UTF-8: only for the byte parameters.
+        let q = Query::parse(Some("path=%2F%FF&limit=1")).unwrap();
+        assert!(q.only(&["path", "limit"]).is_ok());
+        assert_eq!(q.get_bytes("path"), Some(&b"/\xff"[..]));
+        let q = Query::parse(Some("cursor=%FF")).unwrap();
+        assert!(q.only(&["cursor"]).is_err());
         let q = Query::parse(Some("limit=5000")).unwrap();
         assert_eq!(
             q.limit().unwrap_err().detail,

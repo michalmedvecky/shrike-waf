@@ -1,8 +1,8 @@
-//! Contract tests of the admin API (W6): every operation of C3 except the
-//! event operations (W7), against a daemon with the `noop` engine. Each
-//! response is checked against `openapi.yaml` (status, media type,
-//! required headers, body schema) by `contract.rs`, and the main test
-//! fails if an operation was never exercised.
+//! Contract tests of the admin API (W6, and the event operations of W7b in
+//! `event_endpoints`), against a daemon with the `noop` engine and an event
+//! store. Each response is checked against `openapi.yaml` (status, media
+//! type, required headers, body schema) by `contract.rs`, and the tests
+//! fail if an operation was never exercised.
 
 mod common;
 mod contract;
@@ -17,6 +17,7 @@ use contract::{Contract, Resp};
 use serde_json::{Value, json};
 use shrike_proto::Action;
 use shriked::config::ApiAuth;
+use shriked::events::Events;
 use shriked::resource::Resource;
 use shriked::{Daemon, DaemonConfig, Options, Registry, api};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -33,6 +34,7 @@ const DEFAULTS: [&str; 3] = [
 struct Env {
     daemon: Option<Daemon>,
     server: Option<shrike_api::Server>,
+    events: Events,
     config: DaemonConfig,
     dir: PathBuf,
     api: Api,
@@ -59,17 +61,18 @@ impl Env {
         let builtin = dir.join("builtin");
         std::fs::create_dir_all(&builtin).unwrap();
         std::fs::write(builtin.join("general"), b"packaged model").unwrap();
+        let events = Events::start(&config);
         let options = Options {
             registry: Registry::builtin(),
             defaults: DEFAULTS
                 .iter()
                 .map(|t| Resource::from_yaml(t, 1).unwrap())
                 .collect(),
-            sink: Arc::new(shriked::NoEvents),
+            sink: events.sink(),
             limits: common::test_limits(),
         };
         let daemon = Daemon::start(&config, options).await.unwrap();
-        let server = api::start_with(&config, &daemon, None, builtin)
+        let server = api::start_with(&config, &daemon, Some(events.clone()), builtin)
             .await
             .unwrap();
         let token = match config.api.auth {
@@ -87,6 +90,7 @@ impl Env {
         Env {
             daemon: Some(daemon),
             server: Some(server),
+            events,
             config,
             dir,
             api,
@@ -100,6 +104,8 @@ impl Env {
         if let Some(d) = self.daemon.take() {
             d.stop().await;
         }
+        let events = self.events.clone();
+        let _ = tokio::task::spawn_blocking(move || events.shutdown(Duration::from_secs(5))).await;
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -937,6 +943,7 @@ async fn every_operation_meets_the_contract() {
         .contract
         .operations()
         .difference(&api.contract.seen())
+        // The event operations are exercised by `event_endpoints`.
         .filter(|(p, _)| !p.starts_with("/v1/events"))
         .cloned()
         .collect();
@@ -1093,4 +1100,521 @@ async fn tls_is_refused_until_supported() {
     assert!(e.contains("api.tls"), "{e}");
     daemon.stop().await;
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The event operations of C3 (W7b): list with every filter and the
+/// cursor, get with its `ETag`, the summary by each dimension (including
+/// `key_base64`), and labelling with exception creation (spec 7.3 point 4),
+/// replacement, operator-owned exceptions and removal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_endpoints() {
+    let env = Env::start(|_| {}).await;
+    let api = env.api.clone();
+    // A passing engine that reports a finding on every field holding the
+    // marker: events are written for findings only.
+    let r = api
+        .send(
+            "PUT",
+            "/v1/engine-configs/e",
+            &json!({"kind": "EngineConfig", "name": "e", "engine": "noop",
+                    "spec": {"verdict": "pass", "score": 0.6, "marker": "SECRET-MARKER"}}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+
+    let mut c = Connector::connect(&env.config.connector.socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
+    let mut ids = Vec::new();
+    for stream in 1..=3 {
+        match c.get(stream, "default").await {
+            In::Verdict { action, id, .. } => {
+                assert_eq!(action, Action::Allow);
+                ids.push(id);
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    // A clean request writes no event; a non-UTF-8 path with the marker
+    // does (for the summary's key_base64).
+    assert_eq!(
+        c.get_target(4, "default", b"/clean").await.action(),
+        Action::Allow
+    );
+    let edge = match c.get_target(5, "edge", b"/caf\xe9?x=SECRET-MARKER").await {
+        In::Verdict { id, .. } => shrike_core::TransactionId::from_bytes(id).to_string(),
+        other => panic!("{other:?}"),
+    };
+    assert!(env.events.flush(Duration::from_secs(10)));
+    let ids: Vec<String> = ids
+        .iter()
+        .map(|id| shrike_core::TransactionId::from_bytes(*id).to_string())
+        .collect();
+
+    // --- List --------------------------------------------------------------
+    let r = api.get("/v1/events").await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let page = r.json();
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 4, "{page}");
+    assert_eq!(page["next_cursor"], Value::Null);
+    // Newest first: by time, then id (ids within one millisecond are
+    // random, so the order is checked, not assumed).
+    let keys: Vec<(String, String)> = items
+        .iter()
+        .map(|e| {
+            (
+                e["time"].as_str().unwrap().into(),
+                e["id"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    let mut sorted = keys.clone();
+    sorted.sort_by(|a, b| b.cmp(a));
+    assert_eq!(keys, sorted);
+    let newest = ids[2].clone();
+    let first = ids[0].clone();
+    let item = |id: &str| items.iter().find(|e| e["id"] == id).unwrap().clone();
+    let e = item(&edge);
+    assert_eq!(e["site"], "edge");
+    assert!(e.get("target_base64").is_some(), "{e}");
+    let e = item(&newest);
+    assert!(e.get("headers").is_none() && e.get("body").is_none());
+    assert_eq!(e["target"], "/index.html?q=SECRET-MARKER");
+    assert_eq!(
+        e["client"],
+        json!({"address": "198.51.100.7", "port": 50001})
+    );
+    assert_eq!(
+        e["decisions"][0]["decision"]["findings"][0]["field"],
+        json!({"kind": "query", "name": "q"})
+    );
+
+    // Pages of one, newest first, until next_cursor is null.
+    let mut seen = Vec::new();
+    let mut path = "/v1/events?limit=1".to_owned();
+    loop {
+        let p = api.get(&path).await.json();
+        seen.extend(
+            p["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].clone()),
+        );
+        match p["next_cursor"].as_str() {
+            Some(c) => path = format!("/v1/events?limit=1&cursor={c}"),
+            None => break,
+        }
+    }
+    assert_eq!(
+        seen,
+        items.iter().map(|e| e["id"].clone()).collect::<Vec<_>>()
+    );
+    // A cursor is valid only with the filters it was issued for.
+    let p = api.get("/v1/events?limit=1").await.json();
+    let cursor = p["next_cursor"].as_str().unwrap();
+    let r = api
+        .get(&format!("/v1/events?limit=1&site=default&cursor={cursor}"))
+        .await;
+    assert_eq!((r.status, problem_type(&r).as_str()), (400, "bad-request"));
+    assert_eq!(api.get("/v1/events?cursor=nonsense").await.status, 400);
+    assert_eq!(api.get("/v1/events?limit=1001").await.status, 400);
+    assert_eq!(api.get("/v1/events?colour=red").await.status, 400);
+
+    // Every filter, matching and not.
+    let count = |p: &str| {
+        let api = api.clone();
+        let p = p.to_owned();
+        async move {
+            let r = api.get(&format!("/v1/events?{p}")).await;
+            assert_eq!(r.status, 200, "{p}: {}", r.text());
+            r.json()["items"].as_array().unwrap().len()
+        }
+    };
+    for (q, n) in [
+        ("site=default", 3),
+        ("site=edge", 1),
+        ("action=allow", 4),
+        ("action=block", 0),
+        ("engine=noop", 4),
+        ("engine=ml", 0),
+        ("reason=noop.pass", 4),
+        ("reason=noop.block", 0),
+        ("min_score=0.6", 4),
+        ("min_score=0.7", 0),
+        ("label=none", 4),
+        ("label=legit", 0),
+        ("client=198.51.100.7", 4),
+        ("client=198.51.100.0/24", 4),
+        ("client=203.0.113.0/24", 0),
+        ("client=2001:db8::/32", 0),
+        ("path=/index", 3),
+        ("path=/caf%E9", 1),
+        ("path=/other", 0),
+        ("since=1h", 4),
+        (
+            "since=2000-01-01T00:00:00Z&until=2000-01-02T00:00:00.000Z",
+            0,
+        ),
+        ("until=1h", 0),
+    ] {
+        assert_eq!(count(q).await, n, "{q}");
+    }
+    for q in [
+        "site=Not_A_Site",
+        "action=deny",
+        "engine=No",
+        "reason=pass",
+        "min_score=2",
+        "label=maybe",
+        "client=not-an-ip",
+        "client=198.51.100.0/33",
+        "since=yesterday",
+        "until=0h",
+        "cursor=",
+    ] {
+        let r = api.get(&format!("/v1/events?{q}")).await;
+        assert_eq!(
+            (r.status, problem_type(&r).as_str()),
+            (400, "bad-request"),
+            "{q}"
+        );
+    }
+
+    // --- Get ---------------------------------------------------------------
+    let r = api.get(&format!("/v1/events/{newest}")).await;
+    assert_eq!(r.status, 200);
+    let etag = r.header("etag").unwrap().to_owned();
+    let event = r.json();
+    assert_eq!(event["id"], newest.as_str());
+    assert_eq!(event["label"], "none");
+    assert!(
+        event["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["name"] == "Host")
+    );
+    assert_eq!(event["body"]["state"], "none");
+    let r = api
+        .get(&format!("/v1/events/{}", newest.to_lowercase()))
+        .await;
+    assert_eq!((r.status, problem_type(&r).as_str()), (400, "bad-request"));
+    let r = api.get("/v1/events/7ZZZZZZZZZZZZZZZZZZZZZZZZZ").await;
+    assert_eq!((r.status, problem_type(&r).as_str()), (404, "not-found"));
+    let r = api
+        .req("DELETE", &format!("/v1/events/{newest}"), &[], None)
+        .await;
+    assert_eq!(r.status, 405);
+    assert_eq!(r.header("allow"), Some("GET"));
+
+    // --- Summary -----------------------------------------------------------
+    let summary = |q: &str| {
+        let api = api.clone();
+        let q = q.to_owned();
+        async move {
+            let r = api.get(&format!("/v1/events/summary?{q}")).await;
+            assert_eq!(r.status, 200, "{q}: {}", r.text());
+            r.json()
+        }
+    };
+    let s = summary("group_by=reason").await;
+    assert_eq!(s["group_by"], "reason");
+    assert_eq!(s["total"], 4);
+    assert_eq!(s["groups"], json!([{"key": "noop.pass", "count": 4}]));
+    assert_eq!(s["other_count"], 0);
+    assert!(s["since"].as_str().unwrap().ends_with('Z'));
+    let s = summary("group_by=path").await;
+    assert_eq!(
+        s["groups"],
+        json!([{"key": "/index.html", "count": 3}, {"key_base64": "L2NhZuk=", "count": 1}])
+    );
+    let s = summary("group_by=path&limit=1").await;
+    assert_eq!(
+        (s["total"].clone(), s["other_count"].clone()),
+        (json!(4), json!(1))
+    );
+    let s = summary("group_by=client").await;
+    assert_eq!(s["groups"], json!([{"key": "198.51.100.7", "count": 4}]));
+    let s = summary("group_by=site&site=default").await;
+    assert_eq!(s["groups"], json!([{"key": "default", "count": 3}]));
+    let s = summary("group_by=site&since=2000-01-01T00:00:00Z&until=2000-01-02T00:00:00Z").await;
+    assert_eq!(s["since"], "2000-01-01T00:00:00.000Z");
+    assert_eq!(s["until"], "2000-01-02T00:00:00.000Z");
+    assert_eq!(s["total"], 0);
+    for q in [
+        "",
+        "group_by=label",
+        "group_by=site&limit=0",
+        "group_by=site&cursor=x",
+    ] {
+        let r = api.get(&format!("/v1/events/summary?{q}")).await;
+        assert_eq!(
+            (r.status, problem_type(&r).as_str()),
+            (400, "bad-request"),
+            "{q}"
+        );
+    }
+
+    // --- Label -------------------------------------------------------------
+    let label = |id: &str, body: Value, q: &str, extra: Vec<(&'static str, String)>| {
+        let api = api.clone();
+        let path = format!("/v1/events/{id}/label{q}");
+        async move {
+            let extra: Vec<(&str, &str)> = extra.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            api.send_with("POST", &path, &extra, &body).await
+        }
+    };
+    let legit = json!({"label": "legit", "create_exception": true});
+    let revision = api.get("/v1/status").await.json()["revision"]
+        .as_u64()
+        .unwrap();
+    // The hash is the start of SHA-256("q"), as in the C3 example.
+    let name = |id: &str| format!("event-{}-query-8e35c2cd", id.to_lowercase());
+    let want = |id: &str| {
+        json!({"kind": "Exception", "name": name(id), "origin": "api", "site": "default",
+               "configs": ["e"],
+               "match": {"path": {"kind": "exact", "value": "/index.html"},
+                         "field": {"kind": "query", "name": "q"}},
+               "action": "exclude_field", "reason": format!("labelled legit from event {id}"),
+               "source_event": id})
+    };
+
+    // A dry run shows the exception and changes nothing.
+    let r = label(&newest, legit.clone(), "?dry_run=true", vec![]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let out = r.json();
+    assert_eq!(out["dry_run"], true);
+    assert_eq!(out["revision"], revision);
+    assert_eq!(out["exception_outcome"], "created");
+    assert_eq!(out["exceptions"], json!([want(&newest)]));
+    assert_eq!(
+        out["changes"],
+        json!([{"kind": "Exception", "name": name(&newest), "operation": "created"}])
+    );
+    assert_eq!(out["kept_exceptions"], json!([]));
+    assert_eq!(
+        api.get(&format!("/v1/exceptions/{}", name(&newest)))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        api.get(&format!("/v1/events/{newest}")).await.json()["label"],
+        "none"
+    );
+
+    // If-Match takes the event's ETag.
+    let r = label(
+        &newest,
+        legit.clone(),
+        "",
+        vec![("If-Match", "\"l99\"".into())],
+    )
+    .await;
+    assert_eq!(
+        (r.status, problem_type(&r).as_str()),
+        (412, "precondition-failed")
+    );
+    let r = label(&newest, legit.clone(), "", vec![("If-Match", etag.clone())]).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let out = r.json();
+    assert_eq!(out["revision"], revision + 1);
+    assert_eq!(out["exceptions"], json!([want(&newest)]));
+    let r = api.get(&format!("/v1/exceptions/{}", name(&newest))).await;
+    assert_eq!(r.json(), want(&newest));
+    let r = api.get(&format!("/v1/events/{newest}")).await;
+    assert_eq!(r.json()["label"], "legit");
+    assert_ne!(r.header("etag"), Some(etag.as_str()));
+    let r = label(&newest, legit.clone(), "", vec![("If-Match", etag.clone())]).await;
+    assert_eq!(r.status, 412, "the label changed the ETag");
+
+    // The excepted request writes no event any more (spec 14.3 step 4).
+    assert_eq!(c.get(6, "default").await.action(), Action::Allow);
+    assert!(env.events.flush(Duration::from_secs(10)));
+    assert_eq!(count("").await, 4);
+
+    // Labelling again replaces the unmodified exception: no change.
+    let r = label(&newest, legit.clone(), "", vec![]).await;
+    let out = r.json();
+    assert_eq!(out["revision"], revision + 1, "{out}");
+    assert_eq!(out["changes"], json!([]));
+    assert_eq!(out["exceptions"], json!([want(&newest)]));
+
+    // The operator edits it: later labels keep it.
+    let mut edited = want(&newest);
+    edited["reason"] = json!("checked by hand");
+    let r = api
+        .send("PUT", &format!("/v1/exceptions/{}", name(&newest)), &edited)
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = label(&newest, json!({"label": "attack"}), "", vec![]).await;
+    let out = r.json();
+    assert_eq!(out["exception_outcome"], "not_requested");
+    assert_eq!(out["changes"], json!([]));
+    assert_eq!(out["kept_exceptions"], json!([name(&newest)]));
+    let r = label(&newest, legit.clone(), "", vec![]).await;
+    let out = r.json();
+    assert_eq!(out["kept_exceptions"], json!([name(&newest)]));
+    assert_eq!(
+        out["exceptions"],
+        json!([]),
+        "not created over the edited one"
+    );
+    assert_eq!(
+        api.get(&format!("/v1/exceptions/{}", name(&newest)))
+            .await
+            .json()["reason"],
+        "checked by hand"
+    );
+
+    // Another event's exception is removed by a later label other than
+    // legit with create_exception.
+    let r = label(&first, legit.clone(), "", vec![]).await;
+    assert_eq!(
+        r.json()["changes"][0]["operation"],
+        "created",
+        "{}",
+        r.text()
+    );
+    let r = label(&first, json!({"label": "legit"}), "", vec![]).await;
+    let out = r.json();
+    assert_eq!(out["exception_outcome"], "not_requested");
+    assert_eq!(
+        out["changes"],
+        json!([{"kind": "Exception", "name": name(&first), "operation": "deleted"}])
+    );
+    assert_eq!(
+        api.get(&format!("/v1/exceptions/{}", name(&first)))
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        api.get(&format!("/v1/events/{first}")).await.json()["label"],
+        "legit"
+    );
+    // An exception the operator created under a derived name is never
+    // taken over by a label.
+    let middle = ids[1].clone();
+    let mut own = want(&middle);
+    own["reason"] = json!("written by hand");
+    let r = api
+        .send("PUT", &format!("/v1/exceptions/{}", name(&middle)), &own)
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let out = label(&middle, legit.clone(), "", vec![]).await.json();
+    assert_eq!(out["kept_exceptions"], json!([name(&middle)]), "{out}");
+    assert_eq!(
+        (out["exceptions"].clone(), out["changes"].clone()),
+        (json!([]), json!([]))
+    );
+    let out = label(&middle, json!({"label": "none"}), "", vec![])
+        .await
+        .json();
+    assert_eq!(out["changes"], json!([]), "not removed either: {out}");
+    assert_eq!(
+        api.get(&format!("/v1/exceptions/{}", name(&middle)))
+            .await
+            .json()["reason"],
+        "written by hand"
+    );
+
+    // `newest` was labelled attack, then legit again.
+    assert_eq!(count("label=legit").await, 2);
+    assert_eq!(count("label=attack").await, 0);
+
+    // Request errors.
+    for (body, path) in [
+        (json!({"label": "ct_bogus"}), "/label"),
+        (
+            json!({"label": "attack", "create_exception": true}),
+            "/create_exception",
+        ),
+        (json!({"label": "legit", "colour": "red"}), "/colour"),
+    ] {
+        let r = label(&first, body.clone(), "", vec![]).await;
+        assert_eq!(
+            (r.status, problem_type(&r).as_str()),
+            (422, "validation-failed"),
+            "{body}"
+        );
+        assert_eq!(r.json()["errors"][0]["path"], path, "{body}");
+    }
+    let r = label("7ZZZZZZZZZZZZZZZZZZZZZZZZZ", legit.clone(), "", vec![]).await;
+    assert_eq!((r.status, problem_type(&r).as_str()), (404, "not-found"));
+    let r = api
+        .req(
+            "POST",
+            &format!("/v1/events/{first}/label"),
+            &[],
+            Some(("text/plain", b"legit".to_vec())),
+        )
+        .await;
+    assert_eq!(r.status, 415);
+    let r = api
+        .req(
+            "POST",
+            &format!("/v1/events/{first}/label"),
+            &[],
+            Some(("application/json", b"{".to_vec())),
+        )
+        .await;
+    assert_eq!(r.status, 400);
+
+    // --- Metrics (C8) ------------------------------------------------------
+    let text = api.get("/metrics").await.text();
+    for want in [
+        "shrike_events_written_total 4\n",
+        "shrike_events_dropped_total{reason=\"queue_full\"} 0\n",
+        "shrike_events_dropped_total{reason=\"store_error\"} 0\n",
+        "shrike_events_redaction_disabled 0\n",
+    ] {
+        assert!(text.contains(want), "{want:?} missing from\n{text}");
+    }
+
+    // --- Every event operation was exercised --------------------------------
+    let missing: Vec<_> = api
+        .contract
+        .operations()
+        .difference(&api.contract.seen())
+        .filter(|(p, _)| p.starts_with("/v1/events"))
+        .cloned()
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "operations never exercised: {missing:?}"
+    );
+    env.stop().await;
+}
+
+/// Without an event store the event operations fail with `500`, saying so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn event_endpoints_without_a_store() {
+    let env = Env::start(|c| {
+        // A file where the events directory should be: the store is off.
+        std::fs::create_dir_all(&c.state_dir).unwrap();
+        std::fs::write(c.state_dir.join("events"), b"not a directory").unwrap();
+    })
+    .await;
+    let api = env.api.clone();
+    for path in [
+        "/v1/events",
+        "/v1/events/summary?group_by=site",
+        "/v1/events/01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+    ] {
+        let r = api.get(path).await;
+        assert_eq!(
+            (r.status, problem_type(&r).as_str()),
+            (500, "internal-error"),
+            "{path}"
+        );
+        assert!(
+            r.json()["detail"]
+                .as_str()
+                .unwrap()
+                .contains("event store is off")
+        );
+    }
+    env.stop().await;
 }

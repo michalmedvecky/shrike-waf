@@ -1,0 +1,728 @@
+//! The event endpoints (spec 7.2 and 7.3 point 4, contracts C3 and C7):
+//! `GET /v1/events`, `GET /v1/events/summary`, `GET /v1/events/{id}` and
+//! `POST /v1/events/{id}/label`. They read the `shrike-events` store the
+//! backend hands out; labelling writes the derived exceptions through
+//! [`Backend::label_exceptions`](crate::Backend::label_exceptions).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use hyper::body::Incoming;
+use hyper::{Method, Request};
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use shrike_core::{Action, FieldRef, Finding, LocationKind, Reason, TransactionId, base64};
+use shrike_events::{
+    ClientFilter, EventStore, Filter, GroupBy, Label, LabelError, LabelException, StoreError,
+    StoredEvent, time,
+};
+
+use crate::backend::{Backend, LabelChange};
+use crate::handlers::{
+    IfMatch, Query, Resp, Result, allow, blocking, if_match, invalid, is_name, read_json, response,
+    with_etag, write_error, write_result,
+};
+use crate::problem::Problem;
+use crate::server::State;
+
+/// The filters of `GET /v1/events` and the summary (C3).
+const FILTERS: [&str; 10] = [
+    "since",
+    "until",
+    "site",
+    "action",
+    "engine",
+    "reason",
+    "min_score",
+    "label",
+    "client",
+    "path",
+];
+
+/// The summary's default range (C3 `getEventSummary`).
+const SUMMARY_SINCE: &str = "24h";
+
+/// Routes `/v1/events/...`; `rest` is the path after `events`.
+pub(crate) async fn route(
+    st: &Arc<State>,
+    rest: &[&str],
+    m: &Method,
+    q: &Query,
+    req: Request<Incoming>,
+) -> Result<Resp> {
+    match rest {
+        [] => {
+            allow(m, &[Method::GET])?;
+            let mut allowed = FILTERS.to_vec();
+            allowed.extend(["cursor", "limit"]);
+            q.only(&allowed)?;
+            list(st, q).await
+        }
+        ["summary"] => {
+            allow(m, &[Method::GET])?;
+            let mut allowed = FILTERS.to_vec();
+            allowed.extend(["group_by", "limit"]);
+            q.only(&allowed)?;
+            summary(st, q).await
+        }
+        [id] => {
+            allow(m, &[Method::GET])?;
+            q.only(&[])?;
+            let id = event_id(id)?;
+            get(st, id).await
+        }
+        [id, "label"] => {
+            allow(m, &[Method::POST])?;
+            q.only(&["dry_run"])?;
+            let id = event_id(id)?;
+            label(st, q, id, req).await
+        }
+        _ => Err(Problem::not_found(format!(
+            "nothing exists at /v1/events/{}",
+            rest.join("/").chars().take(200).collect::<String>()
+        ))),
+    }
+}
+
+/// The `id` path parameter: a ULID in canonical upper-case form (C3
+/// `Ulid`); lower case is a `400`.
+fn event_id(s: &str) -> Result<TransactionId> {
+    let canonical = s.len() == 26
+        && matches!(s.as_bytes()[0], b'0'..=b'7')
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b.is_ascii_uppercase() && !b"ILOU".contains(&b)));
+    let id = canonical
+        .then(|| s.parse::<TransactionId>().ok())
+        .flatten()
+        .filter(|id| id.to_string() == s);
+    id.ok_or_else(|| {
+        Problem::bad_request(format!(
+            "invalid path parameter id: {:?} is not a ULID in canonical upper-case form",
+            s.chars().take(64).collect::<String>()
+        ))
+    })
+}
+
+fn store(st: &State) -> Result<Arc<EventStore>> {
+    st.backend.events().ok_or_else(|| {
+        Problem::internal(
+            "the event store is off, so no events are kept; the daemon's log says why it could not open",
+        )
+    })
+}
+
+fn store_error(e: StoreError) -> Problem {
+    match e {
+        StoreError::BadCursor => Problem::bad_request(
+            "invalid query parameter cursor: it was not issued for these filters; start again without cursor",
+        ),
+        StoreError::Db(e) => {
+            tracing::error!(error = %e, "reading the event store failed");
+            Problem::internal(format!("reading the event store failed: {e}"))
+        }
+    }
+}
+
+fn bad(name: &str, v: &str, why: &str) -> Problem {
+    Problem::bad_request(format!(
+        "invalid query parameter {name}: {:?} {why}",
+        v.chars().take(64).collect::<String>()
+    ))
+}
+
+/// The C3 event filters, resolved against `now` (ms since the epoch).
+fn filter(q: &Query, now: i64) -> Result<Filter> {
+    let time_param = |name: &str| -> Result<Option<i64>> {
+        q.get(name)
+            .map(|v| {
+                time::parse_filter(v, now).ok_or_else(|| {
+                    bad(
+                        name,
+                        v,
+                        "is not an RFC 3339 time or a duration such as 15m (units s, m, h, d)",
+                    )
+                })
+            })
+            .transpose()
+    };
+    let mut f = Filter {
+        since_ms: time_param("since")?,
+        until_ms: time_param("until")?,
+        ..Filter::default()
+    };
+    if let Some(v) = q.get("site") {
+        if !is_name(v) {
+            return Err(bad("site", v, "is not a site name"));
+        }
+        f.site = Some(v.to_owned());
+    }
+    if let Some(v) = q.get("action") {
+        let a = serde_json::from_value::<Action>(Value::String(v.to_owned())).map_err(|_| {
+            bad(
+                "action",
+                v,
+                "is not one of allow, block, fail_open, fail_closed",
+            )
+        })?;
+        f.action = Some(a);
+    }
+    if let Some(v) = q.get("engine") {
+        if !shrike_core::is_valid_engine_kind(v) {
+            return Err(bad("engine", v, "is not an engine kind such as ml"));
+        }
+        f.engine = Some(v.to_owned());
+    }
+    if let Some(v) = q.get("reason") {
+        if Reason::new(v.to_owned()).is_err() || v.len() > 64 {
+            return Err(bad("reason", v, "is not a reason such as ml.sqli"));
+        }
+        f.reason = Some(v.to_owned());
+    }
+    if let Some(v) = q.get("min_score") {
+        match v.parse::<f64>() {
+            Ok(s) if (0.0..=1.0).contains(&s) => f.min_score = Some(s),
+            _ => return Err(bad("min_score", v, "is not a number from 0 to 1")),
+        }
+    }
+    if let Some(v) = q.get("label") {
+        f.label =
+            Some(Label::parse(v).ok_or_else(|| bad("label", v, "is not none, legit or attack"))?);
+    }
+    if let Some(v) = q.get("client") {
+        let c = (v.len() <= 64)
+            .then(|| ClientFilter::parse(v))
+            .flatten()
+            .ok_or_else(|| {
+                bad(
+                    "client",
+                    v,
+                    "is not an IP address or a CIDR range such as 203.0.113.0/24",
+                )
+            })?;
+        f.client = Some(c);
+    }
+    if let Some(v) = q.get_bytes("path") {
+        if v.is_empty() || v.len() > 2048 {
+            return Err(Problem::bad_request(
+                "invalid query parameter path: it must be 1 to 2048 bytes",
+            ));
+        }
+        f.path = Some(v.to_vec());
+    }
+    Ok(f)
+}
+
+fn json_bytes(status: u16, body: Vec<u8>) -> Resp {
+    response(status, "application/json", body)
+}
+
+async fn list(st: &State, q: &Query) -> Result<Resp> {
+    let store = store(st)?;
+    let f = filter(q, time::now_ms())?;
+    let limit = q.limit()?;
+    let cursor = q.get("cursor").map(str::to_owned);
+    let page = blocking(move || store.list(&f, cursor.as_deref(), limit))
+        .await?
+        .map_err(store_error)?;
+    let mut body = b"{\"items\":[".to_vec();
+    for (i, e) in page.items.iter().enumerate() {
+        if i > 0 {
+            body.push(b',');
+        }
+        body.extend(e.to_list_item_json());
+    }
+    body.extend(b"],\"next_cursor\":");
+    body.extend(serde_json::to_vec(&page.next_cursor).unwrap_or_else(|_| b"null".to_vec()));
+    body.push(b'}');
+    Ok(json_bytes(200, body))
+}
+
+async fn get(st: &State, id: TransactionId) -> Result<Resp> {
+    let store = store(st)?;
+    let stored = blocking(move || store.get(id))
+        .await?
+        .map_err(store_error)?
+        .ok_or_else(|| missing(id))?;
+    Ok(with_etag(
+        json_bytes(200, stored.event.to_json()),
+        &stored.etag,
+    ))
+}
+
+fn missing(id: TransactionId) -> Problem {
+    Problem::not_found(format!(
+        "event {id} does not exist: it was never stored, or retention deleted it"
+    ))
+}
+
+async fn summary(st: &State, q: &Query) -> Result<Resp> {
+    let group_by = match q.get("group_by") {
+        None => {
+            return Err(Problem::bad_request(
+                "query parameter group_by is required: one of reason, path, client, site",
+            ));
+        }
+        Some("reason") => GroupBy::Reason,
+        Some("path") => GroupBy::Path,
+        Some("client") => GroupBy::Client,
+        Some("site") => GroupBy::Site,
+        Some(v) => {
+            return Err(bad(
+                "group_by",
+                v,
+                "is not one of reason, path, client, site",
+            ));
+        }
+    };
+    let store = store(st)?;
+    let now = time::now_ms();
+    let mut f = filter(q, now)?;
+    let since = match f.since_ms {
+        Some(s) => s,
+        None => time::parse_filter(SUMMARY_SINCE, now).unwrap_or(now),
+    };
+    let until = f.until_ms.unwrap_or(now);
+    f.since_ms = Some(since);
+    f.until_ms = Some(until);
+    let limit = q.limit()?;
+    let s = blocking(move || store.summary(group_by, &f, limit))
+        .await?
+        .map_err(store_error)?;
+    let groups: Vec<Value> = s
+        .groups
+        .into_iter()
+        .map(|g| match String::from_utf8(g.key) {
+            Ok(k) => json!({"key": k, "count": g.count}),
+            Err(e) => json!({"key_base64": base64::encode(e.as_bytes()), "count": g.count}),
+        })
+        .collect();
+    let name = q.get("group_by").unwrap_or_default();
+    let body = json!({
+        "group_by": name,
+        "since": time::format_ms(since),
+        "until": time::format_ms(until),
+        "total": s.total,
+        "groups": groups,
+        "other_count": s.other_count,
+    });
+    Ok(json_bytes(
+        200,
+        serde_json::to_vec(&body).unwrap_or_default(),
+    ))
+}
+
+/// `LabelRequest` (C3), checked: the label and `create_exception`.
+fn label_request(body: &Value) -> Result<(Label, bool)> {
+    let Value::Object(m) = body else {
+        return Err(invalid("", "the request body must be a JSON object"));
+    };
+    if let Some(k) = m.keys().find(|k| *k != "label" && *k != "create_exception") {
+        return Err(invalid(
+            &format!("/{k}"),
+            format!("unknown key {k}: a label request has label and create_exception"),
+        ));
+    }
+    let label = match m.get("label") {
+        None => return Err(invalid("/label", "missing key label")),
+        Some(Value::String(s)) => Label::parse(s),
+        Some(_) => None,
+    }
+    .ok_or_else(|| invalid("/label", "label must be one of none, legit, attack"))?;
+    let create = match m.get("create_exception") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => {
+            return Err(invalid(
+                "/create_exception",
+                "create_exception must be true or false",
+            ));
+        }
+    };
+    if create && label != Label::Legit {
+        return Err(invalid(
+            "/create_exception",
+            "create_exception is only allowed with label legit",
+        ));
+    }
+    Ok((label, create))
+}
+
+async fn label(st: &State, q: &Query, id: TransactionId, req: Request<Incoming>) -> Result<Resp> {
+    let dry_run = q.dry_run()?;
+    let cond = if_match(&req)?;
+    let body = read_json(req).await?;
+    let (label, create) = label_request(&body)?;
+    let store = store(st)?;
+    let backend = Arc::clone(&st.backend);
+    let out = blocking(move || {
+        label_blocking(backend.as_ref(), &store, id, label, create, &cond, dry_run)
+    })
+    .await??;
+    Ok(json_bytes(
+        200,
+        serde_json::to_vec(&out).unwrap_or_default(),
+    ))
+}
+
+/// What the label derives (C3 `LabelResult.exception_outcome`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Created,
+    NoFindings,
+    PathNotMatchable,
+    NotRequested,
+}
+
+impl Outcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Created => "created",
+            Outcome::NoFindings => "no_findings",
+            Outcome::PathNotMatchable => "path_not_matchable",
+            Outcome::NotRequested => "not_requested",
+        }
+    }
+}
+
+fn label_blocking(
+    backend: &dyn Backend,
+    store: &EventStore,
+    id: TransactionId,
+    label: Label,
+    create: bool,
+    cond: &IfMatch,
+    dry_run: bool,
+) -> Result<Value> {
+    let stored = store
+        .get(id)
+        .map_err(store_error)?
+        .ok_or_else(|| missing(id))?;
+    let matches = match cond {
+        IfMatch::Absent | IfMatch::Any => true,
+        IfMatch::Tags(tags) => tags.contains(&stored.etag),
+    };
+    if !matches {
+        return Err(Problem::new(
+            crate::problem::ProblemType::PreconditionFailed,
+            format!("event {id} has been labelled since it was read; read it again and retry"),
+        ));
+    }
+    let (outcome, derived) = if create {
+        derive(&stored)
+    } else {
+        (Outcome::NotRequested, Vec::new())
+    };
+    let previous = stored
+        .label_exceptions
+        .iter()
+        .map(|e| (e.name.clone(), e.etag.clone()))
+        .collect();
+    let written = backend
+        .label_exceptions(LabelChange { derived, previous }, dry_run)
+        .map_err(write_error)?;
+    if !dry_run {
+        let owned: Vec<LabelException> = written
+            .owned
+            .iter()
+            .map(|(name, etag)| LabelException {
+                name: name.clone(),
+                etag: etag.clone(),
+            })
+            .collect();
+        // The ETag read above, checked again in the store's transaction.
+        let check = (!matches!(cond, IfMatch::Absent)).then_some(stored.etag.as_str());
+        if let Err(e) = store.set_label(id, label, check, &owned) {
+            if !matches!(e, LabelError::NotFound | LabelError::PreconditionFailed) {
+                tracing::error!(error = %e, "storing a label failed");
+            }
+            return Err(Problem::internal(format!(
+                "the exceptions were activated (revision {}), but storing the label of event {id} failed: {e}",
+                written.result.revision
+            )));
+        }
+    }
+    let mut out = match write_result(&written.result) {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    out.insert("exception_outcome".into(), outcome.as_str().into());
+    out.insert("exceptions".into(), Value::Array(written.exceptions));
+    out.insert("kept_exceptions".into(), json!(written.kept));
+    Ok(Value::Object(out))
+}
+
+/// Whether a stored field name is a redaction placeholder
+/// (`__redacted_<n>__`, C7): the real name was not stored, so an exception
+/// on it would match nothing.
+fn is_placeholder(name: &[u8]) -> bool {
+    name.strip_prefix(b"__redacted_")
+        .and_then(|r| r.strip_suffix(b"__"))
+        .is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+}
+
+/// Whether a decoded path can be an exact `match.path` (C3 `PathMatch`):
+/// UTF-8, starting with `/`, at most 2048 bytes, and without a `.` or `..`
+/// segment (segments split at `/` and `\`, each cut at its first `;`).
+fn matchable_path(path: &[u8]) -> Option<&str> {
+    let s = std::str::from_utf8(path).ok()?;
+    if !s.starts_with('/') || s.len() > 2048 {
+        return None;
+    }
+    let dot = s
+        .split(['/', '\\'])
+        .map(|seg| seg.split(';').next().unwrap_or(""))
+        .any(|seg| seg == "." || seg == "..");
+    (!dot).then_some(s)
+}
+
+/// The exceptions a `legit` label with `create_exception` derives from an
+/// event (spec 7.3 point 4, C3 `labelEvent`): one per distinct field named
+/// by a finding (header names folded to lower case), scoped to the configs
+/// whose findings named it, on the event's exact decoded path.
+pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
+    let e = &stored.event;
+    let mut fields: BTreeMap<(LocationKind, Vec<u8>), BTreeSet<String>> = BTreeMap::new();
+    for d in &e.decisions {
+        let Some(decision) = &d.decision else {
+            continue;
+        };
+        for f in &decision.findings {
+            let name = f.field.name();
+            if f.class == Finding::BUDGET_CLASS || is_placeholder(name) {
+                continue;
+            }
+            let kind = f.field.kind();
+            let name = if kind == LocationKind::Header {
+                name.to_ascii_lowercase()
+            } else {
+                name.to_vec()
+            };
+            fields
+                .entry((kind, name))
+                .or_default()
+                .insert(d.config.clone());
+        }
+    }
+    if fields.is_empty() {
+        return (Outcome::NoFindings, Vec::new());
+    }
+    let Some(path) = matchable_path(&stored.decoded_path) else {
+        return (Outcome::PathNotMatchable, Vec::new());
+    };
+    let id = e.id.to_string();
+    let lower = id.to_ascii_lowercase();
+    let derived = fields
+        .into_iter()
+        .filter_map(|((kind, name), configs)| {
+            let hash = Sha256::digest(&name);
+            let hash: String = hash[..4].iter().map(|b| format!("{b:02x}")).collect();
+            let field = FieldRef::new(kind, name).ok()?;
+            Some(json!({
+                "kind": "Exception",
+                "name": format!("event-{lower}-{}-{hash}", kind.as_str().replace('_', "-")),
+                "site": e.site,
+                "configs": configs,
+                "match": {
+                    "path": {"kind": "exact", "value": path},
+                    "field": field,
+                },
+                "action": "exclude_field",
+                "reason": format!("labelled legit from event {id}"),
+                "source_event": id,
+            }))
+        })
+        .collect();
+    (Outcome::Created, derived)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ids_must_be_canonical() {
+        assert!(event_id("01JDZ3K7Q4R8S6T2V9W5X1Y0AB").is_ok());
+        for bad in [
+            "01jdz3k7q4r8s6t2v9w5x1y0ab",
+            "81JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+            "01JDZ3K7Q4R8S6T2V9W5X1Y0A",
+            "01JDZ3K7Q4R8S6T2V9W5X1Y0AI",
+            "summary2",
+            "",
+        ] {
+            assert!(event_id(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn placeholders_and_paths() {
+        assert!(is_placeholder(b"__redacted_12__"));
+        assert!(!is_placeholder(b"__redacted___"));
+        assert!(!is_placeholder(b"password"));
+        assert_eq!(matchable_path(b"/search"), Some("/search"));
+        assert_eq!(matchable_path(b"/a/b;x=1/c"), Some("/a/b;x=1/c"));
+        for bad in [
+            &b"/health/../admin"[..],
+            b"/health/..;/admin",
+            b"/a\\.\\b",
+            b"/a/.",
+            b"relative",
+            b"/\xff",
+        ] {
+            assert_eq!(
+                matchable_path(bad),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    fn stored(findings: Value, path: &[u8]) -> StoredEvent {
+        let event = json!({
+            "id": "01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+            "time": "2026-12-03T09:15:30.123Z",
+            "site": "default",
+            "client": null,
+            "peer": null,
+            "method": "GET",
+            "target": "/search?q=1",
+            "headers": [],
+            "body": {"state": "none", "size_bytes": 0, "prefix_base64": ""},
+            "decisions": findings,
+            "action": "allow",
+            "status": null,
+            "enforced_by": null,
+            "failure_reason": null,
+            "duration_ms": 1.0,
+            "revision": 7,
+            "flags": [],
+            "label": "none"
+        });
+        StoredEvent {
+            event: shrike_events::Event::from_json(&serde_json::to_vec(&event).unwrap()).unwrap(),
+            etag: "\"l0\"".into(),
+            decoded_path: path.to_vec(),
+            normaliser_version: 1,
+            label_exceptions: Vec::new(),
+        }
+    }
+
+    fn decision(config: &str, findings: Value) -> Value {
+        json!({
+            "config": config, "engine": "ml", "mode": "detect", "phase": "request_headers",
+            "duration_ms": 1.0, "failure_reason": null,
+            "decision": {"verdict": "block", "score": 0.9, "reason": "ml.sqli", "message": "",
+                         "findings": findings, "tags": []}
+        })
+    }
+
+    fn finding(kind: &str, name: &str, class: &str) -> Value {
+        json!({"field": {"kind": kind, "name": name}, "class": class, "score": 0.9,
+               "range": {"start": 0, "end": 1}})
+    }
+
+    #[test]
+    fn exceptions_are_derived_per_field() {
+        let decisions = json!([
+            decision(
+                "ml-a",
+                json!([
+                    finding("query", "q", "sqli"),
+                    finding("header", "X-Token", "sqli"),
+                    finding("query", "q", "xss"),
+                    finding("form", "__redacted_8__", "sqli"),
+                    finding("query", "skipped", "budget"),
+                ])
+            ),
+            decision("ml-b", json!([finding("header", "x-token", "sqli")])),
+            json!({"config": "ml-c", "engine": "ml", "mode": "detect", "phase": "log",
+                   "duration_ms": 0.0, "failure_reason": "deadline", "decision": null}),
+        ]);
+        let (outcome, derived) = derive(&stored(decisions.clone(), b"/search"));
+        assert_eq!(outcome, Outcome::Created);
+        let hash = |n: &[u8]| -> String {
+            Sha256::digest(n)[..4]
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        };
+        let base = "event-01jdz3k7q4r8s6t2v9w5x1y0ab";
+        assert_eq!(
+            derived,
+            vec![
+                json!({"kind": "Exception", "name": format!("{base}-query-{}", hash(b"q")),
+                       "site": "default", "configs": ["ml-a"],
+                       "match": {"path": {"kind": "exact", "value": "/search"},
+                                 "field": {"kind": "query", "name": "q"}},
+                       "action": "exclude_field",
+                       "reason": "labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+                       "source_event": "01JDZ3K7Q4R8S6T2V9W5X1Y0AB"}),
+                json!({"kind": "Exception", "name": format!("{base}-header-{}", hash(b"x-token")),
+                       "site": "default", "configs": ["ml-a", "ml-b"],
+                       "match": {"path": {"kind": "exact", "value": "/search"},
+                                 "field": {"kind": "header", "name": "x-token"}},
+                       "action": "exclude_field",
+                       "reason": "labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+                       "source_event": "01JDZ3K7Q4R8S6T2V9W5X1Y0AB"}),
+            ]
+        );
+        assert_eq!(hash(b"q"), "8e35c2cd", "the C3 example");
+        // Kinds with `_` use `-` in the name.
+        let d = json!([decision(
+            "ml-a",
+            json!([finding("multipart_filename", "f", "xss")])
+        )]);
+        let (_, derived) = derive(&stored(d, b"/up"));
+        assert!(
+            derived[0]["name"]
+                .as_str()
+                .unwrap()
+                .contains("-multipart-filename-")
+        );
+        assert!(derived[0]["name"].as_str().unwrap().len() <= 63);
+
+        let (outcome, derived) = derive(&stored(decisions, b"/a/../search"));
+        assert_eq!((outcome, derived.len()), (Outcome::PathNotMatchable, 0));
+        let only_budget = json!([decision("ml-a", json!([finding("query", "q", "budget")]))]);
+        let (outcome, derived) = derive(&stored(only_budget, b"/search"));
+        assert_eq!((outcome, derived.len()), (Outcome::NoFindings, 0));
+        let (outcome, _) = derive(&stored(json!([]), b"/a/../search"));
+        assert_eq!(outcome, Outcome::NoFindings, "no findings comes first");
+    }
+
+    #[test]
+    fn label_requests() {
+        assert_eq!(
+            label_request(&json!({"label": "legit", "create_exception": true})).unwrap(),
+            (Label::Legit, true)
+        );
+        assert_eq!(
+            label_request(&json!({"label": "attack"})).unwrap(),
+            (Label::Attack, false)
+        );
+        for (body, path) in [
+            (json!({"label": "ct_bogus"}), "/label"),
+            (json!({}), "/label"),
+            (json!({"label": "legit", "extra": 1}), "/extra"),
+            (
+                json!({"label": "legit", "create_exception": "yes"}),
+                "/create_exception",
+            ),
+            (
+                json!({"label": "attack", "create_exception": true}),
+                "/create_exception",
+            ),
+            (json!([1]), ""),
+        ] {
+            let p = label_request(&body).unwrap_err();
+            assert_eq!(
+                p.kind,
+                crate::problem::ProblemType::ValidationFailed,
+                "{body}"
+            );
+            let errors = p.extra["errors"].as_array().unwrap();
+            assert_eq!(errors[0]["path"], path, "{body}");
+        }
+    }
+}
