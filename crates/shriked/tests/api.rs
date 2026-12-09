@@ -1920,3 +1920,32 @@ async fn a_failed_exception_change_puts_the_old_label_back() {
     assert_eq!(api.get(&format!("/v1/exceptions/{name}")).await.status, 200);
     env.stop().await;
 }
+
+/// An event stored under `events.redaction: none` carries the flag
+/// `unredacted` in the API (issue #80).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unredacted_events_are_flagged() {
+    let env = Env::start(|c| c.events.redaction = "none".into()).await;
+    let api = env.api.clone();
+    let r = api
+        .send(
+            "PUT",
+            "/v1/engine-configs/e",
+            &json!({"kind": "EngineConfig", "name": "e", "engine": "noop",
+                    "spec": {"verdict": "pass", "score": 0.6, "marker": "SECRET-MARKER"}}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut c = Connector::connect(&env.config.connector.socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
+    let id = match c.get(1, "default").await {
+        In::Verdict { id, .. } => shrike_core::TransactionId::from_bytes(id).to_string(),
+        other => panic!("{other:?}"),
+    };
+    assert!(env.events.flush(Duration::from_secs(10)));
+    let e = api.get(&format!("/v1/events/{id}")).await.json();
+    assert_eq!(e["flags"], json!(["unredacted"]), "{e}");
+    let items = api.get("/v1/events").await.json();
+    assert_eq!(items["items"][0]["flags"], json!(["unredacted"]));
+    env.stop().await;
+}
