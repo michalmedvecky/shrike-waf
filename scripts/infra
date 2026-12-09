@@ -51,7 +51,7 @@
 #                             dev-docs/bench-results/hetzner-<type>-<location>/<date>)
 #   TF_VAR_<name>             any other variable of infra/hetzner/variables.tf
 #
-# Tools: tofu (OpenTofu), ssh, tar, python3; hcloud for `reap`; rclone for
+# Tools: tofu (OpenTofu), ssh, tar, git, python3; hcloud for `reap`; rclone for
 # `run benign|attack`.
 set -eu
 set +x # never trace: the credential files are sourced below
@@ -381,15 +381,16 @@ run_lab() {
     echo "== local copy: $local_dir"
 }
 
-# Seconds of a duration such as 45m, 2h or 900 (seconds).
+# Seconds of a duration such as 45m, 1h30m, 10m30s or 900 (seconds);
+# prints nothing and fails for anything else.
 duration_s() {
-    case "$1" in
-        *[!0-9smh]*|''|[smh]*) die "--duration must look like 30m, 2h or 900s" ;;
-        *h) echo $((${1%h} * 3600)) ;;
-        *m) echo $((${1%m} * 60)) ;;
-        *s) echo "${1%s}" ;;
-        *) echo "$1" ;;
-    esac
+    python3 -I -c '
+import re, sys
+m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", sys.argv[1])
+if not sys.argv[1] or not m:
+    sys.exit(1)
+h, mi, s = (int(x or 0) for x in m.groups())
+print(h * 3600 + mi * 60 + s)' "$1"
 }
 
 # The benign lab (labs/benign/README.md): setup with the internal capture
@@ -397,8 +398,12 @@ duration_s() {
 # off the server, summary, upload.
 run_benign() {
     debdir="${SHRIKE_DEB_DIR:-$root/target/deb}"
-    secs="$(duration_s "$duration")"
-    [ "$secs" -ge 300 ] || die "--duration must be at least 5 minutes (the fail-open check takes 2)"
+    secs="$(duration_s "$duration")" ||
+        die "--duration '$duration' is not a duration: use for example 45m, 1h30m, 10m30s or 900 (seconds)"
+    [ "$secs" -ge 600 ] || die "--duration must be at least 10m: the fail-open check starts halfway and takes about 5 minutes"
+    if [ -n "$(git -C "$root" status --porcelain -- labs/benign)" ]; then
+        echo "infra: labs/benign has uncommitted changes; the run uses the committed version (HEAD)" >&2
+    fi
     # shellcheck disable=SC2012 # plain file names
     debs=""
     if [ -d "$debdir" ]; then
@@ -421,15 +426,17 @@ run_benign() {
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     local_dir="$root/target/infra/benign-$stamp"
     mkdir -p "$local_dir"
-    echo "== copy the lab and the packages to $host"
+    echo "== copy the lab (committed files only, $(git -C "$root" rev-parse --short HEAD)) and the packages to $host"
+    # Exactly the reviewed files: nothing untracked or edited reaches the server.
+    git -C "$root" archive --format=tar HEAD labs/benign |
+        rssh "$host" 'rm -rf ~/lab && mkdir -p ~/lab/debs && tar -C ~/lab -x'
     # shellcheck disable=SC2086 # file names without spaces
-    COPYFILE_DISABLE=1 tar -C "$root/labs" --exclude __pycache__ -c benign -C "$debdir" $debs |
-        rssh "$host" 'rm -rf ~/lab && mkdir -p ~/lab/debs && tar -C ~/lab -x && mv ~/lab/shrike*.deb ~/lab/debs/'
+    COPYFILE_DISABLE=1 tar -C "$debdir" -c $debs | rssh "$host" 'tar -C ~/lab/debs -x'
     echo "== setup (about 10 minutes)"
-    rssh "$host" 'sudo ~/lab/benign/setup ~/lab/debs'
+    rssh "$host" 'sudo ~/lab/labs/benign/setup ~/lab/debs'
     echo "== record for $duration"
     st=0
-    rssh "$host" "sudo ~/lab/benign/record $secs /home/ops/recordings/benign-$stamp" || st=$?
+    rssh "$host" "sudo ~/lab/labs/benign/record $secs /home/ops/recordings/benign-$stamp" || st=$?
     rssh "$host" "sudo chown -R ops: /home/ops/recordings && tar -C /home/ops/recordings/benign-$stamp -c ." | tar -x -C "$local_dir"
     python3 -I "$root/labs/benign/summarize" "$local_dir" >"$local_dir/summary.md"
     upload "$local_dir" "recordings/benign/$stamp"
@@ -485,13 +492,14 @@ cmd_reap() {
 yes=0
 dry=0
 duration=30m
+duration_given=0
 args=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --yes) yes=1 ;;
         --dry-run) dry=1 ;;
-        --duration) [ $# -ge 2 ] || die "--duration needs a value"; duration="$2"; shift ;;
-        --duration=*) duration="${1#--duration=}" ;;
+        --duration) [ $# -ge 2 ] || die "--duration needs a value"; duration="$2"; duration_given=1; shift ;;
+        --duration=*) duration="${1#--duration=}"; duration_given=1 ;;
         -*) die "unknown option $1" ;;
         *) args="$args $1" ;;
     esac
@@ -500,6 +508,7 @@ done
 # shellcheck disable=SC2086 # plain words
 set -- $args
 [ "$yes" = 0 ] || [ "$dry" = 0 ] || die "--yes and --dry-run exclude each other"
+[ "$duration_given" = 0 ] || [ "${1:-} ${2:-}" = "run benign" ] || die "--duration applies to 'run benign' only"
 
 case "${1:-}" in
     plan) [ $# -eq 2 ] || usage; cmd_plan "$2" ;;

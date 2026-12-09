@@ -69,6 +69,7 @@ def main():
     states = collections.Counter()
     flags = collections.Counter()
     actions = collections.Counter()
+    engines = collections.Counter()
     sizes, nheaders, nparams = [], [], []
     with_query = 0
     uas, nets = set(), set()
@@ -92,6 +93,7 @@ def main():
         for fl in ev.get("flags") or []:
             flags[fl] += 1
         actions[ev.get("action", "?")] += 1
+        engines.update({f"{x.get('engine')} ({x.get('config')}, {x.get('mode')}, {x.get('phase')})" for x in ev.get("decisions") or []})
         nheaders.append(len(ev.get("headers") or []))
         if "?" in target:
             with_query += 1
@@ -107,7 +109,7 @@ def main():
         shapes[app].add((method, path, tuple(names)))
 
     size = manifest["data"]["size_bytes"]
-    out = ["# First benign lab capture", ""]
+    out = [f"# Benign lab capture, {manifest['created_at'][:10]}", ""]
     stats_path = os.path.join(root, "persona-stats.json")
     stats = json.load(open(stats_path)) if os.path.exists(stats_path) else {}
     if stats:
@@ -139,6 +141,7 @@ def main():
             f"- Headers per request: median {hq[0]}, p90 {hq[1]}, p99 {hq[2]}.",
             f"- Requests with a query string: {with_query} ({pct(with_query, total)}); parameters per query: median {pq[0]}, p90 {pq[1]}, p99 {pq[2]}.",
             f"- Distinct user agents: {len(uas)}; distinct client networks (/24, as exported): {len(nets)}.",
+            f"- Engines (events that ran them): {', '.join(f'{k} {v}' for k, v in engines.most_common()) or 'none'}; daemon {manifest.get('shriked_version')}.",
             f"- Actions: {', '.join(f'{k} {v}' for k, v in actions.most_common())}. Flags: {', '.join(f'{k} {v}' for k, v in flags.most_common()) or 'none'}.",
             ""]
 

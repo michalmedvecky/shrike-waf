@@ -85,6 +85,8 @@ docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort
 
 log "nginx virtual hosts"
 cp "$here/nginx/lab.conf" /etc/nginx/sites-available/lab.conf
+# shellcheck disable=SC2016 # nginx variables, not shell ones
+sed 's/\$shrike_action \$shrike_reason/- -/' "$here/nginx/log.conf" >/etc/nginx/conf.d/lab-log.conf
 ln -sf /etc/nginx/sites-available/lab.conf /etc/nginx/sites-enabled/lab.conf
 rm -f /etc/nginx/sites-enabled/default
 python3 "$LAB/personas/gen_static.py" "$LAB/static"
@@ -188,6 +190,7 @@ YAML
 systemctl restart shriked
 ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf /etc/nginx/modules-enabled/50-mod-http-shrike.conf
 echo 'shrike on;' >/etc/nginx/conf.d/shrike.conf
+cp "$here/nginx/log.conf" /etc/nginx/conf.d/lab-log.conf
 nginx -t
 systemctl reload nginx
 wait_http http://127.0.0.1:7480/healthz 60

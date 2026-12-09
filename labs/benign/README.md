@@ -28,7 +28,10 @@ scripts/infra run benign                        # shows what it would do
 scripts/infra run benign --yes --duration 60m
 ```
 
-It takes about 12 minutes of setup plus the duration plus 2 minutes. The
+It takes about 12 minutes of setup plus the duration (at least `10m`;
+`45m`, `1h30m`, `10m30s` and plain seconds are accepted) plus 2 minutes.
+The server gets the committed `labs/benign/` (`git archive HEAD`), never
+local edits or untracked files. The
 server is a CCX33 (8 dedicated vCPU, 32 GB) on Debian 12 (`benign_image`),
 because the internal packages are built for Debian 12 and its nginx 1.22.1.
 The result lands in `target/infra/benign-<time>/` and in
@@ -109,9 +112,8 @@ status), never content.
    enabled for the whole `http` block (`/etc/nginx/conf.d/shrike.conf`),
    and a request to every host must show up in the daemon's counters.
 2. `record SECONDS OUT_DIR`: runs the personas; halfway through,
-   `failopen-check` stops `shriked` for 60 seconds while the personas keep
-   going, probes every application each second, starts the daemon again
-   and checks that requests are recorded again. After the personas stop,
+   `failopen-check` makes the daemon fail three ways while the personas
+   keep going (below). After the personas stop,
    it waits 75 seconds (the export leaves out the last minute) and runs
    `shriked events export --since 24h`.
 3. `scripts/infra` copies the result off the server, writes `summary.md`
@@ -130,22 +132,61 @@ events:
 ```
 
 `redaction: none` is allowed only because every byte in the lab is
-synthetic. It logs an error at every start and sets the gauge
+synthetic. It means the export holds the lab's secrets in clear, as the
+personas sent them: login form passwords, Basic auth application
+passwords, Gitea tokens, Vikunja bearer tokens and the Hasura admin secret
+header. All are synthetic, random per run (the admin and database ones) or
+derived from a fixed seed (the persona accounts), and die with the server;
+they unlock nothing outside the lab. It logs an error at every start and sets the gauge
 `shrike_events_redaction_disabled` to 1. Never copy this file to a host
 that serves real users.
 
-## The fail-open check passes when
+## The fail-open check
 
-- the admin API does not answer while `shriked` is stopped (it really is
-  down);
-- no probe fails (no connection error, no 5xx) while it is down beyond
-  what failed before the stop;
-- nginx workers reconnect after the start (`shrike_connector_connections`);
-- the events written during 20 seconds after the restart are at least the
-  number of probe requests in that time (recording resumed).
+Three cases, one after the other, each with probes of every application
+once a second before, during and after:
 
-Requests served while the daemon is down pass uninspected and are not
-recorded; `failopen.txt` counts them from nginx's access log.
+| Case | Failure | Outage |
+| --- | --- | --- |
+| `stop` | `systemctl stop shriked` (graceful) | 60 s, then start |
+| `kill` | SIGKILL (a crash: connections reset) | until systemd restarts it (1 s) |
+| `hang` | SIGSTOP (connections open, nothing answers) | 30 s, then SIGCONT |
+
+nginx's access log (`nginx/log.conf`) carries the connector's
+`$shrike_action` and `$shrike_reason` and the time as Unix seconds, so the
+check reads directly what the module did. A case passes when:
+
+- no probe fails (no connection error, no 5xx) during the outage beyond
+  what failed before it, and no probe takes more than 3 s;
+- nginx's log shows `fail_open` during the outage: at least one per probe
+  for `stop` and `hang` (reason `unavailable` or `timeout`), at least one
+  for `kill`;
+- after the outage, the probes are inspected again (`allow`) and the
+  events written in the next 15 s are at least the number of probes
+  (recording resumed);
+- for `stop`, the admin API no longer answers (the daemon really is down).
+
+`failopen.txt` also reports probe latency (p50, p99) and nginx's request
+time before, during and after each outage, and the `fail_open` reasons.
+Requests served during an outage pass uninspected and are not recorded.
+
+## Limits of the traffic
+
+- Plain HTTP/1.1 on `*.lab.test`, no TLS or HTTP/2, no proxy or CDN
+  headers. No JavaScript runs: single-page-app and XHR requests are
+  approximated by the driver.
+- Every client address is in 127/8 (one per persona, truncated to /24 in
+  exports). No real traffic looks like that: do not use client address
+  features from this source.
+- Vocabulary, user agents (about 30) and persona plans are small, and the
+  seeded content is the same in every run (fixed seed). Bodies and queries
+  repeat: deduplicate on normalised content and split by run or persona,
+  not by event. Shape counts of Gitea and Nextcloud are inflated by random
+  file names.
+- Think times are not fitted to any real traffic.
+- The applications and versions do not match `training/data/manifest.yaml`
+  yet (it holds Nextcloud out for testing); filing a capture under a data
+  source is team 2's decision before `ingest`.
 
 ## Running parts by hand
 

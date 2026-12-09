@@ -1,82 +1,127 @@
 #!/bin/sh
 # Fail-open check in the benign lab (README.md), run while the personas
-# send traffic: stops shriked, checks that every application keeps serving
-# through nginx, starts shriked again and checks that recording resumes.
+# send traffic. Three daemon failures, one after the other:
+#
+#   stop  `systemctl stop shriked` for 60 s (graceful: the daemon tells
+#         nginx it is shutting down), then start
+#   kill  SIGKILL (a crash: connections reset, requests in flight); systemd
+#         starts it again after 1 s (Restart=on-failure)
+#   hang  SIGSTOP for 30 s (a hung daemon: connections stay open, nothing
+#         answers, requests wait for shrike_timeout), then SIGCONT
+#
+# For each: every application must keep answering through nginx, nginx's
+# access log must show the connector applying fail-open (`fail_open` with
+# its reason) during the outage, probe latency is reported, and recording
+# must resume afterwards.
 #
 # Usage (as root): ./failopen-check REPORT_FILE   (exit 0: PASS, 1: FAIL)
 set -eu
 report="${1:?usage: failopen-check REPORT_FILE}"
 HOSTS="wp git wiki cloud todo rest graphql www"
 PATHS="wp=/ git=/explore/repos wiki=/index.php?title=Main_Page cloud=/login todo=/api/v1/info rest=/products?limit=1 graphql=/healthz www=/"
-DOWN_S="${FAILOPEN_DOWN_S:-60}"
+LOG=/var/log/nginx/lab-access.log
 tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp"; kill -CONT "$(systemctl show -p MainPID --value shriked)" 2>/dev/null || true' EXIT
+result=PASS
 
 path_of() { for p in $PATHS; do [ "${p%%=*}" = "$1" ] && echo "${p#*=}"; done; }
 metric() { curl -s -m 5 http://127.0.0.1:7480/metrics | awk -v m="$1" 'index($0, m) == 1 {s += $NF} END {print s + 0}'; }
+now() { date +%s.%N | cut -c1-14; }
+fail() { result=FAIL; echo "  FAIL: $*" >>"$report"; }
 
-# Probes every host once a second for $2 seconds; lines "host code" to $1.
+# Probes every host once a second for $2 seconds; lines "host code seconds" to $1.
 probe() {
     end=$(($(date +%s) + $2))
     while [ "$(date +%s)" -lt "$end" ]; do
         for h in $HOSTS; do
-            printf '%s %s\n' "$h" "$(curl -s -o /dev/null -m 10 -w '%{http_code}' -A 'lab-failopen-probe/1.0' "http://$h.lab.test$(path_of "$h")")" >>"$1"
+            curl -s -o /dev/null -m 10 -w "$h %{http_code} %{time_total}\n" -A 'lab-failopen-probe/1.0' \
+                "http://$h.lab.test$(path_of "$h")" >>"$1" || true
         done
         sleep 1
     done
 }
 
-# "host:code=count ..." summary of probe file $1.
-summary() { sort "$1" | uniq -c | awk '{printf "%s:%s=%s ", $2, $3, $1}'; }
-bad() { awk '$2 == "000" || $2 >= 500' "$1" | wc -l; }
+bad() { awk '$2 == "000" || $2 >= 500' "$1" | wc -l | tr -d ' '; }
+count() { wc -l <"$1" | tr -d ' '; }
+codes() { awk '{c[$2]++} END {for (k in c) printf "%s=%d ", k, c[k]}' "$1"; }
+# p50 and p99 of the probe times in $1, in milliseconds.
+lat() { awk '{print $3 * 1000}' "$1" | sort -n | awk '{v[NR] = $1} END {if (NR) printf "p50 %.0f ms, p99 %.0f ms", v[int(NR * 0.5) + (NR == 1)], v[int(NR * 0.99) + (NR == 1)]; else printf "-"}'; }
+# Access log lines between Unix times $1 and $2: action:reason counts,
+# status classes, and nginx's request time.
+window() {
+    awk -v a="$1" -v b="$2" '$1 >= a && $1 < b' "$LOG" >"$tmp/window"
+    awk '{n++; ar[$(NF - 2) ":" $(NF - 1)]++; st[substr($NF, 1, 1) "xx"]++}
+        END {printf "requests %d; shrike ", n; for (k in ar) printf "%s=%d ", k, ar[k]
+             printf "; status "; for (k in st) printf "%s=%d ", k, st[k]}' "$tmp/window"
+    awk '{print "x", "x", $4}' "$tmp/window" >"$tmp/window.t"
+    printf '; request time %s' "$(lat "$tmp/window.t")"
+}
+failopen_in() { awk -v a="$1" -v b="$2" '$1 >= a && $1 < b && $(NF - 2) == "fail_open"' "$LOG" | wc -l | tr -d ' '; }
+allow_in() { awk -v a="$1" -v b="$2" '$1 >= a && $1 < b && $(NF - 2) == "allow"' "$LOG" | wc -l | tr -d ' '; }
+
+wait_healthy() {
+    i=0
+    until [ "$(curl -s -m 2 http://127.0.0.1:7480/healthz || true)" = ok ]; do
+        i=$((i + 1)); [ "$i" -le 60 ] || return 1; sleep 1
+    done
+}
+
+# One case: $1 name, $2 outage seconds, $3 command that starts the outage,
+# $4 command that ends it (may be empty), $5 fail_open entries required
+# during the outage (number, or "probes" for at least one per probe), $6
+# the most a probe may take during the outage, in milliseconds.
+case_() {
+    name=$1 secs=$2 start=$3 stop=$4 need=$5 maxms=$6
+    rm -f "${tmp:?}"/*
+    echo "== $name ($secs s)" >>"$report"
+    probe "$tmp/before" 10
+    t0="$(now)"
+    sh -c "$start"
+    sleep 0.5
+    api="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:7480/healthz || true)"
+    probe "$tmp/down" "$secs"
+    [ -z "$stop" ] || sh -c "$stop"
+    t1="$(now)"
+    wait_healthy || fail "the daemon is not healthy 60 s after the outage"
+    sleep 6 # nginx reconnects within 5 s
+    t2="$(now)"
+    w0="$(metric shrike_events_written_total)"
+    probe "$tmp/after" 15
+    sleep 2
+    w1="$(metric shrike_events_written_total)"
+    t3="$(now)"
+    fo="$(failopen_in "$t0" "$t1")"
+    al="$(allow_in "$t2" "$t3")"
+    n="$(count "$tmp/down")"
+    {
+        echo "  admin API 0.5 s after the failure: HTTP $api"
+        echo "  probes before: $(codes "$tmp/before")($(lat "$tmp/before"))"
+        echo "  probes during: $(codes "$tmp/down")($(lat "$tmp/down"))"
+        echo "  probes after:  $(codes "$tmp/after")($(lat "$tmp/after"))"
+        echo "  nginx during the outage: $(window "$t0" "$t1")"
+        echo "  nginx after: $(window "$t2" "$t3")"
+        echo "  events written in the 15 s after: $((w1 - w0)) (probes: $(count "$tmp/after")); connector connections $(metric 'shrike_connector_connections{kind="unix"}')"
+    } >>"$report"
+    [ "$name" != stop ] || [ "$api" != 200 ] || fail "the daemon still answered after systemctl stop"
+    slow="$(awk -v m="$maxms" '$3 * 1000 > m' "$tmp/down" | wc -l | tr -d ' ')"
+    [ "$slow" = 0 ] || fail "$slow probes took longer than $maxms ms during the outage"
+    [ "$(bad "$tmp/down")" -le "$(bad "$tmp/before")" ] || fail "probes failed (no answer or 5xx) during the outage"
+    [ "$need" = probes ] && need="$n"
+    [ "$fo" -ge "$need" ] || fail "$fo fail_open entries in nginx's log during the outage, expected at least $need"
+    [ "$al" -ge "$(count "$tmp/after")" ] || fail "only $al requests inspected (allow) after the outage"
+    [ $((w1 - w0)) -ge "$(count "$tmp/after")" ] || fail "recording did not resume"
+}
 
 {
-    echo "fail-open check, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-    echo "shriked stopped for ${DOWN_S} s while the personas run"
+    echo "fail-open check, $(date -u +%Y-%m-%dT%H:%M:%SZ), personas running"
+    echo "shrike_timeout: nginx default (50 ms); shriked restart: Restart=on-failure, RestartSec=1s"
 } >"$report"
 
-probe "$tmp/before" 15
-t_stop="$(date -u +%Y-%m-%dT%H:%M:%S)"
-systemctl stop shriked
-health_down="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:7480/healthz || true)"
-probe "$tmp/down" "$DOWN_S"
-systemctl start shriked
-t_start="$(date -u +%Y-%m-%dT%H:%M:%S)"
-i=0
-until [ "$(curl -s -m 2 http://127.0.0.1:7480/healthz || true)" = ok ]; do
-    i=$((i + 1)); [ "$i" -le 30 ] || break; sleep 1
-done
-# nginx reconnects within 5 s (docs/install-internal-deb.md).
-sleep 6
-written0="$(metric shrike_events_written_total)"
-probe "$tmp/after" 20
-sleep 2
-written1="$(metric shrike_events_written_total)"
-conns="$(metric 'shrike_connector_connections{kind="unix"}')"
-allow="$(metric 'shrike_requests_total{site="default",action="allow"}')"
-probes_after="$(wc -l <"$tmp/after" | tr -d ' ')"
-
-# Requests nginx served while shriked was down, by status class (all
-# clients: personas and probes).
-down_log="$(awk -v a="$t_stop" -v b="$t_start" '{t = substr($1, 1, 19)} t >= a && t < b {c[substr($NF, 1, 1) "xx"]++; n++} END {for (k in c) printf "%s=%d ", k, c[k]; printf "total=%d", n}' /var/log/nginx/lab-access.log)"
-shrike_log="$(grep -c shrike /var/log/nginx/error.log 2>/dev/null || true)"
-
-result=PASS
-reasons=""
-[ "$health_down" != 200 ] || { result=FAIL; reasons="$reasons; shriked still answered while stopped"; }
-[ "$(bad "$tmp/down")" -le "$(bad "$tmp/before")" ] || { result=FAIL; reasons="$reasons; probes failed while shriked was down"; }
-[ "$conns" -ge 1 ] || { result=FAIL; reasons="$reasons; nginx did not reconnect"; }
-[ $((written1 - written0)) -ge "$probes_after" ] || { result=FAIL; reasons="$reasons; recording did not resume ($((written1 - written0)) events for $probes_after probes)"; }
-
-{
-    echo "probes before stop (15 s): $(summary "$tmp/before")"
-    echo "probes while stopped (${DOWN_S} s): $(summary "$tmp/down")"
-    echo "probes after restart (20 s): $(summary "$tmp/after")"
-    echo "admin API while stopped: HTTP $health_down"
-    echo "nginx requests while stopped (personas and probes): $down_log"
-    echo "after restart: connector connections $conns, requests allowed $allow, events written during the 20 s probe: $((written1 - written0)) (probes: $probes_after)"
-    echo "nginx error.log lines mentioning shrike: $shrike_log"
-    echo "result: $result${reasons}"
-} >>"$report"
+# The latency bound is generous: a probe goes through nginx to the
+# application, and a hung daemon adds up to shrike_timeout (50 ms).
+case_ stop "${FAILOPEN_STOP_S:-60}" 'systemctl stop shriked' 'systemctl start shriked' probes 3000
+case_ kill 20 'systemctl kill -s KILL shriked' '' 1 3000
+case_ hang "${FAILOPEN_HANG_S:-30}" 'systemctl kill -s STOP shriked' 'systemctl kill -s CONT shriked' probes 3000
+echo "result: $result" >>"$report"
 cat "$report"
 [ "$result" = PASS ]

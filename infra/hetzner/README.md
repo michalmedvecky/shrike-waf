@@ -122,10 +122,10 @@ scripts/infra run attack --yes
   `dev-docs/bench-results/hetzner-ccx33-nbg1/<date>/` (or
   `SHRIKE_GATE_OUT`), with `infra.txt` naming the server types and
   location. About 30 minutes.
-- **`run benign`** installs the benign lab ([labs/benign](../../labs/benign/README.md))
+- **`run benign`** installs the committed benign lab ([labs/benign](../../labs/benign/README.md))
   with the internal capture packages from `SHRIKE_DEB_DIR` (default
   `target/deb`), runs the personas for `--duration` (default `30m`, at
-  least `5m`) with a fail-open check halfway, exports the events, copies
+  least `10m`) with a fail-open check halfway, exports the events, copies
   everything to `target/infra/benign-<time>/` with a `summary.md`, and
   uploads it with `rclone` to `s3://$S3_BUCKET/recordings/benign/<time>/`.
   It fails (after the upload and the destroy) if the fail-open check

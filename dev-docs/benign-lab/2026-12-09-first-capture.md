@@ -3,7 +3,21 @@
      (Hetzner CCX33, Debian 12, packages built from main at 0dfa473).
      Counts only; the data is in s3://<bucket>/recordings/benign/20261209T164419Z/. -->
 
-# First benign lab capture (2026-12-09)
+# Benign lab capture, 2026-12-09 (the first)
+
+**Notes added after the run** (review of PR #84):
+
+- The lab code changed after this run: `seed.py` now replaces dots in
+  Vikunja user names (Vikunja refused them, so this run had 10 of 16
+  Vikunja accounts); nginx listens on 127.0.0.1 only; the access log
+  carries `$shrike_action $shrike_reason`; `failopen-check` adds SIGKILL
+  and SIGSTOP cases and reads the connector's fail-open entries directly.
+- This run's fail-open check is the earlier, stop-only version. Its line
+  "nginx error.log lines mentioning shrike: 0" proves nothing: the
+  connector logs outages at `warn`, below the `error` level of Debian's
+  default `error_log`. The evidence of fail-open here is the probes and
+  the 5,039 requests served with no 5xx while the daemon was down, and
+  recording resuming after the start.
 
 Personas: 40 concurrent, 2700 s from 2026-12-09T16:47:16Z to 2026-12-09T17:32:34Z; 172928 requests sent by 265 distinct persona identities (source address and user agent).
 
