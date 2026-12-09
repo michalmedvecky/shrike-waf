@@ -400,9 +400,13 @@ run_benign() {
     secs="$(duration_s "$duration")"
     [ "$secs" -ge 300 ] || die "--duration must be at least 5 minutes (the fail-open check takes 2)"
     # shellcheck disable=SC2012 # plain file names
-    debs="$(cd "$debdir" 2>/dev/null && ls shrike_*_amd64.deb shrike-nginx-1.22.1_*_amd64.deb 2>/dev/null || true)"
-    [ "$(echo "$debs" | grep -c '^shrike_')" -eq 1 ] && [ "$(echo "$debs" | grep -c '^shrike-nginx-1.22.1_')" -eq 1 ] ||
+    debs=""
+    if [ -d "$debdir" ]; then
+        debs="$(cd "$debdir" && ls shrike_*_amd64.deb shrike-nginx-1.22.1_*_amd64.deb 2>/dev/null)" || true
+    fi
+    if [ "$(echo "$debs" | grep -c '^shrike_')" -ne 1 ] || [ "$(echo "$debs" | grep -c '^shrike-nginx-1.22.1_')" -ne 1 ]; then
         die "SHRIKE_DEB_DIR ($debdir) must hold exactly one shrike_*_amd64.deb and one shrike-nginx-1.22.1_*_amd64.deb (scripts/package-deb on Debian 12)"
+    fi
     if [ "$1" != 1 ]; then
         echo "run benign --yes will: create the benign run below, install the lab (labs/benign) and the packages"
         echo "$debs" | sed "s|^|  $debdir/|"
