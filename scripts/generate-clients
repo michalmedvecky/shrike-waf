@@ -1,0 +1,35 @@
+#!/bin/sh
+# Regenerates the admin API clients from the contract (C3,
+# dev-docs/contracts/admin-api/openapi.yaml):
+#   crates/shrike-admin-client/src/generated.rs   Rust, tools/clientgen-rust
+#   controlplane/adminapi/client.gen.go           Go, oapi-codegen
+#
+# Usage: scripts/generate-clients [OUTDIR]
+#
+# Without OUTDIR the committed files are rewritten; commit them with the
+# contract change. With OUTDIR they are written to OUTDIR/generated.rs and
+# OUTDIR/client.gen.go instead (`scripts/check clients` uses this to find
+# stale output). Needs the Rust toolchain of rust-toolchain.toml and Go
+# (controlplane/go.mod names the version; Go downloads it if needed).
+set -eu
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+# Pinned Go generator (dev-docs/decisions/0010-admin-api-clients.md).
+OAPI_CODEGEN=github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.9.0
+
+spec="$root/dev-docs/contracts/admin-api/openapi.yaml"
+rust_out="$root/crates/shrike-admin-client/src/generated.rs"
+go_out="$root/controlplane/adminapi/client.gen.go"
+if [ $# -gt 0 ]; then
+    mkdir -p "$1"
+    out="$(cd "$1" && pwd)"
+    rust_out="$out/generated.rs"
+    go_out="$out/client.gen.go"
+fi
+
+cargo run --quiet --release --locked --manifest-path tools/clientgen-rust/Cargo.toml \
+    --target-dir "$root/target/clientgen-rust" -- "$spec" "$rust_out"
+rustfmt --config-path "$root/rustfmt.toml" "$rust_out"
+
+(cd controlplane && go run "$OAPI_CODEGEN" -config adminapi/oapi-codegen.yaml -o "$go_out" "$spec")

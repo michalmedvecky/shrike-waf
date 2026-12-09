@@ -1,0 +1,32 @@
+# Generates crates/shrike-admin-client/src/generated.rs from the admin API
+# contract (C3). Not a member of the root workspace, so that the generator and
+# its dependencies never enter the shipped dependency graph. Run it with
+# `scripts/generate-clients`; `scripts/check clients` fails when the committed
+# output is stale.
+[package]
+name = "shrike-clientgen-rust"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Each dependency has a reason (AGENTS.md principle 1):
+# - typify: turns the JSON Schemas of the contract into Rust types.
+# - schemars: the schema type typify takes (pinned to the version typify
+#   uses).
+# - serde-saphyr: reads the YAML contract (the same crate shriked uses).
+# - serde_json: the contract is handled as a JSON value.
+# - heck: operationId to snake case and type names to Pascal case, as typify
+#   does.
+# The operations themselves are emitted by src/main.rs (see its top comment
+# for why not progenitor).
+[dependencies]
+heck = "0.5.0"
+schemars = "=0.8.22"
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
+serde_json = "1.0.157"
+typify = { version = "=0.10.2", default-features = false }
+
+# Its own workspace, so that the root workspace does not claim it.
+[workspace]
+members = ["."]

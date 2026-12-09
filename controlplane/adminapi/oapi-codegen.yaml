@@ -1,0 +1,7 @@
+# oapi-codegen configuration of the Go admin API client
+# (scripts/generate-clients). Types and a client only: the control plane
+# gateway forwards the API unchanged, so no server code is generated.
+package: adminapi
+generate:
+  models: true
+  client: true
