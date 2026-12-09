@@ -136,10 +136,19 @@ It proves the token works and shows what runs. Expected (shortened; one
 `engines` must show `capture` with `"state":"ready"`. A `401` answer means
 the token is wrong.
 
-This build has no API endpoints for events yet. To read the recorded events
-or move them off the machine, export them. Client addresses are truncated,
-evidence is left out, and events of the last minute are not included yet.
-The export directory must not exist yet:
+List the newest recorded requests (`limit` up to 1000; filters such as
+`path=/login` or `since=2026-12-09T00:00:00Z` narrow the list):
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:7480/v1/events?limit=5'
+```
+
+Each event shows the method, target, headers, the start of the body
+(redacted), the engine's decision and the flag `sampled`.
+
+To move the recorded events off the machine, export them. Client addresses
+are truncated, evidence is left out, and events of the last minute are not
+included yet. The export directory must not exist yet:
 
 ```sh
 out=/var/lib/shrike/export-$(date +%Y%m%dT%H%M%S)

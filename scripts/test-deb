@@ -84,9 +84,8 @@ written() {
 }
 
 # Sends a request with a fresh marker path through nginx to the upstream and
-# waits until the event store has committed one more event. (The event
-# endpoints of the API come with W7b; the export below checks the content.)
-# After a daemon restart the module reconnects with a backoff of up to 5 s
+# waits until the event store has committed one more event, then finds it
+# through GET /v1/events. After a daemon restart the module reconnects with a backoff of up to 5 s
 # and lets requests pass uninspected meanwhile, so this tries for 15 s.
 request_recorded() {
     i=0
@@ -100,7 +99,9 @@ request_recorded() {
         i=$((i + 1))
         [ "$i" -lt 30 ] || fail "no event committed within 15 s"
     done
-    echo "event committed for $marker"
+    curl -s -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$api/v1/events?path=$marker" |
+        grep -q "\"target\":\"$marker\"" || fail "GET /v1/events does not list $marker"
+    echo "event recorded for $marker"
 }
 
 # The export holds only events committed more than a minute ago (contract

@@ -139,7 +139,8 @@ It installs the pair and checks the daemon is active, `/healthz` answers,
 owners and modes, the system account, and that `systemd-analyze security`
 scores 2.0 or less. It enables the module with a test server proxying to
 an upstream, sends a request, waits until `shrike_events_written_total`
-goes up, and finds the request in `shriked events export`. It stops
+goes up, and finds the request in `GET /v1/events` and in
+`shriked events export`. It stops
 `shriked` and checks nginx still answers (fail open). It reinstalls over
 itself (token kept), upgrades to the newer pair if given, removes and
 reinstalls (unit masked, then enabled again, token and events kept, module
@@ -177,9 +178,8 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
 
 ## Known limits
 
-- The event endpoints of the API come with W7b; until then the test checks
-  events through `shrike_events_written_total` and `shriked events export`,
-  which holds only events committed more than a minute ago (C7).
+- `shriked events export` holds only events committed more than a minute
+  ago (C7), so the test waits 65 s once for it.
 - After `shriked` restarts, nginx workers reconnect with a backoff of up to
   5 s; requests in that window pass uninspected and are not recorded.
 - The first start logs two expected errors (see Decisions).
