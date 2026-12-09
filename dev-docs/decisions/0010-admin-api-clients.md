@@ -30,11 +30,15 @@ regenerating must be one command and stale output must fail CI.
   - The emitter handles exactly the subset the contract uses and fails on
     anything else, so a contract change that needs more is noticed at
     regeneration, not in a client.
-  - The generator's own dependencies include two crates with licences
-    `deny.toml` does not allow (`borrow-or-share`, MIT-0;
-    `version-ranges`, MPL-2.0). They are allowed for `tools/clientgen-rust`
-    only, the way `libfuzzer-sys` is for `fuzz/`, and `scripts/check
-    deny-prep` fails if either reaches the shipped workspace.
+  - The generator's own dependencies include `version-ranges` (MPL-2.0),
+    which `deny.toml` does not allow. It is allowed for
+    `tools/clientgen-rust` only, the way `libfuzzer-sys` is for `fuzz/`, and
+    `scripts/check deny-prep` fails if it reaches the shipped workspace.
+    MIT-0 (`borrow-or-share`, also in the generator) is MIT without the
+    attribution clause, more permissive than licences already allowed, so
+    it joins `deny.toml`'s allow list for everything.
+  - The test helper that decodes by schema name is generated under
+    `#[cfg(test)]`, so it is not part of the crate's interface.
   - Timestamps are strings in the Rust types: typify would use chrono,
     which is unmaintained (RUSTSEC-2026-0543).
 - **Go: oapi-codegen v2.9.0** (Apache-2.0), types and client, run with
@@ -55,8 +59,9 @@ regenerating must be one command and stale output must fail CI.
   example in the contract passes the response checker, the checker rejects
   broken responses, the suite's request bodies validate, and the live steps
   together cover every operation.
-- **Go licences** are checked with go-licenses v2.0.1 against the same list
-  as `deny.toml` (`scripts/check go`).
+- **Go licences** are checked with go-licenses v2.0.1 against the allow list
+  read from `deny.toml`, and **Go advisories** with govulncheck v1.10.0
+  (`scripts/check go`, also in the nightly CI run).
 
 ## Consequences
 
@@ -66,4 +71,7 @@ regenerating must be one command and stale output must fail CI.
 - Team 1 runs `scripts/check contract URL` against `shriked` once W6 serves
   the API; until then the live suite has only been run against a server
   that does not implement the contract (to check the harness).
-- CI installs Go (`setup-go`, pinned to the `toolchain` of `go.mod`).
+- CI installs Go (`setup-go`, reading the `toolchain` line of `go.mod`).
+- Importers of `controlplane/adminapi`, the OpenTofu provider included,
+  need Go 1.26 or later: the generated code needs
+  `github.com/oapi-codegen/runtime` v1.10.0, which declares `go 1.26.0`.

@@ -4,6 +4,8 @@
 
 use serde_json::Value;
 
+use crate::generated::decode_as;
+
 const SPEC: &str = include_str!("../../../dev-docs/contracts/admin-api/openapi.yaml");
 
 fn schema_name(schema: &Value) -> Option<&str> {
@@ -75,7 +77,7 @@ fn every_example_decodes() {
 
     let mut failures = Vec::new();
     for (name, value, at) in &examples {
-        match shrike_admin_client::decode_as(name, value) {
+        match decode_as(name, value) {
             None => failures.push(format!("{at}: no generated type for schema {name}")),
             Some(Err(e)) => failures.push(format!("{at}: as {name}: {e}")),
             Some(Ok(())) => {}

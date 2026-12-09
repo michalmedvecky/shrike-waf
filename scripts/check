@@ -7,8 +7,9 @@
 #        scripts/check infra      (OpenTofu of infra/hetzner; needs tofu)
 #        scripts/check clients    (generated admin API clients are current; needs Go)
 #        scripts/check go         (controlplane/: vet, tests, contract suite
-#                                  self-tests, licences; needs Go)
-#        scripts/check contract URL   (admin API contract suite against a
+#                                  self-tests, licences, advisories; needs Go
+#                                  and Python 3.11 or later)
+#        scripts/check contract URL [go test args]   (admin API contract suite against a
 #                                  running server; token in SHRIKE_API_TOKEN
 #                                  or SHRIKE_API_TOKEN_FILE; needs Go)
 #        scripts/check fuzz [seconds per target] [target...]
@@ -64,17 +65,14 @@ deny_prep() {
         exit 1
     fi
     # The Rust client generator (tools/clientgen-rust) runs on developer
-    # machines and in CI only; what it writes is our code. Two of its
-    # transitive dependencies have licences deny.toml does not allow:
-    # borrow-or-share (MIT-0, MIT without the attribution clause) and
-    # version-ranges (MPL-2.0). They are allowed for the generator only and
-    # must never reach the shipped workspace.
-    for c in borrow-or-share version-ranges; do
-        if grep -q "^$c " target/deny-tree.txt; then
-            echo "$c reached the shipped workspace: it is allowed for tools/clientgen-rust only" >&2
-            exit 1
-        fi
-    done
+    # machines and in CI only; what it writes is our code. One of its
+    # transitive dependencies, version-ranges, is MPL-2.0, which deny.toml
+    # does not allow. It is allowed for the generator only and must never
+    # reach the shipped workspace.
+    if grep -q '^version-ranges ' target/deny-tree.txt; then
+        echo "version-ranges reached the shipped workspace: it is allowed for tools/clientgen-rust only" >&2
+        exit 1
+    fi
     # Configs for fuzz/ and tools/clientgen-rust: deny.toml plus their
     # exceptions, so the exceptions never apply to the shipped workspace.
     python3 - <<'EOF'
@@ -86,8 +84,7 @@ def write(name, exceptions):
     exc = "[licenses]\nexceptions = [" + ", ".join(exceptions) + "]\n"
     pathlib.Path("target/" + name).write_text(s.replace("[licenses]\n", exc))
 write("fuzz-deny.toml", ['{ allow = ["NCSA"], crate = "libfuzzer-sys" }'])
-write("clientgen-deny.toml", ['{ allow = ["MIT-0"], crate = "borrow-or-share" }',
-                              '{ allow = ["MPL-2.0"], crate = "version-ranges" }'])
+write("clientgen-deny.toml", ['{ allow = ["MPL-2.0"], crate = "version-ranges" }'])
 EOF
 }
 deny() {
@@ -172,10 +169,12 @@ clients() {
 }
 
 # Go licence check (spec 2.3): every module linked into the controlplane/
-# packages has an allowed licence, the list of deny.toml. Our own packages
-# are Apache-2.0 (LICENSE at the root, outside the Go module).
+# packages has a licence of deny.toml's allow list (read from it, so the two
+# cannot drift). Our own packages are Apache-2.0 (LICENSE at the root,
+# outside the Go module). Go advisories: govulncheck, the Go counterpart of
+# cargo-deny's advisory check; the nightly CI run covers new advisories.
 GO_LICENSES=github.com/google/go-licenses/v2@v2.0.1
-GO_ALLOWED_LICENSES=Apache-2.0,MIT,BSD-2-Clause,BSD-3-Clause,ISC,Zlib,Unicode-3.0,CC0-1.0
+GOVULNCHECK=golang.org/x/vuln/cmd/govulncheck@v1.10.0
 
 go_() {
     # controlplane/ (Go): format, vet, the generated client and the contract
@@ -192,9 +191,12 @@ go_() {
     go test -count=1 ./...
     # go-licenses must be built by the same Go as the module, or it takes
     # the standard library for a dependency without a licence.
-    GOTOOLCHAIN="$(sed -n 's/^toolchain //p' go.mod)" go run "$GO_LICENSES" check ./... \
-        --allowed_licenses="$GO_ALLOWED_LICENSES" \
+    toolchain="$(sed -n 's/^toolchain //p' go.mod)"
+    allowed="$(python3 -c 'import tomllib; print(",".join(tomllib.load(open("../deny.toml", "rb"))["licenses"]["allow"]))')"
+    GOTOOLCHAIN="$toolchain" go run "$GO_LICENSES" check ./... \
+        --allowed_licenses="$allowed" \
         --ignore github.com/michalmedvecky/shrike-waf/controlplane
+    GOTOOLCHAIN="$toolchain" go run "$GOVULNCHECK" ./...
     cd ..
 }
 
@@ -203,14 +205,17 @@ contract() {
     # running server: the daemon now, the control plane gateway later. The
     # token comes from SHRIKE_API_TOKEN or from the file named by
     # SHRIKE_API_TOKEN_FILE (the daemon's api.token_file); it is never
-    # passed on a command line.
-    url="${1:?usage: scripts/check contract URL}"
+    # passed on a command line. Arguments after the URL go to `go test`, so
+    # one step can run alone: scripts/check contract URL -run 'TestLive/apply'
+    # (a filtered run does not check operation coverage).
+    url="${1:?usage: scripts/check contract URL [go test arguments]}"
+    shift
     token="${SHRIKE_API_TOKEN:-}"
     if [ -z "$token" ] && [ -n "${SHRIKE_API_TOKEN_FILE:-}" ]; then
         token="$(cat "$SHRIKE_API_TOKEN_FILE")"
     fi
     cd controlplane
-    SHRIKE_API_URL="$url" SHRIKE_API_TOKEN="$token" go test -count=1 -v -run '^TestLive$' ./contracttest
+    SHRIKE_API_URL="$url" SHRIKE_API_TOKEN="$token" go test -count=1 -v -run '^TestLive$' "$@" ./contracttest
 }
 
 infra() {
@@ -437,7 +442,7 @@ fuzz_cmin() {
 usage() {
     echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]" >&2
     echo "       scripts/check openapi|manifest|infra|clients|go" >&2
-    echo "       scripts/check contract URL" >&2
+    echo "       scripts/check contract URL [go test arguments]" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
     echo "       scripts/check deny-prep" >&2

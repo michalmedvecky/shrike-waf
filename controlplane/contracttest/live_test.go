@@ -25,34 +25,101 @@ func TestLive(t *testing.T) {
 		t.Skip("SHRIKE_API_URL is not set: no server to test (the self-tests run without one)")
 	}
 	c := newClient(t, loadSpec(t), base, os.Getenv("SHRIKE_API_TOKEN"))
+	c.requireEvents = os.Getenv("SHRIKE_CONTRACT_REQUIRE_EVENTS") == "1"
+	preflight(t, c)
 	f := &fixtures{c: c}
 	t.Cleanup(func() { f.cleanup(t) })
+	filtered := false
+	var notRun []string
 	for _, s := range liveSteps(f) {
-		c.allowed = nil
-		if !s.anyOp {
-			c.allowed = map[string]bool{}
-			for _, op := range s.ops {
-				c.allowed[op] = true
-			}
+		if s.needs && f.state == fixturesFailed {
+			// One failure is enough: the steps that work on the run's
+			// resources would only report 404s and 409s about them.
+			notRun = append(notRun, s.ops...)
+			t.Run(s.name, func(t *testing.T) {
+				t.Skip("skipped: creating the run's resources failed (see \"create resources\")")
+			})
+			continue
 		}
-		t.Run(s.name, func(t *testing.T) { s.run(t, c) })
+		ran := false
+		t.Run(s.name, func(t *testing.T) {
+			ran = true
+			if s.needs && f.state == fixturesNone {
+				// A filtered run that skipped "create resources".
+				c.allowed = nil
+				f.create(t, c)
+				if f.state != fixturesCreated {
+					t.Fatal("creating the run's resources failed")
+				}
+			}
+			c.allowed = nil
+			if !s.anyOp {
+				c.allowed = map[string]bool{}
+				for _, op := range s.ops {
+					c.allowed[op] = true
+				}
+			}
+			s.run(t, c)
+		})
+		c.allowed = nil
+		if !ran {
+			filtered = true
+		}
 	}
-	c.allowed = nil
+	if filtered {
+		t.Log("a -run filter left steps out: operation coverage is not checked")
+		return
+	}
+	var uncovered []string
 	for _, op := range c.spec.OperationIDs() {
-		if reason, ok := c.skipped[op]; ok && !c.succeeded[op] {
+		if c.succeeded[op] {
+			continue
+		}
+		if reason, ok := c.skipped[op]; ok {
 			t.Logf("not exercised on this server: %s (%s)", op, reason)
 			continue
 		}
-		if !c.succeeded[op] {
-			t.Errorf("operation %s never returned a 2xx", op)
+		uncovered = append(uncovered, op)
+	}
+	if len(uncovered) == 0 {
+		return
+	}
+	if len(notRun) > 0 {
+		// The failure is reported once, by "create resources".
+		t.Logf("not covered because steps were skipped: %s", strings.Join(uncovered, ", "))
+		return
+	}
+	t.Errorf("operations that never returned a 2xx: %s", strings.Join(uncovered, ", "))
+}
+
+// preflight checks the token once, before anything else, so that a missing
+// or wrong token is one clear error instead of a 401 for every check.
+func preflight(t *testing.T, c *client) {
+	r := c.do(t, call{op: "getStatus"})
+	switch {
+	case r.status == 200 && c.token == "":
+		c.authNone = true
+	case r.status == 200:
+		// A server with auth: none ignores the token; without this, the
+		// authentication steps would expect 401s it never sends.
+		if c.do(t, call{op: "getStatus", auth: "none"}).status == 200 {
+			c.authNone = true
+			t.Log("the server answers without a token: it runs with auth: none, authentication steps are skipped")
 		}
+	case (r.status == 401 || r.status == 429) && c.token == "":
+		t.Fatalf("the server requires a token (%d): set SHRIKE_API_TOKEN, or SHRIKE_API_TOKEN_FILE with scripts/check contract", r.status)
+	case r.status == 401 || r.status == 429:
+		t.Fatalf("the server rejects the token (%d): check SHRIKE_API_TOKEN or SHRIKE_API_TOKEN_FILE", r.status)
+	default:
+		t.Fatalf("GET /v1/status answered %d, want 200: is %s the admin API? body: %s", r.status, c.base, clip(r.body))
 	}
 }
 
 // fixtures are the resources a live run creates, built from what the
 // server already has so that they validate on any configuration.
 type fixtures struct {
-	c *client
+	c     *client
+	state fixturesState
 	// engine and spec are copied from an existing EngineConfig.
 	engine string
 	spec   any
@@ -64,6 +131,14 @@ type fixtures struct {
 }
 
 type createdRes struct{ deleteOp, name string }
+
+type fixturesState int
+
+const (
+	fixturesNone fixturesState = iota
+	fixturesFailed
+	fixturesCreated
+)
 
 func (f *fixtures) engineConfig() map[string]any {
 	return engineConfigBody(f.c.name("cfg"), f.engine, f.spec)
@@ -166,8 +241,8 @@ func liveSteps(f *fixtures) []step {
 			expect(t, r, 200)
 		}},
 		{name: "authentication on every operation", anyOp: true, run: func(t *testing.T, c *client) {
-			if c.token == "" {
-				t.Skip("no token: the server runs with auth: none")
+			if c.authNone {
+				t.Skip("the server answered without a token: it runs with auth: none")
 			}
 			for _, id := range c.spec.OperationIDs() {
 				op := c.spec.Ops[id]
@@ -190,8 +265,8 @@ func liveSteps(f *fixtures) []step {
 			}
 		}},
 		{name: "failed authentication is rate limited", ops: []string{"getStatus"}, run: func(t *testing.T, c *client) {
-			if c.token == "" {
-				t.Skip("no token: the server runs with auth: none")
+			if c.authNone {
+				t.Skip("the server answered without a token: it runs with auth: none")
 			}
 			limited := false
 			for i := 0; i < 40 && !limited; i++ {
@@ -214,7 +289,8 @@ func liveSteps(f *fixtures) []step {
 		{name: "request forgery defence", ops: []string{"getStatus"}, run: func(t *testing.T, c *client) {
 			expectProblem(t, c.do(t, call{op: "getStatus", header: http.Header{"Origin": {"https://evil.example"}}}),
 				403, "forbidden-origin")
-			if ip := net.ParseIP(strings.Trim(c.base.Hostname(), "[]")); ip != nil && ip.IsLoopback() {
+			ip := net.ParseIP(strings.Trim(c.base.Hostname(), "[]"))
+			if ip != nil && ip.IsLoopback() && c.base.Port() != "" {
 				expectProblem(t, c.do(t, call{op: "getStatus", host: "evil.example:" + c.base.Port()}),
 					403, "forbidden-origin")
 				expect(t, c.do(t, call{op: "getStatus", host: "localhost:" + c.base.Port()}), 200)
@@ -272,55 +348,8 @@ func liveSteps(f *fixtures) []step {
 			}
 		}},
 		{name: "create resources", ops: []string{"listEngineConfigs", "getEngineConfig", "putEngineConfig",
-			"putPolicy", "putSite", "putException"}, run: func(t *testing.T, c *client) {
-			// Copy an existing config, so that the new one validates whatever
-			// engines this server has.
-			r := c.do(t, call{op: "listEngineConfigs"})
-			expect(t, r, 200)
-			var cfgs struct {
-				Items []struct {
-					Engine string `json:"engine"`
-					Spec   any    `json:"spec"`
-				} `json:"items"`
-			}
-			r.decode(t, &cfgs)
-			if len(cfgs.Items) == 0 {
-				t.Fatal("the server has no EngineConfig to copy (a fresh install has ml-default)")
-			}
-			f.engine, f.spec = cfgs.Items[0].Engine, cfgs.Items[0].Spec
-			if f.spec == nil {
-				f.spec = map[string]any{}
-			}
-
-			create := map[string]string{"If-None-Match": "*"}
-			for _, res := range []struct {
-				put, del, name string
-				body           map[string]any
-			}{
-				{"putEngineConfig", "deleteEngineConfig", c.name("cfg"), f.engineConfig()},
-				{"putPolicy", "deletePolicy", c.name("pol"), f.policy("detect")},
-				{"putSite", "deleteSite", c.name("site"), f.site()},
-				{"putException", "deleteException", c.name("exc"), f.exception()},
-			} {
-				r := c.do(t, call{op: res.put, path: map[string]string{"name": res.name}, json: res.body,
-					header: header(create)})
-				expect(t, r, 201)
-				if r.status == 201 {
-					f.track(res.del, res.name)
-				}
-				var w writeResult
-				r.decode(t, &w)
-				if w.DryRun || len(w.Changes) != 1 || w.Changes[0].Operation != "created" || w.Changes[0].Name != res.name {
-					t.Errorf("%s: write result %+v, want one created change for %s", res.put, w, res.name)
-				}
-				// Create-only again: the resource exists now.
-				expectProblem(t, c.do(t, call{op: res.put, path: map[string]string{"name": res.name},
-					json: res.body, header: header(create)}), 412, "precondition-failed")
-			}
-			r = c.do(t, call{op: "getEngineConfig", path: map[string]string{"name": c.name("cfg")}})
-			expect(t, r, 200)
-		}},
-		{name: "read, replace and concurrency", ops: []string{"getSite", "putSite", "getPolicy", "getException",
+			"putPolicy", "putSite", "putException"}, run: func(t *testing.T, c *client) { f.create(t, c) }},
+		{name: "read, replace and concurrency", needs: true, ops: []string{"getSite", "putSite", "getPolicy", "getException",
 			"patchPolicyEngineMode"}, run: func(t *testing.T, c *client) {
 			site := map[string]string{"name": c.name("site")}
 			r := c.do(t, call{op: "getSite", path: site})
@@ -360,7 +389,7 @@ func liveSteps(f *fixtures) []step {
 			}
 			expect(t, c.do(t, call{op: "getException", path: map[string]string{"name": c.name("exc")}}), 200)
 		}},
-		{name: "errors of writes", ops: []string{"putPolicy", "getPolicy"}, anyOp: true, run: func(t *testing.T, c *client) {
+		{name: "errors of writes", needs: true, ops: []string{"putPolicy", "getPolicy"}, anyOp: true, run: func(t *testing.T, c *client) {
 			// A dry run changes nothing.
 			dry := c.name("dry")
 			r := c.do(t, call{op: "putPolicy", path: map[string]string{"name": dry}, query: url.Values{"dry_run": {"true"}},
@@ -408,7 +437,7 @@ func liveSteps(f *fixtures) []step {
 			r = c.do(t, call{op: "deleteEngineConfig", path: map[string]string{"name": c.name("cfg")}})
 			expectProblem(t, r, 409, "in-use")
 		}},
-		{name: "apply", ops: []string{"applyResources"}, run: func(t *testing.T, c *client) {
+		{name: "apply", needs: true, ops: []string{"applyResources"}, run: func(t *testing.T, c *client) {
 			site := f.site()
 			r := c.do(t, call{op: "applyResources", query: url.Values{"dry_run": {"true"}},
 				json: map[string]any{"resources": []any{site, f.policy("detect")}}})
@@ -511,6 +540,9 @@ func liveSteps(f *fixtures) []step {
 					400, "bad-request")
 				expectProblem(t, c.do(t, call{op: "labelEvent", path: missing, json: map[string]any{"label": "legit"}}),
 					404, "not-found")
+				if len(events.Items) == 0 && c.requireEvents {
+					t.Fatal("SHRIKE_CONTRACT_REQUIRE_EVENTS=1 but the server has no events")
+				}
 				if len(events.Items) == 0 {
 					c.skipped["getEvent"] = "the server has no events yet"
 					c.skipped["labelEvent"] = "the server has no events yet"
@@ -525,7 +557,7 @@ func liveSteps(f *fixtures) []step {
 				expectProblem(t, c.do(t, call{op: "labelEvent", path: id, json: map[string]any{"label": "ct_bogus"}}),
 					422, "validation-failed")
 			}},
-		{name: "delete resources", ops: []string{"deleteException", "deleteSite", "deletePolicy", "deleteEngineConfig"},
+		{name: "delete resources", needs: true, ops: []string{"deleteException", "deleteSite", "deletePolicy", "deleteEngineConfig"},
 			anyOp: true, run: func(t *testing.T, c *client) {
 				for _, res := range []struct{ del, get, name string }{
 					{"deleteException", "getException", c.name("exc")},
@@ -567,4 +599,60 @@ func header(m map[string]string) http.Header {
 		h.Set(k, v)
 	}
 	return h
+}
+
+// create makes the run's resources: an EngineConfig copied from one the
+// server has, a Policy, a Site and an Exception.
+func (f *fixtures) create(t *testing.T, c *client) {
+	f.state = fixturesFailed // until the end is reached without errors
+
+	// Copy an existing config, so that the new one validates whatever
+	// engines this server has.
+	r := c.do(t, call{op: "listEngineConfigs"})
+	expect(t, r, 200)
+	var cfgs struct {
+		Items []struct {
+			Engine string `json:"engine"`
+			Spec   any    `json:"spec"`
+		} `json:"items"`
+	}
+	r.decode(t, &cfgs)
+	if len(cfgs.Items) == 0 {
+		t.Fatal("the server has no EngineConfig to copy (a fresh install has ml-default)")
+	}
+	f.engine, f.spec = cfgs.Items[0].Engine, cfgs.Items[0].Spec
+	if f.spec == nil {
+		f.spec = map[string]any{}
+	}
+
+	create := map[string]string{"If-None-Match": "*"}
+	for _, res := range []struct {
+		put, del, name string
+		body           map[string]any
+	}{
+		{"putEngineConfig", "deleteEngineConfig", c.name("cfg"), f.engineConfig()},
+		{"putPolicy", "deletePolicy", c.name("pol"), f.policy("detect")},
+		{"putSite", "deleteSite", c.name("site"), f.site()},
+		{"putException", "deleteException", c.name("exc"), f.exception()},
+	} {
+		r := c.do(t, call{op: res.put, path: map[string]string{"name": res.name}, json: res.body,
+			header: header(create)})
+		expect(t, r, 201)
+		if r.status == 201 {
+			f.track(res.del, res.name)
+		}
+		var w writeResult
+		r.decode(t, &w)
+		if w.DryRun || len(w.Changes) != 1 || w.Changes[0].Operation != "created" || w.Changes[0].Name != res.name {
+			t.Errorf("%s: write result %+v, want one created change for %s", res.put, w, res.name)
+		}
+		// Create-only again: the resource exists now.
+		expectProblem(t, c.do(t, call{op: res.put, path: map[string]string{"name": res.name},
+			json: res.body, header: header(create)}), 412, "precondition-failed")
+	}
+	r = c.do(t, call{op: "getEngineConfig", path: map[string]string{"name": c.name("cfg")}})
+	expect(t, r, 200)
+	if !t.Failed() {
+		f.state = fixturesCreated
+	}
 }

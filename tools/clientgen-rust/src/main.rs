@@ -13,8 +13,14 @@
 //! carries a large dependency tree. The contract uses a narrow subset of
 //! OpenAPI (every operation has one JSON, text or empty success body; path,
 //! query and header parameters; JSON or binary request bodies). This program
-//! handles exactly that subset and fails on anything else, so a contract
-//! change that needs more is noticed when the clients are regenerated.
+//! handles exactly that subset of operations and fails on any operation
+//! construct outside it, so a contract change that needs more is noticed
+//! when the clients are regenerated. Schemas are another matter: value
+//! constraints the Rust types cannot express are not enforced by them.
+//! `if`, `then` and `not` are dropped before typify (see `for_typify`), and
+//! typify ignores keywords it does not know (such as `dependentRequired`).
+//! The server enforces those constraints and the contract suite checks
+//! them; the client only decodes.
 
 use heck::{ToPascalCase, ToSnakeCase};
 use serde_json::{Value, json};
@@ -88,9 +94,9 @@ fn run(input: &str, output: &str) -> Result<()> {
          {params}\n\
          impl<T: crate::Transport> crate::Client<T> {{\n{ops}}}\n\n\
          /// Decodes `value` as the type of the schema named `schema`; `None` for\n\
-         /// an unknown name. For tests.\n\
-         #[doc(hidden)]\n\
-         pub fn decode_as(schema: &str, value: &serde_json::Value) -> Option<Result<(), serde_json::Error>> {{\n\
+         /// an unknown name. Only for the crate's tests.\n\
+         #[cfg(test)]\n\
+         pub(crate) fn decode_as(schema: &str, value: &serde_json::Value) -> Option<Result<(), serde_json::Error>> {{\n\
              Some(match schema {{\n{decode}        _ => return None,\n    }})\n}}\n"
     );
     std::fs::write(output, out).map_err(|e| format!("{output}: {e}"))

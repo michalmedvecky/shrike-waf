@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -48,10 +49,14 @@ func loadSpec(t *testing.T) *Spec {
 // path the step exercises: the self-test checks that together they cover
 // the contract, and the harness fails a step that calls an operation it did
 // not declare (unless anyOp), so the list stays true.
+//
+// needs marks steps that work on the resources "create resources" makes:
+// they are skipped when that step failed.
 type step struct {
 	name  string
 	ops   []string
 	anyOp bool
+	needs bool
 	run   func(t *testing.T, c *client)
 }
 
@@ -70,6 +75,12 @@ type client struct {
 	skipped map[string]string
 	// run is a random suffix that keeps names of this run apart.
 	run string
+	// authNone is set when the server answered the preflight without a
+	// token (auth: none).
+	authNone bool
+	// requireEvents turns "no events on the server" into a failure
+	// (SHRIKE_CONTRACT_REQUIRE_EVENTS=1).
+	requireEvents bool
 }
 
 func newClient(t *testing.T, spec *Spec, base, token string) *client {
@@ -135,19 +146,12 @@ func (c *client) do(t *testing.T, k call) *result {
 	if c.allowed != nil && !c.allowed[k.op] {
 		t.Fatalf("the step calls %s but does not declare it", k.op)
 	}
-	path := op.Path
-	for name, v := range k.path {
-		path = strings.ReplaceAll(path, "{"+name+"}", url.PathEscape(v))
+	u, err := buildURL(c.base, op, k.path, k.query)
+	if err != nil {
+		t.Fatalf("%s: %v", k.op, err)
 	}
-	if strings.Contains(path, "{") {
-		t.Fatalf("%s: unfilled path parameter in %s", k.op, path)
-	}
-	u := *c.base
-	u.Path = strings.TrimRight(c.base.Path, "/") + path
-	u.RawQuery = k.query.Encode()
 	body, ctype := k.body, k.ctype
 	if k.json != nil {
-		var err error
 		if body, err = json.Marshal(k.json); err != nil {
 			t.Fatal(err)
 		}
@@ -193,6 +197,27 @@ func (c *client) do(t *testing.T, k call) *result {
 		c.succeeded[k.op] = true
 	}
 	return &result{status: resp.StatusCode, header: resp.Header, body: rbody}
+}
+
+// buildURL fills the path template of op with params, each percent-encoded
+// exactly once, and adds the query.
+func buildURL(base *url.URL, op *Operation, params map[string]string, query url.Values) (*url.URL, error) {
+	raw, decoded := op.Path, op.Path
+	for name, v := range params {
+		raw = strings.ReplaceAll(raw, "{"+name+"}", url.PathEscape(v))
+		decoded = strings.ReplaceAll(decoded, "{"+name+"}", v)
+	}
+	if strings.Contains(raw, "{") { // values are escaped, so a brace is the template
+		return nil, fmt.Errorf("unfilled path parameter in %s", raw)
+	}
+	u := *base
+	prefix := strings.TrimRight(base.Path, "/")
+	// Path holds the decoded form, RawPath the encoding to send: without
+	// RawPath, URL.String would encode the escaped values a second time.
+	u.Path = prefix + decoded
+	u.RawPath = strings.TrimRight(base.EscapedPath(), "/") + raw
+	u.RawQuery = query.Encode()
+	return &u, nil
 }
 
 func clip(b []byte) string {

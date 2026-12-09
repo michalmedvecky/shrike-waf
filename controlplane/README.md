@@ -20,7 +20,12 @@ scripts/check clients   # the generated clients match the contract
 ```
 
 `go.mod` pins the toolchain (`toolchain` line); Go downloads it when the
-installed one is older. CI installs the same version. Every dependency has a
+installed one is older. CI reads the same line. The `go 1.26.0` directive
+is the floor for every importer of `adminapi`, the OpenTofu provider
+included: `github.com/oapi-codegen/runtime` v1.10.0, which the generated
+code needs, declares `go 1.26.0`, so the module cannot declare less.
+
+`scripts/check go` also runs govulncheck (pinned). Every dependency has a
 reason:
 
 - `github.com/oapi-codegen/runtime` (Apache-2.0): runtime of the generated
@@ -29,3 +34,6 @@ reason:
   suite validates responses against the contract's JSON Schema 2020-12
   schemas.
 - `go.yaml.in/yaml/v3` (MIT, Apache-2.0): the suite reads the YAML contract.
+- `golang.org/x/text` (BSD-3-Clause, indirect, through jsonschema): raised
+  to v0.44.0 because the version jsonschema asks for has advisories
+  (GO-2026-5970, GO-2026-6629).

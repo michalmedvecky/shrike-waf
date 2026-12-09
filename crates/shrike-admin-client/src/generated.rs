@@ -4102,9 +4102,12 @@ impl<T: crate::Transport> crate::Client<T> {
 }
 
 /// Decodes `value` as the type of the schema named `schema`; `None` for
-/// an unknown name. For tests.
-#[doc(hidden)]
-pub fn decode_as(schema: &str, value: &serde_json::Value) -> Option<Result<(), serde_json::Error>> {
+/// an unknown name. Only for the crate's tests.
+#[cfg(test)]
+pub(crate) fn decode_as(
+    schema: &str,
+    value: &serde_json::Value,
+) -> Option<Result<(), serde_json::Error>> {
     Some(match schema {
         "Action" => serde_json::from_value::<types::Action>(value.clone()).map(|_| ()),
         "ApplyRequest" => serde_json::from_value::<types::ApplyRequest>(value.clone()).map(|_| ()),

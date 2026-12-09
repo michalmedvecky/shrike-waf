@@ -30,6 +30,6 @@ fi
 
 cargo run --quiet --release --locked --manifest-path tools/clientgen-rust/Cargo.toml \
     --target-dir "$root/target/clientgen-rust" -- "$spec" "$rust_out"
-rustfmt --edition 2024 "$rust_out"
+rustfmt --config-path "$root/rustfmt.toml" "$rust_out"
 
 (cd controlplane && go run "$OAPI_CODEGEN" -config adminapi/oapi-codegen.yaml -o "$go_out" "$spec")

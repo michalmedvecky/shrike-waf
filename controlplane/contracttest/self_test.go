@@ -1,12 +1,14 @@
 package contracttest
 
 // Self-tests: the suite checked against the contract, without a server.
-// CI runs them on every change (scripts/check contract-self).
+// CI runs them on every change (scripts/check go).
 
 import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -276,6 +278,58 @@ func TestSelfCheckerRejects(t *testing.T) {
 		}
 		if !k.ok && len(errs) == 0 {
 			t.Errorf("%s: accepted", k.name)
+		}
+	}
+}
+
+// Path parameters are percent-encoded exactly once, also under a base path.
+func TestSelfPathEncoding(t *testing.T) {
+	s := loadSpec(t)
+	for _, k := range []struct{ base, want string }{
+		{"http://127.0.0.1:7480", "http://127.0.0.1:7480/v1/sites/a%20b%25?dry_run=true"},
+		{"https://cp.example/v1/instances/i%2F1/api/", "https://cp.example/v1/instances/i%2F1/api/v1/sites/a%20b%25?dry_run=true"},
+	} {
+		base, err := url.Parse(k.base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		u, err := buildURL(base, s.Ops["putSite"], map[string]string{"name": "a b%"}, url.Values{"dry_run": {"true"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if u.String() != k.want {
+			t.Errorf("base %s: %s, want %s", k.base, u.String(), k.want)
+		}
+	}
+	if _, err := buildURL(&url.URL{Scheme: "http", Host: "h"}, s.Ops["putSite"], nil, nil); err == nil {
+		t.Error("an unfilled path parameter was accepted")
+	}
+}
+
+// The problem table the checker uses is the one in the Problem schema's
+// description, in both directions.
+func TestSelfProblemTable(t *testing.T) {
+	s := loadSpec(t)
+	desc, _ := s.lookup(problemSchema + "/description").(string)
+	row := regexp.MustCompile("(?m)^\\| `" + regexp.QuoteMeta(problemPrefix) + "([a-z0-9-]+)` \\| (\\d{3}) \\| (.+?) \\|$")
+	rows := row.FindAllStringSubmatch(desc, -1)
+	if len(rows) == 0 {
+		t.Fatal("no problem table in the Problem schema's description")
+	}
+	seen := map[string]bool{}
+	for _, r := range rows {
+		seen[r[1]] = true
+		known, ok := problemTypes[r[1]]
+		switch {
+		case !ok:
+			t.Errorf("the contract lists problem type %s, the checker does not", r[1])
+		case strconv.Itoa(known.status) != r[2] || known.title != r[3]:
+			t.Errorf("problem type %s: contract says %s %q, the checker %d %q", r[1], r[2], r[3], known.status, known.title)
+		}
+	}
+	for typ := range problemTypes {
+		if !seen[typ] {
+			t.Errorf("the checker knows problem type %s, the contract does not list it", typ)
 		}
 	}
 }

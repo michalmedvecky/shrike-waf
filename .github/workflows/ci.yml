@@ -224,7 +224,8 @@ jobs:
   clients:
     # X8: the generated admin API clients match the contract, the Go module
     # (controlplane/) builds and passes vet, the contract suite passes its
-    # self-tests (no server), and Go licences are allowed.
+    # self-tests (no server), Go licences are allowed and govulncheck finds
+    # nothing (nightly too, for new advisories).
     name: admin API clients and contract suite
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -234,8 +235,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          # Keep in step with the toolchain line of controlplane/go.mod.
-          go-version: 1.26.12
+          # Reads the toolchain line of go.mod: one place for the version.
+          go-version-file: controlplane/go.mod
           cache-dependency-path: controlplane/go.sum
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:

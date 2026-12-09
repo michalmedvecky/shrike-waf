@@ -21,6 +21,9 @@
 
 mod generated;
 
+#[cfg(test)]
+mod examples_tests;
+
 pub use generated::*;
 
 /// Sends a request and returns the raw response.

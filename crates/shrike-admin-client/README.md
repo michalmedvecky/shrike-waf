@@ -21,6 +21,9 @@ api.patch_policy_engine_mode("default", "ml-default", &mode,
     &shrike_admin_client::PatchPolicyEngineModeParams::default())?;
 ```
 
-The tests decode every example of the contract with the generated types and
-check the requests the methods build. Why typify plus an own emitter and not
+The tests decode every example of the contract with the generated types
+(`src/examples_tests.rs`, through a decoder generated for tests only) and
+check the requests the methods build (`tests/client.rs`). The types do not
+enforce `if`, `then`, `not` or other constraints typify cannot express; the
+server does, and the contract suite checks it. Why typify plus an own emitter and not
 progenitor: [decision 0010](../../dev-docs/decisions/0010-admin-api-clients.md).
