@@ -72,8 +72,8 @@ pub(crate) struct State {
     pub registry: Arc<Registry>,
     pub artifacts: Arc<Artifacts>,
     pub limiter: RateLimit,
-    /// Serialises writes, so that the `If-Match` check and the write are
-    /// one step.
+    /// Serialises artifact uploads and deletes. Configuration writes need
+    /// no lock here: the backend checks their preconditions under its own.
     pub writes: tokio::sync::Mutex<()>,
 }
 
@@ -159,9 +159,9 @@ async fn accept_loop(
             },
             _ = shutdown.changed() => break,
         };
-        let stream = tokio::select! {
+        let (stream, peer) = tokio::select! {
             r = listener.accept() => match r {
-                Ok((s, _)) => s,
+                Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(error = %e, "accepting an API connection failed");
                     tokio::time::sleep(Duration::from_millis(100)).await;
@@ -175,7 +175,7 @@ async fn accept_loop(
         conns.spawn(async move {
             let svc = service_fn(move |req| {
                 let state = Arc::clone(&state);
-                async move { Ok::<_, Infallible>(handlers::handle(state, req).await) }
+                async move { Ok::<_, Infallible>(handlers::handle(state, req, peer).await) }
             });
             let _ = http1::Builder::new()
                 .timer(TokioTimer::new())

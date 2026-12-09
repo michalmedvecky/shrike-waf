@@ -106,6 +106,9 @@ pub enum WriteError {
     },
     /// The revision is not kept (C3 `404`).
     RevisionNotKept(u64),
+    /// The caller's precondition rejected the current resource (C3 `412`),
+    /// with the reason.
+    PreconditionFailed(String),
     /// The daemon failed, for example writing the revision (C3 `500`).
     Internal(String),
 }
@@ -150,7 +153,7 @@ impl fmt::Display for WriteError {
                 Ok(())
             }
             WriteError::RevisionNotKept(n) => write!(f, "revision {n} is not kept"),
-            WriteError::Internal(m) => f.write_str(m),
+            WriteError::PreconditionFailed(m) | WriteError::Internal(m) => f.write_str(m),
         }
     }
 }
@@ -417,7 +420,26 @@ impl ConfigManager {
 
     /// Creates or replaces one api-origin resource (`PUT`, `PATCH`).
     pub fn put(&self, resource: Resource, dry_run: bool) -> Result<WriteResult, WriteError> {
-        self.write(vec![resource], Cause::Write, dry_run, false)
+        self.put_if(resource, dry_run, |_| Ok(()))
+    }
+
+    /// [`put`](Self::put) if `check` accepts the current resource of that
+    /// kind and name (its JSON as `get` returns it, `None` when there is
+    /// none). `check` runs under the configuration lock, so nothing can
+    /// change the resource between the check and the write
+    /// (`If-Match`, `If-None-Match`); its `Err` is the reason for
+    /// [`WriteError::PreconditionFailed`].
+    pub fn put_if(
+        &self,
+        resource: Resource,
+        dry_run: bool,
+        check: impl FnOnce(Option<Value>) -> Result<(), String>,
+    ) -> Result<WriteResult, WriteError> {
+        let key = (resource.kind(), resource.name().to_owned());
+        self.write(vec![resource], Cause::Write, dry_run, false, |set| {
+            check(set.get(&key).map(|s| s.resource.to_json(s.origin)))
+                .map_err(WriteError::PreconditionFailed)
+        })
     }
 
     /// Creates or replaces several api-origin resources as one change set
@@ -429,7 +451,7 @@ impl ConfigManager {
         cause: Cause,
         dry_run: bool,
     ) -> Result<WriteResult, WriteError> {
-        self.write(resources, cause, dry_run, true)
+        self.write(resources, cause, dry_run, true, |_| Ok(()))
     }
 
     fn write(
@@ -438,8 +460,10 @@ impl ConfigManager {
         cause: Cause,
         dry_run: bool,
         body_paths: bool,
+        check: impl FnOnce(&Set) -> Result<(), WriteError>,
     ) -> Result<WriteResult, WriteError> {
         let mut inner = self.lock();
+        check(&inner.set)?;
         let mut set = inner.set.clone();
         let mut keys: Vec<Key> = Vec::with_capacity(resources.len());
         let mut dup = Vec::new();
@@ -495,6 +519,18 @@ impl ConfigManager {
 
     /// Deletes one api-origin resource (`DELETE`).
     pub fn delete(&self, kind: Kind, name: &str, dry_run: bool) -> Result<WriteResult, WriteError> {
+        self.delete_if(kind, name, dry_run, |_| Ok(()))
+    }
+
+    /// [`delete`](Self::delete) if `check` accepts the current resource,
+    /// under the configuration lock (see [`put_if`](Self::put_if)).
+    pub fn delete_if(
+        &self,
+        kind: Kind,
+        name: &str,
+        dry_run: bool,
+        check: impl FnOnce(Value) -> Result<(), String>,
+    ) -> Result<WriteResult, WriteError> {
         let mut inner = self.lock();
         let key = (kind, name.to_owned());
         let Some(stored) = inner.set.get(&key) else {
@@ -503,6 +539,7 @@ impl ConfigManager {
                 name: name.into(),
             });
         };
+        check(stored.resource.to_json(stored.origin)).map_err(WriteError::PreconditionFailed)?;
         if stored.origin == Origin::File {
             return Err(WriteError::ReadOnly {
                 kind,
@@ -694,6 +731,10 @@ impl ConfigManager {
         inner.set = set;
         inner.engines = engines;
         inner.revision = revision;
+        // Series first, so that no transaction sees a Site without them.
+        if let Some(stats) = self.registry.stats() {
+            stats.activate(&sites);
+        }
         self.active.store(Arc::new(Sites::new(revision, sites)));
     }
 

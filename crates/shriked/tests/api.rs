@@ -888,6 +888,8 @@ async fn every_operation_meets_the_contract() {
     for want in [
         "shrike_requests_total{site=\"default\",action=\"allow\"} 2\n",
         "shrike_requests_total{site=\"default\",action=\"block\"} 2\n",
+        // A Site without traffic has its series from activation.
+        "shrike_requests_total{site=\"edge\",action=\"allow\"} 0\n",
         "shrike_config_revision ",
         "shrike_build_info{version=\"",
         "shrike_connector_connections{kind=\"unix\"} 1\n",

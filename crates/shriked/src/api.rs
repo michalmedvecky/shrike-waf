@@ -10,7 +10,7 @@ use std::time::SystemTime;
 
 use serde_json::{Map, Value, json};
 use shrike_api::metrics::{Encoder, Type};
-use shrike_api::{Auth, Backend, Stored, ValidationError, WriteError, WriteResult};
+use shrike_api::{Auth, Backend, Precondition, Stored, ValidationError, WriteError, WriteResult};
 use shrike_core::{Engine, Health};
 
 use crate::config::{ApiAuth, DaemonConfig, Instance};
@@ -170,6 +170,7 @@ fn error(e: manager::WriteError) -> WriteError {
             "revision {n} is not kept (the daemon keeps the last {}); list them with GET /v1/revisions",
             crate::revision::KEEP
         )),
+        E::PreconditionFailed(m) => WriteError::PreconditionFailed(m),
         E::Internal(m) => WriteError::Internal(m),
     }
 }
@@ -298,10 +299,18 @@ impl Backend for DaemonBackend {
             .map(|(value, file)| Stored { value, file })
     }
 
-    fn put(&self, body: Value, dry_run: bool) -> Result<(WriteResult, Value), WriteError> {
+    fn put(
+        &self,
+        body: Value,
+        dry_run: bool,
+        precondition: Precondition,
+    ) -> Result<(WriteResult, Value), WriteError> {
         let resource = parse(body, "").map_err(|e| WriteError::Invalid(vec![e]))?;
         let stored = resource.to_json(Origin::Api);
-        let r = self.manager.put(resource, dry_run).map_err(error)?;
+        let r = self
+            .manager
+            .put_if(resource, dry_run, |cur| precondition(cur.as_ref()))
+            .map_err(error)?;
         Ok((result(r), stored))
     }
 
@@ -328,9 +337,12 @@ impl Backend for DaemonBackend {
         kind: shrike_api::Kind,
         name: &str,
         dry_run: bool,
+        precondition: Precondition,
     ) -> Result<WriteResult, WriteError> {
         self.manager
-            .delete(daemon_kind(kind), name, dry_run)
+            .delete_if(daemon_kind(kind), name, dry_run, |cur| {
+                precondition(Some(&cur))
+            })
             .map(result)
             .map_err(error)
     }
@@ -373,7 +385,7 @@ impl Backend for DaemonBackend {
 
     fn metrics(&self, enc: &mut Encoder) {
         let s = &self.stats;
-        s.prune(&self.manager.active().load());
+        s.prune();
         let get = |c: &std::sync::atomic::AtomicU64| c.load(Ordering::Relaxed) as f64;
         let one = |enc: &mut Encoder, name: &str, help: &str, kind: Type, v: f64| {
             enc.family(name, help, kind);
@@ -397,8 +409,9 @@ impl Backend for DaemonBackend {
             Type::Gauge,
             self.manager.revision() as f64,
         );
-        let total = s.connections.load(Ordering::Relaxed);
-        let tcp = s.tcp_connections.load(Ordering::Relaxed);
+        // One counter per listener, each incremented before it is
+        // decremented by the same task, so neither goes below zero.
+        let open = |c: &std::sync::atomic::AtomicI64| c.load(Ordering::Relaxed).max(0) as f64;
         enc.family(
             "shrike_connector_connections",
             "Open connector connections, by listener.",
@@ -407,12 +420,12 @@ impl Backend for DaemonBackend {
         enc.sample(
             "shrike_connector_connections",
             &[("kind", "tcp")],
-            tcp as f64,
+            open(&s.tcp_connections),
         );
         enc.sample(
             "shrike_connector_connections",
             &[("kind", "unix")],
-            (total - tcp) as f64,
+            open(&s.unix_connections),
         );
         one(
             enc,

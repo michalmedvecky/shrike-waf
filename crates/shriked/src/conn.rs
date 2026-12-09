@@ -129,10 +129,10 @@ pub(crate) async fn serve<S>(
 ) where
     S: AsyncRead + AsyncWrite + Send + 'static,
 {
-    shared.stats.connections.fetch_add(1, Ordering::Relaxed);
-    if listener == "tcp" {
-        shared.stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
-    }
+    shared
+        .stats
+        .connections_of(listener)
+        .fetch_add(1, Ordering::Relaxed);
     let (rd, wr) = tokio::io::split(io);
     let (out, out_rx) = mpsc::channel::<Vec<u8>>(WRITE_QUEUE);
     let writer = tokio::spawn(write_loop(wr, out_rx, shared.limits.frame_timeout));
@@ -202,10 +202,10 @@ pub(crate) async fn serve<S>(
     {
         writer.abort();
     }
-    shared.stats.connections.fetch_sub(1, Ordering::Relaxed);
-    if listener == "tcp" {
-        shared.stats.tcp_connections.fetch_sub(1, Ordering::Relaxed);
-    }
+    shared
+        .stats
+        .connections_of(listener)
+        .fetch_sub(1, Ordering::Relaxed);
 }
 
 /// Writes queued frames. A write that makes no progress for `stall` (the

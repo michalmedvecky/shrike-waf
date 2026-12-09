@@ -3,10 +3,10 @@
 
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Bytes of randomness in a generated token (spec 6.2: 256 bits).
 const TOKEN_BYTES: usize = 32;
@@ -82,9 +82,19 @@ pub fn load_or_create_token(path: &Path) -> Result<String, String> {
 
 fn read_token(path: &Path) -> std::io::Result<String> {
     let mut text = String::new();
-    std::fs::File::open(path)?
-        .take(MAX_TOKEN_FILE + 1)
-        .read_to_string(&mut text)?;
+    let file = std::fs::File::open(path)?;
+    let mode = file.metadata()?.permissions().mode();
+    if mode & 0o077 != 0 {
+        // Spec 6.2 writes the token 0600 and does not say to refuse a file
+        // an operator made; refusing would stop a running install on
+        // upgrade, so this is a loud error in the log instead.
+        tracing::error!(
+            file = %path.display(),
+            mode = format!("{:o}", mode & 0o777),
+            "api.token_file is readable by other users, so they can use the admin API; run chmod 600 on it"
+        );
+    }
+    file.take(MAX_TOKEN_FILE + 1).read_to_string(&mut text)?;
     if text.len() as u64 > MAX_TOKEN_FILE {
         return Err(std::io::Error::other("the file is larger than 4096 bytes"));
     }
@@ -103,6 +113,7 @@ fn read_token(path: &Path) -> std::io::Result<String> {
 }
 
 /// Compares in time that depends only on the lengths, not the contents.
+/// The length is not secret: a generated token is always 64 hex digits.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     let mut diff = u8::from(a.len() != b.len());
     for i in 0..a.len().max(b.len()) {
@@ -129,6 +140,8 @@ pub(crate) fn bearer(value: &[u8]) -> Option<&[u8]> {
 #[derive(Debug)]
 pub(crate) struct RateLimit {
     state: Mutex<(f64, Instant)>,
+    /// Refusals not logged yet, and when the last log line was written.
+    refused: Mutex<(u64, Option<Instant>)>,
 }
 
 const BUCKET: f64 = 10.0;
@@ -138,12 +151,32 @@ impl RateLimit {
     pub(crate) fn new() -> Self {
         RateLimit {
             state: Mutex::new((BUCKET, Instant::now())),
+            refused: Mutex::new((0, None)),
         }
     }
 
     /// Takes one token; `false` when the bucket is empty.
     pub(crate) fn take(&self) -> bool {
         self.take_at(Instant::now())
+    }
+
+    /// Counts one refusal. Returns the refusals to log (this one
+    /// included) at most once per second, else `None`.
+    pub(crate) fn note_refused(&self) -> Option<u64> {
+        self.note_refused_at(Instant::now())
+    }
+
+    fn note_refused_at(&self, now: Instant) -> Option<u64> {
+        let mut r = self.refused.lock().unwrap_or_else(|e| e.into_inner());
+        r.0 += 1;
+        if r.1
+            .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+        {
+            return None;
+        }
+        let n = r.0;
+        *r = (0, Some(now));
+        Some(n)
     }
 
     fn take_at(&self, now: Instant) -> bool {
@@ -192,7 +225,17 @@ pub(crate) fn check_host(host: Option<&[u8]>, listen: SocketAddr) -> Option<Stri
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn refusals_are_reported_at_most_once_per_second() {
+        let r = RateLimit::new();
+        let t0 = Instant::now();
+        assert_eq!(r.note_refused_at(t0), Some(1));
+        for _ in 0..1000 {
+            assert_eq!(r.note_refused_at(t0 + Duration::from_millis(500)), None);
+        }
+        assert_eq!(r.note_refused_at(t0 + Duration::from_secs(1)), Some(1001));
+    }
 
     #[test]
     fn token_is_generated_once_with_mode_0600() {

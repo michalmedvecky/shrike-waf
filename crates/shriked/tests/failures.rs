@@ -64,14 +64,8 @@ async fn slow_engine_gets_the_fail_mode_at_the_deadline() {
         "{v:?}"
     );
     let s = d.daemon().stats();
-    assert_eq!(s.failures_deadline.load(Ordering::Relaxed), 2);
-    assert_eq!(
-        (
-            s.fail_open.load(Ordering::Relaxed),
-            s.fail_closed.load(Ordering::Relaxed)
-        ),
-        (1, 1)
-    );
+    assert_eq!(s.failures("deadline"), 2);
+    assert_eq!((s.requests("fail_open"), s.requests("fail_closed")), (1, 1));
     d.stop().await;
 }
 
@@ -93,7 +87,7 @@ async fn many_slow_streams_all_answer_at_the_deadline() {
         "{:?}",
         t.elapsed()
     );
-    assert_eq!(d.daemon().stats().fail_open.load(Ordering::Relaxed), 500);
+    assert_eq!(d.daemon().stats().requests("fail_open"), 500);
     d.stop().await;
 }
 
@@ -139,7 +133,7 @@ async fn panicking_engine_gets_the_fail_mode_and_the_daemon_stays_up() {
         t.await.unwrap();
     }
     let s = d.daemon().stats();
-    assert_eq!(s.failures_engine_error.load(Ordering::Relaxed), 400);
+    assert_eq!(s.failures("engine_error"), 400);
     // Still serving after the panics, on a new connection too.
     d.write("a.yaml", &site("{verdict: block}", ""));
     d.daemon().reload().await.unwrap();

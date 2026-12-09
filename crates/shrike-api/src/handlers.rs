@@ -1,6 +1,7 @@
 //! Request handling: the forgery checks, authentication, routing, and one
 //! function per operation of C3 (except the event operations, W7).
 
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ use tokio::io::AsyncWriteExt;
 
 use crate::artifacts::{MAX_UPLOAD_BYTES, Meta};
 use crate::auth::{bearer, check_host, constant_time_eq, hex};
-use crate::backend::{Kind, Stored, WriteError, WriteResult};
+use crate::backend::{Kind, Operation, Precondition, Stored, WriteError, WriteResult};
 use crate::metrics::{self, Encoder};
 use crate::problem::{Problem, ProblemType};
 use crate::process;
@@ -34,14 +35,21 @@ type Resp = Response<Full<Bytes>>;
 type Result<T> = std::result::Result<T, Problem>;
 
 /// Handles one request. Never fails: every error is a problem response.
-pub(crate) async fn handle(st: Arc<State>, req: Request<Incoming>) -> Resp {
-    match route(&st, req).await {
+pub(crate) async fn handle(st: Arc<State>, req: Request<Incoming>, peer: SocketAddr) -> Resp {
+    match route(&st, req, peer).await {
         Ok(r) => r,
         Err(p) => problem(&p),
     }
 }
 
 // --- Responses --------------------------------------------------------------
+
+/// `204`: no body and no `Content-Type`.
+fn no_content() -> Resp {
+    let mut r = Response::new(Full::new(Bytes::new()));
+    *r.status_mut() = StatusCode::NO_CONTENT;
+    r
+}
 
 fn response(status: u16, content_type: &str, body: Vec<u8>) -> Resp {
     let mut r = Response::new(Full::new(Bytes::from(body)));
@@ -141,6 +149,9 @@ fn write_error(e: WriteError) -> Problem {
                 ),
             )
             .with("referrers", list)
+        }
+        WriteError::PreconditionFailed(detail) => {
+            Problem::new(ProblemType::PreconditionFailed, detail)
         }
         WriteError::Internal(detail) => Problem::internal(detail),
     }
@@ -375,28 +386,35 @@ fn if_none_match(req: &Request<Incoming>) -> Result<bool> {
     }
 }
 
-/// Checks `If-Match` against the current resource.
-fn check_if_match(cond: &IfMatch, current: Option<&Stored>, what: &str) -> Result<()> {
+/// Checks `If-None-Match: *` (`create_only`) and `If-Match` against the
+/// current resource; `Err` is the `412` detail. Runs inside the backend's
+/// write lock, as a [`Precondition`].
+fn check_preconditions(
+    cond: &IfMatch,
+    create_only: bool,
+    current: Option<&Value>,
+    what: &str,
+) -> std::result::Result<(), String> {
+    if create_only && current.is_some() {
+        return Err(format!(
+            "{what} already exists; import it or choose another name"
+        ));
+    }
     let ok = match (cond, current) {
         (IfMatch::Absent, _) => true,
         (IfMatch::Any, c) => c.is_some(),
         (IfMatch::Tags(_), None) => false,
-        (IfMatch::Tags(tags), Some(c)) => {
-            let e = etag(&c.value);
-            tags.contains(&e)
-        }
+        (IfMatch::Tags(tags), Some(c)) => tags.contains(&etag(c)),
     };
     if ok {
         Ok(())
     } else if current.is_none() {
-        Err(Problem::new(
-            ProblemType::PreconditionFailed,
-            format!("{what} does not exist, so If-Match cannot match; read it again and retry"),
+        Err(format!(
+            "{what} does not exist, so If-Match cannot match; read it again and retry"
         ))
     } else {
-        Err(Problem::new(
-            ProblemType::PreconditionFailed,
-            format!("{what} has changed since it was read; read it again and retry"),
+        Err(format!(
+            "{what} has changed since it was read; read it again and retry"
         ))
     }
 }
@@ -526,7 +544,11 @@ fn forgery_check(st: &State, req: &Request<Incoming>) -> Result<()> {
     Ok(())
 }
 
-fn authenticate(st: &State, req: &Request<Incoming>) -> Result<()> {
+/// Checks the bearer token. Failures are logged with the peer address so
+/// an operator can find the client; refusals by the rate limit are logged
+/// at most once per second, with their count, so a client cannot flood
+/// the log.
+fn authenticate(st: &State, req: &Request<Incoming>, peer: SocketAddr) -> Result<()> {
     let Auth::Token(token) = &st.auth else {
         return Ok(());
     };
@@ -539,14 +561,20 @@ fn authenticate(st: &State, req: &Request<Incoming>) -> Result<()> {
         return Ok(());
     }
     if !st.limiter.take() {
-        tracing::warn!("admin API: failed authentication rate limited");
+        if let Some(refused) = st.limiter.note_refused() {
+            tracing::warn!(
+                peer = %peer,
+                refused,
+                "admin API: failed authentication rate limited"
+            );
+        }
         return Err(Problem::new(
             ProblemType::RateLimited,
             "too many failed authentication attempts; retry after 1 second",
         )
         .header("retry-after", "1"));
     }
-    tracing::warn!("admin API: failed authentication");
+    tracing::warn!(peer = %peer, "admin API: failed authentication");
     Err(Problem::new(
         ProblemType::Unauthorized,
         "missing or invalid bearer token: send Authorization: Bearer <token> with the token from api.token_file",
@@ -554,12 +582,12 @@ fn authenticate(st: &State, req: &Request<Incoming>) -> Result<()> {
     .header("www-authenticate", "Bearer"))
 }
 
-async fn route(st: &Arc<State>, req: Request<Incoming>) -> Result<Resp> {
+async fn route(st: &Arc<State>, req: Request<Incoming>, peer: SocketAddr) -> Result<Resp> {
     forgery_check(st, &req)?;
     let path = req.uri().path().to_owned();
     let public = st.metrics_public && (path == "/healthz" || path == "/metrics");
     if !public {
-        authenticate(st, &req)?;
+        authenticate(st, &req, peer)?;
     }
     let q = Query::parse(req.uri().query())?;
     let segs: Vec<&str> = path.strip_prefix('/').unwrap_or("").split('/').collect();
@@ -572,7 +600,8 @@ async fn route(st: &Arc<State>, req: Request<Incoming>) -> Result<Resp> {
         }
         ["metrics"] => {
             allow(&m, &[M::GET])?;
-            Ok(metrics_text(st, &q))
+            q.only(&[])?;
+            metrics_text(st).await
         }
         ["v1", "status"] => {
             allow(&m, &[M::GET])?;
@@ -611,7 +640,6 @@ async fn route(st: &Arc<State>, req: Request<Incoming>) -> Result<Resp> {
             allow(&m, &[M::POST])?;
             q.only(&["dry_run"])?;
             let dry = q.dry_run()?;
-            let _w = st.writes.lock().await;
             let b = Arc::clone(&st.backend);
             let r = blocking(move || b.reload(dry))
                 .await?
@@ -652,7 +680,6 @@ async fn route(st: &Arc<State>, req: Request<Incoming>) -> Result<Resp> {
             q.only(&["dry_run"])?;
             let n = revision_param(n)?;
             let dry = q.dry_run()?;
-            let _w = st.writes.lock().await;
             let b = Arc::clone(&st.backend);
             let r = blocking(move || b.rollback(n, dry))
                 .await?
@@ -763,15 +790,22 @@ fn healthz(st: &State, q: &Query) -> Resp {
     }
 }
 
-fn metrics_text(st: &State, q: &Query) -> Resp {
-    if let Err(p) = q.only(&[]) {
-        return problem(&p);
-    }
-    let mut enc = Encoder::new();
-    st.backend.metrics(&mut enc);
-    st.registry.encode(&mut enc);
-    process::encode(&mut enc);
-    response(200, metrics::CONTENT_TYPE, enc.finish().into_bytes())
+/// Off the runtime: the backend takes the configuration lock (held during
+/// a reload or write) and asks each engine for its health, and on Linux
+/// the process metrics read /proc. None of that may park a worker thread
+/// that also serves connector streams.
+async fn metrics_text(st: &State) -> Result<Resp> {
+    let backend = Arc::clone(&st.backend);
+    let registry = Arc::clone(&st.registry);
+    let text = blocking(move || {
+        let mut enc = Encoder::new();
+        backend.metrics(&mut enc);
+        registry.encode(&mut enc);
+        process::encode(&mut enc);
+        enc.finish()
+    })
+    .await?;
+    Ok(response(200, metrics::CONTENT_TYPE, text.into_bytes()))
 }
 
 // --- Engines ----------------------------------------------------------------
@@ -857,20 +891,18 @@ async fn put_resource(
         ));
     }
     let what = format!("{kind} {name:?}");
-    let _w = st.writes.lock().await;
-    let cur = current(st, kind, &name).await?;
-    if create_only && cur.is_some() {
-        return Err(Problem::new(
-            ProblemType::PreconditionFailed,
-            format!("{what} already exists; import it or choose another name"),
-        ));
-    }
-    check_if_match(&cond, cur.as_ref(), &what)?;
+    let pre: Precondition =
+        Box::new(move |cur| check_preconditions(&cond, create_only, cur, &what));
     let b = Arc::clone(&st.backend);
-    let (result, stored) = blocking(move || b.put(body, dry))
+    let (result, stored) = blocking(move || b.put(body, dry, pre))
         .await?
         .map_err(write_error)?;
-    let status = if cur.is_none() { 201 } else { 200 };
+    // A resource that did not exist is always reported as created.
+    let created = result
+        .changes
+        .iter()
+        .any(|c| c.kind == kind && c.name == name && c.operation == Operation::Created);
+    let status = if created { 201 } else { 200 };
     Ok(with_etag(
         json_response(status, &write_result(&result)),
         &etag(&stored),
@@ -887,13 +919,9 @@ async fn delete_resource(
     let dry = q.dry_run()?;
     let cond = if_match(req)?;
     let what = format!("{kind} {name:?}");
-    let _w = st.writes.lock().await;
-    let Some(cur) = current(st, kind, &name).await? else {
-        return Err(Problem::not_found(format!("{what} does not exist")));
-    };
-    check_if_match(&cond, Some(&cur), &what)?;
+    let pre: Precondition = Box::new(move |cur| check_preconditions(&cond, false, cur, &what));
     let b = Arc::clone(&st.backend);
-    let r = blocking(move || b.delete(kind, &name, dry))
+    let r = blocking(move || b.delete(kind, &name, dry, pre))
         .await?
         .map_err(write_error)?;
     Ok(json_response(200, &write_result(&r)))
@@ -932,12 +960,45 @@ async fn patch_mode(
         }
     };
     let what = format!("Policy {name:?}");
-    let _w = st.writes.lock().await;
-    let Some(cur) = current(st, Kind::Policy, &name).await? else {
-        return Err(Problem::not_found(format!("{what} does not exist")));
-    };
-    check_if_match(&cond, Some(&cur), &what)?;
-    let mut policy = cur.value.clone();
+    // Read, change one entry, write back if the Policy is still what was
+    // read (checked under the backend's write lock). A concurrent change
+    // in between makes the write fail; the next round reads it again, and
+    // answers 412 if the client's If-Match no longer matches.
+    for _ in 0..ATTEMPTS {
+        let Some(cur) = current(st, Kind::Policy, &name).await? else {
+            return Err(Problem::not_found(format!("{what} does not exist")));
+        };
+        check_preconditions(&cond, false, Some(&cur.value), &what)
+            .map_err(|d| Problem::new(ProblemType::PreconditionFailed, d))?;
+        let policy = with_mode(cur.value.clone(), &config, &mode, &what)?;
+        let seen = etag(&cur.value);
+        let pre: Precondition = Box::new(move |now| match now {
+            Some(v) if etag(v) == seen => Ok(()),
+            _ => Err(String::new()),
+        });
+        let b = Arc::clone(&st.backend);
+        match blocking(move || b.put(policy, dry, pre)).await? {
+            Err(WriteError::PreconditionFailed(_)) => continue,
+            r => {
+                let (result, stored) = r.map_err(write_error)?;
+                return Ok(with_etag(
+                    json_response(200, &write_result(&result)),
+                    &etag(&stored),
+                ));
+            }
+        }
+    }
+    Err(Problem::new(
+        ProblemType::PreconditionFailed,
+        format!("{what} kept changing while this request tried to update it; retry"),
+    ))
+}
+
+/// Rounds of read and conditional write in `PATCH` before giving up.
+const ATTEMPTS: usize = 3;
+
+/// `policy` with the mode of its entry for `config` set to `mode`.
+fn with_mode(mut policy: Value, config: &str, mode: &str, what: &str) -> Result<Value> {
     let entries = policy
         .get_mut("engines")
         .and_then(Value::as_array_mut)
@@ -948,7 +1009,7 @@ async fn patch_mode(
         .collect();
     let Some(entry) = entries
         .iter_mut()
-        .find(|e| e.get("config").and_then(Value::as_str) == Some(config.as_str()))
+        .find(|e| e.get("config").and_then(Value::as_str) == Some(config))
     else {
         return Err(Problem::not_found(format!(
             "{what} has no entry for config {config:?}; entries: {}",
@@ -960,16 +1021,9 @@ async fn patch_mode(
         )));
     };
     if let Value::Object(e) = entry {
-        e.insert("mode".into(), Value::String(mode));
+        e.insert("mode".into(), Value::String(mode.to_owned()));
     }
-    let b = Arc::clone(&st.backend);
-    let (result, stored) = blocking(move || b.put(policy, dry))
-        .await?
-        .map_err(write_error)?;
-    Ok(with_etag(
-        json_response(200, &write_result(&result)),
-        &etag(&stored),
-    ))
+    Ok(policy)
 }
 
 async fn apply(st: &State, q: &Query, req: Request<Incoming>) -> Result<Resp> {
@@ -995,7 +1049,6 @@ async fn apply(st: &State, q: &Query, req: Request<Incoming>) -> Result<Resp> {
         Some(Value::Array(a)) => a,
         Some(_) => return Err(invalid("/resources", "resources must be an array")),
     };
-    let _w = st.writes.lock().await;
     let b = Arc::clone(&st.backend);
     let r = blocking(move || b.apply(resources, dry))
         .await?
@@ -1103,7 +1156,7 @@ async fn delete_artifact(st: &State, r: ArtifactRef) -> Result<Resp> {
     .await?
     .map_err(|e| Problem::internal(format!("cannot delete artifact {shown}: {e}")))?;
     outcome?;
-    Ok(response(204, "application/json", Vec::new()))
+    Ok(no_content())
 }
 
 async fn upload_artifact(st: &State, req: Request<Incoming>) -> Result<Resp> {

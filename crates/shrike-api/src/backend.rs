@@ -175,9 +175,19 @@ pub enum WriteError {
         /// The referrers.
         referrers: Vec<(Kind, String)>,
     },
+    /// `412 precondition-failed`: the [`Precondition`] rejected the
+    /// current resource, with its reason.
+    PreconditionFailed(String),
     /// `500 internal-error`, with the detail.
     Internal(String),
 }
+
+/// Decides whether a write may go ahead, given the current resource as
+/// `get` returns it (`None` when there is none); `Err` is the reason for a
+/// `412`. The backend calls it under the same lock as the write, so the
+/// resource cannot change in between (`If-Match`, `If-None-Match`), even
+/// when the client has gone away and the write finishes without it.
+pub type Precondition = Box<dyn FnOnce(Option<&Value>) -> Result<(), String> + Send>;
 
 /// A registered engine kind (C3 `Engine`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -192,9 +202,8 @@ pub struct Engine {
 ///
 /// Methods that change or read the configuration may block (they take the
 /// configuration lock, and writes build engines): the server calls them on
-/// the blocking thread pool. The server serialises writes and checks
-/// `If-Match` before calling a write method, so implementations need no
-/// concurrency control of their own beyond being thread-safe.
+/// the blocking thread pool. Implementations must evaluate a write's
+/// [`Precondition`] and perform the write under one lock.
 pub trait Backend: Send + Sync + 'static {
     /// `GET /v1/status`, in the C3 `Status` shape.
     fn status(&self) -> Value;
@@ -219,15 +228,27 @@ pub trait Backend: Send + Sync + 'static {
     /// `kind` and `name` the server has checked). Returns the result and
     /// the stored form, which is what a following `get` returns (also for
     /// a dry run, as it would be stored).
-    fn put(&self, body: Value, dry_run: bool) -> Result<(WriteResult, Value), WriteError>;
+    fn put(
+        &self,
+        body: Value,
+        dry_run: bool,
+        precondition: Precondition,
+    ) -> Result<(WriteResult, Value), WriteError>;
 
     /// Creates or replaces several resources as one change set (`POST
     /// /v1/apply`). Validation paths point into the request body
     /// (`/resources/<i>/...`).
     fn apply(&self, resources: Vec<Value>, dry_run: bool) -> Result<WriteResult, WriteError>;
 
-    /// Deletes one api-origin resource.
-    fn delete(&self, kind: Kind, name: &str, dry_run: bool) -> Result<WriteResult, WriteError>;
+    /// Deletes one api-origin resource. A missing resource is
+    /// `NotFound` before the precondition is asked.
+    fn delete(
+        &self,
+        kind: Kind,
+        name: &str,
+        dry_run: bool,
+        precondition: Precondition,
+    ) -> Result<WriteResult, WriteError>;
 
     /// Re-reads the resource files.
     fn reload(&self, dry_run: bool) -> Result<WriteResult, WriteError>;

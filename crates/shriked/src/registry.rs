@@ -13,6 +13,8 @@ use std::sync::Arc;
 
 use shrike_api::metrics::EngineMetrics;
 
+use crate::stats::Stats;
+
 use shrike_core::{
     Artifact, ArtifactRef, ArtifactStore, Counter, EngineDeps, EngineFactory, Gauge, Histogram,
     MetricsError, MetricsRegistry, StateStore, StoreError, is_valid_engine_kind,
@@ -23,7 +25,7 @@ use shrike_core::{
 #[derive(Clone, Default)]
 pub struct Registry {
     factories: BTreeMap<&'static str, Arc<dyn EngineFactory>>,
-    metrics: Option<Arc<shrike_api::metrics::Registry>>,
+    stats: Option<Arc<Stats>>,
 }
 
 impl fmt::Debug for Registry {
@@ -63,17 +65,23 @@ impl Registry {
         Ok(())
     }
 
-    /// Engine instances built from now on register their metrics in
-    /// `metrics`. Without it, their series are dropped.
-    pub fn with_metrics(mut self, metrics: Arc<shrike_api::metrics::Registry>) -> Self {
-        self.metrics = Some(metrics);
+    /// Engine instances built from now on register their metrics in the
+    /// registry of `stats`, and activated Sites get their series there.
+    /// Without it, engine series are dropped.
+    pub fn with_stats(mut self, stats: Arc<Stats>) -> Self {
+        self.stats = Some(stats);
         self
+    }
+
+    /// The daemon's counters, if given.
+    pub(crate) fn stats(&self) -> Option<&Arc<Stats>> {
+        self.stats.as_ref()
     }
 
     /// The dependencies for building engine config `config` of kind `kind`.
     pub(crate) fn deps(&self, config: &str, kind: &str) -> EngineDeps {
-        let metrics: Arc<dyn MetricsRegistry> = match &self.metrics {
-            Some(m) => Arc::new(EngineMetrics::new(Arc::clone(m), kind, config)),
+        let metrics: Arc<dyn MetricsRegistry> = match &self.stats {
+            Some(s) => Arc::new(EngineMetrics::new(Arc::clone(s.registry()), kind, config)),
             None => Arc::new(NoMetrics),
         };
         EngineDeps {

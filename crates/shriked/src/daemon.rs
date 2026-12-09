@@ -87,7 +87,7 @@ impl Daemon {
         // Engine instances register their series in the registry the
         // metrics endpoint reads (W6).
         let stats = Arc::new(Stats::new(Arc::new(shrike_api::metrics::Registry::new())));
-        let registry = registry.with_metrics(Arc::clone(stats.registry()));
+        let registry = registry.with_stats(Arc::clone(&stats));
         let manager = tokio::task::spawn_blocking(move || {
             ConfigManager::open(&state_dir, &resources_dir, registry, defaults)
         })

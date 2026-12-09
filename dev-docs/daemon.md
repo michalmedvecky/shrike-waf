@@ -166,15 +166,20 @@ trait over `ConfigManager`, `Stats`, `Connections` and the engine registry.
 Metric series follow the lifetime of what they describe. `registry.rs`
 hands each engine instance an `EngineMetrics` scoped to its kind and
 config. `stats.rs` keeps per-site series (requests, durations, failures,
-decisions per policy entry) in a cache keyed by `Site` instance; a rebuilt
-Site takes over the series of the one it replaces, a removed Site's series
-are dropped at the next scrape after its last transaction. The request
-path records them in one call, `Stats::record`, at the end of each
-transaction; it takes no lock except on a Site instance's first
-transaction.
+decisions per policy entry) in a table keyed by `Site` instance. The
+manager calls `Stats::activate` with the new Sites before it publishes
+them, so the series exist (at zero) before the first transaction. A
+rebuilt Site registers the same labels while the instance it replaces still
+holds them, so its counters continue; a removed Site's series are dropped at
+the next activation or scrape after its last transaction. The request path
+records them in one call, `Stats::record`, at the end of each transaction:
+an `ArcSwap` load and a hash lookup by pointer, no lock. Measured on the dev
+VM (`stats::bench`, release build): about 90 ns per call on one thread; with
+four threads on one Site the shared series cache lines dominate (about
+0.9 us per call).
 
-API writes are serialised by one lock in `shrike-api`, so an `If-Match`
-check and the write it guards are atomic with respect to other API writes.
-A `SIGHUP` reload is not under that lock: a write can still be computed
-against a configuration a concurrent reload replaces, and the manager's own
-lock keeps the result consistent.
+API writes check `If-Match` and `If-None-Match` inside the manager's lock
+(`ConfigManager::put_if`, `delete_if`), so the check and the write are one
+step for every writer, including a client that disconnected meanwhile. A
+`SIGHUP` reload re-merges the api-origin resources unchanged, so it cannot
+overwrite an API write.
