@@ -236,8 +236,15 @@ infra() {
     tofu -chdir="$d" init -backend=false -input=false -lockfile=readonly >/dev/null
     tofu -chdir="$d" fmt -check -recursive -diff
     tofu -chdir="$d" validate
-    sh -n scripts/infra
-    if command -v shellcheck >/dev/null; then shellcheck scripts/infra; fi
+    lab="labs/benign/setup labs/benign/record labs/benign/failopen-check labs/benign/shopdb-init.sh"
+    for f in scripts/infra $lab; do sh -n "$f"; done
+    # shellcheck disable=SC2086 # a word list
+    if command -v shellcheck >/dev/null; then shellcheck scripts/infra $lab; fi
+    python3 -I - labs/benign/summarize labs/benign/personas/*.py <<'PY'
+import sys
+for f in sys.argv[1:]:
+    compile(open(f, encoding="utf-8").read(), f, "exec")
+PY
 }
 
 FUZZ_TARGETS="decode roundtrip normalise_request normalise_json normalise_multipart"

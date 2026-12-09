@@ -16,13 +16,15 @@ variable `run` picks what it creates.
 Every run has its own private network (`10.68.0.0/16`), its own SSH key
 entry (`~/.ssh/shrike_agents_ed25519.pub` by default) and its own Hetzner
 Cloud Firewalls. Every resource carries the labels `shrike-run=<run>` and
-`shrike-created=<unix time>`. Images are Ubuntu 24.04, location `nbg1`
-(variable `location`).
+`shrike-created=<unix time>`. Images are Ubuntu 24.04 (variable `image`),
+except the benign lab, which runs Debian 12 (`benign_image`) because the
+internal capture packages are built for it; location `nbg1` (variable
+`location`).
 
 | Run | Servers | Public address | Used for |
 | --- | --- | --- | --- |
 | `gate` | `shrike-ref-a`, `shrike-ref-b`: CCX33 (8 dedicated vCPU, AVX2, 32 GB) | IPv4, SSH only | W9 gate run (spec 11.4): nginx and `shriked` on ref-a, load generator and stub upstream on ref-b; benchmark traffic over the private network |
-| `benign` | `shrike-benign`: CCX33 (`benign_server_type`) | IPv4, SSH only; outbound internet | Benign traffic lab (X13, #53) |
+| `benign` | `shrike-benign`: CCX33 (`benign_server_type`), Debian 12 | IPv4, SSH only; outbound internet | Benign traffic lab and capture build (X13 #53, X9 #27; [labs/benign](../../labs/benign/README.md)) |
 | `attack` | `shrike-lab`: CX33 (shared 4 vCPU, 8 GB); `shrike-bastion`: CX23 (cheapest) | lab: **none**; bastion: IPv4, SSH only | Attack lab (#22), reached through the bastion |
 
 No IPv6 anywhere. Inbound SSH is allowed only from `ssh_allowed_cidrs`,
@@ -107,7 +109,7 @@ scripts/infra ssh-config gate    # entries for ~/.ssh/config
 scripts/infra down gate --yes    # destroy
 
 scripts/infra run gate --yes     # up, scripts/bench ref, results, down
-scripts/infra run benign --yes   # up, record, upload to S3, down
+scripts/infra run benign --yes --duration 60m   # up, lab, record, export, upload, down
 scripts/infra run attack --yes
 ```
 
@@ -120,11 +122,19 @@ scripts/infra run attack --yes
   `dev-docs/bench-results/hetzner-ccx33-nbg1/<date>/` (or
   `SHRIKE_GATE_OUT`), with `infra.txt` naming the server types and
   location. About 30 minutes.
-- **`run benign` / `run attack`** record on the lab server (a placeholder
-  that only describes the host, until the recorders of X13 and #22 exist),
-  copy the recordings to `target/infra/<run>-<time>/` and upload them with
-  `rclone` to `s3://$S3_BUCKET/recordings/<run>/<time>/`. Credentials stay
-  on the laptop; the lab servers never hold them.
+- **`run benign`** installs the benign lab ([labs/benign](../../labs/benign/README.md))
+  with the internal capture packages from `SHRIKE_DEB_DIR` (default
+  `target/deb`), runs the personas for `--duration` (default `30m`, at
+  least `5m`) with a fail-open check halfway, exports the events, copies
+  everything to `target/infra/benign-<time>/` with a `summary.md`, and
+  uploads it with `rclone` to `s3://$S3_BUCKET/recordings/benign/<time>/`.
+  It fails (after the upload and the destroy) if the fail-open check
+  failed. About 15 minutes plus the duration.
+- **`run attack`** records on the lab server (a placeholder that only
+  describes the host, until the recorder of #22 exists), copies the
+  recordings to `target/infra/attack-<time>/` and uploads them to
+  `s3://$S3_BUCKET/recordings/attack/<time>/`.
+- Credentials stay on the laptop; the lab servers never hold them.
 - Every `run` destroys what it created through an exit trap, also when a
   step fails or on Ctrl-C. If the destroy itself fails it says so loudly;
   run `scripts/infra down <run> --yes`, then `scripts/infra reap`.
@@ -179,5 +189,5 @@ on the project.
 
 `scripts/check infra` (CI job `infra (OpenTofu)`) runs `tofu init
 -backend=false`, `tofu fmt -check` and `tofu validate`, plus a syntax check
-of `scripts/infra`. It needs no credentials and never talks to Hetzner. It
+of `scripts/infra` and the benign lab's scripts. It needs no credentials and never talks to Hetzner. It
 is not part of `scripts/check all`, which does not need OpenTofu.

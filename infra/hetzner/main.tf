@@ -19,15 +19,15 @@ locals {
   # traffic); the attack lab has none and is reached through the bastion.
   servers = {
     gate = {
-      "shrike-ref-a" = { type = var.ref_server_type, role = "ref", public = true, ip = cidrhost(local.subnet, 11) }
-      "shrike-ref-b" = { type = var.ref_server_type, role = "ref", public = true, ip = cidrhost(local.subnet, 12) }
+      "shrike-ref-a" = { type = var.ref_server_type, role = "ref", public = true, ip = cidrhost(local.subnet, 11), image = var.image }
+      "shrike-ref-b" = { type = var.ref_server_type, role = "ref", public = true, ip = cidrhost(local.subnet, 12), image = var.image }
     }
     benign = {
-      "shrike-benign" = { type = var.benign_server_type, role = "benign", public = true, ip = cidrhost(local.subnet, 21) }
+      "shrike-benign" = { type = var.benign_server_type, role = "benign", public = true, ip = cidrhost(local.subnet, 21), image = var.benign_image }
     }
     attack = {
-      "shrike-bastion" = { type = var.bastion_server_type, role = "bastion", public = true, ip = local.bastion_ip }
-      "shrike-lab"     = { type = var.attack_server_type, role = "attack", public = false, ip = cidrhost(local.subnet, 31) }
+      "shrike-bastion" = { type = var.bastion_server_type, role = "bastion", public = true, ip = local.bastion_ip, image = var.image }
+      "shrike-lab"     = { type = var.attack_server_type, role = "attack", public = false, ip = cidrhost(local.subnet, 31), image = var.image }
     }
   }[var.run]
 
@@ -107,7 +107,7 @@ resource "hcloud_server" "this" {
 
   name         = each.key
   server_type  = each.value.type
-  image        = var.image
+  image        = each.value.image
   location     = var.location
   ssh_keys     = [hcloud_ssh_key.agents.id]
   labels       = merge(local.labels, { "shrike-role" = each.value.role })

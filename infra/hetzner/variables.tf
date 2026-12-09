@@ -39,9 +39,15 @@ variable "location" {
 }
 
 variable "image" {
-  description = "Operating system image."
+  description = "Operating system image of every server except the benign lab (benign_image)."
   type        = string
   default     = "ubuntu-24.04"
+}
+
+variable "benign_image" {
+  description = "Image of the benign lab server: Debian 12, the release the internal capture packages are built for (labs/benign/README.md)."
+  type        = string
+  default     = "debian-12"
 }
 
 variable "ref_server_type" {

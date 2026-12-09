@@ -1,0 +1,82 @@
+#!/bin/sh
+# Fail-open check in the benign lab (README.md), run while the personas
+# send traffic: stops shriked, checks that every application keeps serving
+# through nginx, starts shriked again and checks that recording resumes.
+#
+# Usage (as root): ./failopen-check REPORT_FILE   (exit 0: PASS, 1: FAIL)
+set -eu
+report="${1:?usage: failopen-check REPORT_FILE}"
+HOSTS="wp git wiki cloud todo rest graphql www"
+PATHS="wp=/ git=/explore/repos wiki=/index.php?title=Main_Page cloud=/login todo=/api/v1/info rest=/products?limit=1 graphql=/healthz www=/"
+DOWN_S="${FAILOPEN_DOWN_S:-60}"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+path_of() { for p in $PATHS; do [ "${p%%=*}" = "$1" ] && echo "${p#*=}"; done; }
+metric() { curl -s -m 5 http://127.0.0.1:7480/metrics | awk -v m="$1" 'index($0, m) == 1 {s += $NF} END {print s + 0}'; }
+
+# Probes every host once a second for $2 seconds; lines "host code" to $1.
+probe() {
+    end=$(($(date +%s) + $2))
+    while [ "$(date +%s)" -lt "$end" ]; do
+        for h in $HOSTS; do
+            printf '%s %s\n' "$h" "$(curl -s -o /dev/null -m 10 -w '%{http_code}' -A 'lab-failopen-probe/1.0' "http://$h.lab.test$(path_of "$h")")" >>"$1"
+        done
+        sleep 1
+    done
+}
+
+# "host:code=count ..." summary of probe file $1.
+summary() { sort "$1" | uniq -c | awk '{printf "%s:%s=%s ", $2, $3, $1}'; }
+bad() { awk '$2 == "000" || $2 >= 500' "$1" | wc -l; }
+
+{
+    echo "fail-open check, $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+    echo "shriked stopped for ${DOWN_S} s while the personas run"
+} >"$report"
+
+probe "$tmp/before" 15
+t_stop="$(date -u +%Y-%m-%dT%H:%M:%S)"
+systemctl stop shriked
+health_down="$(curl -s -m 2 -o /dev/null -w '%{http_code}' http://127.0.0.1:7480/healthz || true)"
+probe "$tmp/down" "$DOWN_S"
+systemctl start shriked
+t_start="$(date -u +%Y-%m-%dT%H:%M:%S)"
+i=0
+until [ "$(curl -s -m 2 http://127.0.0.1:7480/healthz || true)" = ok ]; do
+    i=$((i + 1)); [ "$i" -le 30 ] || break; sleep 1
+done
+# nginx reconnects within 5 s (docs/install-internal-deb.md).
+sleep 6
+written0="$(metric shrike_events_written_total)"
+probe "$tmp/after" 20
+sleep 2
+written1="$(metric shrike_events_written_total)"
+conns="$(metric 'shrike_connector_connections{kind="unix"}')"
+allow="$(metric 'shrike_requests_total{site="default",action="allow"}')"
+probes_after="$(wc -l <"$tmp/after" | tr -d ' ')"
+
+# Requests nginx served while shriked was down, by status class (all
+# clients: personas and probes).
+down_log="$(awk -v a="$t_stop" -v b="$t_start" '{t = substr($1, 1, 19)} t >= a && t < b {c[substr($NF, 1, 1) "xx"]++; n++} END {for (k in c) printf "%s=%d ", k, c[k]; printf "total=%d", n}' /var/log/nginx/lab-access.log)"
+shrike_log="$(grep -c shrike /var/log/nginx/error.log 2>/dev/null || true)"
+
+result=PASS
+reasons=""
+[ "$health_down" != 200 ] || { result=FAIL; reasons="$reasons; shriked still answered while stopped"; }
+[ "$(bad "$tmp/down")" -le "$(bad "$tmp/before")" ] || { result=FAIL; reasons="$reasons; probes failed while shriked was down"; }
+[ "$conns" -ge 1 ] || { result=FAIL; reasons="$reasons; nginx did not reconnect"; }
+[ $((written1 - written0)) -ge "$probes_after" ] || { result=FAIL; reasons="$reasons; recording did not resume ($((written1 - written0)) events for $probes_after probes)"; }
+
+{
+    echo "probes before stop (15 s): $(summary "$tmp/before")"
+    echo "probes while stopped (${DOWN_S} s): $(summary "$tmp/down")"
+    echo "probes after restart (20 s): $(summary "$tmp/after")"
+    echo "admin API while stopped: HTTP $health_down"
+    echo "nginx requests while stopped (personas and probes): $down_log"
+    echo "after restart: connector connections $conns, requests allowed $allow, events written during the 20 s probe: $((written1 - written0)) (probes: $probes_after)"
+    echo "nginx error.log lines mentioning shrike: $shrike_log"
+    echo "result: $result${reasons}"
+} >>"$report"
+cat "$report"
+[ "$result" = PASS ]
