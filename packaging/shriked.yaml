@@ -1,0 +1,11 @@
+# shriked configuration (spec 6.2, contract C4 in dev-docs/contracts/
+# daemon-config.md). Every key not set here has its default. Unknown keys
+# stop the daemon. Changes take effect on `systemctl restart shriked`.
+#
+# This is the internal capture build (dev-docs/packaging.md). It records
+# every request in the local event store, redacted, within the store's
+# limits (1 GiB and 7 days by default), so that the benign lab and the
+# honeypot yield training data. Set clean_sample_ratio to 0.0 to record
+# only flagged requests, as the release package will.
+events:
+  clean_sample_ratio: 1.0

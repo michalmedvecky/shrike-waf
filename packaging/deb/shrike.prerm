@@ -1,0 +1,10 @@
+#!/bin/sh
+# prerm of the shrike package. Stops the daemon on removal; an upgrade
+# restarts it from postinst instead.
+set -e
+
+if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
+    deb-systemd-invoke stop shriked.service >/dev/null || true
+fi
+
+exit 0

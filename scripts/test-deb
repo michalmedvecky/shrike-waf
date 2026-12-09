@@ -1,0 +1,164 @@
+#!/bin/sh
+# Install test of the internal packages (dev-docs/packaging.md). Runs as root
+# on a disposable Debian 12 or 13 host with Debian's nginx installed and
+# nothing listening on 127.0.0.1:8081 and :8082.
+#
+# Usage: sudo scripts/test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
+#
+# Install, health, hardening score, a request through nginx to an upstream
+# recorded as an event, fail open with the daemon stopped, reinstall over
+# itself, upgrade (with the newer pair), purge, install again, purge.
+# Leaves the host as it found it, except the shrike user and group, which
+# purge keeps (Debian policy).
+set -eu
+
+[ "$#" -eq 2 ] || [ "$#" -eq 4 ] || { echo "usage: sudo scripts/test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]" >&2; exit 2; }
+[ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 2; }
+abs() { case "$1" in "" | /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+deb="$(abs "$1")" mod="$(abs "$2")"
+new_deb="$(abs "${3:-}")" new_mod="$(abs "${4:-}")"
+pkg="$(dpkg-deb -f "$mod" Package)"
+
+export DEBIAN_FRONTEND=noninteractive
+api=http://127.0.0.1:7480
+conf=/etc/nginx/conf.d/shrike-test.conf
+link=/etc/nginx/modules-enabled/50-mod-http-shrike.conf
+
+step() { echo "== $*"; }
+fail() { echo "FAIL: $*" >&2; exit 1; }
+cleanup() {
+    rm -f "$conf"
+    apt-get purge -y -q shrike "$pkg" >/dev/null 2>&1 || true
+    nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+}
+trap cleanup EXIT
+
+install_pair() {
+    apt-get install -y -q --allow-downgrades "$1" "$2" >/dev/null
+}
+
+wait_healthy() {
+    i=0
+    until [ "$(curl -s -o /dev/null -w '%{http_code}' "$api/healthz")" = 200 ]; do
+        i=$((i + 1))
+        [ "$i" -lt 50 ] || fail "healthz did not answer 200 within 5 s"
+        sleep 0.1
+    done
+}
+
+check_installed() {
+    systemctl is-active --quiet shriked || fail "shriked is not active"
+    wait_healthy
+    [ "$(stat -c '%U:%G %a' /etc/shrike/api-token)" = "shrike:shrike 600" ] || fail "api-token owner or mode"
+    [ "$(stat -c '%U:%G %a' /var/lib/shrike)" = "shrike:shrike 700" ] || fail "/var/lib/shrike owner or mode"
+    [ "$(stat -c '%U:%G %a' /etc/shrike)" = "root:shrike 750" ] || fail "/etc/shrike owner or mode"
+    [ "$(stat -c '%U:%G %a' /run/shrike/shriked.sock)" = "shrike:shrike 660" ] || fail "socket owner or mode"
+    id -nG www-data | grep -qw shrike || fail "www-data is not in the shrike group"
+}
+
+written() {
+    curl -s "$api/metrics" | sed -n 's/^shrike_events_written_total \([0-9]*\)$/\1/p'
+}
+
+# Sends a request with a fresh marker path through nginx to the upstream and
+# waits until the event store has committed one more event. (The event
+# endpoints of the API come with W7b; the export below checks the content.)
+# After a daemon restart the module reconnects with a backoff of up to 5 s
+# and lets requests pass uninspected meanwhile, so this tries for 15 s.
+request_recorded() {
+    i=0
+    while :; do
+        marker="/shrike-test-$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')"
+        before="$(written)"
+        body="$(curl -s -d 'name=value' "http://127.0.0.1:8081$marker")"
+        [ "$body" = upstream ] || fail "request through nginx answered '$body'"
+        sleep 0.5
+        [ "$(written)" -le "$before" ] || break
+        i=$((i + 1))
+        [ "$i" -lt 30 ] || fail "no event committed within 15 s"
+    done
+    echo "event committed for $marker"
+}
+
+# The export holds only events committed more than a minute ago (contract
+# C7), so this waits for that.
+exported() {
+    sleep 65
+    out="/var/lib/shrike/test-export-$$"
+    runuser -u shrike -- shriked events export --out "$out" --since 1h >/dev/null
+    zcat "$out/events.jsonl.gz" | grep -q "\"$1" || fail "$1 is not in the export"
+    rm -rf "$out"
+    echo "event for $1 exported"
+}
+
+step "install $(dpkg-deb -f "$deb" Version)"
+install_pair "$deb" "$mod"
+check_installed
+token="$(cat /etc/shrike/api-token)"
+
+step "hardening score"
+score="$(systemd-analyze security shriked.service 2>/dev/null | sed -n 's/.*Overall exposure level for shriked.service: \([0-9.]*\).*/\1/p')"
+echo "exposure $score"
+awk -v s="$score" 'BEGIN { exit !(s != "" && s <= 2.0) }' || fail "exposure $score is above 2.0"
+
+step "nginx with the module, request to an upstream"
+ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf "$link"
+cat >"$conf" <<'EOF'
+shrike on;
+server {
+    listen 127.0.0.1:8081;
+    location / { proxy_pass http://127.0.0.1:8082; }
+}
+server {
+    listen 127.0.0.1:8082;
+    shrike off;
+    location / { return 200 "upstream"; }
+}
+EOF
+nginx -t -q
+systemctl reload nginx
+sleep 1
+request_recorded
+exported "$marker"
+
+step "fail open with shriked stopped"
+systemctl stop shriked
+body="$(curl -s -m 2 "http://127.0.0.1:8081/fail-open")" || true
+[ "$body" = upstream ] || fail "with shriked stopped nginx answered '$body'"
+systemctl start shriked
+check_installed
+request_recorded
+
+step "reinstall over itself"
+dpkg -i "$deb" "$mod" >/dev/null
+check_installed
+[ "$(cat /etc/shrike/api-token)" = "$token" ] || fail "reinstall replaced the token"
+request_recorded
+
+if [ -n "$new_deb" ]; then
+    step "upgrade to $(dpkg-deb -f "$new_deb" Version)"
+    install_pair "$new_deb" "$new_mod"
+    check_installed
+    [ "$(dpkg-query -W -f '${Version}' shrike)" = "$(dpkg-deb -f "$new_deb" Version)" ] || fail "version after upgrade"
+    [ "$(cat /etc/shrike/api-token)" = "$token" ] || fail "upgrade replaced the token"
+    systemctl reload nginx
+    sleep 1
+    request_recorded
+fi
+
+step "purge"
+rm -f "$conf"
+apt-get purge -y -q shrike "$pkg" >/dev/null
+[ ! -e /etc/shrike ] || fail "/etc/shrike left after purge"
+[ ! -e /var/lib/shrike ] || fail "/var/lib/shrike left after purge"
+[ ! -L "$link" ] || fail "$link left after purge"
+! systemctl is-active --quiet shriked || fail "shriked still active after purge"
+nginx -t -q || fail "nginx configuration broken after purge"
+systemctl reload nginx
+
+step "install again after purge"
+install_pair "$deb" "$mod"
+check_installed
+[ "$(cat /etc/shrike/api-token)" != "$token" ] || fail "token survived the purge"
+
+step "all passed"

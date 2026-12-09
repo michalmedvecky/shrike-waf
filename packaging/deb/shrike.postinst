@@ -1,0 +1,63 @@
+#!/bin/sh
+# postinst of the shrike package (dev-docs/packaging.md).
+set -e
+
+if [ "$1" = configure ]; then
+    # The unprivileged user and group of the daemon (spec 6.1). Kept on
+    # purge, as Debian policy asks.
+    if ! getent passwd shrike >/dev/null; then
+        adduser --system --group --quiet --home /var/lib/shrike --no-create-home \
+            --gecos "Shrike WAF daemon" shrike
+    fi
+    # An existing login account named shrike (as on the dev VMs) is used as
+    # it is, with a warning: the daemon then runs as that account.
+    uid="$(id -u shrike)"
+    if [ "$uid" -ge 1000 ]; then
+        echo "shrike: warning: the user shrike (uid $uid) is a login account, not a system user; shriked runs as it" >&2
+    fi
+
+    # Configuration: readable by the daemon, writable by root only, not
+    # world-accessible (spec 12.1).
+    chown root:shrike /etc/shrike /etc/shrike/resources \
+        /etc/shrike/shriked.yaml /etc/shrike/resources/capture.yaml
+    chmod 0750 /etc/shrike /etc/shrike/resources
+    chmod 0640 /etc/shrike/shriked.yaml /etc/shrike/resources/capture.yaml
+
+    # The API token (spec 6.2): 256 random bits, hex, mode 0600, owned by
+    # the daemon. Created here because the unit keeps /etc read-only for the
+    # daemon. An existing token is kept.
+    if [ ! -e /etc/shrike/api-token ]; then
+        tmp=/etc/shrike/.api-token.new
+        rm -f "$tmp"
+        (umask 077 && od -An -tx1 -N32 /dev/urandom | tr -d ' \n' >"$tmp" && echo >>"$tmp")
+        chown shrike:shrike "$tmp"
+        mv "$tmp" /etc/shrike/api-token
+    fi
+
+    # State directory (systemd's StateDirectory also creates it).
+    install -d -o shrike -g shrike -m 0700 /var/lib/shrike
+fi
+
+# The systemd steps debhelper would generate: enable on first install, then
+# start, or restart on upgrade. Installing starts the daemon (spec 13.1).
+if [ "$1" = configure ] || [ "$1" = abort-upgrade ] || [ "$1" = abort-deconfigure ] || [ "$1" = abort-remove ]; then
+    deb-systemd-helper unmask shriked.service >/dev/null || true
+    if deb-systemd-helper --quiet was-enabled shriked.service; then
+        deb-systemd-helper enable shriked.service >/dev/null || true
+    else
+        deb-systemd-helper update-state shriked.service >/dev/null || true
+    fi
+    if [ -z "$2" ]; then
+        deb-systemd-helper enable shriked.service >/dev/null || true
+    fi
+    if [ -d /run/systemd/system ]; then
+        systemctl --system daemon-reload >/dev/null || true
+        if [ -n "$2" ]; then
+            deb-systemd-invoke restart shriked.service >/dev/null || true
+        else
+            deb-systemd-invoke start shriked.service >/dev/null || true
+        fi
+    fi
+fi
+
+exit 0

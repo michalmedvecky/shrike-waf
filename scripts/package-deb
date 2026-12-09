@@ -1,0 +1,180 @@
+#!/bin/sh
+# Builds the internal capture packages (dev-docs/packaging.md) on the Debian
+# release they are for: `shrike` (the daemon) and `shrike-nginx-<version>`
+# (the connector module for that release's nginx).
+#
+# Usage: scripts/package-deb [--version VERSION] [--out DIR]
+#
+# Runs on Debian 12 (bookworm, nginx 1.22.1) or Debian 13 (trixie, nginx
+# 1.26.3). Needs the pinned Rust toolchain (rustup), a C toolchain, clang
+# and libclang-dev (nginx bindings), libpcre2-dev, zlib1g-dev, libssl-dev
+# (nginx configure), curl and dpkg-dev. Writes the .deb files to DIR
+# (default target/deb). VERSION defaults to
+# <workspace version>~git<commit time>.<commit>, which sorts in commit order.
+#
+# Built with dpkg-deb from a staged tree, not debhelper: there is no
+# debian/ directory to keep, the Rust and nginx builds stay what
+# scripts/check runs, and the maintainer scripts in packaging/deb are the
+# whole install behaviour, readable in one place. W15 may move to debhelper.
+set -eu
+cd "$(dirname "$0")/.."
+
+version=""
+out="$PWD/target/deb"
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --version) version="${2:?--version needs a value}"; shift 2 ;;
+        --out) out="${2:?--out needs a directory}"; shift 2 ;;
+        *) echo "usage: scripts/package-deb [--version VERSION] [--out DIR]" >&2; exit 2 ;;
+    esac
+done
+
+# The nginx of each supported Debian release: version, tarball checksum
+# (the same file as Debian's orig tarball), the ABI Debian's nginx package
+# provides, the module signature of Debian's binary, and the configure
+# flags of `nginx -V` that are built in (dynamic modules and paths left
+# out: they do not change what a module is compiled against).
+# shellcheck disable=SC1091 # present on every Debian
+. /etc/os-release
+case "${VERSION_CODENAME:-}" in
+    bookworm)
+        NGINX_VERSION=1.22.1
+        NGINX_SHA256=9ebb333a9e82b952acd3e2b4aeb1d4ff6406f72491bab6cd9fe69f0dea737f31
+        NGINX_ABI=nginx-abi-1.22.1-7
+        NGINX_SIGNATURE=8,4,8,0011111111010111001111111111111111
+        NGINX_V3=""
+        ;;
+    trixie)
+        NGINX_VERSION=1.26.3
+        NGINX_SHA256=69ee2b237744036e61d24b836668aad3040dda461fe6f570f1787eab570c75aa
+        NGINX_ABI=nginx-abi-1.26.3-1
+        NGINX_SIGNATURE=8,4,8,0011111111010111011111111111111111
+        NGINX_V3="--with-http_v3_module"
+        ;;
+    *)
+        echo "scripts/package-deb builds on Debian 12 or 13, not on '${PRETTY_NAME:-unknown}'" >&2
+        exit 1
+        ;;
+esac
+NGINX_FLAGS="--with-compat --with-debug --with-pcre-jit --with-threads
+    --with-http_ssl_module --with-http_stub_status_module --with-http_realip_module
+    --with-http_auth_request_module --with-http_v2_module $NGINX_V3 --with-http_dav_module
+    --with-http_slice_module --with-http_addition_module --with-http_flv_module
+    --with-http_gunzip_module --with-http_gzip_static_module --with-http_mp4_module
+    --with-http_random_index_module --with-http_secure_link_module --with-http_sub_module
+    --with-mail_ssl_module --with-stream_ssl_module --with-stream_ssl_preread_module
+    --with-stream_realip_module"
+
+arch="$(dpkg --print-architecture)"
+if [ -z "$version" ]; then
+    base="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+    stamp="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd)"
+    version="$base~git$stamp.$(git rev-parse --short=10 HEAD)"
+fi
+
+# 1. The daemon. The `noop` feature (the default) stays on: the capture
+# build runs the no-op engine in detect mode until the ML engine exists
+# (dev-docs/packaging.md).
+cargo build --release --locked -p shriked
+shriked="$PWD/target/release/shriked"
+
+# 2. The module, against an nginx tree configured like Debian's nginx.
+tree_base="$PWD/target/nginx-deb"
+tarball="$tree_base/nginx-$NGINX_VERSION.tar.gz"
+mkdir -p "$tree_base"
+if [ ! -f "$tarball" ]; then
+    curl -fsSL --retry 3 -o "$tarball.part" "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
+    mv "$tarball.part" "$tarball"
+fi
+if ! echo "$NGINX_SHA256  $tarball" | sha256sum -c --status; then
+    echo "$tarball: checksum mismatch, removing it" >&2
+    rm -f "$tarball"
+    exit 1
+fi
+tree="$tree_base/$VERSION_CODENAME/nginx-$NGINX_VERSION"
+flags="$(printf '%s\n' "$NGINX_FLAGS" | xargs)" # one line, single spaces
+if [ "$(cat "$tree_base/$VERSION_CODENAME/flags" 2>/dev/null)" != "$flags" ] || [ ! -f "$tree/objs/Makefile" ]; then
+    rm -rf "${tree_base:?}/$VERSION_CODENAME"
+    mkdir -p "$tree_base/$VERSION_CODENAME"
+    tar -xzf "$tarball" -C "$tree_base/$VERSION_CODENAME"
+    # shellcheck disable=SC2086 # a word list
+    (cd "$tree" && ./configure $flags >../configure.log) ||
+        { tail -30 "$tree_base/$VERSION_CODENAME/configure.log" >&2; exit 1; }
+    printf '%s' "$flags" >"$tree_base/$VERSION_CODENAME/flags"
+fi
+NGINX_BUILD_DIR="$tree/objs" cargo build --release --locked \
+    --manifest-path connectors/nginx/Cargo.toml --target-dir "$tree_base/module"
+module="$tree_base/module/release/libngx_http_shrike_module.so"
+# nginx refuses a module whose signature differs from its own; check it here
+# rather than on the target.
+signature="$(grep -a -o '8,4,8,[01]*' "$module" | head -1)"
+if [ "$signature" != "$NGINX_SIGNATURE" ]; then
+    echo "module signature '$signature' differs from Debian's nginx '$NGINX_SIGNATURE'" >&2
+    exit 1
+fi
+
+# Depends on the C library: the newest symbol version the binary uses.
+glibc_min() {
+    objdump -T "$1" | sed -n 's/.*GLIBC_\([0-9][0-9.]*\).*/\1/p' | sort -t. -k1,1n -k2,2n | tail -1
+}
+
+stage="$PWD/target/deb-stage"
+rm -rf "$stage"
+mkdir -p "$out"
+
+# Writes DEBIAN/control and builds the package from $1 (staged root).
+build_deb() {
+    root="$1" name="$2" depends="$3" description="$4"
+    size="$(du -sk --exclude=DEBIAN "$root" | cut -f1)"
+    cat >"$root/DEBIAN/control" <<EOF
+Package: $name
+Version: $version
+Architecture: $arch
+Maintainer: Shrike developers <shrike-dev@invalid>
+Installed-Size: $size
+Depends: $depends
+Section: httpd
+Priority: optional
+Homepage: https://github.com/michalmedvecky/shrike-waf
+Description: $description
+EOF
+    for f in "$root"/DEBIAN/*; do
+        case "$f" in */control|*/conffiles) chmod 0644 "$f" ;; *) chmod 0755 "$f" ;; esac
+    done
+    dpkg-deb --root-owner-group -Zxz --build "$root" "$out/${name}_${version}_$arch.deb" >/dev/null
+    echo "$out/${name}_${version}_$arch.deb"
+}
+
+# shrike
+r="$stage/shrike"
+install -D -m 0755 "$shriked" "$r/usr/sbin/shriked"
+strip --strip-unneeded "$r/usr/sbin/shriked"
+install -D -m 0644 packaging/shriked.service "$r/usr/lib/systemd/system/shriked.service"
+install -D -m 0640 packaging/shriked.yaml "$r/etc/shrike/shriked.yaml"
+install -D -m 0640 packaging/resources/capture.yaml "$r/etc/shrike/resources/capture.yaml"
+install -D -m 0644 LICENSE "$r/usr/share/doc/shrike/copyright"
+install -d "$r/DEBIAN"
+printf '%s\n' /etc/shrike/shriked.yaml /etc/shrike/resources/capture.yaml >"$r/DEBIAN/conffiles"
+for s in postinst prerm postrm; do cp "packaging/deb/shrike.$s" "$r/DEBIAN/$s"; done
+build_deb "$r" shrike "libc6 (>= $(glibc_min "$r/usr/sbin/shriked")), libgcc-s1, adduser, init-system-helpers" \
+    "Shrike web application firewall daemon (internal capture build)
+ shriked receives requests from web server connectors over a local socket,
+ runs them through its engines and returns a verdict. This internal build
+ runs the no-op engine in detect mode and records every request, redacted,
+ in the local event store."
+
+# shrike-nginx-<version>
+r="$stage/shrike-nginx"
+install -D -m 0644 "$module" "$r/usr/lib/nginx/modules/ngx_http_shrike_module.so"
+strip --strip-unneeded "$r/usr/lib/nginx/modules/ngx_http_shrike_module.so"
+install -D -m 0644 packaging/nginx/mod-http-shrike.conf "$r/usr/share/nginx/modules-available/mod-http-shrike.conf"
+install -D -m 0644 LICENSE "$r/usr/share/doc/shrike-nginx-$NGINX_VERSION/copyright"
+install -d "$r/DEBIAN"
+for s in postinst postrm; do cp "packaging/deb/shrike-nginx.$s" "$r/DEBIAN/$s"; done
+build_deb "$r" "shrike-nginx-$NGINX_VERSION" \
+    "libc6 (>= $(glibc_min "$r/usr/lib/nginx/modules/ngx_http_shrike_module.so")), shrike, $NGINX_ABI" \
+    "Shrike connector for nginx $NGINX_VERSION (internal build)
+ The dynamic module ngx_http_shrike_module for Debian's nginx $NGINX_VERSION.
+ It sends requests to shriked and fails open when the daemon is down."
+
+rm -rf "$stage"

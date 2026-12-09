@@ -1,0 +1,23 @@
+# Resources of the internal capture build (dev-docs/packaging.md). There is
+# no ML engine yet (W12), so the site runs the no-op engine in detect mode:
+# it never blocks, and it declares the body phase so that events carry the
+# body prefix. Edit this file and run `systemctl reload shriked` to change
+# it; resources from files cannot be changed through the API.
+kind: EngineConfig
+name: capture
+engine: noop
+spec:
+  verdict: pass
+  phases: [request_headers, request_body]
+---
+kind: Policy
+name: capture
+body: {inspect: true, max_bytes: 131072}
+engines:
+  - {config: capture, mode: detect}
+---
+kind: Site
+name: default
+policy: capture
+fail_mode: open
+deadline_ms: 20

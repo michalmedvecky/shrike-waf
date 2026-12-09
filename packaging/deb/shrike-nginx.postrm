@@ -1,0 +1,21 @@
+#!/bin/sh
+# postrm of the shrike-nginx-<version> package. On removal the link that
+# enables the module goes too (as Debian's own module packages do), because
+# a link to a missing file stops nginx from starting. `shrike` directives
+# left in the configuration must be removed by the operator.
+set -e
+
+link=/etc/nginx/modules-enabled/50-mod-http-shrike.conf
+
+if [ "$1" = remove ] || [ "$1" = purge ]; then
+    if [ -L "$link" ] && [ "$(readlink "$link")" = /usr/share/nginx/modules-available/mod-http-shrike.conf ]; then
+        rm -f "$link"
+        echo "shrike-nginx: removed $link; remove the 'shrike' directives from the nginx configuration before nginx is reloaded."
+    fi
+fi
+
+if [ "$1" = purge ] && getent group shrike >/dev/null && id -nG www-data 2>/dev/null | grep -qw shrike; then
+    gpasswd -d www-data shrike >/dev/null || true
+fi
+
+exit 0

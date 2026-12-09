@@ -1,0 +1,29 @@
+#!/bin/sh
+# postinst of the shrike-nginx-<version> package (spec 13.1): lets nginx
+# reach the daemon's socket and prints how to enable the module. It does not
+# edit the nginx configuration and does not reload nginx.
+set -e
+
+if [ "$1" = configure ]; then
+    # The socket is 0660 shrike:shrike in a 0750 directory. nginx workers
+    # pick up the group when they are started again (reload).
+    if getent passwd www-data >/dev/null && getent group shrike >/dev/null &&
+        ! id -nG www-data | grep -qw shrike; then
+        adduser --quiet www-data shrike
+    fi
+
+    snippet=/usr/share/nginx/modules-available/mod-http-shrike.conf
+    link=/etc/nginx/modules-enabled/50-mod-http-shrike.conf
+    if [ "$(readlink "$link" 2>/dev/null)" = "$snippet" ]; then
+        echo "shrike-nginx: the module is enabled; run 'nginx -t && systemctl reload nginx' to load this version."
+    else
+        cat <<EOF
+shrike-nginx: the module is installed, not enabled. To enable it:
+  ln -s $snippet $link
+  add 'shrike on;' to the http block of /etc/nginx/nginx.conf
+  nginx -t && systemctl reload nginx
+EOF
+    fi
+fi
+
+exit 0
