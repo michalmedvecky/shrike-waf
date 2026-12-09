@@ -242,13 +242,20 @@ fn write_export(
 }
 
 /// The headers whose values carry client addresses, truncated in exports
-/// (C7 product owner decision 1). `Forwarded` is handled apart: only its
-/// `for=` parameters are client addresses.
-const ADDRESS_HEADERS: [&str; 4] = [
+/// (C7 product owner decision 1, extended on 2026-12-09 by the last six,
+/// issue #79). `Forwarded` is handled apart: only its `for=` parameters
+/// are client addresses.
+const ADDRESS_HEADERS: [&str; 10] = [
     "x-forwarded-for",
     "x-real-ip",
     "true-client-ip",
     "cf-connecting-ip",
+    "x-client-ip",
+    "x-cluster-client-ip",
+    "fastly-client-ip",
+    "x-envoy-external-address",
+    "x-original-forwarded-for",
+    "client-ip",
 ];
 
 /// What an export changes in a stored event (C7 product owner decisions 1
@@ -583,6 +590,53 @@ mod tests {
             fwd("for=unknown;host=example.com"),
             "for=unknown;host=example.com"
         );
+    }
+
+    #[test]
+    fn every_address_header_is_truncated() {
+        // Decision 1 and its extension of 2026-12-09 (issue #79 item 4).
+        let names = [
+            "X-Forwarded-For",
+            "X-Real-IP",
+            "True-Client-IP",
+            "CF-Connecting-IP",
+            "X-Client-IP",
+            "X-Cluster-Client-IP",
+            "Fastly-Client-IP",
+            "X-Envoy-External-Address",
+            "X-Original-Forwarded-For",
+            "Client-IP",
+            "client-ip",
+        ];
+        let mut e = Event::from_json(
+            br#"{"id":"01JDZ3K7Q4R8S6T2V9W5X1Y0AB","time":"2026-12-03T09:15:30.123Z",
+                 "site":"default","client":null,"peer":null,"method":"GET","target":"/",
+                 "headers":[],"body":{"state":"none","size_bytes":0,"prefix_base64":""},
+                 "decisions":[],"action":"allow","status":null,"enforced_by":null,
+                 "failure_reason":null,"duration_ms":1.0,"revision":1,"flags":[],
+                 "label":"none"}"#,
+        )
+        .unwrap();
+        for n in names.iter().chain(&["X-Other", "Client-IP-Note"]) {
+            e.headers.push(crate::record::EventHeader {
+                name: n.as_bytes().to_vec(),
+                value: Some(b"198.51.100.23, 2001:db8:aa:bb::7".to_vec()),
+                redacted_bytes: None,
+            });
+        }
+        for_export(&mut e);
+        for h in &e.headers {
+            let v = String::from_utf8(h.value.clone().unwrap()).unwrap();
+            let name = String::from_utf8(h.name.clone()).unwrap();
+            if names.contains(&name.as_str()) {
+                assert_eq!(v, "198.51.100.0, 2001:db8:aa::", "{name}");
+            } else {
+                assert_eq!(
+                    v, "198.51.100.23, 2001:db8:aa:bb::7",
+                    "{name} is not touched"
+                );
+            }
+        }
     }
 
     #[test]

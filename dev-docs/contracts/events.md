@@ -350,8 +350,11 @@ still validates it:
   IPv6 address is cut as IPv4, and a 6to4 address (`2002::/16`, which
   carries an IPv4 address in bits 16 to 47) is cut after that embedded
   address's /24 (`2002:AABB:CC00::`). Ports are kept: they name no host. In the
-  values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP` and
-  `CF-Connecting-IP` (names without case), each comma-separated node is
+  values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`,
+  `CF-Connecting-IP`, `X-Client-IP`, `X-Cluster-Client-IP`,
+  `Fastly-Client-IP`, `X-Envoy-External-Address`,
+  `X-Original-Forwarded-For` and `Client-IP` (names without case; the
+  last six added on 2026-12-09, decision 1), each comma-separated node is
   cut the same way, keeping its form (`a.b.c.d`, `a.b.c.d:port`, IPv6,
   `[IPv6]` and `[IPv6]:port`) and the spacing around it. In `Forwarded`,
   the value of each `for` parameter (quoted or not) is cut; other
@@ -511,7 +514,10 @@ These change what personal data is kept or leaves the instance (AGENTS.md,
    address in the values of `X-Forwarded-For`, `X-Real-IP`, `True-Client-IP`,
    `CF-Connecting-IP` and the `for=` parameters of `Forwarded`. The network
    keeps requests from one source together for training without naming a
-   host.
+   host. Extended by the product owner on 2026-12-09 (issue #79 item 4):
+   the same applies to `X-Client-IP`, `X-Cluster-Client-IP`,
+   `Fastly-Client-IP`, `X-Envoy-External-Address`,
+   `X-Original-Forwarded-For` (ingress-nginx) and `Client-IP`.
 2. **Unparsed bodies: kept.** XML, plain text and other bodies without names
    are stored as received (spec 6.7 as written); withholding them would lose
    XXE and similar evidence.
