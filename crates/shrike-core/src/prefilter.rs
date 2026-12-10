@@ -14,20 +14,20 @@
 /// Version 1 is the rule of spec 9.1 step 2 on decoded bytes, nothing more.
 pub const PREFILTER_VERSION: u32 = 1;
 
-/// The longest value, in bytes, the prefilter can clear (other than by being
-/// empty). A longer value is always scored.
-pub const PREFILTER_MAX_BYTES: usize = 256;
+/// The longest value, in bytes, the prefilter can clear. A longer value is
+/// always scored.
+const PREFILTER_MAX_BYTES: usize = 256;
 
 /// Whether the prefilter clears a field with the decoded value `decoded`, so
 /// that it is not scored (prefilter version 1).
 ///
-/// True if and only if `decoded` is empty, or it is at most
-/// [`PREFILTER_MAX_BYTES`] long, every byte is an ASCII letter, an ASCII
+/// True if and only if `decoded` is empty, or it is at most 256 bytes
+/// long, every byte is an ASCII letter, an ASCII
 /// digit or one of `_ - . , @ :`, and it does not contain `..`. The rule
 /// does not depend on the field's kind or name. Values with whitespace or
 /// any byte at or above 0x80 are always scored.
 ///
-/// Reads at most [`PREFILTER_MAX_BYTES`] bytes and never allocates.
+/// Reads at most 256 bytes and never allocates.
 ///
 /// ```
 /// use shrike_core::prefilter::prefilter_clears;

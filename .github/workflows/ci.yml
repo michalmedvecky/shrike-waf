@@ -25,7 +25,7 @@ jobs:
         with:
           persist-credentials: false
       - run: scripts/check fmt
-      - name: golden frames match generate.py
+      - name: golden vectors match generate.py
         run: scripts/check golden
 
   rust:

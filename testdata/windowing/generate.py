@@ -142,6 +142,16 @@ case("prefilter-high-byte", "a byte at or above 0x80 is never in the set",
      "query", b"caf\xc3\xa9", False, 1, [(0, 5)])
 case("prefilter-invalid-utf8", "non-UTF-8 bytes are scored and windowed as bytes",
      "body_raw", b"\xff\xfe", False, 1, [(0, 2)])
+case("prefilter-256-ends-dot-dot", "256 plain bytes ending in .. are scored",
+     "cookie", [Rep("a", 254), ".."], False, 1, [full(0)])
+case("prefilter-256-ends-semicolon", "256 bytes whose last byte is outside the set are scored",
+     "cookie", [Rep("a", 255), ";"], False, 1, [full(0)])
+for byte, label in [(0x2F, "slash"), (0x3B, "semicolon"), (0x3F, "question"),
+                    (0x5B, "bracket"), (0x60, "backtick"), (0x7B, "brace"),
+                    (0x2B, "plus"), (0x5E, "caret"), (0x7F, "del")]:
+    case(f"prefilter-outside-{label}",
+         f"byte {byte:#04x}, next to the set in ASCII, is scored",
+         "query", bytes([0x61, byte]), False, 1, [(0, 2)])
 case("prefilter-257-plain", "257 plain bytes are too long to clear",
      "cookie", Rep("a", 257), False, 2, [full(0), (192, 257)])
 

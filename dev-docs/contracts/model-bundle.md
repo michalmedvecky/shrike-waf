@@ -32,7 +32,7 @@ W12 as written.
 | --- | --- | --- |
 | B1 | Plain ustar tar, four regular files in a fixed order, nothing else; read in memory, never extracted. | [Tar layout](#tar-layout) |
 | B2 | Size limits per file and for the bundle (64 MiB). | [Tar layout](#tar-layout) |
-| B3 | Location class = location kind id, token `256 + id`; classes 14 and 15 reserved for future kinds. A new kind does not change the bundle format. | [Tokens](#tokens) |
+| B3 | Location class = location kind id, token `256 + id`; classes 14 and 15 reserved for future kinds; a 17th kind is a format change. A new kind with an id of at most 15 does not change the bundle format. | [Tokens](#tokens) |
 | B4 | Every window is exactly 257 tokens: the class token, the bytes, then padding on the right. | [Tokens](#tokens) |
 | B5 | Windows start every 192 bytes; the last one may be shorter than 256; "first 4 and last 4" counts windows. | [Windowing](#windowing) |
 | B6 | `PREFILTER_VERSION` 1 is the spec 9.1 rule on decoded bytes, nothing more. | [Prefilter version](#prefilter-version) |
@@ -175,8 +175,11 @@ location tokens"). Kinds are never grouped into one class (question
 answered on PR #91).
 
 Classes 14 and 15 (tokens 270, 271) are for future kinds (ids are
-append-only, C5). **A new kind does not change the bundle format:** it
-changes the normaliser's output, so it raises `NORMALISER_VERSION`, and the
+append-only, C5). **A new kind does not change the bundle format while its
+id is at most 15** (two more kinds). A kind with id 16 or more needs a new
+bundle format version, because the vocabulary, the class range and the
+padding token all move; `shrike-core` refuses to build in that case. A new
+kind within the range changes the normaliser's output, so it raises `NORMALISER_VERSION`, and the
 version check refuses every bundle trained before it; a bundle trained
 after it maps the new kind to its id in the same manifest key. The manifest
 repeats the mapping (`tokens.location_classes`, kind name to class) so that
@@ -207,12 +210,13 @@ window's score never depends on the other windows in its batch.
 (B5)
 
 Windows are cut from a field's **decoded** bytes (C5), after the prefilter
-did not clear it. With `L` the length in bytes (`L >= 1`, since an empty
-value is always cleared):
+did not clear it. With `L` the length in bytes:
 
 1. The windows of the field are `w_i = decoded[192 * i .. min(192 * i + 256, L)]`
-   for `i = 0 .. n-1`, where `n = 1` when `L <= 256`, else
-   `n = 1 + ceil((L - 256) / 192)`. So consecutive windows overlap by 64
+   for `i = 0 .. n-1`, where `n = 0` when `L = 0`, `n = 1` when
+   `1 <= L <= 256`, else `n = 1 + ceil((L - 256) / 192)`. An empty value
+   has no windows; it never reaches windowing anyway, because the prefilter
+   clears it. So consecutive windows overlap by 64
    bytes, every byte is in a window, and the last window may be shorter
    than 256 bytes (at least 1 byte; at least 65 when `n > 1`).
 2. When `n > 8`, only `w_0 .. w_3` and `w_(n-4) .. w_(n-1)` are used, in that
@@ -229,9 +233,12 @@ format version.
 The per-request budget `max_windows` (spec 9.1, engine config) is applied
 by the engine after this; it is not part of the bundle.
 
-The implementation is one function in `shrike-core`, used by the engine and
-exposed through the Python bindings for the training pipeline (spec 10.1,
-issue #88).
+The implementation is in `shrike-core`, with no second copy anywhere:
+`prefilter_clears`, `windows` and `Window::tokens`. The engine runs them
+with the score cache between the prefilter and the windowing (spec 9.1
+step 3). The Python bindings expose them for the training pipeline as one
+call, `tokens(kind, value)`, that runs all three steps (spec 10.1, issue
+#88).
 
 ## Prefilter version
 
@@ -537,8 +544,9 @@ bytes; it never contains model or vector bytes beyond ids and numbers.
   formats and refuses others with `bundle.format`; a newer engine keeps
   supporting older formats as long as it can interpret them exactly, and
   says in its README which formats it supports. Not format changes: adding
-  a key inside `evaluation`, and a new location kind (classes 14 and 15,
-  [Tokens](#tokens)), which raises `NORMALISER_VERSION` only.
+  a key inside `evaluation`, and a new location kind with an id of at
+  most 15 (classes 14 and 15, [Tokens](#tokens)), which raises
+  `NORMALISER_VERSION` only. A 17th kind is a format change.
 - **`normaliser_version`** and **`prefilter_version`** must equal the
   engine's. Raising either one makes every existing bundle unloadable until
   a model is retrained, so a daemon release that raises one ships a
@@ -613,9 +621,10 @@ changes; the team 2 lead decided:
 
 1. **No class grouping:** class = kind id (spec 3.2), so the cache key, the
    bindings and the golden tests share one table.
-2. **New location kinds** do not change the format: the kind map accepts
-   any kind name with a class from 0 to 15, and the engine requires every
-   kind it knows (B3).
+2. **New location kinds** do not change the format while their ids are at
+   most 15: the kind map accepts any kind name with a class from 0 to 15,
+   and the engine requires every kind it knows (B3). A 17th kind is a
+   format change.
 3. **Model check in two steps:** the protobuf (opsets, domains, functions,
    control flow, external data) before any ONNX Runtime session, then the
    session and I/O (14a, 14b).

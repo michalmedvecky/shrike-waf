@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use shrike_core::prefilter::prefilter_clears;
-use shrike_core::window::{self, window_count};
+use shrike_core::window::{self, WINDOW_STRIDE};
 use shrike_core::{LocationKind, PREFILTER_VERSION};
 
 fn dir() -> PathBuf {
@@ -83,7 +83,7 @@ fn golden_vectors() {
         let cleared = case["cleared"].as_bool().unwrap();
         assert_eq!(prefilter_clears(&value), cleared, "{name}: prefilter");
         assert_eq!(
-            window_count(value.len()),
+            window::windows(&value).total(),
             usize_of(&case["window_count"]),
             "{name}: window count"
         );
@@ -99,7 +99,6 @@ fn golden_vectors() {
         }
 
         let got = window::windows(&value);
-        assert_eq!(got.total(), window_count(value.len()), "{name}: total");
         assert_eq!(got.len(), want_windows.len(), "{name}: windows used");
         for (k, ((w, range), tokens)) in got.zip(want_windows).zip(want_tokens).enumerate() {
             let (start, end) = (usize_of(&range[0]), usize_of(&range[1]));
@@ -146,6 +145,8 @@ fn very_long_value() {
     let ws: Vec<_> = window::windows(&value).collect();
     assert_eq!(ws.len(), 8);
     assert_eq!(ws[7].start() + ws[7].bytes().len(), value.len());
-    assert_eq!(ws[3].index(), 3);
-    assert_eq!(ws[4].index(), window_count(value.len()) - 4);
+    let total = window::windows(&value).total();
+    assert_eq!(total, 1 + (value.len() - 256).div_ceil(192));
+    assert_eq!(ws[3].start(), 3 * WINDOW_STRIDE);
+    assert_eq!(ws[4].start(), (total - 4) * WINDOW_STRIDE);
 }

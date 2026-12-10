@@ -13,10 +13,10 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 use shrike_core::normaliser::{self, MAX_FIELDS, MAX_JSON_DEPTH};
-use shrike_core::prefilter::{PREFILTER_MAX_BYTES, prefilter_clears as clears};
+use shrike_core::prefilter::prefilter_clears as clears;
 use shrike_core::window::{
     self, LOCATION_CLASS_BASE, LOCATION_CLASS_COUNT, MAX_WINDOWS_PER_FIELD, PADDING_TOKEN,
-    SEQUENCE_LEN, VOCABULARY_SIZE, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
+    SEQUENCE_LENGTH, VOCABULARY_SIZE, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
 };
 use shrike_core::{
     BodyState, Bytes, Header, HttpVersion, LocationKind, NORMALISER_VERSION, PREFILTER_VERSION,
@@ -126,27 +126,15 @@ fn prefilter_clears(value: &[u8]) -> bool {
     clears(value)
 }
 
-/// windows(value)
-/// --
-///
-/// The windows of a decoded value (bytes) that the model scores, as a list
-/// of bytes: at most `MAX_WINDOWS_PER_FIELD`, the first `WINDOW_HEAD` and
-/// the last `WINDOW_TAIL` of a longer value (spec 9.1 step 4, contract C6).
-/// Empty for an empty value. Does not apply the prefilter.
-#[pyfunction]
-fn windows<'py>(py: Python<'py>, value: &[u8]) -> Vec<Bound<'py, PyBytes>> {
-    window::windows(value)
-        .map(|w| PyBytes::new(py, w.bytes()))
-        .collect()
-}
-
 /// tokens(kind, value)
 /// --
 ///
 /// The model inputs of one field of `kind` (a name from `LOCATION_KINDS`)
 /// with the decoded value `value` (bytes), exactly as the ML engine builds
 /// them: an empty list when the prefilter clears the value, else one list
-/// of `SEQUENCE_LENGTH` token ids per window of `windows(value)`: the
+/// of `SEQUENCE_LENGTH` token ids per window the model scores (at most
+/// `MAX_WINDOWS_PER_FIELD`: the first `WINDOW_HEAD` and the last
+/// `WINDOW_TAIL` of a longer value, spec 9.1 step 4, contract C6): the
 /// location class token, the window's bytes, then `PADDING_TOKEN`.
 #[pyfunction]
 fn tokens(kind: &str, value: &[u8]) -> PyResult<Vec<Vec<u16>>> {
@@ -165,17 +153,15 @@ fn shrike_core_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalise, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(prefilter_clears, m)?)?;
-    m.add_function(wrap_pyfunction!(windows, m)?)?;
     m.add_function(wrap_pyfunction!(tokens, m)?)?;
     m.add("NORMALISER_VERSION", NORMALISER_VERSION)?;
     m.add("PREFILTER_VERSION", PREFILTER_VERSION)?;
-    m.add("PREFILTER_MAX_BYTES", PREFILTER_MAX_BYTES)?;
     m.add("WINDOW_BYTES", WINDOW_BYTES)?;
     m.add("WINDOW_STRIDE", WINDOW_STRIDE)?;
     m.add("MAX_WINDOWS_PER_FIELD", MAX_WINDOWS_PER_FIELD)?;
     m.add("WINDOW_HEAD", WINDOW_HEAD)?;
     m.add("WINDOW_TAIL", WINDOW_TAIL)?;
-    m.add("SEQUENCE_LENGTH", SEQUENCE_LEN)?;
+    m.add("SEQUENCE_LENGTH", SEQUENCE_LENGTH)?;
     m.add("VOCABULARY_SIZE", VOCABULARY_SIZE)?;
     m.add("LOCATION_CLASS_BASE", LOCATION_CLASS_BASE)?;
     m.add("LOCATION_CLASS_COUNT", LOCATION_CLASS_COUNT)?;

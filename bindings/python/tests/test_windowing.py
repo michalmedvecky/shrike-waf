@@ -48,10 +48,12 @@ class GoldenVectors(unittest.TestCase):
                 self.assertEqual(len(v), case["length"])
                 self.assertIs(shrike_core.prefilter_clears(v), case["cleared"])
                 self.assertEqual(shrike_core.tokens(case["kind"], v), case["tokens"])
-                got = shrike_core.windows(v)
-                self.assertEqual(len(got), min(case["window_count"], 8))
                 if not case["cleared"]:
-                    self.assertEqual(got, [v[s:e] for s, e in case["windows"]])
+                    want = [[shrike_core.LOCATION_CLASS_BASE
+                             + shrike_core.LOCATION_KINDS.index(case["kind"])]
+                            + list(v[s:e]) for s, e in case["windows"]]
+                    want = [t + [shrike_core.PADDING_TOKEN] * (257 - len(t)) for t in want]
+                    self.assertEqual(shrike_core.tokens(case["kind"], v), want)
 
 
 class Interface(unittest.TestCase):
@@ -59,7 +61,6 @@ class Interface(unittest.TestCase):
         # C6 "Tokens", "Windowing" and "Prefilter version"; the manifest's
         # `window` and `tokens` objects carry the same numbers.
         self.assertEqual(shrike_core.PREFILTER_VERSION, 1)
-        self.assertEqual(shrike_core.PREFILTER_MAX_BYTES, 256)
         self.assertEqual(shrike_core.WINDOW_BYTES, 256)
         self.assertEqual(shrike_core.WINDOW_STRIDE, 192)
         self.assertEqual(shrike_core.MAX_WINDOWS_PER_FIELD, 8)
@@ -80,17 +81,26 @@ class Interface(unittest.TestCase):
     def test_cleared_value_has_no_tokens(self):
         self.assertEqual(shrike_core.tokens("query", b"alice"), [])
         self.assertEqual(shrike_core.tokens("query", b""), [])
-        self.assertEqual(shrike_core.windows(b""), [])
-        # windows() does not apply the prefilter.
-        self.assertEqual(shrike_core.windows(b"alice"), [b"alice"])
+
+    def test_every_single_byte(self):
+        # An expression independent of the Rust byte set (C6 "Prefilter
+        # version"): ASCII letters, digits and _ - . , @ :
+        for b in range(256):
+            c = chr(b)
+            want = c.isascii() and (c.isalnum() or c in "_-.,@:")
+            with self.subTest(byte=b):
+                self.assertIs(shrike_core.prefilter_clears(bytes([b])), want)
+                self.assertEqual(len(shrike_core.tokens("query", bytes([b]))), 0 if want else 1)
 
     def test_long_value_uses_head_and_tail(self):
         v = bytes(i % 251 for i in range(100_000))
         n = 1 + (len(v) - 256 + 191) // 192
-        ws = shrike_core.windows(v)
-        self.assertEqual(len(ws), 8)
-        self.assertEqual(ws[:4], [v[192 * i:192 * i + 256] for i in range(4)])
-        self.assertEqual(ws[4:], [v[192 * i:192 * i + 256] for i in range(n - 4, n)])
+        seqs = shrike_core.tokens("body_raw", v)
+        self.assertEqual(len(seqs), 8)
+        starts = [192 * i for i in list(range(4)) + list(range(n - 4, n))]
+        pad = shrike_core.PADDING_TOKEN
+        want = [list(v[i:i + 256]) for i in starts]
+        self.assertEqual([s[1:] for s in seqs], [w + [pad] * (256 - len(w)) for w in want])
 
     def test_errors(self):
         with self.assertRaises(ValueError):
@@ -98,7 +108,7 @@ class Interface(unittest.TestCase):
         with self.assertRaises(TypeError):
             shrike_core.prefilter_clears("text")
         with self.assertRaises(TypeError):
-            shrike_core.windows("text")
+            shrike_core.tokens("query", "text")
 
 
 if __name__ == "__main__":

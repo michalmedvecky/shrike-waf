@@ -10,7 +10,7 @@
 //! starting every [`WINDOW_STRIDE`] bytes; of a field with more than
 //! [`MAX_WINDOWS_PER_FIELD`] windows only the first [`WINDOW_HEAD`] and the
 //! last [`WINDOW_TAIL`] are used. Each used window becomes a sequence of
-//! exactly [`SEQUENCE_LEN`] tokens: the field's location class token, the
+//! exactly [`SEQUENCE_LENGTH`] tokens: the field's location class token, the
 //! window's bytes, then [`PADDING_TOKEN`] up to the end.
 //!
 //! Windowing runs on fields the [prefilter](crate::prefilter) did not
@@ -52,7 +52,7 @@ pub const WINDOW_TAIL: usize = 4;
 
 /// The length of every token sequence: the location class token and
 /// [`WINDOW_BYTES`] byte or padding tokens.
-pub const SEQUENCE_LEN: usize = 1 + WINDOW_BYTES;
+pub const SEQUENCE_LENGTH: usize = 1 + WINDOW_BYTES;
 /// The number of token ids: 256 bytes, 16 location classes, padding.
 pub const VOCABULARY_SIZE: u16 = 273;
 /// The token of location class 0. Class `c` is token
@@ -64,9 +64,9 @@ pub const LOCATION_CLASS_COUNT: u16 = 16;
 /// The padding token.
 pub const PADDING_TOKEN: u16 = 272;
 
-/// One model input: [`SEQUENCE_LEN`] token ids, each below
+/// One model input: [`SEQUENCE_LENGTH`] token ids, each below
 /// [`VOCABULARY_SIZE`].
-pub type Sequence = [u16; SEQUENCE_LEN];
+pub type Sequence = [u16; SEQUENCE_LENGTH];
 
 // The layout is consistent, and every kind has a class token (C6 B3).
 const _: () = {
@@ -79,14 +79,14 @@ const _: () = {
 
 /// The location class token of fields of `kind`: `256 +` the kind's id
 /// ([`LocationKind::as_u8`]).
-pub const fn location_token(kind: LocationKind) -> u16 {
+const fn location_token(kind: LocationKind) -> u16 {
     LOCATION_CLASS_BASE + kind.as_u8() as u16
 }
 
 /// The number of windows a value of `len` bytes is cut into, before the head
 /// and tail selection: 0 for an empty value, 1 up to [`WINDOW_BYTES`],
 /// otherwise `1 + ceil((len - 256) / 192)`.
-pub const fn window_count(len: usize) -> usize {
+const fn window_count(len: usize) -> usize {
     if len == 0 {
         0
     } else if len <= WINDOW_BYTES {
@@ -104,12 +104,10 @@ pub const fn window_count(len: usize) -> usize {
 /// Does not allocate; the work is bounded by the number of windows used,
 /// whatever the value's length.
 pub fn windows(decoded: &[u8]) -> Windows<'_> {
-    let total = window_count(decoded.len());
     Windows {
         value: decoded,
-        total,
-        front: 0,
-        back: total.min(MAX_WINDOWS_PER_FIELD),
+        total: window_count(decoded.len()),
+        next: 0,
     }
 }
 
@@ -117,20 +115,15 @@ pub fn windows(decoded: &[u8]) -> Windows<'_> {
 /// decoded value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window<'a> {
-    index: usize,
+    start: usize,
     bytes: &'a [u8],
 }
 
 impl<'a> Window<'a> {
-    /// The window's position among all windows of the field, before the head
-    /// and tail selection: the window starts at byte `index * 192`.
-    pub const fn index(&self) -> usize {
-        self.index
-    }
-
-    /// The offset of the window's first byte in the decoded value.
+    /// The offset of the window's first byte in the decoded value (a
+    /// multiple of [`WINDOW_STRIDE`]).
     pub const fn start(&self) -> usize {
-        self.index * WINDOW_STRIDE
+        self.start
     }
 
     /// The window's bytes (1 to [`WINDOW_BYTES`]).
@@ -141,7 +134,7 @@ impl<'a> Window<'a> {
     /// The window as the model's input for a field of `kind`: the location
     /// class token, the bytes as their values, then padding.
     pub fn tokens(&self, kind: LocationKind) -> Sequence {
-        let mut out = [PADDING_TOKEN; SEQUENCE_LEN];
+        let mut out = [PADDING_TOKEN; SEQUENCE_LENGTH];
         out[0] = location_token(kind);
         for (slot, &byte) in out[1..].iter_mut().zip(self.bytes) {
             *slot = u16::from(byte);
@@ -156,17 +149,26 @@ pub struct Windows<'a> {
     value: &'a [u8],
     /// Windows before selection.
     total: usize,
-    /// The next selected position to yield from the front, and one past the
-    /// last one from the back (positions are `0..min(total, 8)`).
-    front: usize,
-    back: usize,
+    /// The next selected position to yield (positions are
+    /// `0..min(total, 8)`).
+    next: usize,
 }
 
 impl<'a> Windows<'a> {
-    /// The number of windows of the field before the head and tail selection
-    /// ([`window_count`] of its length).
+    /// The number of windows of the field before the head and tail
+    /// selection: 0 for an empty value, 1 up to [`WINDOW_BYTES`], otherwise
+    /// `1 + ceil((len - 256) / 192)`.
     pub const fn total(&self) -> usize {
         self.total
+    }
+
+    /// The number of windows used: `min(total, 8)`.
+    const fn used(&self) -> usize {
+        if self.total < MAX_WINDOWS_PER_FIELD {
+            self.total
+        } else {
+            MAX_WINDOWS_PER_FIELD
+        }
     }
 
     /// The window at selected position `pos` (`pos < min(total, 8)`).
@@ -178,10 +180,10 @@ impl<'a> Windows<'a> {
         };
         let start = index * WINDOW_STRIDE;
         let end = self.value.len().min(start.saturating_add(WINDOW_BYTES));
-        Window {
-            index,
-            bytes: self.value.get(start..end).unwrap_or_default(),
-        }
+        // `start < len` for every selected window, so this is never empty.
+        let bytes = self.value.get(start..end).unwrap_or_default();
+        debug_assert!(!bytes.is_empty(), "a window is 1 to 256 bytes");
+        Window { start, bytes }
     }
 }
 
@@ -189,27 +191,17 @@ impl<'a> Iterator for Windows<'a> {
     type Item = Window<'a>;
 
     fn next(&mut self) -> Option<Window<'a>> {
-        if self.front >= self.back {
+        if self.next >= self.used() {
             return None;
         }
-        let w = self.at(self.front);
-        self.front += 1;
+        let w = self.at(self.next);
+        self.next += 1;
         Some(w)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let n = self.back - self.front;
+        let n = self.used() - self.next;
         (n, Some(n))
-    }
-}
-
-impl DoubleEndedIterator for Windows<'_> {
-    fn next_back(&mut self) -> Option<Self::Item> {
-        if self.front >= self.back {
-            return None;
-        }
-        self.back -= 1;
-        Some(self.at(self.back))
     }
 }
 
@@ -316,14 +308,14 @@ mod tests {
             let n = window_count(len);
             assert_eq!(all.total(), n);
             assert_eq!(all.len(), n.min(MAX_WINDOWS_PER_FIELD));
-            let ws: Vec<_> = all.clone().collect();
-            let back: Vec<_> = all.rev().collect();
-            assert_eq!(ws.iter().rev().copied().collect::<Vec<_>>(), back);
+            let ws: Vec<_> = all.collect();
             for (k, w) in ws.iter().enumerate() {
+                let index = w.start() / WINDOW_STRIDE;
+                assert_eq!(w.start() % WINDOW_STRIDE, 0);
                 assert!(!w.bytes().is_empty() && w.bytes().len() <= WINDOW_BYTES);
                 assert_eq!(w.bytes(), &value[w.start()..w.start() + w.bytes().len()]);
                 // Only the last window of the field may be short.
-                if w.index() + 1 < n {
+                if index + 1 < n {
                     assert_eq!(w.bytes().len(), WINDOW_BYTES);
                 } else {
                     assert_eq!(w.start() + w.bytes().len(), len);
@@ -332,7 +324,7 @@ mod tests {
                     }
                 }
                 let want = if n <= 8 || k < 4 { k } else { n - 8 + k };
-                assert_eq!(w.index(), want, "len {len} window {k}");
+                assert_eq!(index, want, "len {len} window {k}");
             }
             if n > 0 && n <= MAX_WINDOWS_PER_FIELD {
                 // Every byte is in a window.
@@ -350,13 +342,14 @@ mod tests {
         let v = [b'a'; 2000];
         let mut it = windows(&v);
         assert_eq!(it.size_hint(), (8, Some(8)));
-        assert_eq!(it.next_back().map(|w| w.index()), Some(10));
-        assert_eq!(it.next().map(|w| w.index()), Some(0));
-        assert_eq!(it.len(), 6);
-        let rest: Vec<_> = it.by_ref().map(|w| w.index()).collect();
-        assert_eq!(rest, [1, 2, 3, 7, 8, 9]);
+        assert_eq!(it.total(), 11);
+        assert_eq!(it.next().map(|w| w.start()), Some(0));
+        assert_eq!(it.len(), 7);
+        let rest: Vec<_> = it.by_ref().map(|w| w.start() / WINDOW_STRIDE).collect();
+        assert_eq!(rest, [1, 2, 3, 7, 8, 9, 10]);
+        assert_eq!(it.len(), 0);
         assert!(it.next().is_none());
-        assert!(it.next_back().is_none());
+        assert!(it.next().is_none());
         assert!(windows(b"").next().is_none());
         assert_eq!(windows(b"").total(), 0);
     }

@@ -50,15 +50,16 @@ These vectors are not the model bundle's golden vectors (`vectors.jsonl` in a
 | `value` | The field's decoded bytes. |
 | `length` | The value's length in bytes. |
 | `cleared` | Whether the prefilter clears the value. |
-| `window_count` | The number of windows the value is cut into before the head and tail selection (`window_count` in Rust), whether or not it is cleared. |
+| `window_count` | The number of windows the value is cut into before the head and tail selection (`Windows::total` in Rust), whether or not it is cleared. |
 | `windows` | The windows the model scores, in order, as half-open byte ranges `[start, end]` of the value: at most 8. Empty when `cleared`. |
 | `tokens` | The token sequence of each window in `windows`: 257 token ids, the class token `256 + kind id`, the window's bytes, then padding (272). Empty when `cleared`. |
 
 A test of a case checks the prefilter result and the window count; when the
 value is not cleared, that the windows of the value are exactly `windows`
 (their bytes and positions) and that their token sequences are exactly
-`tokens`. The Python test also checks that the bindings' `tokens(kind, value)`
-(prefilter, windows and tokens in one call) returns `tokens`.
+`tokens`. The Python test checks that the bindings' `tokens(kind, value)`
+(prefilter, windows and tokens in one call) returns `tokens`, and that it
+equals the sequences built from the `windows` ranges.
 
 ## Bytes
 

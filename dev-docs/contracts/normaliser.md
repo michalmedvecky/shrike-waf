@@ -478,14 +478,11 @@ reference):
 | --- | --- |
 | `PREFILTER_VERSION` (1, also at the crate root) | The prefilter rule's version, recorded in a bundle's manifest. |
 | `prefilter_clears(&[u8]) -> bool` | Whether a decoded value is cleared without scoring. Does not depend on the kind. |
-| `PREFILTER_MAX_BYTES` (256) | The longest non-empty value the prefilter can clear. |
 | `window::windows(&[u8]) -> Windows` | The windows the model scores, in order: an `ExactSizeIterator` of `Window` (at most 8; none for an empty value). Does not allocate and does not apply the prefilter. `Windows::total()` is the count before the head and tail selection. |
-| `Window::bytes()`, `start()`, `index()` | The window's 1 to 256 bytes, its offset in the value, and its position among all windows before selection. |
+| `Window::bytes()`, `start()` | The window's 1 to 256 bytes and its offset in the value. |
 | `Window::tokens(LocationKind) -> [u16; 257]` | The model input: class token, bytes, padding. |
-| `window::window_count(usize) -> usize` | Windows of a value of that length before selection. |
-| `window::location_token(LocationKind) -> u16` | `256 +` the kind's id. |
 | `WINDOW_BYTES` (256), `WINDOW_STRIDE` (192), `MAX_WINDOWS_PER_FIELD` (8), `WINDOW_HEAD` (4), `WINDOW_TAIL` (4) | The window parameters (the manifest's `window`). |
-| `SEQUENCE_LEN` (257), `VOCABULARY_SIZE` (273), `LOCATION_CLASS_BASE` (256), `LOCATION_CLASS_COUNT` (16), `PADDING_TOKEN` (272) | The token layout (the manifest's `tokens`). |
+| `SEQUENCE_LENGTH` (257), `VOCABULARY_SIZE` (273), `LOCATION_CLASS_BASE` (256), `LOCATION_CLASS_COUNT` (16), `PADDING_TOKEN` (272) | The token layout (the manifest's `tokens`). |
 
 The `max_windows` request budget (spec 9.1) is the engine's, not part of
 these functions.
@@ -520,14 +517,14 @@ shrike_core.decode("query", b"a+b%2527")  # b"a b'"
 | `LOCATION_KINDS` | tuple of the kind names in id order: `LOCATION_KINDS[i]` has id `i` (`LocationKind::as_u8`), the id the model's location tokens use. `LOCATION_KINDS.index(kind)` gives a field's id. |
 | `MAX_FIELDS`, `MAX_JSON_DEPTH` | ints. |
 | `prefilter_clears(value)` | `value`: bytes, a decoded value. True when the prefilter clears it ([Prefilter and windowing](#prefilter-and-windowing)). |
-| `windows(value)` | `value`: bytes. The windows the model scores, as a list of bytes (at most 8). Does not apply the prefilter. |
-| `tokens(kind, value)` | `kind`: a str from `LOCATION_KINDS`; `value`: bytes. The model inputs of the field exactly as the engine builds them: `[]` when the prefilter clears the value, else one list of 257 int token ids per window of `windows(value)`. |
-| `PREFILTER_VERSION`, `PREFILTER_MAX_BYTES` | ints, equal to the Rust constants. |
+| `tokens(kind, value)` | `kind`: a str from `LOCATION_KINDS`; `value`: bytes. The model inputs of the field exactly as the engine builds them: `[]` when the prefilter clears the value, else one list of 257 int token ids per window the model scores (at most 8). |
+| `PREFILTER_VERSION` | int, equal to the Rust constant. |
 | `WINDOW_BYTES`, `WINDOW_STRIDE`, `MAX_WINDOWS_PER_FIELD`, `WINDOW_HEAD`, `WINDOW_TAIL` | ints: the window parameters. |
-| `SEQUENCE_LENGTH`, `VOCABULARY_SIZE`, `LOCATION_CLASS_BASE`, `LOCATION_CLASS_COUNT`, `PADDING_TOKEN` | ints: the token layout (`SEQUENCE_LENGTH` is Rust's `SEQUENCE_LEN`). |
+| `SEQUENCE_LENGTH`, `VOCABULARY_SIZE`, `LOCATION_CLASS_BASE`, `LOCATION_CLASS_COUNT`, `PADDING_TOKEN` | ints: the token layout. |
 
-Errors: `ValueError` for an unknown kind or body state, `TypeError` for a
-str where bytes are expected.
+Errors: `ValueError` for an unknown kind or body state, `TypeError` for
+anything but `bytes` where bytes are expected (bytes only: `str`,
+`bytearray` and `memoryview` are refused).
 
 **Equality with Rust.** `crates/shrike-core/tests/normaliser.rs` and
 `bindings/python/tests/test_golden.py` run the same golden vectors and both
