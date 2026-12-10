@@ -39,7 +39,7 @@ About **€5–6 a month**, billed by the hour while the resources exist.
 | The rest of the infrastructure (dev VMs, runs, the laptop) | A compromised honeypot is used as a stepping stone | No private network; SSH in only from the jump host, key only, a key used for nothing else; the honeypot holds no credential for anything (no Hetzner token, no bucket key, no Git login); exports are pulled by the laptop, which the honeypot cannot reach | An attacker with root on the server sees the jump host's address and the public key |
 | Third parties on the internet | A compromised decoy attacks others, sends spam, hosts malware | Containers cannot start any connection off their bridge (host packet filter, proved from inside a container before anything is online); the cloud firewall allows outbound only DNS and NTP to Hetzner, HTTP, HTTPS, ICMP (no SMTP); on the host only `_apt` and the two certbot units may use HTTP and HTTPS, every other account (root, `www-data`, `shrike`) has no outbound; WordPress cannot install plugins and has comments closed, Gitea registration is closed | Root on the host can change the filter, and can use DNS to Hetzner's resolvers as a tunnel. Getting root takes a container escape or an nginx-level exploit on patched Debian 12 |
 | The domain's reputation | Spam or phishing published under the domain | No user-writable public content (above) | A takeover of a decoy could change its pages until `rebuild` |
-| Recorded requests (third parties' data: addresses, anything they send) | Read by an attacker on the server; kept too long | Export folder root only; containers have no access to the host; exports truncate addresses; the server keeps 14 days of events and deletes exports 3 days after the pull; handled like live traffic (manifest source `honeypot`, spec 10.5) | Root on the server reads up to 14 days of events |
+| Recorded requests (third parties' data: addresses, anything they send) | Read by an attacker on the server; kept too long | Export folder root only; containers have no access to the host; exports truncate addresses; the server keeps 14 days of events and deletes exports 3 days after the pull; the bucket keeps 30 days; handled like live traffic (manifest sources `honeypot`, `honeypot-eval`, spec 10.5) | Root on the server reads up to 14 days of events |
 | The Hetzner project | Token or API misuse | The token stays on the laptop (`hcloud.env`); the server cannot read it; user data holds only the public key | — |
 | The laptop | A compromised server attacks the laptop over SSH or through the files it sends | The laptop's SSH configuration forwards nothing (no agent, no X11, no ports, no local commands); `pull` copies exactly four known files, each with a size cap, and checks the manifest parses before uploading | The first SSH connection after `up` or `rebuild` trusts the host key it is shown (`accept-new`); an interception between the jump host and Hetzner at that moment would go unnoticed |
 | Cost | Forgotten server | Fixed size, no autoscaling; `status` shows it is up; first go is one week | It runs until `down` |
@@ -64,7 +64,7 @@ About **€5–6 a month**, billed by the hour while the resources exist.
    SHRIKE_HONEYPOT_SSH_CIDRS=203.0.113.7/32      # public address of the jump host; /32 (or /128) only
    SHRIKE_HONEYPOT_JUMP=coppenhagen              # default; "none" to connect from the laptop directly
    SHRIKE_HONEYPOT_DNS_ZONE=my-zone              # Cloud DNS managed zone name (gcloud dns managed-zones list)
-   SHRIKE_HONEYPOT_ACME_EMAIL=                   # optional contact for Let's Encrypt
+   # SHRIKE_HONEYPOT_ACME_EMAIL is left unset: no contact (product owner, 2026-12-10)
    ```
 
    The jump host's public address is the address the honeypot sees SSH
@@ -139,14 +139,33 @@ did), copies every day not uploaded yet, uploads each to
 marks it pulled. It copies exactly `export/events.jsonl.gz` (at most
 2 GiB), `export/manifest.json`, `metrics.txt` and `images.txt` (at most
 1 MiB each), and stops without uploading if a file is too large or the
-manifest does not parse. Where the exports are kept for good (the bucket,
-the DGX Spark, or both) and for how long is pending with the product owner
-(manifest source `honeypot`, outcome `proposed`). The server deletes pulled exports after 3 days and
-unpulled ones after 30, so pull at least weekly. From cron on the laptop:
+manifest does not parse. The server deletes pulled exports after 3 days and
+unpulled ones after 30, so pull daily, or at least weekly. From cron on the laptop:
 
 ```
 30 7 * * * SHRIKE_INFRA_ENV_DIR=$HOME/.config/shrike/hetzner/hetzner-shrike-dev /path/to/shrike-waf/scripts/infra honeypot pull >>$HOME/.cache/shrike-honeypot-pull.log 2>&1
 ```
+
+## Where the exports go, and for how long
+
+Product owner decision of 2026-12-10 (manifest sources `honeypot` and
+`honeypot-eval`, `training/data/manifest.yaml`):
+
+1. `pull` uploads each day to `s3://<bucket>/recordings/honeypot/<day>/`.
+2. **30 days in the bucket.** At its end, `pull` deletes every day folder
+   whose date is more than 30 days ago (`scripts/infra honeypot prune`
+   does only that: it lists without `--yes`, deletes with it). This uses
+   the laptop's `s3.env`; there is no bucket lifecycle rule and no other
+   credential. Deleting is permanent.
+3. **Then the DGX Spark.** Within those 30 days the operator copies each
+   day to the Spark's encrypted volume (spec 10.5.1: the operator moves
+   exports), for example `rclone copy shrikes3:<bucket>/recordings/honeypot/<day> <spark volume>/honeypot/<day>`
+   run on the Spark. There it is kept like live traffic (`max_age_days`
+   of the manifest) and deleted with everything derived from it.
+4. Use: the private model may train on it (`honeypot`, the requests older
+   than the 14 days before a build's cut-off); both models are evaluated on
+   `honeypot-eval` (the 14 days before the cut-off); the public model never
+   trains on it.
 
 ## What to watch
 
@@ -203,10 +222,11 @@ few weeks.
 
 To remove the honeypot's data as well: `down --yes` deletes everything on
 the server. Exports already uploaded stay in the bucket under
-`recordings/honeypot/` (and wherever they were copied, such as the Spark)
-until deleted there; deleting them is permanent and needs the product
-owner's word, for example `rclone purge shrikes3:<bucket>/recordings/honeypot/<day>`
-with the remote from `scripts/infra`'s `upload`.
+`recordings/honeypot/` for up to 30 days (the next `pull` or `prune --yes`
+deletes older days) and on the Spark under its own retention. Deleting them
+earlier is permanent and needs the product owner's word, for example
+`rclone purge shrikes3:<bucket>/recordings/honeypot/<day>` with the remote
+from `scripts/infra`'s `rclone_env`.
 
 ## State
 

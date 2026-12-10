@@ -125,7 +125,7 @@ unless it sees both. Visitors are real third parties, so their requests
 can hold personal data; exports truncate client addresses (IPv4 /24, IPv6
 /48, also in forwarding headers) and carry no evidence windows (C7
 decisions 1 and 4). The data is handled like live traffic
-(`training/data/manifest.yaml`, source `honeypot`).
+(`training/data/manifest.yaml`, sources `honeypot` and `honeypot-eval`).
 
 Every name is checked once by `setup`: a request to each must show up in
 the daemon's counters, and nginx must keep serving the proxied blog with
@@ -144,8 +144,11 @@ must parse),
 uploads it with the laptop's `s3.env` to
 `s3://<bucket>/recordings/honeypot/<day>/` and marks it `.pulled` on the
 server; it deletes its local copy after the upload. The server deletes
-pulled exports after 3 days and any export after 30. A compromised decoy
-(or even root on the server) gets no key to the bucket.
+pulled exports after 3 days and any export after 30. The bucket keeps
+each day for 30 days (`pull` deletes older ones), and the operator moves
+it to the DGX Spark meanwhile (product owner, 2026-12-10;
+dev-docs/honeypot.md). A compromised decoy (or even root on the server)
+gets no key to the bucket.
 
 | File in `<day>/` | Contents |
 | --- | --- |
@@ -168,7 +171,11 @@ are logged publicly (Certificate Transparency), which is how most scanners
 find a new name within hours.
 
 Running `setup` registers an ACME account and so accepts the Let's Encrypt
-Subscriber Agreement, with `SHRIKE_HONEYPOT_ACME_EMAIL` as contact if set.
+Subscriber Agreement; the product owner accepted it on 2026-12-10. The
+account has no contact address by default (`certbot
+--register-unsafely-without-email`), so nobody gets expiry warnings:
+`status` lists each certificate's end date. `SHRIKE_HONEYPOT_ACME_EMAIL`
+stays an option.
 
 ## Files
 

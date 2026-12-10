@@ -24,14 +24,18 @@
 #   scripts/infra honeypot up [--yes]     create, set up, print DNS records
 #   scripts/infra honeypot dns            gcloud commands for its DNS records
 #   scripts/infra honeypot status         health
-#   scripts/infra honeypot pull           copy the daily exports, upload to S3
+#   scripts/infra honeypot pull           copy the daily exports, upload to S3,
+#                                         delete bucket days older than 30 days
+#   scripts/infra honeypot prune [--yes]  only that deletion (lists without --yes)
 #   scripts/infra honeypot rebuild [--yes]  new server, same addresses
 #   scripts/infra honeypot down [--yes]   destroy it
 #
 # RUN is gate, benign or attack. Every command that creates or deletes
 # prints exactly what it will do (the OpenTofu plan, or the list of
 # resources) and stops there unless --yes is given. `run` always destroys
-# what it created, also when a step fails or it is interrupted.
+# what it created, also when a step fails or it is interrupted. One
+# exception: `honeypot pull` applies the bucket's 30-day retention without
+# --yes, as the product owner decided (dev-docs/honeypot.md).
 #
 # Environment. Credentials are read from the environment only, never from
 # the command line or the repository:
@@ -71,7 +75,8 @@
 #   SHRIKE_HONEYPOT_SSH_KEY   private key (default ~/.ssh/shrike_honeypot_ed25519)
 #   SHRIKE_HONEYPOT_DNS_ZONE  Google Cloud DNS zone name for the printed
 #                             gcloud commands (default: the placeholder ZONE)
-#   SHRIKE_HONEYPOT_ACME_EMAIL  optional contact for Let's Encrypt
+#   SHRIKE_HONEYPOT_ACME_EMAIL  optional contact for Let's Encrypt; unset by default,
+#                             registering without e-mail (product owner)
 #
 # Tools: tofu (OpenTofu), ssh, tar, git, python3; hcloud for `reap`; rclone for
 # `run benign|attack` and `honeypot pull`.
@@ -86,7 +91,7 @@ die() { echo "infra: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed ($2)"; }
 tf() { tofu -chdir="$tfdir" "$@"; }
 
-usage() { sed -n '2,34p' "$0" >&2; exit 2; }
+usage() { sed -n '2,39p' "$0" >&2; exit 2; }
 
 check_run() {
     case " $RUNS " in
@@ -355,9 +360,9 @@ isolation_check() {
     fi
 }
 
-upload() {
-    # rclone remote from the environment only; env_auth reads
-    # AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+# The rclone remote shrikes3 from the environment only; env_auth reads
+# AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+rclone_env() {
     RCLONE_CONFIG_SHRIKES3_TYPE=s3
     RCLONE_CONFIG_SHRIKES3_PROVIDER=Other
     RCLONE_CONFIG_SHRIKES3_ENV_AUTH=true
@@ -366,6 +371,10 @@ upload() {
     RCLONE_CONFIG_SHRIKES3_NO_CHECK_BUCKET=true
     export RCLONE_CONFIG_SHRIKES3_TYPE RCLONE_CONFIG_SHRIKES3_PROVIDER RCLONE_CONFIG_SHRIKES3_ENV_AUTH \
         RCLONE_CONFIG_SHRIKES3_ENDPOINT RCLONE_CONFIG_SHRIKES3_REGION RCLONE_CONFIG_SHRIKES3_NO_CHECK_BUCKET
+}
+
+upload() {
+    rclone_env
     echo "== upload $1 to s3://$S3_BUCKET/$2/"
     rclone copy "$1" "shrikes3:$S3_BUCKET/$2"
 }
@@ -708,6 +717,7 @@ cmd_hp_pull() {
         if [ -d "$d" ] && [ ! -e "$d/.pulled" ]; then echo "$d"; fi; done'\''')"
     if [ -z "$days" ]; then
         echo "== nothing new to pull"
+        cmd_hp_prune 1
         return 0
     fi
     for day in $days; do
@@ -738,6 +748,38 @@ cmd_hp_pull() {
         rm -rf "$local_dir"
     done
     echo "== pulled: $days"
+    cmd_hp_prune 1
+}
+
+# Retention in the bucket (product owner, 2026-12-10): a honeypot day stays
+# in s3://$S3_BUCKET/recordings/honeypot/ for 30 days after the day itself,
+# then is deleted (by then it has been moved to the DGX Spark). Works with
+# the laptop's s3.env; no lifecycle rule, no other credential. $1: 1 to
+# delete, else only list. `pull` runs it with 1.
+HP_BUCKET_DAYS=30
+cmd_hp_prune() {
+    load_env
+    need_s3
+    need python3 "computes the cut-off date"
+    rclone_env
+    prefix="shrikes3:$S3_BUCKET/recordings/honeypot"
+    cutoff="$(python3 -I -c 'import datetime, sys; print(datetime.date.today() - datetime.timedelta(days=int(sys.argv[1])))' "$HP_BUCKET_DAYS")"
+    listing="$(rclone lsf --dirs-only "$prefix/")" || die "cannot list s3://$S3_BUCKET/recordings/honeypot/"
+    old="$(echo "$listing" | sed 's|/$||' | awk -v c="$cutoff" '/^20[0-9][0-9]-[0-1][0-9]-[0-3][0-9]$/ && $0 < c')"
+    if [ -z "$old" ]; then
+        echo "== bucket retention: no honeypot day before $cutoff in s3://$S3_BUCKET/recordings/honeypot/"
+        return 0
+    fi
+    echo "== bucket retention ($HP_BUCKET_DAYS days): honeypot days before $cutoff in s3://$S3_BUCKET/recordings/honeypot/:"
+    echo "$old" | sed 's/^/  /'
+    if [ "$1" != 1 ]; then
+        echo "Nothing was deleted. Re-run with --yes to delete them permanently (copy them to the Spark first)."
+        return 0
+    fi
+    for day in $old; do
+        rclone purge "$prefix/$day"
+        echo "   deleted $day"
+    done
 }
 
 cmd_hp_down() {
@@ -774,9 +816,10 @@ cmd_honeypot() {
         down) cmd_hp_down "$2" ;;
         status) cmd_hp_status ;;
         pull) cmd_hp_pull ;;
+        prune) cmd_hp_prune "$2" ;;
         dns) cmd_hp_dns ;;
         ssh-config) hp_setup destroy; hp_exists || die "the honeypot does not exist"; hp_ssh_config; cat "$cfg" ;;
-        *) die "unknown honeypot command '$1' (plan, up, status, dns, pull, rebuild, down, ssh-config)" ;;
+        *) die "unknown honeypot command '$1' (plan, up, status, dns, pull, prune, rebuild, down, ssh-config)" ;;
     esac
 }
 
