@@ -487,6 +487,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ml-replay"
+version = "0.0.0"
+dependencies = [
+ "engine-ml",
+ "serde_json",
+ "shrike-core",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "multiversion_no_op"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
