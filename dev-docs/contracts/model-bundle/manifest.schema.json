@@ -83,9 +83,10 @@
         "location_class_count": {"const": 16},
         "padding": {"const": 272},
         "location_classes": {
-          "description": "Location kind name to location class. In format 1 every kind maps to its id (C5).",
+          "description": "Location kind name to location class. Every kind maps to its id (C1, C5). The required keys are the kinds that exist today; ids are append-only, so a future kind takes class 14 or 15 under its own name without a format change. The engine requires every kind it knows, each with its id, and refuses names it does not know.",
           "type": "object",
-          "additionalProperties": false,
+          "propertyNames": {"pattern": "^[a-z][a-z0-9_]{0,63}$"},
+          "additionalProperties": {"type": "integer", "minimum": 0, "maximum": 15},
           "required": [
             "path",
             "query",

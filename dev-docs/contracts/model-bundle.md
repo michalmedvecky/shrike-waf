@@ -4,8 +4,8 @@ Status: **draft** for P4 (work packages W11 #29, W12 #30). Owner: team 2.
 Consumers: team 1 (the loader in the ML engine runtime, prefilter and
 windowing in `shrike-core`, issue #88), team 3 (artifact upload and the
 `shrike_ml_model_info` labels it shows), team 5 (packages ship the built-in
-bundle, C9). It needs approval from those leads before it counts as a
-contract.
+bundle, C9). The consumer leads approved it with changes on PR #91; those
+changes are in this version ([Decisions from the review](#decisions-from-the-review)).
 
 Spec sections 9.1 to 9.4 are the source. This page fixes the bytes of a
 bundle, what the `bundle` stage of the training pipeline (W11, spec 10.2)
@@ -13,7 +13,8 @@ writes, and exactly what the engine checks when it builds an instance from
 one (W12, spec 9.3, 4.1 rule 2). Artifacts, their storage and their digests
 are spec 6.6 and C1 (`ArtifactStore`, `Sha256Digest`,
 [core.md](core.md)); location kinds and their ids are C1 and C5
-([normaliser.md](normaliser.md)); the engine config is C4 and spec 9.5.
+([normaliser.md](normaliser.md)); the engine config is C4 and spec 9.5;
+metric labels are C8 ([metrics.md](metrics.md)).
 
 Files next to this page:
 
@@ -25,26 +26,31 @@ Files next to this page:
 ## Choices to confirm
 
 Each **gap fill** adds something the spec does not say. They bind W11 and
-W12 as written until the consumer leads approve or change them.
+W12 as written.
 
 | # | Gap fill | Section |
 | --- | --- | --- |
 | B1 | Plain ustar tar, four regular files in a fixed order, nothing else; read in memory, never extracted. | [Tar layout](#tar-layout) |
 | B2 | Size limits per file and for the bundle (64 MiB). | [Tar layout](#tar-layout) |
-| B3 | Location class = location kind id, token `256 + id`; classes 14 and 15 reserved and never emitted. | [Tokens](#tokens) |
+| B3 | Location class = location kind id, token `256 + id`; classes 14 and 15 reserved for future kinds. A new kind does not change the bundle format. | [Tokens](#tokens) |
 | B4 | Every window is exactly 257 tokens: the class token, the bytes, then padding on the right. | [Tokens](#tokens) |
 | B5 | Windows start every 192 bytes; the last one may be shorter than 256; "first 4 and last 4" counts windows. | [Windowing](#windowing) |
 | B6 | `PREFILTER_VERSION` 1 is the spec 9.1 rule on decoded bytes, nothing more. | [Prefilter version](#prefilter-version) |
-| B7 | Model I/O: one input `tokens` (int64, `[batch, 257]`), one output `probabilities` (float32, `[batch, 8]`), opset 17 to 21, default domain only, no external data. | [The model](#the-model-modelonnx) |
-| B8 | A golden vector is one field (kind and decoded value) with the expected probabilities of each of its windows; the tolerance is absolute, per class, per window. | [Golden vectors](#golden-vectors-vectorsjsonl) |
-| B9 | Golden vector values never come from live traffic, in either model line. | [Golden vectors](#golden-vectors-vectorsjsonl) |
+| B7 | Model I/O: one input `tokens` (int64, `[batch, 257]`), one output `probabilities` (float32, `[batch, 8]`), one opset from 17 to 21, default domain only, no external data; the protobuf is checked before ONNX Runtime sees it. | [The model](#the-model-modelonnx) |
+| B8 | A golden vector is one field (kind and decoded value) with the expected probabilities of each of its windows; the tolerance is absolute, per class, per window; at least 200 vectors have windows. | [Golden vectors](#golden-vectors-vectorsjsonl) |
+| B9 | Golden vector values never come from live traffic, in either model line. **Pending the product owner** (question 1). | [Golden vectors](#golden-vectors-vectorsjsonl) |
 | B10 | Thresholds must satisfy `detect <= block`, and get no lower from `low` to `high`. | [Manifest](#manifest-manifestjson) |
-| B11 | The engine does not check the evaluation metrics or the release gates; the release process does (W13). | [What the engine checks](#what-the-engine-checks-on-build) |
+| B11 | The engine does not check the evaluation metrics or the release gates; the release process does (W13). `gates_passed` is a label of `shrike_ml_model_info`. | [What the engine checks](#what-the-engine-checks-on-build) |
 | B12 | Stable error codes in the `ConfigError` message. | [Error codes](#error-codes) |
 
-**Divergences from the spec: none.** The open questions at the end are
-points where the spec could be read either way and the answer changes
-behaviour; the draft takes the reading listed there.
+**Divergences from the spec: none.**
+
+**Changes to other contracts and the spec made with this one:** C8
+([metrics.md](metrics.md)) adds the label `gates_passed` to
+`shrike_ml_model_info`, and spec 9.6 gains it too (to be applied to the
+spec with the next spec update, as after P1). C9
+([packaging.md](packaging.md)) owes the list of built-in bundle digests
+([Digest](#digest)).
 
 ## Digest
 
@@ -54,16 +60,21 @@ is the value an engine config names (`model: sha256:<digest>`, spec 9.5),
 the `digest` of the admin API's `Artifact`, and the `digest` label of
 `shrike_ml_model_info` (spec 9.6). For a `builtin:` bundle the expected
 digest comes from the list installed with the packages (C1
-`ArtifactStore`).
+`ArtifactStore`). **C9 owes that list** (its path and format; packaging.md
+only says the directory appears with the built-in model). Release bundles
+are not committed to git: the package build fetches them from the bucket
+and pins each digest in that list.
 
 The artifact store verifies the digest before the engine sees the bytes, so
 the engine does not hash the bundle again. The bundle does not contain its
 own digest (it cannot), and nothing inside it is hashed separately: the
 file digest covers every byte, padding and tar headers included.
 
-Because the digest covers the tar headers, the `bundle` stage writes them
-canonically (below), so that `make model` run twice on the same inputs
-gives the same digest.
+**Reproducibility.** Training is not bit-reproducible (GPU), so `make model`
+run twice does not give the same digest. The promise is narrower: the
+`bundle` stage, given identical `manifest.json`, `model.onnx`,
+`vectors.jsonl` and `MODEL_CARD.md`, writes identical bytes, and so the same
+digest ([Tar layout](#tar-layout), [Manifest](#manifest-manifestjson)).
 
 ## Tar layout
 
@@ -82,34 +93,57 @@ order:
 
 The whole file is at most **64 MiB** (67108864 bytes). The admin API accepts
 uploads up to 256 MiB (C3); the engine refuses a larger bundle at build.
-A model within spec 9.2 (3 million parameters, 8-bit) is a few MiB; the
-limits leave room without letting one artifact take a large share of the
-300 MB memory gate (spec 11.4), since the engine holds the bundle in memory.
+A model within spec 9.2 (3 million parameters, 8-bit) is a few MiB. The
+GPU tier's larger model (M4) can raise the limits in a later format.
 
 Rules, all checked by the engine:
 
 1. Every entry is a regular file: type flag `0`. No directories, hard or
    symbolic links, devices, FIFOs, pax extended headers (`x`, `g`), GNU
    long-name entries (`L`, `K`), sparse files or any other type.
-2. Names are exactly the four above: no `./` prefix, no directory part, an
-   empty ustar `prefix` field, no other entries, no duplicates, and the
-   order above. So no name can point outside the bundle, and the engine can
-   read and check the manifest before it touches anything else.
-3. Header checksums are valid; sizes are octal as ustar defines; each file's
-   data is padded with zero bytes to a 512-byte boundary.
+2. Names are exactly the four above: the 100-byte `name` field holds the
+   name followed by NUL bytes to its end; no `./` prefix, no directory
+   part, an empty (all NUL) ustar `prefix` field, no other entries, no
+   duplicates, and the order above. So no name can point outside the
+   bundle, and the engine can read and check the manifest before it touches
+   anything else.
+3. Each header's checksum is valid: the unsigned sum of the 512 header
+   bytes, with the 8-byte checksum field counted as spaces, equals the
+   octal number in that field. The `size` field is octal ASCII as ustar
+   defines (GNU base-256 sizes are refused). Each file's data is followed
+   by zero bytes up to a 512-byte boundary, so the file's length is a
+   multiple of 512.
 4. The archive ends with at least two 512-byte zero blocks. Anything after
    the last entry is zero bytes (tar tools pad to a record size, such as
    10240 bytes); a non-zero byte there is an error.
 5. Mode, owner, group, user and group names and mtime are not checked.
 
-The engine reads the bundle from the bytes the artifact store returns and
-never writes it, or any part of it, to disk.
+These rules are simplest to enforce with a small ustar reader over the
+bytes; general tar libraries accept base-256 sizes and stop at the first
+zero block, so they cannot enforce rules 3 and 4 by themselves.
 
-What the `bundle` stage writes, so that the digest is reproducible: the
-four files in the order above, ustar headers with mode `0644`, uid and gid
-`0`, empty user and group names, mtime `0`, and zero padding to a multiple
-of 10240 bytes (Python's `tarfile` with `format=tarfile.USTAR_FORMAT` does
-this when given those values).
+The engine reads the bundle from the bytes the artifact store returns and
+never writes it, or any part of it, to disk. **Memory:** an instance drops
+the bundle bytes (`Artifact.contents`) once the ONNX Runtime session is
+built and the golden vectors have passed, and keeps only the session and
+the manifest values it needs. During a reload two instances exist at once;
+keeping the bytes as well as ORT's copy of the model would cost up to four
+times the bundle size against the 300 MB memory gate (spec 11.4).
+
+**What the `bundle` stage writes**, so that its output is reproducible:
+
+- Python `tarfile` with `format=tarfile.USTAR_FORMAT`, the default record
+  size (10240 bytes, so the file is zero-padded to a multiple of 10240) and
+  no compression;
+- each entry from a `TarInfo` built by hand and written with `addfile`,
+  never `add(path)` (which copies mtime, owner and names from the file
+  system): name as above, size, mode `0644`, uid and gid `0`, empty user
+  and group names, mtime `0`;
+- the four files in the order above.
+
+No file in the bundle carries a timestamp, a host name or a local path; the
+model card template is where one would most likely slip in, and the
+`bundle` stage refuses one there.
 
 ## Tokens
 
@@ -123,8 +157,8 @@ The model's vocabulary has 273 tokens (spec 9.2):
 | 256 to 271 | Location class `c` is token `256 + c`, for `c` from 0 to 15. |
 | 272 | Padding. |
 
-**Location class.** In format 1 the location class of a field is the id of
-its location kind (C1, C5), so the 14 kinds map one to one:
+**Location class.** The location class of a field is the id of its location
+kind (C1, C5), so today's 14 kinds map one to one:
 
 | Class | Token | Kind | Class | Token | Kind |
 | --- | --- | --- | --- | --- | --- |
@@ -136,13 +170,21 @@ its location kind (C1, C5), so the 14 kinds map one to one:
 | 5 | 261 | `form` | 12 | 268 | `multipart_name` |
 | 6 | 262 | `form_name` | 13 | 269 | `multipart_filename` |
 
-Classes 14 and 15 (tokens 270, 271) are reserved for future kinds and never
-appear in an input in format 1. This follows spec 3.2 ("each kind has a
-numeric id, shared with the model's location tokens"). A new kind changes
-the normaliser's output, so it raises `NORMALISER_VERSION`, and every
-existing bundle is refused anyway (spec 9.3). The manifest repeats the
-mapping (`tokens.location_classes`) so that a bundle states what it was
-trained with; the engine checks that it equals the table above.
+This follows spec 3.2 ("each kind has a numeric id, shared with the model's
+location tokens"). Kinds are never grouped into one class (question
+answered on PR #91).
+
+Classes 14 and 15 (tokens 270, 271) are for future kinds (ids are
+append-only, C5). **A new kind does not change the bundle format:** it
+changes the normaliser's output, so it raises `NORMALISER_VERSION`, and the
+version check refuses every bundle trained before it; a bundle trained
+after it maps the new kind to its id in the same manifest key. The manifest
+repeats the mapping (`tokens.location_classes`, kind name to class) so that
+a bundle states what it was trained with: the schema accepts any kind name
+with a class from 0 to 15; the engine requires every kind it knows to be
+there with its own id, and refuses a name it does not know (equal
+normaliser versions mean equal kind sets, so an unknown name is a corrupt
+bundle). The `bundle` stage writes exactly the kinds of its normaliser.
 
 The spec 9.1 score cache is keyed by this class and the hash of the decoded
 bytes, which is exactly the model's input, so a cache hit never changes a
@@ -215,12 +257,25 @@ or above 0x80 are never in the set.
 
 ## Manifest (`manifest.json`)
 
-UTF-8 without a byte order mark, one JSON object (RFC 8259), no duplicate
-keys. The schema is
+UTF-8 without a byte order mark, one JSON object (RFC 8259), **no duplicate
+keys at any level**. The schema is
 [`model-bundle/manifest.schema.json`](model-bundle/manifest.schema.json);
-the engine refuses unknown keys everywhere except inside `evaluation`. The
-`bundle` stage writes it with sorted keys, two-space indentation and a final
-newline.
+unknown keys are refused everywhere except inside `evaluation`.
+
+The engine does not need a JSON Schema validator: its checks (typed
+deserialisation that refuses unknown keys, plus explicit range and pattern
+checks) must be **equivalent to the schema**, plus the rules the schema
+cannot express (threshold order, the kind map against the engine's kinds,
+duplicate keys). JSON parsers keep the last of two equal keys without an
+error, inside maps and flattened objects too, so duplicate keys are
+detected explicitly. One shared set of good and bad manifests is the
+conformance oracle for both the Rust checker and the Python one in the
+`bundle` stage, with at least one duplicate-key fixture each for the top
+level, `location_classes` and `evaluation` ([CI checks](#ci-checks)).
+
+The `bundle` stage writes it as
+`json.dumps(obj, sort_keys=True, indent=2, separators=(",", ": "), ensure_ascii=True) + "\n"`,
+so the bytes do not depend on the Python version.
 
 | Key | Type | Meaning | Engine checks |
 | --- | --- | --- | --- |
@@ -231,7 +286,7 @@ newline.
 | `normaliser_version` | integer | `NORMALISER_VERSION` the training data was normalised with. | equals the engine's |
 | `prefilter_version` | integer | `PREFILTER_VERSION` the training data was prefiltered with. | equals the engine's |
 | `window` | object | `{"bytes": 256, "stride": 192, "max_per_field": 8, "head": 4, "tail": 4}` | equal to these |
-| `tokens` | object | `{"vocabulary": 273, "sequence": 257, "location_class_base": 256, "location_class_count": 16, "padding": 272, "location_classes": {"path": 0, ...}}`; `location_classes` maps every location kind name to its class. | equal to [Tokens](#tokens), for exactly the engine's kinds |
+| `tokens` | object | `{"vocabulary": 273, "sequence": 257, "location_class_base": 256, "location_class_count": 16, "padding": 272, "location_classes": {"path": 0, ...}}`; `location_classes` maps location kind names to classes 0 to 15. | layout equal to [Tokens](#tokens); every kind the engine knows mapped to its id; no other names |
 | `classes` | array of strings | The output classes in output order: `["benign", "sqli", "xss", "cmdi", "traversal", "ssti", "xxe", "other_attack"]`. | equal to this list |
 | `thresholds` | object | `low`, `medium`, `high`, each `{"detect": x, "block": y}` (spec 9.4). | below |
 | `evaluation` | object | Evaluation results (below). | shape of the required keys only |
@@ -240,7 +295,7 @@ newline.
 | `parameters` | integer | The model's parameter count (spec 9.2: at most 3,000,000). | shape |
 | `licence` | SPDX expression | Licence of the model (weights and bundle). `Apache-2.0` for the public line. | shape |
 
-**Thresholds.** Each is a number from 0 to 1. A score at or above a
+**Thresholds.** Each is a finite number from 0 to 1. A score at or above a
 threshold meets it (spec 9.1). For each sensitivity `detect <= block`, and
 from `low` to `medium` to `high` no threshold rises: `low.detect >=
 medium.detect >= high.detect` and the same for `block`. Calibration to the
@@ -265,7 +320,7 @@ Required keys:
 | `prefilter_cleared_attack_fields` | Fraction of attack fields the prefilter clears. |
 | `quantisation_detection_loss` | Detection lost at the `medium` block threshold by quantising (spec 10.2 `export`: at most 0.005). |
 | `previous` | `null`, or `{"version": v, "detection_rate_delta": d}`: the previous released model of the same name and line, and this model's detection minus its, at an equal false positive rate (spec 11.3). |
-| `gates_passed` | Whether every gate of spec 11.3 passed. |
+| `gates_passed` | Whether every gate of spec 11.3 passed. Shown as a label of `shrike_ml_model_info` (C8). |
 
 Other keys may be added inside `evaluation` (such as the Core Rule Set
 comparison of 11.3) without a format change; the engine ignores them.
@@ -283,71 +338,96 @@ the CPU provider loads from memory:
 | Output | `probabilities` | `float32` | `[batch, 8]` |
 
 - Exactly one graph input that has no initializer, and exactly one output.
-  `batch` is a symbolic dimension: the engine feeds 1 to `max_windows`
-  rows (at most 32 by default) in one call. Input values are token ids from
-  0 to 272.
+  Dimension 0 (`batch`) is symbolic; dimension 1 is fixed (257 and 8). The
+  engine feeds 1 to `max_windows` rows (at most 32 by default) in one call.
+  Input values are token ids from 0 to 272.
 - Row `i` of `probabilities` holds the class probabilities of row `i` of
   `tokens`, in the order of the manifest's `classes`. The softmax is part of
   the graph. A window's score is `1 - probabilities[i][0]` (spec 9.2),
-  clamped by the engine to 0..1.
+  clamped by the engine to 0..1. A non-finite probability (NaN or
+  infinite) is never a score: it fails the golden check at build, and at
+  runtime it is an engine error (`engine_error`, spec 3.6), not a verdict.
 - A row's output depends on that row only: nothing mixes rows (no batch
   statistics). The golden vector check runs windows in batches, so a model
   that breaks this fails it.
-- Operator sets: the default ONNX domain (`""` / `ai.onnx`) only, version 17
-  to 21. No custom or contrib domains (`com.microsoft` included; ONNX
-  Runtime fuses quantised patterns itself), no training operators, no
-  control flow (`If`, `Loop`, `Scan`), no functions.
+- Operator sets: the default ONNX domain (`""` / `ai.onnx`) only, one opset
+  version from 17 to 21. The `export` stage sets one explicit
+  `opset_version` rather than the exporter's default. No custom or contrib
+  domains (`com.microsoft` included; ONNX Runtime fuses quantised patterns
+  itself), no training operators, no control flow (`If`, `Loop`, `Scan`),
+  no functions.
 - Self-contained: no tensor uses external data. The engine loads the model
-  from memory, so external data could not be found, and a path in it must
-  never make the engine open a file.
+  from memory, and a path in it must never make the engine open a file.
+- **The engine checks the protobuf before ONNX Runtime sees it.** ONNX
+  Runtime's API reports only input and output names, types and shapes, not
+  opset imports, node domains, functions or external data locations, and
+  the model must be refused before ORT could follow an external data path.
+  So the engine first decodes `model.onnx` as a `ModelProto` and checks
+  those itself (step 14a below), and only then builds the session (14b).
 - Quantisation (spec 9.2, "8-bit quantised"): the weights of every `Conv`,
   `MatMul` and `Gemm` are 8-bit integers, in the QDQ form
   (`QuantizeLinear` / `DequantizeLinear`) or as integer operators of the
   default domain (`ConvInteger`, `MatMulInteger`, `QLinearConv`,
-  `QLinearMatMul`). Activations may be quantised statically or dynamically,
-  or stay float. The input and output are not quantised. The `export`
-  stage checks this and the 3,000,000 parameter limit; the engine does not
-  (B11).
+  `QLinearMatMul`). Not 4-bit, which opset 21 allows. Activations may be
+  quantised statically or dynamically, or stay float. The input and output
+  are not quantised. The `export` stage checks this and the 3,000,000
+  parameter limit; the engine does not (B11).
 - The engine runs it with one intra-op thread per call (spec 9.2) and its
   own graph optimisation settings. The golden vectors are run on the very
   session that will serve traffic, so the check covers those settings.
+- **ONNX Runtime version.** W12 pins the `ort` crate with an exact
+  requirement (`=`, as it has no stable release) and through it one ONNX
+  Runtime version, which must support the chosen opset. The Python
+  `onnxruntime` in the training lock file is the same ONNX Runtime version;
+  the two change together.
 
 ## Golden vectors (`vectors.jsonl`)
 
 (B8, B9)
 
 UTF-8 JSON Lines: one JSON object per line, lines ending in LF, the last
-line too, no empty lines. At least **200** and at most 10,000 records. Each
-record:
+line too, no empty lines, no duplicate keys. At most 10,000 records in all,
+and **at least 200 records whose `windows` is not empty** (spec 9.3: "at
+least 200 golden inputs with expected class probabilities"; records the
+prefilter clears do not count). Each record:
 
 ```json
-{"id": "sqli-0001", "label": "sqli", "kind": "query", "value_base64": "MScgT1IgMT0xLS0=", "windows": [[0.012, 0.951, 0.011, 0.007, 0.004, 0.006, 0.003, 0.006]]}
+{"id": "sqli-0001", "kind": "query", "label": "sqli", "value_base64": "MScgT1IgMT0xLS0=", "windows": [[0.012, 0.951, 0.011, 0.007, 0.004, 0.006, 0.003, 0.006]]}
 ```
 
 | Key | Meaning |
 | --- | --- |
 | `id` | Unique within the file, 1 to 64 bytes of `A-Z a-z 0-9 _ . -`. Named in errors. |
 | `label` | One of `classes`: the class of the source record. Informational; the engine does not compare it with the output. |
-| `kind` | A location kind name (C5). |
+| `kind` | A location kind name (C5) the engine knows. |
 | `value_base64` | The field's decoded bytes, standard base64 with padding (RFC 4648 section 4, as conventions "Binary data"). At most 65,536 bytes decoded. |
-| `windows` | The expected output: one array of 8 probabilities (manifest `classes` order) per window the engine uses for this value, in window order. Empty when the prefilter clears the value. |
+| `windows` | The expected output: one array of 8 finite probabilities (manifest `classes` order) per window the engine uses for this value, in window order. Empty when the prefilter clears the value. |
 
 The engine, for each record: applies its prefilter to the value; if it
 clears it, `windows` must be empty; otherwise it windows the value with the
 record's kind (at most 8 windows, [Windowing](#windowing)), and the number
 of windows must equal the length of `windows`. It then runs all windows of
 all records through the model, in batches of up to 32 windows, records
-mixed, and every probability must be within **0.02** of the expected one:
-`|actual - expected| <= 0.02` for each class of each window. One record
-outside the tolerance fails the build. So one check covers the prefilter,
-the windowing, the token mapping, the padding, the class order, batching
-and the model's numbers (spec 9.3).
+mixed, and every probability must be finite and within **0.02** of the
+expected one: `|actual - expected| <= 0.02` for each class of each window.
+One record outside the tolerance fails the build. So one check covers the
+prefilter, the windowing, the token mapping, the padding, the class order,
+batching and the model's numbers (spec 9.3).
 
 What the `export` stage writes (spec 10.2): the expected probabilities from
 running the exported, quantised `model.onnx` in ONNX Runtime with the CPU
 provider, one window per call, with windows made by the `shrike-core`
-bindings, written as JSON numbers in their shortest round-trip form. The
-set must contain:
+bindings, written as JSON numbers in their shortest round-trip form.
+
+**Both architectures.** Before bundling, `export` runs the golden check
+with the same ONNX Runtime version the engine links on **x86-64 with AVX2
+and without VNNI** (the reference machine class, spec 11.4) and on
+**ARM64**, and fails if either is outside the tolerance. Integer kernels
+differ between the two (on x86-64 without VNNI, u8s8 kernels can saturate;
+use `reduce_range` or s8s8 weights there), and vectors generated on one
+architecture must hold on the other.
+
+The set must contain:
 
 - at least 200 records whose `windows` is not empty;
 - at least 10 records for each class in `classes` (by `label`);
@@ -361,9 +441,13 @@ set must contain:
 
 Values come from sources whose manifest entry has `public_model: true`, or
 from synthetic values the stage generates, **in both model lines**: never
-from live traffic or anything derived from it (spec 10.5 rule 2; the
-private bundle is copied between instances, and vectors are request
-content). (B9)
+from live traffic or anything derived from it. (B9) **Pending the product
+owner** ([open question](#open-questions)): spec 10.5 rule 2 would allow
+live-derived vectors in a private bundle, which stays on the product
+owner's infrastructure. The stricter rule binds until the product owner
+decides: vectors exist to prove that runtime and training agree, which
+public and synthetic values do fully, and a bundle without live content can
+be handled like any other artifact (backups, support dumps).
 
 ## Model card (`MODEL_CARD.md`)
 
@@ -382,8 +466,8 @@ line `# <name> <version>`:
 | `## Known weaknesses` | Classes and encodings with weak detection, the unscored middle of long fields, anything the evaluation found. |
 | `## Licence` | The model's licence and the data attributions it carries. |
 
-The `bundle` stage fails if a heading is missing. A W11 test checks the
-committed template.
+The `bundle` stage fails if a heading is missing, or if the card holds a
+timestamp, host name or local path ([Tar layout](#tar-layout)).
 
 ## What the engine checks on build
 
@@ -395,20 +479,24 @@ fails the build (spec 4.1 rule 2, 9.3), so the running instance stays.
 | --- | --- | --- |
 | 1 | The artifact store opens the reference (it exists and matches its digest). | `bundle.artifact` |
 | 2 | The bundle is at most 64 MiB. | `bundle.size` |
-| 3 | Tar rules 1 to 4: entry types, names, order, count, checksums, padding, end of archive. | `bundle.tar` |
+| 3 | Tar rules 1 to 4: entry types, names, order, count, checksums, sizes, padding, end of archive. | `bundle.tar` |
 | 4 | Each file is within its size limit. | `bundle.size` |
-| 5 | `manifest.json` is UTF-8 JSON, matches the schema and has no unknown keys outside `evaluation`. | `bundle.manifest` |
+| 5 | `manifest.json` is UTF-8 JSON without duplicate keys, and passes checks equivalent to the schema (no unknown keys outside `evaluation`). | `bundle.manifest` |
 | 6 | `format` is one the engine supports (1). | `bundle.format` |
 | 7 | `normaliser_version` equals `NORMALISER_VERSION`. | `bundle.normaliser_version` |
 | 8 | `prefilter_version` equals `PREFILTER_VERSION`. | `bundle.prefilter_version` |
 | 9 | `window` equals the fixed parameters. | `bundle.window` |
-| 10 | `tokens` equals the token layout, and `location_classes` maps exactly the engine's location kinds to their ids. | `bundle.tokens` |
+| 10 | `tokens` equals the token layout; `location_classes` maps every kind the engine knows to its id and names no other kind. | `bundle.tokens` |
 | 11 | `classes` equals the fixed class list. | `bundle.classes` |
-| 12 | Thresholds are within 0..1 and ordered (B10). | `bundle.thresholds` |
+| 12 | Thresholds are finite, within 0..1 and ordered (B10). | `bundle.thresholds` |
 | 13 | `MODEL_CARD.md` is non-empty UTF-8. | `bundle.model_card` |
-| 14 | ONNX Runtime builds a session from `model.onnx` in memory; the input and output names, element types and shapes are as specified; no external data; opset and domains as specified. | `bundle.model` |
-| 15 | `vectors.jsonl` parses, every record is valid, ids are unique, at least 200 records, at most 10,000. | `bundle.vectors` |
-| 16 | Every record's prefilter result and window count match, and every probability is within 0.02. | `bundle.golden` |
+| 14a | `model.onnx` decodes as a `ModelProto`, before any ONNX Runtime call: IR version 8 or later; `opset_import` holds only the default domain (`""` or `ai.onnx`), at one version from 17 to 21; every node's domain is the default one; no `If`, `Loop` or `Scan` node; no `functions`; no tensor with `data_location` `EXTERNAL` among initializers, sparse initializers or attribute tensors (subgraphs cannot occur, as control flow is refused). | `bundle.model` |
+| 14b | ONNX Runtime builds a session from the bytes in memory; exactly one input `tokens` (int64, `[symbolic, 257]`) and one output `probabilities` (float32, `[symbolic, 8]`). | `bundle.model` |
+| 15 | `vectors.jsonl` parses, without duplicate keys; every record is valid; ids are unique; at most 10,000 records; at least 200 with non-empty `windows`. | `bundle.vectors` |
+| 16 | Every record's prefilter result and window count match, and every probability is finite and within 0.02. | `bundle.golden` |
+
+After step 16 the instance drops the bundle bytes ([Tar layout](#tar-layout),
+memory).
 
 The engine does not check `evaluation` values, `gates_passed`,
 `parameters`, `licence` beyond their shape, or the quantisation of the
@@ -416,7 +504,11 @@ graph. Spec 9.3 lists what the engine must refuse; the release gates are
 the release process's job (W13), and an operator may load a private or
 experimental model that misses a gate. (B11) The engine logs the manifest's
 `name`, `version`, `line`, `gates_passed` and the digest at info level when
-an instance becomes active.
+an instance becomes active, and exports `gates_passed` as a label of
+`shrike_ml_model_info` (C8), so an operator or the control plane can alert
+on `shrike_ml_model_info{gates_passed="false"} == 1`. There is no admin API
+field, config knob or health state for it: a model that misses a gate is
+not degraded.
 
 ### Error codes
 
@@ -430,6 +522,7 @@ that names what failed, for example:
 - `bundle.normaliser_version: bundle was trained with normaliser version 1, this engine has 2`
 - `bundle.tar: entry 2 is "./model.onnx", expected "model.onnx"`
 - `bundle.manifest: /thresholds/medium/block: 1.2 is greater than 1`
+- `bundle.model: opset_import names domain "com.microsoft"`
 - `bundle.golden: vector "sqli-0007" window 1 class "sqli": expected 0.931, got 0.902 (tolerance 0.02); 3 of 214 vectors failed`
 
 The codes are stable: tests, the admin API's 422 response and operators
@@ -445,8 +538,9 @@ bytes; it never contains model or vector bytes beyond ids and numbers.
   outputs, the golden vector record or check. An engine supports a set of
   formats and refuses others with `bundle.format`; a newer engine keeps
   supporting older formats as long as it can interpret them exactly, and
-  says in its README which formats it supports. Adding a key inside
-  `evaluation` is not a format change.
+  says in its README which formats it supports. Not format changes: adding
+  a key inside `evaluation`, and a new location kind (classes 14 and 15,
+  [Tokens](#tokens)), which raises `NORMALISER_VERSION` only.
 - **`normaliser_version`** and **`prefilter_version`** must equal the
   engine's. Raising either one makes every existing bundle unloadable until
   a model is retrained, so a daemon release that raises one ships a
@@ -467,13 +561,26 @@ does not allow. In particular it:
 - refuses to run from a working tree with uncommitted changes, since
   `source_commit` must name the code that ran;
 - runs every check of [What the engine checks](#what-the-engine-checks-on-build)
-  that does not need the Rust engine (tar, sizes, schema, thresholds,
-  vectors shape and coverage, model card headings, ONNX I/O and opset), and
-  CI runs the Rust engine's loader on the tiny CI bundle;
+  that does not need the Rust engine (tar, sizes, manifest, thresholds,
+  vectors shape and coverage, model card headings, ONNX protobuf and I/O);
 - for the public line, refuses to run when any training input is not
   `public_model: true` (data README, "What the pipeline must enforce");
-- writes the bundle canonically ([Tar layout](#tar-layout)), so two runs
-  on the same inputs give the same digest.
+- writes the bundle canonically ([Tar layout](#tar-layout),
+  [Manifest](#manifest-manifestjson)): identical inputs give identical
+  bytes.
+
+## CI checks
+
+Obligations of W11 and W12, so that the Rust and Python sides cannot drift:
+
+| # | Check | Owner |
+| --- | --- | --- |
+| a | The example manifest validates against the schema, in `scripts/check`. | W11 |
+| b | A committed tiny CI bundle (under 1 MiB, at least 200 vectors with windows) and negative fixtures, one per error code, plus the good and bad manifests of [Manifest](#manifest-manifestjson) (duplicate keys included), all made by one script. The Rust loader and the Python checker agree on accept or reject, and on the code, for every fixture. | W11 (fixtures, Python), W12 (Rust) |
+| c | The `bundle` stage builds the tiny bundle twice: byte-identical output, same SHA-256. | W11 |
+| d | The golden check runs on both CI architectures (`ubuntu-24.04`, `ubuntu-24.04-arm`). | W12 |
+| e | A sync test: the names and ids of `LocationKind::ALL` equal the schema's required `location_classes`. | W12 |
+| f | The model card template has every required heading ([Model card](#model-card-model_cardmd)). | W11 |
 
 ## Spec ambiguities and how this page reads them
 
@@ -481,14 +588,16 @@ does not allow. In particular it:
    padded on the right (B4). A variable length would make a window's score
    depend on its batch.
 2. 16 location class tokens for 14 kinds (9.2, 3.2): class equals kind id,
-   two reserved (B3). See question 1.
+   two reserved for future kinds (B3).
 3. How the last window and "the first 4 and the last 4" are cut (9.1): on
    the stride grid, counting windows (B5).
 4. "Prefilter version" (9.3) is not defined in the spec: an integer
    constant, version 1 is the 9.1 rule exactly (B6).
 5. What a golden input is (9.3): a field, not a token sequence and not a
    whole request, so that the check also covers the prefilter and the
-   windowing; the normaliser has its own golden vectors (C5) (B8).
+   windowing; the normaliser has its own golden vectors (C5) (B8). The 200
+   count is of inputs with expected probabilities, so cleared records do
+   not count.
 6. "Within 0.02" (9.3): absolute difference, per class probability, per
    window (B8).
 7. "Hash of the training data manifest" (9.3): SHA-256 of the manifest
@@ -499,27 +608,41 @@ does not allow. In particular it:
 9. Whether the engine checks the gates or the 9.2 constraints on load:
    no (B11); spec 9.3 lists the load checks.
 
-## Open questions for the leads
+## Decisions from the review
 
-1. **Location class grouping.** Format 1 fixes class = kind id (spec 3.2).
-   Should a bundle instead be allowed to map several kinds to one class
-   (for example the four name kinds), with the engine using the manifest's
-   mapping? That changes spec 3.2's "shared with the model's location
-   tokens" and needs the architect and team 1. The draft says no.
-2. **Golden vectors and live traffic (data handling, product owner).** The
+The consumer leads (teams 1, 3 and 5) reviewed PR #91 and approved with
+changes; the team 2 lead decided:
+
+1. **No class grouping:** class = kind id (spec 3.2), so the cache key, the
+   bindings and the golden tests share one table.
+2. **New location kinds** do not change the format: the kind map accepts
+   any kind name with a class from 0 to 15, and the engine requires every
+   kind it knows (B3).
+3. **Model check in two steps:** the protobuf (opsets, domains, functions,
+   control flow, external data) before any ONNX Runtime session, then the
+   session and I/O (14a, 14b).
+4. **Golden count:** at least 200 records with non-empty `windows`.
+5. **Limits confirmed:** 64 MiB per bundle, 32 MiB for `model.onnx`.
+6. **Opset:** `export` sets one explicit opset from 17 to 21; W12 pins
+   `ort` with `=`; training uses the same ONNX Runtime version.
+7. **Gates:** a bundle that missed a gate loads; `gates_passed` is a label
+   of `shrike_ml_model_info` (C8), with no API field and no knob.
+8. **Reproducibility** is promised for the `bundle` stage only; the tar
+   writer and the JSON form are pinned; `export` checks the vectors on
+   x86-64 (AVX2 without VNNI) and ARM64.
+9. Smaller points: tar checksum, name and length wording; non-finite
+   probabilities fail; checks equivalent to the schema with shared
+   fixtures and explicit duplicate-key detection; the instance drops the
+   bundle bytes after build; CI checks (a) to (f).
+
+## Open questions
+
+1. **Golden vectors and live traffic (product owner, data handling).** The
    draft forbids live-derived vector values in the private line too (B9),
-   which is stricter than spec 10.5 requires for a bundle that never leaves
-   the product owner's instances. Confirm, or allow them in `private`
-   bundles.
-3. **Bundle size limit (team 1).** 64 MiB for the bundle and 32 MiB for
-   `model.onnx` (B2) are new limits below the 256 MiB upload limit. Confirm
-   they fit the memory gate and the GPU tier's plans (M4).
-4. **Opset range (team 1).** 17 to 21 assumes the ONNX Runtime version W12
-   pins supports opset 21. Team 1 to confirm when it pins the runtime.
-5. **Release gates at load (team 1, team 3).** The engine loads a bundle
-   with `gates_passed: false` (B11). Should the admin API or the control
-   plane warn when such a bundle becomes active? Not an engine check either
-   way.
+   stricter than spec 10.5 requires for a bundle that never leaves the
+   product owner's instances. The consumer leads find the stricter rule
+   coherent. The product owner confirms it or allows such vectors in
+   `private` bundles; until then the stricter rule binds.
 
 ## Changing this contract
 
