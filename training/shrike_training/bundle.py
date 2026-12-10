@@ -160,9 +160,7 @@ def model_card(m, manifest, split_doc, train_doc, export_doc, cal, ev):
     lines += ["", f"Test sets: {e['benign_requests']:,} benign requests, {e['attack_requests']:,} attack requests, "
               f"{e['evasion_requests']:,} evasion requests. Quantisation cost "
               f"{_pct(e['quantisation_detection_loss'])} detection at the medium block threshold."]
-    lines += [""] + [f"- {g}" for g in ev["gaps"]]
-    lines += ["", "The OWASP Core Rule Set comparison of spec 11.3 is not measured yet: the ModSecurity engine "
-              "comes with M3.", ""]
+    lines += [""] + [f"- {g}" for g in ev["gaps"]] + [""]
     th = m["thresholds"]
     lines += ["## Thresholds", "",
               "Calibrated on the benign validation set at request level through the real engine (spec 9.4), "
