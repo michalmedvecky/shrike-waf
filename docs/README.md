@@ -7,3 +7,4 @@ is written so that a devops person can follow it without reading the code.
 
 - [Install the internal capture package (Debian 12)](install-internal-deb.md):
   for the benign lab and the honeypot, not for production.
+- [The ML engine](ml-engine.md): model bundles, settings, metrics.

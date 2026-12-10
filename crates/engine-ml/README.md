@@ -4,6 +4,14 @@ ML engine runtime. Owner: team 2. Specified in section 9 of the
 [spec](../../dev-docs/spec/spec.md); model bundles in contract C6
 ([model-bundle.md](../../dev-docs/contracts/model-bundle.md)).
 
+- `src/engine.rs`: `MlFactory` (kind `ml`) and its instances: the scoring
+  path of spec 9.1 and the decision. Registered in `shriked`'s
+  `Registry::builtin()`; model bundles come from the daemon's artifact
+  store (`shrike-api` `Artifacts`, digest checked on read).
+- `src/config.rs`: the engine config `spec` (spec 9.5), its validation and
+  JSON Schema. Operator documentation: [docs/ml-engine.md](../../docs/ml-engine.md).
+- `src/pool.rs`: the inference worker pool (spec 9.2).
+- `src/cache.rs`: the score cache (spec 9.1 step 3).
 - `src/bundle/`: loads a `.swm` bundle from memory with every C6 load check,
   in order, each failure a `ConfigError` at `/model` whose message starts
   with the stable code (`bundle.tar`, `bundle.golden`, ...). A small ustar
@@ -18,6 +26,50 @@ ML engine runtime. Owner: team 2. Specified in section 9 of the
   sessions of one bundle.
 
 **Supported bundle formats:** 1.
+
+## Scoring path
+
+`inspect` runs in phases `request_headers` and `request_body`. In each
+phase it takes the fields of the view not handled in an earlier phase
+(the body view starts with the header fields, C1), skips excluded fields
+and switched-off location kinds, and then per field: the prefilter, the
+score cache (key: location class and a 128-bit keyed SipHash of the
+decoded bytes, keys random per instance), a repeat of a value already
+planned in this request, or the windows. All windows of the phase go to the
+worker pool as one batch. A field's score is its worst window (one minus
+the `benign` probability); its class is the most probable non-benign class
+of that window; the finding's range is that window's bytes.
+
+The `max_windows` budget is per request, shared by both phases. Windows are
+taken in field order; a field cut by the budget is scored on the windows it
+got and not cached, and a `budget` finding at the detect threshold names
+the first field that was not fully scored. The decision is tagged
+`partial_inspection`; its reason is `ml.budget` unless the request is
+blocked anyway.
+
+## Runtime
+
+One worker thread per configured worker (`runtime.workers`, `auto` = half
+the CPUs, 1 to 8), each with its own ONNX Runtime session (a session runs
+one call at a time), one intra-op and one inter-op thread, golden-checked
+at build. The queue holds 2 batches per worker; a full queue is engine
+error `overloaded` at once, without waiting. A worker skips a batch whose
+deadline passed or whose request went away. Inference panics are caught and
+reported as `internal` errors; a worker never dies from one.
+
+Measured inference time of the fixture model (one worker, Apple M-series,
+debug test build of the crate, ONNX Runtime is always an optimised build;
+`cargo test -p engine-ml --test pool fixture_inference_time -- --nocapture`):
+
+| Windows per batch | p50 | p99 |
+| --- | --- | --- |
+| 1 | 28 µs | 48 µs |
+| 8 | 48 µs | 155 µs |
+| 32 | 89 µs | 115 µs |
+
+The fixture model is far smaller than a production model (5 KiB against up
+to 3 million parameters), so these numbers bound the engine's own overhead,
+not a real model's latency; W13 measures that with the trained bundle.
 
 The prefilter, the windowing and the tokens are `shrike-core`'s
 (`prefilter_clears`, `windows`, `Window::tokens`); this crate has no copy.

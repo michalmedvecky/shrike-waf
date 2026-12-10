@@ -101,6 +101,17 @@ impl Daemon {
         let stats = Arc::new(Stats::new(Arc::new(shrike_api::metrics::Registry::new())));
         let registry = registry.with_stats(Arc::clone(&stats));
         let manager = tokio::task::spawn_blocking(move || {
+            // Engines read model bundles from the same directories the
+            // admin API uploads to and lists (spec 6.6).
+            let registry = if registry.has_artifacts() {
+                registry
+            } else {
+                let store = shrike_api::artifacts::Artifacts::open(
+                    &state_dir.join("artifacts"),
+                    std::path::Path::new(crate::api::BUILTIN_ARTIFACTS_DIR),
+                )?;
+                registry.with_artifacts(Arc::new(store))
+            };
             ConfigManager::open(&state_dir, &resources_dir, registry, defaults)
         })
         .await

@@ -22,8 +22,8 @@ pub(crate) fn testdir() -> PathBuf {
     d
 }
 
-/// Stands in for the ML engine until W12: kind `ml`, accepts any spec,
-/// builds a `noop` instance, counts builds.
+/// Stands in for the ML engine, which needs a model bundle: kind `ml`,
+/// accepts any spec, builds a `noop` instance, counts builds.
 struct FakeMl(Arc<AtomicUsize>);
 
 impl EngineFactory for FakeMl {
@@ -45,8 +45,10 @@ impl EngineFactory for FakeMl {
     }
 }
 
+/// `noop` and the fake `ml`: the real ML engine needs a model bundle.
 fn registry(builds: &Arc<AtomicUsize>) -> Registry {
-    let mut r = Registry::builtin();
+    let mut r = Registry::new();
+    r.register(Arc::new(engine_noop::NoopFactory)).unwrap();
     r.register(Arc::new(FakeMl(Arc::clone(builds)))).unwrap();
     r
 }
@@ -125,7 +127,8 @@ fn first_start_seeds_the_defaults_as_revision_1() {
 #[test]
 fn defaults_that_do_not_build_are_not_seeded() {
     let env = Env::new();
-    // Only `noop` is registered: the `ml` default cannot be built.
+    // No model bundle is shipped yet (W13): the `ml` default, which uses
+    // builtin:general, cannot be built.
     let m = ConfigManager::open(
         &env.state,
         &env.files,

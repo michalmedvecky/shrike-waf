@@ -20,7 +20,10 @@ publish.workspace = true
 #   download or TLS features, no ndarray, no tracing integration, no
 #   execution providers.
 # - serde, serde_json: the manifest and the vectors (strict JSON, C6).
-# - tracing: ONNX Runtime's own log lines go to the daemon's log.
+# - tracing: ONNX Runtime's own log lines and the model load go to the
+#   daemon's log.
+# - tokio (sync only): requests await the worker pool on a oneshot channel,
+#   which is runtime-agnostic (contract C1).
 [dependencies]
 # Reads the loaded library's version (session.rs); the same version ort
 # itself uses to load it.
@@ -29,7 +32,12 @@ ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "
 serde = "1.0.229"
 serde_json = "1.0.157"
 shrike-core = { path = "../shrike-core", default-features = false }
+tokio = { version = "1.54.1", default-features = false, features = ["sync"] }
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+# The engine tests drive inspect on tokio, the runtime the daemon uses.
+[dev-dependencies]
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros", "time"] }
 
 [lints]
 workspace = true

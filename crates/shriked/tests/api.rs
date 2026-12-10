@@ -318,7 +318,15 @@ async fn every_operation_meets_the_contract() {
     );
 
     let r = api.get("/v1/engines").await;
-    assert_eq!(r.json()["items"][0]["kind"], "noop");
+    let kinds: Vec<String> = r.json()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(kinds, ["ml", "noop"]);
+    let r = api.get("/v1/engines/ml/schema").await;
+    assert_eq!(r.json()["required"], json!(["model"]));
     let r = api.get("/v1/engines?limit=5000").await;
     assert_eq!(r.status, 400);
     assert_eq!(
@@ -1947,5 +1955,140 @@ async fn unredacted_events_are_flagged() {
     assert_eq!(e["flags"], json!(["unredacted"]), "{e}");
     let items = api.get("/v1/events").await.json();
     assert_eq!(items["items"][0]["flags"], json!(["unredacted"]));
+    env.stop().await;
+}
+
+/// The ML engine through the daemon (W12): a bundle uploaded to the
+/// artifact store, an `ml` engine config that references it by digest, a
+/// policy in block mode, and traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ml_engine_from_an_uploaded_bundle() {
+    let env = Env::start(|_| {}).await;
+    let api = env.api.clone();
+    let bundle = std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/model-bundle/valid/tiny.swm"),
+    )
+    .unwrap();
+    let r = api
+        .req(
+            "POST",
+            "/v1/artifacts",
+            &[],
+            Some(("application/octet-stream", bundle)),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let model = r.json()["ref"].as_str().unwrap().to_owned();
+
+    // No model is packaged yet (W13): builtin:general is a clear error.
+    let r = api
+        .send(
+            "PUT",
+            "/v1/engine-configs/m",
+            &json!({"kind": "EngineConfig", "name": "m", "engine": "ml",
+                    "spec": {"model": "builtin:general"}}),
+        )
+        .await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    assert_eq!(r.json()["errors"][0]["path"], "/spec/model");
+    let message = r.json()["errors"][0]["message"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        message.starts_with("bundle.artifact: builtin:general: no built-in model"),
+        "{message}"
+    );
+    // An artifact that is not a bundle fails the C6 load checks.
+    let r = api
+        .req(
+            "POST",
+            "/v1/artifacts",
+            &[],
+            Some(("application/octet-stream", b"not a bundle".to_vec())),
+        )
+        .await;
+    let junk = r.json()["ref"].as_str().unwrap().to_owned();
+    let r = api
+        .send(
+            "PUT",
+            "/v1/engine-configs/m",
+            &json!({"kind": "EngineConfig", "name": "m", "engine": "ml", "spec": {"model": junk}}),
+        )
+        .await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    assert!(
+        r.json()["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("bundle.tar: "),
+        "{}",
+        r.text()
+    );
+
+    let r = api
+        .send(
+            "PUT",
+            "/v1/engine-configs/m",
+            &json!({"kind": "EngineConfig", "name": "m", "engine": "ml",
+                    "spec": {"model": model, "runtime": {"workers": 1}}}),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = api
+        .send(
+            "PUT",
+            "/v1/policies/default",
+            &json!({"kind": "Policy", "name": "default",
+                    "engines": [{"config": "m", "mode": "block"}]}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let r = api.get("/v1/status").await;
+    assert_eq!(
+        r.json()["engines"],
+        json!([{"config": "m", "engine": "ml", "state": "ready",
+                "phases": ["request_headers", "request_body"]}])
+    );
+
+    let mut c = Connector::connect(&env.config.connector.socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
+    let plain = c.get_target(1, "default", b"/search?q=red+shoes").await;
+    assert!(
+        matches!(
+            plain,
+            In::Verdict {
+                action: Action::Allow,
+                ..
+            }
+        ),
+        "{plain:?}"
+    );
+    let attack = c
+        .get_target(3, "default", b"/search?q=%3Cscript%3Ealert(1)%3C/script%3E")
+        .await;
+    assert!(
+        matches!(
+            attack,
+            In::Verdict {
+                action: Action::Block,
+                ..
+            }
+        ),
+        "{attack:?}"
+    );
+
+    let text = api.get("/metrics").await.text();
+    for want in [
+        format!(
+            "shrike_ml_model_info{{config=\"m\",name=\"fixture\",version=\"0.1.0\",digest=\"{model}\",gates_passed=\"false\"}} 1\n"
+        ),
+        "shrike_ml_fields_total{config=\"m\",outcome=\"scored\"} ".to_owned(),
+        "shrike_ml_windows_per_request_count{config=\"m\"} 2\n".to_owned(),
+        "shrike_ml_inference_duration_seconds_count{config=\"m\"} 2\n".to_owned(),
+    ] {
+        assert!(text.contains(&want), "{want} missing from\n{text}");
+    }
     env.stop().await;
 }

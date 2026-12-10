@@ -194,6 +194,7 @@ dependencies = [
  "serde",
  "serde_json",
  "shrike-core",
+ "tokio",
  "tracing",
 ]
 
@@ -826,6 +827,7 @@ version = "0.0.0"
 dependencies = [
  "arc-swap",
  "bytes",
+ "engine-ml",
  "engine-noop",
  "serde",
  "serde-saphyr",

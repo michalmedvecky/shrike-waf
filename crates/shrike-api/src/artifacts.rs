@@ -14,7 +14,7 @@ use std::sync::Mutex;
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
-use shrike_core::ArtifactRef;
+use shrike_core::{Artifact, ArtifactRef, ArtifactStore, Sha256Digest, StoreError};
 
 use crate::auth::{hex, random_bytes};
 
@@ -236,6 +236,51 @@ impl Artifacts {
     }
 }
 
+/// Engines read artifacts through this (contract C1, spec 6.6): the whole
+/// file, its SHA-256 computed while reading. An upload whose bytes no
+/// longer match its name (a damaged disk, a file changed by hand) is
+/// refused rather than served under the wrong digest.
+impl ArtifactStore for Artifacts {
+    fn open(&self, reference: &ArtifactRef) -> Result<Artifact, StoreError> {
+        let path = match reference {
+            ArtifactRef::Builtin(name) => self.builtin.join(name),
+            ArtifactRef::Sha256(d) => self.uploads.join(d.to_string()),
+        };
+        let file = match fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(StoreError::new(format!("artifact {reference} not found")));
+            }
+            Err(e) => {
+                return Err(StoreError::new(format!(
+                    "artifact {reference} cannot be read: {e}"
+                )));
+            }
+        };
+        let mut contents = Vec::new();
+        file.take(MAX_UPLOAD_BYTES + 1)
+            .read_to_end(&mut contents)
+            .map_err(|e| StoreError::new(format!("artifact {reference} cannot be read: {e}")))?;
+        if contents.len() as u64 > MAX_UPLOAD_BYTES {
+            return Err(StoreError::new(format!(
+                "artifact {reference} is larger than {MAX_UPLOAD_BYTES} bytes"
+            )));
+        }
+        let digest = Sha256Digest(Sha256::digest(&contents).into());
+        if let ArtifactRef::Sha256(expected) = reference
+            && *expected != digest
+        {
+            return Err(StoreError::new(format!(
+                "artifact {reference} is damaged: its contents have digest sha256:{digest}"
+            )));
+        }
+        Ok(Artifact {
+            digest,
+            contents: contents.into(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +320,21 @@ mod tests {
 
         let r: ArtifactRef = format!("sha256:{foo}").parse().unwrap();
         assert!(a.get(&r).unwrap().is_some());
+        // Engines read the bytes through ArtifactStore, digest checked.
+        let art = ArtifactStore::open(&a, &r).unwrap();
+        assert_eq!(
+            (&*art.contents, art.digest.to_string().as_str()),
+            (&b"foo"[..], foo)
+        );
+        let general: ArtifactRef = "builtin:general".parse().unwrap();
+        assert_eq!(
+            &*ArtifactStore::open(&a, &general).unwrap().contents,
+            b"abc"
+        );
+        fs::write(dir.join("uploads").join(foo), b"changed").unwrap();
+        let e = ArtifactStore::open(&a, &r).unwrap_err();
+        assert!(e.message().contains("is damaged"), "{e}");
+        fs::write(dir.join("uploads").join(foo), b"foo").unwrap();
         assert!(a.delete(foo).unwrap());
         assert!(!a.delete(foo).unwrap());
         assert!(a.get(&r).unwrap().is_none());
