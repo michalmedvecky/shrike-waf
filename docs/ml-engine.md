@@ -78,6 +78,6 @@ Watch `shrike_engine_errors_total` with `reason="overloaded"` and raise
 | Metric | Meaning |
 | --- | --- |
 | `shrike_ml_fields_total{config, outcome}` | Fields by outcome: `prefiltered` (plainly benign, not scored), `cached` (scored before), `scored`. |
-| `shrike_ml_windows_per_request{config}` | Windows scored per request (both phases), for requests that needed inference. |
+| `shrike_ml_windows_per_request{config}` | Windows scored per request (both phases), for requests that needed inference. Recorded after the verdict; requests counted in `shrike_log_phase_dropped_total` are missing from it. |
 | `shrike_ml_inference_duration_seconds{config}` | Time of one inference batch. |
 | `shrike_ml_model_info{config, name, version, digest, gates_passed}` | The bundle each config runs. `gates_passed="false"` means the model did not pass every release gate of its training run (spec 11.3); check its model card before blocking with it. |

@@ -59,7 +59,9 @@ keeps its class; the budget finding and the tag say what was not scored.
 
 `shrike_ml_windows_per_request` is observed once per request, in
 `observe` (phase `log`), with the windows of both phases that went through
-the model; requests that needed no inference are not observed.
+the model; requests that needed no inference are not observed, and nor
+are those whose `log` phase the daemon dropped because its queue was full
+(`shrike_log_phase_dropped_total`, C8).
 `shrike_ml_fields_total{outcome="scored"}` counts fields after a
 successful inference.
 
