@@ -162,55 +162,83 @@ same `pip install` of the lock file), with `shrike_core` built there from
     (`application/x-www-form-urlencoded`), JSON string value, header
     (`User-Agent`, `Referer`, `X-Forwarded-For`, `Accept-Language` or
     `X-Requested-With`), cookie and path segment, with the path, parameter,
-    header or cookie name drawn from short fixed lists. The payload is sent
-    as written: only bytes that would break the location (`&`, `#`, `+`,
-    `=` in parameters, `;`, `,`, `"`, `\` in cookies, `?` and `#` in paths,
-    controls and spaces where they end a value, JSON string escapes) are
-    escaped, and never `%`, so the field decodes to what extract makes of
-    the payload. The request goes through `shrike_core.normalise` and
-    `tokens` like a captured one, and `payload_fields` names the field
-    that holds the payload. A payload with a `location` is placed only
-    there (counted as `not_placeable` when that kind is not a placement);
-  - **training transforms** (`transforms.TRAINING`, the list of spec
-    10.2): `url`, `double_url` (percent-encoding), `case` (each letter's
+    header or cookie name drawn from short fixed lists. Every `+` of a
+    payload first becomes `%20`: extract decodes a payload as a query
+    value, where `+` is a space (C5 G2), and the other locations have no
+    plus rule. The payload is then sent as written: only bytes that would
+    break the location (`&`, `#`, `+`, `=` in parameters, `;`, `,`, `"`,
+    `\` in cookies, `?` and `#` in paths, controls, spaces where they end a
+    value, spaces and tabs around a header value, which nginx strips, and
+    JSON string escapes) are escaped, and never `%`. So the payload's
+    field decodes to exactly what extract makes of the payload, in every
+    placement (a test asserts it). The request goes through
+    `shrike_core.normalise` and `tokens` like a captured one;
+    `payload_fields` names the field that holds the payload and
+    `augment.payload_offset` where the payload starts in it (after the
+    path prefix for `path`, else 0). A payload with a `location` is placed
+    only there (counted as `not_placeable` when that kind is not a
+    placement);
+  - **training transforms** (`transforms.TRAINING`): `over_encoded`
+    (ASCII punctuation percent-encoded four times), `case` (each letter's
     case flipped with probability 1/2), `sql_comments` (runs of spaces
     become `/**/`, `sqli` only), `whitespace` (each space a tab, LF, CRLF
     or two spaces), `unicode_escape` (ASCII punctuation as `\u00XX`). Each
     one that changes the payload gives one variant at a drawn placement,
-    after the plain payload at every placement. The normaliser decodes up
-    to three rounds of percent-encoding (C5), so `url` and `double_url`
-    variants reach the model as the plain payload in a new context; the
-    report counts them under `decodes_to_plain`;
+    after the plain payload at every placement;
+  - **URL and double URL encoding** (spec 10.2) are met by the normaliser,
+    not by variants: it percent-decodes up to three rounds in every
+    location (C5, "Decoding"), so one to three rounds of URL encoding reach
+    the model as the plain payload, and variants of them would only repeat
+    it. A test asserts this on the probe payloads
+    (`transforms.normaliser_undoes_url_encoding`) and fails if C5 ever
+    stops undoing them. What does reach the model is a fourth round: the
+    normaliser leaves one `%XX` visible and sets `partial_parse` (C5 G4),
+    which is `over_encoded`;
   - **evasion subset** (spec 10.4): each attack value record of test gets
     one variant per transform of `transforms.EVASION`, at a drawn
-    placement, into `test-evasion.jsonl.gz`: `iis_unicode` (`%u00XX`),
-    `html_entities` (`&#xXX;`), `overlong_utf8` (two-byte overlong
-    UTF-8 of ASCII punctuation, which C5 keeps as bytes), `fullwidth`
-    (printable ASCII as U+FF01 to U+FF5E). Only test attacks are
-    transformed with it; training data never is;
+    placement, into `test-evasion.jsonl.gz`: `sql_versioned_comments`
+    (SQL keywords wrapped in MySQL `/*!50000...*/`, `sqli` only),
+    `html_entities` (ASCII punctuation as decimal `&#NN;`),
+    `overlong_utf8` (two-byte overlong UTF-8 of ASCII punctuation, which
+    C5 keeps as bytes), `fullwidth` (printable ASCII as U+FF01 to U+FF5E).
+    They are chosen to share no structure with a training transform (no
+    hexadecimal escape, no inline comment, no whitespace). Only test
+    attacks are transformed with them; training data never is. The report
+    counts the records per transform, and the `evaluate` stage (W11)
+    is to report recall per transform from `augment.transform`, so one
+    family cannot hide behind the others;
   - **the two lists stay disjoint:** `transforms.check_lists` refuses a
     name or a family in both lists, and, on fixed probe payloads under
     several seeds, any evasion output that decodes (as the normaliser
     decodes a query value) to the payload itself or to a training output.
-    `augment` runs it before writing anything, and its check runs it
-    again;
-  - **no leak through variants:** a train variant is dropped when its
-    dedup key occurs in validation or test, or when its payload field
-    (case and token folded as by deduplication) equals any field of a
-    validation or test attack; an evasion record is dropped when its key
-    or payload occurs in train (variants included) or validation;
-    duplicates within each output are dropped;
+    That last test catches exact equality only, not a semantic overlap;
+    the families and their review are what keep the lists apart in
+    meaning. `augment` runs the check before writing anything, and its
+    check runs it again;
+  - **no leak:** payloads are compared case and token folded as by
+    deduplication, without the path prefix. A train attack value record
+    whose payload equals any field of a validation or test attack is not
+    copied (`dropped_originals_payload_overlap`: split compares whole
+    records, so the same payload in another location passes it), and
+    neither is a variant with such a payload or with a dedup key of
+    validation or test; an evasion record is dropped when its key or
+    payload occurs in train (variants and attack requests included) or
+    validation; duplicates within each output are dropped;
   - **deterministic:** one fixed seed (`augment.SEED`, in the report);
     every random choice of a variant comes from a generator seeded with the
     seed, the record id and the transform, so the output is byte-identical
-    on every run and one variant never depends on the others.
+    on every run and one variant never depends on the others. A test pins
+    one generated value, so a change of CPython's `random` shows up.
 
   Before `stage.json` is written, `augment` checks the written files:
   train holds only auto sources allowed for the model line, only the
   split's train records and variants of training transforms, no key of
   validation or test and no payload of their attacks; `test-evasion` holds
   only test sources and evasion transforms, no key of train or
-  validation; every window reference is valid. `check-augment` runs it
+  validation and no train payload; every variant names the attack value
+  record of its split it was made from, with the same source, label and
+  group, and an id that matches; every window reference is valid.
+  `check-augment` runs it
   again.
 
 ### The benign lab captures
@@ -348,7 +376,7 @@ deduplication, the checks and people reading the data need them.
 - **W11, model training:** stages `train`, `calibrate`, `export`,
   `evaluate` and `bundle`, and `make model`. The model card takes its
   attributions from the manifest, and the bundle records the manifest's
-  hash (spec 9.3).
+  hash (spec 9.3). Issue #102 lists what W10 leaves to it: labels of attack requests (`payload_fields: null`), attacks the prefilter clears, evasion recall per transform, the request budget in calibration.
 - **X12, private model line:** the same pipeline with `live-capture`
   included in training, on the DGX Spark only. Both models are evaluated on
   `live-capture-eval`.
