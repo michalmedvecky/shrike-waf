@@ -125,8 +125,7 @@ names in total. No request carries `Origin`, `Sec-Fetch-Dest`,
 method and path pairs. The fail-open probe (`lab-failopen-probe/1.0`, 824
 requests) is recorded with the personas and is part of `benign-lab`.
 
-Feedback on what the next capture should add is in the team 5 issue linked
-from the pull request.
+Feedback on what the next capture should add: issue #93 (team 5).
 
 ## Problems found
 
