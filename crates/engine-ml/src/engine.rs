@@ -80,6 +80,8 @@ pub struct MlEngine {
     config: MlConfig,
     thresholds: ThresholdPair,
     cache: ScoreCache,
+    /// False only for replays (`without_cache`).
+    use_cache: bool,
     pool: Pool,
     metrics: Metrics,
 }
@@ -221,6 +223,7 @@ impl MlEngine {
             config,
             thresholds,
             cache: ScoreCache::new(CAPACITY),
+            use_cache: true,
             pool,
             metrics,
         })
@@ -229,6 +232,16 @@ impl MlEngine {
     /// The thresholds in effect.
     pub fn thresholds(&self) -> ThresholdPair {
         self.thresholds
+    }
+
+    /// The same instance with the score cache off: every field of every
+    /// request is planned and scored, so a request's score and windows do
+    /// not depend on the requests scored before it. For replaying recorded
+    /// requests (the training pipeline's `ml-replay`, W11); the daemon
+    /// always builds with the cache, whose hits never change a score.
+    pub fn without_cache(mut self) -> Self {
+        self.use_cache = false;
+        self
     }
 }
 
@@ -414,7 +427,7 @@ impl Engine for MlEngine {
                 continue;
             }
             let key = self.cache.key(f.kind, &f.decoded);
-            if let Some(hit) = self.cache.get(key) {
+            if let Some(hit) = self.use_cache.then(|| self.cache.get(key)).flatten() {
                 cached += 1;
                 outcomes.push((i, FieldOutcome::Scored(hit)));
                 continue;
@@ -525,7 +538,7 @@ impl Engine for MlEngine {
                     }
                 }
                 if let Some(b) = best {
-                    if p.complete {
+                    if p.complete && self.use_cache {
                         self.cache.put(p.key, b);
                     }
                     scored.insert(p.field, b);

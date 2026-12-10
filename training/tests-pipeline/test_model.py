@@ -85,7 +85,10 @@ class Tiny(unittest.TestCase):
         bundlecheck.check_order(rep["thresholds"])
         self.assertGreater(rep["benign_requests"], 0)
         self.assertLessEqual(rep["engine_vs_pipeline_max_difference"], 1e-4)
+        self.assertTrue(rep["engine_vs_pipeline_windows_equal"])
         self.assertEqual(rep["resolution"], 1 / rep["benign_requests"])
+        h = rep["how"]["medium"]["block"]
+        self.assertAlmostEqual(h["upper_bound_95"], data.upper_bound_95(h["at_or_above"], h["requests"]))
 
     def test_evaluate(self):
         rep = self.stage("evaluate")["report"]
@@ -95,6 +98,8 @@ class Tiny(unittest.TestCase):
         self.assertGreater(rep["sets"]["validation_proxy"]["requests"], 0)
         self.assertGreater(rep["sets"]["validation_proxy_evasion"]["requests"], 0)
         self.assertIn("# Evaluation report", (self.work / "evaluate" / "report.md").read_text())
+        results = {g["gate"]: g["result"] for g in rep["gates"]}
+        self.assertEqual(results["Regression against the previous released model"], "not applicable")
 
     def test_bundle_passes_every_check_and_is_canonical(self):
         b = self.bundle_bytes()
@@ -125,7 +130,7 @@ class Tiny(unittest.TestCase):
 
     def test_bundle_needs_both_architectures(self):
         with self.assertRaises(StageError):
-            bundle.run(self.manifest, self.work, allow_single_arch=False, allow_dirty=True)
+            bundle.run(self.manifest, self.work, allow_dirty=True)
 
     def test_replay_agrees_with_the_pipeline(self):
         # A placed payload scores in the engine as its fields' windows score in ONNX Runtime.
@@ -135,12 +140,58 @@ class Tiny(unittest.TestCase):
         rec = next(r for r in records.read_jsonl_gz(self.work / "split" / "validation.jsonl.gz")
                    if r["label"] != "benign" and r["fields"][0]["windows"][1])
         req, _kind = replay.placed_request(raw, rec)
-        (s, partial, _reason), = replay.score(self.work / "calibrate" / "candidate.swm", [req], 1)
-        self.assertFalse(partial)
+        # Twice: without the score cache the second replay scores the same windows again.
+        o, again = replay.score(self.work / "calibrate" / "candidate.swm", [req, req], 1)
+        self.assertEqual(o, again)
+        self.assertFalse(o["partial"])
         fields, _ = shrike_core.normalise(*records.request_parts({"request": req}))
         seqs = [seq for k, _n, _r, d in fields for seq in shrike_core.tokens(k, d)]
         own = export.window_scores((self.work / "export" / "model.onnx").read_bytes(), np.array(seqs)).max()
-        self.assertAlmostEqual(s, own, delta=1e-4)
+        self.assertAlmostEqual(o["score"], own, delta=1e-4)
+        self.assertEqual(o["windows"], len(seqs))
+
+    def test_a_request_over_the_budget_is_detected_not_blocked(self):
+        # Spec 9.1, engine-ml decide: over max_windows the request is raised to detect, never blocked for it.
+        words = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel"]
+        query = "&".join(f"p{i}=" + "+".join(words[(i + j) % 8] + str(i) for j in range(6)) for i in range(40))
+        req = replay.as_request(b"GET", ("/search?" + query).encode(), [(b"Host", b"a.test")], b"", "none")
+        t = {"detect": 0.999999, "block": 1.0}
+        (o,) = replay.score(self.work / "calibrate" / "candidate.swm", [req], 1, thresholds=t)
+        self.assertTrue(o["partial"])
+        self.assertEqual(o["windows"], 32)
+        self.assertGreaterEqual(o["score"], t["detect"])  # a detection
+        self.assertEqual(o["verdict"], "pass")            # not a block
+        fit, how = data.fit_thresholds([0.1, 0.2, 1.0], [False, False, True])
+        self.assertLess(fit["medium"]["block"], 1.0)      # the partial request does not count at block
+        self.assertFalse(how["medium"]["detect"]["attainable"])
+
+    def test_bundle_refuses_a_tree_with_changes_or_mixed_stages(self):
+        import subprocess
+
+        repo = self.tmp / "repo"
+        repo.mkdir(exist_ok=True)
+        env = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.test", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@example.test", "PATH": __import__("os").environ["PATH"]}
+        for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "x"]):
+            subprocess.run(["git", "-C", str(repo), *args], check=True, env=env)
+        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
+                              check=True).stdout.strip()
+        work = self.tmp / "chain"
+        for stage in bundle.CHAIN:
+            (work / stage).mkdir(parents=True, exist_ok=True)
+            (work / stage / "stage.json").write_text(json.dumps({"code": {"commit": head, "dirty": False}}))
+        self.assertEqual(bundle.source_commit(work, repo=repo), head)
+        (work / "train" / "stage.json").write_text(json.dumps({"code": {"commit": "1" * 40, "dirty": False}}))
+        with self.assertRaises(StageError):  # train ran from another commit
+            bundle.source_commit(work, repo=repo)
+        (work / "train" / "stage.json").write_text(json.dumps({"code": {"commit": head, "dirty": True}}))
+        with self.assertRaises(StageError):  # train ran from a tree with changes
+            bundle.source_commit(work, repo=repo)
+        (work / "train" / "stage.json").write_text(json.dumps({"code": {"commit": head, "dirty": False}}))
+        (repo / "untracked.py").write_text("")
+        with self.assertRaises(StageError):  # an untracked file is a change
+            bundle.source_commit(work, repo=repo)
+        self.assertIn("code", self.stage("train"))  # every stage records its code
 
     def test_train_report(self):
         rep = self.stage("train")["report"]

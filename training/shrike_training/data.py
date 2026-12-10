@@ -210,7 +210,13 @@ def request_scores(row_scores, reqs, max_windows=32):
     partial = np.zeros(len(reqs), dtype=bool)
     for i, refs in enumerate(reqs.refs):
         left, best = max_windows, 0.0
+        seen = set()
         for start, count in refs:
+            # Fields of the same kind and value share their rows; the engine
+            # scores such a field once per request (`SameAs`), and so here.
+            if (start, count) in seen:
+                continue
+            seen.add((start, count))
             take = min(count, left)
             if take:
                 best = max(best, float(row_scores[start:start + take].max()))
@@ -222,21 +228,58 @@ def request_scores(row_scores, reqs, max_windows=32):
     return scores, partial
 
 
-def threshold_at_fpr(benign_scores, rate):
-    """The lowest threshold at which at most floor(rate * n) of the n benign scores meet it (score >= t).
+def window_counts(reqs, max_windows=32):
+    """Windows the engine scores for each request: those of its distinct (kind, value) fields, at most max_windows."""
+    out = np.zeros(len(reqs), dtype=np.int64)
+    for i, refs in enumerate(reqs.refs):
+        out[i] = min(max_windows, sum(c for _s, c in set(refs)))
+    return out
 
+
+def upper_bound_95(k, n):
+    """The two-sided 95% Clopper-Pearson upper bound of a rate observed as k of n."""
+    import math
+
+    if n == 0 or k >= n:
+        return 1.0
+    logc = [math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) for i in range(k + 1)]
+
+    def cdf(p):  # P(X <= k) for X ~ Binomial(n, p)
+        lp, lq = math.log(p), math.log1p(-p)
+        return sum(math.exp(c + i * lp + (n - i) * lq) for i, c in enumerate(logc))
+
+    lo, hi = max(k / n, 1e-300), 1.0 - 1e-16
+    for _ in range(200):
+        mid = (lo + hi) / 2
+        if cdf(mid) > 0.025:
+            lo = mid
+        else:
+            hi = mid
+    return hi
+
+
+def threshold_at_fpr(benign_scores, rate, fixed=0):
+    """The lowest threshold at which at most floor(rate * n) of n benign requests are false positives.
+
+    `benign_scores` are the requests whose score decides (score >= t);
+    `fixed` more requests count as false positives at every threshold
+    (requests over the window budget, at a detect threshold) and use up
+    the allowed count first; n = len(benign_scores) + fixed.
     With fewer benign requests than 1 / rate the allowed count is 0 and the
     threshold sits just above the highest benign score: the rate is then
     bounded by the data, not measured (`resolution` in the reports).
     Returns (threshold, allowed false positives, attainable): attainable
-    is False when even a threshold of 1 lets more through (scores of 1).
+    is False when no threshold up to 1 lets few enough through.
     """
     s = np.sort(np.asarray(benign_scores, dtype=np.float64))[::-1]
-    n = len(s)
+    n = len(s) + fixed
     allowed = int(np.floor(rate * n + 1e-9))
-    if n == 0 or allowed >= n:
+    if fixed > allowed:
+        return 1.0, allowed, False
+    left = allowed - fixed
+    if left >= len(s):
         return 0.0, allowed, True
-    t = float(np.nextafter(s[allowed], np.inf))
+    t = float(np.nextafter(s[left], np.inf))
     if t > 1.0:
         return 1.0, allowed, False
     return t, allowed, True
@@ -248,18 +291,34 @@ TARGET_RATES = {"low": {"detect": 1e-4, "block": 1e-5},
                 "high": {"detect": 1e-2, "block": 1e-3}}
 
 
-def fit_thresholds(benign_scores):
-    """The six thresholds of spec 9.4 and how each was reached."""
+def fit_thresholds(benign_scores, partial=None):
+    """The six thresholds of spec 9.4 and how each was reached.
+
+    A request over the window budget (`partial`) is raised to the detect
+    threshold by the engine and never blocked for it: it is a false positive
+    at every detect threshold and does not count at a block threshold, so
+    block thresholds are fitted on the other requests only.
+    """
+    scores = np.asarray(benign_scores, dtype=np.float64)
+    partial = np.zeros(len(scores), dtype=bool) if partial is None else np.asarray(partial, dtype=bool)
+    whole = scores[~partial]
+    n_partial = int(partial.sum())
     out, how = {}, {}
     for sens, pair in TARGET_RATES.items():
         out[sens], how[sens] = {}, {}
         for kind, rate in pair.items():
-            t, allowed, ok = threshold_at_fpr(benign_scores, rate)
+            if kind == "detect":
+                t, allowed, ok = threshold_at_fpr(whole, rate, fixed=n_partial)
+                met = int((whole >= t).sum()) + n_partial
+                n = len(scores)
+            else:
+                t, allowed, ok = threshold_at_fpr(whole, rate)
+                met = int((whole >= t).sum())
+                n = len(whole)
             out[sens][kind] = t
-            met = int((np.asarray(benign_scores) >= t).sum())
-            how[sens][kind] = {"target_rate": rate, "allowed": allowed, "at_or_above": met,
-                               "measured_rate": met / len(benign_scores) if len(benign_scores) else None,
-                               "attainable": ok}
+            how[sens][kind] = {"target_rate": rate, "requests": n, "allowed": allowed, "at_or_above": met,
+                               "measured_rate": met / n if n else None,
+                               "upper_bound_95": upper_bound_95(met, n), "attainable": ok}
     return out, how
 
 

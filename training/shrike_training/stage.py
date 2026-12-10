@@ -8,11 +8,33 @@ longer matches its hash, when a stage it was built from ran again since
 (the recorded hash of that stage's `stage.json` differs), or when the
 manifest changed in between, so flags and inputs never change under a run.
 What each stage reads and writes is listed in training/README.md.
+
+`stage.json` also records the code the stage ran from (`code`: the Git
+commit of the repository and whether the working tree had changes, untracked
+files included), so `bundle` can name the commit every stage of the chain
+ran from, and refuse a chain that ran from different or uncommitted code.
 """
 
 import hashlib
 import json
+import pathlib
 import shutil
+import subprocess
+
+REPO = pathlib.Path(__file__).resolve().parents[2]
+
+
+def code_state(repo=REPO):
+    """{"commit": HEAD or None, "dirty": changes in the tree, untracked files included}."""
+    def git(*args):
+        p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=False)
+        return p.stdout if p.returncode == 0 else None
+
+    head = git("rev-parse", "HEAD")
+    status = git("status", "--porcelain")
+    if head is None or status is None:
+        return {"commit": None, "dirty": True}
+    return {"commit": head.strip(), "dirty": bool(status.strip())}
 
 
 class StageError(Exception):
@@ -47,6 +69,7 @@ def write_stage(work, stage, manifest, inputs, report):
         "inputs": inputs,
         "outputs": outputs,
         "report": report,
+        "code": code_state(),
     }
     (d / "stage.json").write_text(json.dumps(doc, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return doc

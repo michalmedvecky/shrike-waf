@@ -14,7 +14,7 @@ Usage (from training/, or with training/ on PYTHONPATH):
     python3 -m shrike_training verify-vectors --work WORK  (golden check on this machine's architecture)
     python3 -m shrike_training calibrate --work WORK [--workers N]
     python3 -m shrike_training evaluate  --work WORK [--workers N]
-    python3 -m shrike_training bundle    --work WORK [--name general] [--version 0.1.0] [--allow-single-arch]
+    python3 -m shrike_training bundle    --work WORK [--name general] [--version 0.1.0]
     python3 -m shrike_training model     --work WORK   (train, export, calibrate, evaluate, bundle)
 
 Every command takes --manifest (default training/data/manifest.yaml).
@@ -72,8 +72,6 @@ def _parser():
         c = cmd(name, help)
         c.add_argument("--name", default="general")
         c.add_argument("--version", default="0.1.0")
-        c.add_argument("--allow-single-arch", action="store_true",
-                       help="bundle without the golden check on the other architecture (CI only; never ship it)")
         if name == "model":
             c.add_argument("--epochs", type=int)
             c.add_argument("--device", default="auto")
@@ -136,7 +134,7 @@ def main(argv=None):
         if args.command in ("bundle", "model"):
             from . import bundle
 
-            rep = bundle.run(manifest, work, args.name, args.version, args.allow_single_arch)
+            rep = bundle.run(manifest, work, args.name, args.version)
             _summary("bundle", rep)
         if args.command in ("check-split", "check-augment"):
             name = args.command.split("-")[1]
