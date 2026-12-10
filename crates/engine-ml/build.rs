@@ -17,7 +17,15 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=SHRIKE_ONNXRUNTIME_LIB");
     let path = match std::env::var("SHRIKE_ONNXRUNTIME_LIB") {
-        Ok(p) if !p.is_empty() => p,
+        Ok(p) if !p.is_empty() => {
+            // The daemon must not search for the library: a relative path
+            // would be resolved against its working directory or the
+            // executable's (ort's loader), not where the package put it.
+            if !std::path::Path::new(&p).is_absolute() {
+                panic!("SHRIKE_ONNXRUNTIME_LIB must be an absolute path, not {p:?}");
+            }
+            p
+        }
         _ => {
             let file = match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
                 Ok("macos") => format!("libonnxruntime.{VERSION}.dylib"),

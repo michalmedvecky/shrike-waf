@@ -170,3 +170,16 @@ fn ort_format_sniffing_is_off() {
         .expect("loaded as an ONNX protobuf, not sniffed as an ORT-format model");
     engine_ml::session::check_io(&s).unwrap();
 }
+
+#[test]
+fn only_onnx_runtime_1_31_0_is_accepted() {
+    use engine_ml::session::{ORT_VERSION, check_version};
+    assert_eq!(ORT_VERSION, "1.31.0");
+    assert!(check_version("1.31.0").is_ok());
+    for other in ["1.31.1", "1.30.0", "1.32.0", "1.31", "1.31.0 ", ""] {
+        let e = check_version(other).unwrap_err();
+        assert!(e.contains("the engine needs 1.31.0"), "{e}");
+    }
+    // The installed library passed the check: bundles load.
+    engine_ml::session::load().unwrap();
+}

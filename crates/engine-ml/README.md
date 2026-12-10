@@ -40,14 +40,19 @@ Runtime is loaded when the first ML engine instance is built.
   script's contents.
 - **Where the engine looks:** the path is fixed when the crate is built
   (`build.rs`), never read from the daemon's environment: the library the
-  script installs, or `$SHRIKE_ONNXRUNTIME_LIB` if set at build time.
+  script installs, or `$SHRIKE_ONNXRUNTIME_LIB` if set at build time
+  (it must be absolute; the build fails otherwise).
+- **Version check:** before `ort` initialises the library, the engine reads
+  its version string (`OrtGetApiBase()->GetVersionString()`, the only
+  `unsafe` code in the crate) and refuses anything but exactly `1.31.0`.
 - **Packages (C9):** ship `libonnxruntime.so.1.31.0` from the same archive
   as `/usr/lib/shrike/libonnxruntime.so.1.31.0` and build `shriked` with
   `SHRIKE_ONNXRUNTIME_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0`. An
   offline builder needs only the archive, checked against the same digest.
-- **Without the library**, building an `ml` engine config fails with
-  `bundle.model: ONNX Runtime 1.31.0 is not installed at <path> ...`; the
-  daemon and every other engine run as before.
+- **Without the library**, or with another version, building an `ml`
+  engine config fails with `bundle.model: ONNX Runtime 1.31.0 is not
+  installed at <path> ...` (or `... is version "x", the engine needs
+  1.31.0`); the daemon and every other engine run as before.
 
 Why this and not pyke's prebuilt static library (`ort`'s default
 `download-binaries`): Microsoft's release is the reference build, its

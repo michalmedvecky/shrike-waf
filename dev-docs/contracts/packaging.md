@@ -55,7 +55,9 @@ release packages ship Microsoft's official release build, the one
 repository: `libonnxruntime.so.1.31.0` installed as
 `/usr/lib/shrike/libonnxruntime.so.1.31.0` (root, 0644), with `shriked`
 built with `SHRIKE_ONNXRUNTIME_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0`
-(crates/engine-ml/README.md, "ONNX Runtime"). Its licence (MIT) and
+(crates/engine-ml/README.md, "ONNX Runtime"; the path must be absolute,
+and the engine refuses a library whose version string is not exactly
+1.31.0). Its licence (MIT) and
 `ThirdPartyNotices.txt` from the same archive go into the package's
 copyright file. The internal capture package does not ship it: it runs no
 ML engine, and an `ml` engine config there fails with a clear error.

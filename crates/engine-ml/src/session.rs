@@ -14,10 +14,52 @@ use shrike_core::window::SEQUENCE_LENGTH;
 pub const CLASS_COUNT: usize = 8;
 
 /// The ONNX Runtime version the engine loads (C6: the training pipeline's
-/// `onnxruntime` must be the same version). The library's file name carries
-/// it (`libonnxruntime.so.1.31.0`), and `ort` refuses a library older than
-/// its API version.
+/// `onnxruntime` must be the same version). The library's own version
+/// string must be exactly this (`check_version`); the file name alone
+/// proves nothing.
 pub const ORT_VERSION: &str = "1.31.0";
+
+/// Refuses a library whose version string is not exactly [`ORT_VERSION`].
+pub fn check_version(found: &str) -> Result<(), String> {
+    if found == ORT_VERSION {
+        Ok(())
+    } else {
+        Err(format!(
+            "ONNX Runtime at {LIBRARY} is version {:?}, the engine needs {ORT_VERSION}",
+            found.chars().take(64).collect::<String>()
+        ))
+    }
+}
+
+/// The version string of the library at `path`, from its
+/// `OrtGetApiBase()->GetVersionString()`, before `ort` initialises it.
+#[allow(unsafe_code)]
+fn library_version(path: &str) -> Result<String, String> {
+    // SAFETY: loading the library runs its initialisers; it is the ONNX
+    // Runtime library the build named (an absolute path, build.rs), which
+    // `ort` loads next anyway.
+    let lib = unsafe { libloading::Library::new(path) }
+        .map_err(|e| format!("loading ONNX Runtime from {path} failed: {}", bounded(e)))?;
+    type GetApiBase = unsafe extern "C" fn() -> *const ort::sys::OrtApiBase;
+    // SAFETY: `OrtGetApiBase` has this signature in every ONNX Runtime
+    // release (onnxruntime_c_api.h).
+    let get: libloading::Symbol<GetApiBase> = unsafe { lib.get(b"OrtGetApiBase\0") }
+        .map_err(|_| format!("{path} is not ONNX Runtime (no OrtGetApiBase)"))?;
+    // SAFETY: both calls take no arguments and return pointers to static
+    // data of the library, which stays loaded while `lib` lives; the string
+    // is copied before `lib` is dropped.
+    unsafe {
+        let base = get();
+        if base.is_null() {
+            return Err(format!("{path}: OrtGetApiBase returned null"));
+        }
+        let s = ((*base).GetVersionString)();
+        if s.is_null() {
+            return Err(format!("{path}: no version string"));
+        }
+        Ok(std::ffi::CStr::from_ptr(s).to_string_lossy().into_owned())
+    }
+}
 
 /// Where ONNX Runtime is loaded from, fixed at build time (build.rs): the
 /// library `scripts/fetch-onnxruntime` installs, or the package's.
@@ -37,6 +79,7 @@ fn environment() -> Result<&'static ort::environment::Environment, String> {
                 "ONNX Runtime {ORT_VERSION} is not installed at {LIBRARY} (development: run scripts/fetch-onnxruntime)"
             ));
         }
+        check_version(&library_version(LIBRARY)?)?;
         ort::init_from(LIBRARY)
             .map_err(|e| format!("loading ONNX Runtime failed: {}", bounded(e)))?
             .with_name("shrike")

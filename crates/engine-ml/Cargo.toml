@@ -22,6 +22,9 @@ publish.workspace = true
 # - serde, serde_json: the manifest and the vectors (strict JSON, C6).
 # - tracing: ONNX Runtime's own log lines go to the daemon's log.
 [dependencies]
+# Reads the loaded library's version (session.rs); the same version ort
+# itself uses to load it.
+libloading = "=0.9.1"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
 serde = "1.0.229"
 serde_json = "1.0.157"

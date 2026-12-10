@@ -189,6 +189,7 @@ dependencies = [
 name = "engine-ml"
 version = "0.0.0"
 dependencies = [
+ "libloading",
  "ort",
  "serde",
  "serde_json",
