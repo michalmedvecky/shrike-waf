@@ -1,0 +1,108 @@
+#!/bin/sh
+# Packet filter of the honeypot host (README.md, "Containment"). Run as
+# root by honeypot-egress.service before Docker starts, and by `setup`.
+#
+# Usage: egress [--setup]
+#
+# - Containers (bridges br-honeypot and br-honeypot-db): may talk to each
+#   other on their bridges and answer connections made to them (the host's
+#   nginx proxying in). Every other connection a container starts is
+#   dropped: to the internet, to the metadata service (169.254.169.254), and
+#   to the host itself (SSH, shriked's admin API, nginx). DNS lookups are
+#   dropped too but counted apart (Docker's resolver forwards them from the
+#   container), because they are expected and are not an alarm. Done in the
+#   mangle table, which Docker never rewrites, so it holds before Docker's
+#   own rules exist.
+# - The host, on its internet interface: replies, ICMP, DNS to Hetzner's
+#   resolvers (root, _apt, systemd-timesync), NTP to Hetzner's servers
+#   (systemd-timesync), and HTTP/HTTPS only for apt's download user _apt
+#   and processes in the group honeypot-egress (certbot.service and
+#   honeypot-tls.service get it as a supplementary group). Every other new
+#   connection is dropped, root's included. --setup also lets root use
+#   HTTP/HTTPS, for Docker's image pulls during `setup`; the boot service
+#   and the end of `setup` load the rules without it.
+#
+# The rules are loaded atomically (iptables-restore --noflush replaces only
+# the two chains of this script), so re-running it never leaves a chain
+# empty. Drops are logged (rate limited) with the prefixes
+# honeypot-container-dns, honeypot-container-drop and honeypot-host-drop;
+# `status` shows the counters.
+set -eu
+NET_DECOYS=172.30.0.0/24  # br-honeypot (compose.yaml)
+NET_BACKEND=172.30.1.0/24 # br-honeypot-db
+DNS4="185.12.64.1 185.12.64.2"
+DNS6="2a01:4ff:ff00::add:1 2a01:4ff:ff00::add:2"
+NTP4="213.239.239.164 213.239.239.165 213.239.239.166" # ntp1-3.hetzner.de/.com/.net
+NTP6="2a01:4f8:0:a0a1::2:1 2a01:4f8:0:a112::2:2 2a01:4f8:0:a101::2:3"
+GROUP=honeypot-egress
+setup=0
+[ "${1:-}" != --setup ] || setup=1
+
+# The internet interface, read once per load. On Hetzner it is always eth0;
+# should the default route ever move, run this script again.
+wan="$(ip route show default | awk '{print $5; exit}')"
+[ -n "$wan" ] || { echo "egress: no default route" >&2; exit 1; }
+getent group "$GROUP" >/dev/null || groupadd --system "$GROUP"
+
+# Rules of family $1 (4 or 6), in iptables-restore format.
+rules() {
+    if [ "$1" = 4 ]; then dns="$DNS4" ntp="$NTP4" icmp=icmp; else dns="$DNS6" ntp="$NTP6" icmp=ipv6-icmp; fi
+    lim="-m limit --limit 6/min --limit-burst 5"
+    echo "*mangle"
+    echo ":HONEYPOT-CONTAINERS - [0:0]"
+    echo "-A HONEYPOT-CONTAINERS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+    if [ "$1" = 4 ]; then
+        # Between containers on the same bridge only (not from one bridge
+        # to the other); the bridges' own addresses are the host and stay
+        # closed.
+        echo "-A HONEYPOT-CONTAINERS -i br-honeypot -d $NET_DECOYS -m addrtype ! --dst-type LOCAL -j RETURN"
+        echo "-A HONEYPOT-CONTAINERS -i br-honeypot-db -d $NET_BACKEND -m addrtype ! --dst-type LOCAL -j RETURN"
+    fi
+    for p in udp tcp; do
+        echo "-A HONEYPOT-CONTAINERS -p $p --dport 53 $lim -j LOG --log-prefix \"honeypot-container-dns: \""
+        echo "-A HONEYPOT-CONTAINERS -p $p --dport 53 -j DROP"
+    done
+    echo "-A HONEYPOT-CONTAINERS $lim -j LOG --log-prefix \"honeypot-container-drop: \""
+    echo "-A HONEYPOT-CONTAINERS -j DROP"
+    echo "COMMIT"
+
+    echo "*filter"
+    echo ":HONEYPOT-HOST-OUT - [0:0]"
+    echo "-A HONEYPOT-HOST-OUT -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN"
+    echo "-A HONEYPOT-HOST-OUT -p $icmp -j RETURN"
+    for a in $dns; do
+        for u in root _apt systemd-timesync; do
+            id -u "$u" >/dev/null 2>&1 || continue
+            for p in udp tcp; do
+                echo "-A HONEYPOT-HOST-OUT -d $a -p $p --dport 53 -m owner --uid-owner $u -j RETURN"
+            done
+        done
+    done
+    if id -u systemd-timesync >/dev/null 2>&1; then
+        for a in $ntp; do
+            echo "-A HONEYPOT-HOST-OUT -d $a -p udp --dport 123 -m owner --uid-owner systemd-timesync -j RETURN"
+        done
+    fi
+    for port in 80 443; do
+        echo "-A HONEYPOT-HOST-OUT -p tcp --dport $port -m owner --uid-owner _apt -j RETURN"
+        echo "-A HONEYPOT-HOST-OUT -p tcp --dport $port -m owner --gid-owner $GROUP --suppl-groups -j RETURN"
+        if [ "$setup" = 1 ]; then
+            echo "-A HONEYPOT-HOST-OUT -p tcp --dport $port -m owner --uid-owner root -j RETURN"
+        fi
+    done
+    echo "-A HONEYPOT-HOST-OUT $lim -j LOG --log-prefix \"honeypot-host-drop: \" --log-uid"
+    echo "-A HONEYPOT-HOST-OUT -j DROP"
+    echo "COMMIT"
+}
+
+rules 4 | iptables-restore --noflush
+rules 6 | ip6tables-restore --noflush
+
+# The jumps, once; the chains exist and are complete by now.
+for t in iptables ip6tables; do
+    $t -t mangle -C PREROUTING -i br-honeypot+ -j HONEYPOT-CONTAINERS 2>/dev/null ||
+        $t -t mangle -I PREROUTING 1 -i br-honeypot+ -j HONEYPOT-CONTAINERS
+    $t -C OUTPUT -o "$wan" -j HONEYPOT-HOST-OUT 2>/dev/null ||
+        $t -I OUTPUT 1 -o "$wan" -j HONEYPOT-HOST-OUT
+done
+echo "egress: loaded ($([ "$setup" = 1 ] && echo 'setup: root may use HTTP/HTTPS' || echo 'steady state'))"

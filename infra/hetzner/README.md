@@ -169,6 +169,17 @@ To check on first apply: that Hetzner accepts the label-selector firewall
 for a server without a public interface, and that cloud-init finishes on
 the lab (it reaches the metadata service over the private network).
 
+## Honeypot (long-lived)
+
+The honeypot (X14) is the one server that is not ephemeral. It is a root
+module of its own in [`honeypot/`](honeypot/main.tf) with its own state
+(kept next to the credentials in `$SHRIKE_INFRA_ENV_DIR/honeypot/`, not in
+a checkout), SSH key, firewall and no private
+network, driven by `scripts/infra honeypot plan|up|dns|status|pull|rebuild|down`.
+It has no `shrike-run` label, so `down RUN` and `reap` cannot delete it,
+and `honeypot down` cannot delete a run. Runbook, cost and threat model:
+[dev-docs/honeypot.md](../../dev-docs/honeypot.md).
+
 ## Reaper
 
 `scripts/infra reap` lists every server, firewall, network and SSH key
@@ -188,6 +199,7 @@ on the project.
 ## CI
 
 `scripts/check infra` (CI job `infra (OpenTofu)`) runs `tofu init
--backend=false`, `tofu fmt -check` and `tofu validate`, plus a syntax check
-of `scripts/infra` and the benign lab's scripts. It needs no credentials and never talks to Hetzner. It
+-backend=false`, `tofu fmt -check` and `tofu validate` for this module and
+the honeypot's, plus a syntax check (and `shellcheck`, where installed) of
+`scripts/infra` and the benign lab's and honeypot's scripts. It needs no credentials and never talks to Hetzner. It
 is not part of `scripts/check all`, which does not need OpenTofu.

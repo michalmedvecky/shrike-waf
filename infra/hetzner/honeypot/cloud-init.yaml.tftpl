@@ -1,0 +1,31 @@
+#cloud-config
+# The honeypot server (README.md). Only the login user and SSH hardening
+# here; labs/honeypot/setup installs everything else over SSH.
+
+users:
+  - name: ops
+    shell: /bin/bash
+    groups: [sudo]
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    lock_passwd: true
+    ssh_authorized_keys:
+      - "${ssh_public_key}"
+
+disable_root: true
+ssh_pwauth: false
+manage_etc_hosts: true
+package_update: true
+package_upgrade: true
+
+write_files:
+  - path: /etc/ssh/sshd_config.d/10-shrike.conf
+    content: |
+      PermitRootLogin no
+      PasswordAuthentication no
+      KbdInteractiveAuthentication no
+      AllowUsers ops
+      AllowTcpForwarding no
+      X11Forwarding no
+
+runcmd:
+  - systemctl try-reload-or-restart ssh

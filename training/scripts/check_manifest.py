@@ -36,7 +36,7 @@ GENERATOR_FIELDS = {"name", "origin", "pin", "licence", "licence_url"}
 TARGET_FIELDS = {"name", "origin", "pin", "licence"}
 REVIEW_FIELDS = {"outcome", "notes", "reviewed_at"}
 KINDS = ("attack", "benign", "mixed")
-OUTCOMES = ("cleared", "eval_only", "excluded")
+OUTCOMES = ("cleared", "eval_only", "excluded", "proposed")
 # Ordered from least to most restrictive; a derived source is at least as
 # restrictive as each of its inputs.
 SPLITS = ("auto", "test", "none")
@@ -230,6 +230,8 @@ def _rules_source(s, by_name, where, errors):
         add("licence_review outcome eval_only requires split test")
     if outcome == "excluded" and split != "none":
         add("licence_review outcome excluded requires split none, so the pipeline never reads it")
+    if outcome == "proposed" and split not in ("test", "none"):
+        add("licence_review outcome proposed requires split test or none until it is decided")
     if public and split != "auto":
         add("public_model true requires split auto (public_model means it may train the public model)")
 

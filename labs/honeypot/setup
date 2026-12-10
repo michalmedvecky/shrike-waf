@@ -1,0 +1,318 @@
+#!/bin/sh
+# Sets up the honeypot on a fresh Debian 12 server (README.md): packet
+# filter, Docker with the decoys of compose.yaml, Debian's nginx with the
+# Shrike capture packages in detect mode, HTTP for every name at once and
+# HTTPS per name once its DNS records point here (tls), and the daily
+# export (export-daily).
+#
+# Usage (as root, from this folder): ./setup DEB_DIR DOMAIN [ACME_EMAIL]
+#
+# DEB_DIR holds shrike_<version>_amd64.deb and
+# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb on Debian 12).
+# Runs once per server; `scripts/infra honeypot rebuild` gives a new one.
+#
+# Fails closed: nothing is served to the internet until every check has
+# passed (containment from inside a container, recording, redaction
+# warning, fail open). If any step fails, the exit trap stops nginx and
+# the decoys, so a broken server serves nothing.
+set -eu
+here="$(cd "$(dirname "$0")" && pwd -P)"
+debs="$(cd "${1:?usage: setup DEB_DIR DOMAIN [ACME_EMAIL]}" && pwd -P)"
+domain="${2:?usage: setup DEB_DIR DOMAIN [ACME_EMAIL]}"
+email="${3:-}"
+HP=/srv/honeypot
+export DEBIAN_FRONTEND=noninteractive
+
+log() { echo "== setup: $*"; }
+die() { echo "setup: $*" >&2; exit 1; }
+dc() { docker-compose --project-directory "$HP" -p honeypot -f "$HP/compose.yaml" "$@"; }
+
+[ "$(id -u)" = 0 ] || die "run as root"
+# shellcheck disable=SC1091 # present on every Debian
+. /etc/os-release
+[ "${VERSION_CODENAME:-}" = bookworm ] || die "needs Debian 12 (the internal .deb is built for it), not ${PRETTY_NAME:-?}"
+case "$domain" in
+    *[!a-z0-9.-]* | .* | *. | *..* | "") die "DOMAIN must be a lowercase DNS name such as example.org" ;;
+esac
+ls "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null ||
+    die "no shrike packages in $debs"
+[ ! -f /etc/honeypot/installed ] || die "already set up on $(cat /etc/honeypot/installed); rebuild the server for a fresh one"
+
+# Unless setup reaches its end, nothing may stay online.
+on_exit() {
+    st=$?
+    [ ! -f /etc/honeypot/installed ] || exit "$st"
+    pkill -CONT -x shriked 2>/dev/null || true
+    systemctl stop nginx 2>/dev/null || true
+    if [ -f "$HP/compose.yaml" ] && command -v docker-compose >/dev/null; then dc stop >/dev/null 2>&1 || true; fi
+    # Back to the steady-state filter if setup mode was on.
+    [ ! -x /usr/local/sbin/honeypot-egress ] || /usr/local/sbin/honeypot-egress >/dev/null 2>&1 || true
+    echo "setup: FAILED (exit $st): nginx and the decoys are stopped; the server serves nothing." >&2
+    echo "setup: it still exists and is billed: fix and 'scripts/infra honeypot rebuild --yes', or 'scripts/infra honeypot down --yes'." >&2
+    exit "$st"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Waits up to $2 seconds until URL $1 answers with any HTTP status below 500.
+# $3: Host header (default: the host of the URL).
+wait_http() {
+    i=0
+    host="${3:-$(echo "$1" | cut -d/ -f3)}"
+    until c="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Host: $host" "$1")" &&
+        [ "$c" -ge 200 ] && [ "$c" -lt 500 ]; do
+        i=$((i + 5))
+        [ "$i" -le "$2" ] || die "$1 not ready after $2 s (last status ${c:-none})"
+        sleep 5
+    done
+}
+gen() { head -c 48 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c "${1:-24}"; }
+
+log "configuration"
+mkdir -p /etc/honeypot
+echo "$domain" >/etc/honeypot/domain
+cp "$here/names" /etc/honeypot/names
+if [ -n "$email" ]; then echo "$email" >/etc/honeypot/acme-email; fi
+for f in egress containment-check boot-check tls export-daily status nginx-conf; do
+    install -m 755 "$here/$f" "/usr/local/sbin/honeypot-$f"
+done
+install -m 644 "$here"/systemd/*.service "$here"/systemd/*.timer /etc/systemd/system/
+# certbot's renewal needs HTTPS, which the packet filter gives only to the
+# group honeypot-egress (egress).
+install -D -m 644 "$here/systemd/certbot-egress.conf" /etc/systemd/system/certbot.service.d/honeypot-egress.conf
+# Time from Hetzner's servers only (the cloud firewall allows no other NTP).
+install -D -m 644 /dev/stdin /etc/systemd/timesyncd.conf.d/honeypot.conf <<'EOF'
+[Time]
+NTP=ntp1.hetzner.de ntp2.hetzner.com ntp3.hetzner.net
+FallbackNTP=
+EOF
+systemctl restart systemd-timesyncd 2>/dev/null || true
+# Docker: no default bridge (only the decoys' own), small logs, and no
+# container may gain privileges. Not userns-remap: the images run as fixed
+# users already (none as root), and remapping would change the ownership of
+# their named volumes for no gain here.
+mkdir -p /etc/docker
+cat >/etc/docker/daemon.json <<'JSON'
+{
+  "bridge": "none",
+  "ipv6": false,
+  "no-new-privileges": true,
+  "log-driver": "json-file",
+  "log-opts": {"max-size": "10m", "max-file": "3"}
+}
+JSON
+
+log "packages"
+apt-get update -q
+apt-get install -y -q --no-install-recommends nginx ssl-cert certbot docker.io docker-compose apparmor iptables \
+    unattended-upgrades bind9-dnsutils curl jq ca-certificates openssl >/dev/null
+# Nothing is served before the checks below.
+systemctl stop nginx
+rm -f /etc/nginx/sites-enabled/default
+# Debian's nftables.service starts with `flush ruleset`, which would wipe
+# the packet filter and Docker's rules: it must never run here.
+systemctl mask nftables.service >/dev/null
+# Docker 20.10 forwards containers' DNS from inside the container, where the
+# filter drops it; a newer docker.io could forward from the host instead.
+apt-mark hold docker.io >/dev/null
+# Security updates install themselves and reboot at 03:30 when one needs it
+# (kernel, libc); the boot path brings the filter up before Docker.
+cat >/etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+cat >/etc/apt/apt.conf.d/52honeypot-reboot <<'EOF'
+Unattended-Upgrade::Automatic-Reboot "true";
+Unattended-Upgrade::Automatic-Reboot-Time "03:30";
+EOF
+systemctl daemon-reload
+# The filter first (setup mode: root may pull images), then Docker, which
+# requires it.
+systemctl enable honeypot-egress.service >/dev/null
+/usr/local/sbin/honeypot-egress --setup
+systemctl restart docker
+
+log "decoys (pinned in compose.yaml)"
+mkdir -p "$HP/pma"
+cp "$here/compose.yaml" "$HP/"
+if [ ! -f "$HP/.env" ]; then
+    umask 077
+    {
+        echo "HONEYPOT_DOMAIN=$domain"
+        echo "WP_ADMIN_PASSWORD=$(gen)"
+        echo "GITEA_ADMIN_PASSWORD=$(gen)"
+        echo "DB_ROOT_PASSWORD=$(gen)"
+        echo "DB_PASSWORD=$(gen)"
+        echo "GITEA_SECRET=$(gen 48)"
+    } >"$HP/.env"
+    umask 022
+fi
+set -a
+# shellcheck disable=SC1091 # written above
+. "$HP/.env"
+set +a
+# phpMyAdmin runs as www-data on a read-only filesystem: the two files its
+# entrypoint would write are made here.
+printf "<?php\n\$cfg['blowfish_secret'] = '%s';\n" "$(gen 32)" >"$HP/pma/config.secret.inc.php"
+: >"$HP/pma/config.user.inc.php"
+chown root:33 "$HP/pma"/*.php
+chmod 440 "$HP/pma"/*.php
+n=0
+until dc pull -q; do
+    n=$((n + 1))
+    [ "$n" -lt 3 ] || die "docker-compose pull failed 3 times"
+    sleep 10
+done
+dc --profile tools pull -q wpcli
+dc up -d
+docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort >"$HP/images.txt"
+# No image pulls from here on: root loses HTTP and HTTPS.
+/usr/local/sbin/honeypot-egress
+
+log "check: containment, from inside a container (before anything is served)"
+wait_http http://172.30.0.12/ 120
+/usr/local/sbin/honeypot-containment-check
+
+log "WordPress: install with a random administrator password nobody keeps"
+wait_http http://172.30.0.10/wp-admin/install.php 300
+wpcli() { dc --profile tools run --rm -T wpcli wp "$@"; }
+n=0
+until wpcli core is-installed 2>/dev/null || wpcli core install --url="https://blog.$domain" --title="Studio notes" \
+    --admin_user=studio --admin_password="$WP_ADMIN_PASSWORD" --admin_email="studio@$domain" --skip-email; do
+    n=$((n + 1))
+    [ "$n" -lt 12 ] || die "wp core install failed"
+    sleep 5
+done
+wpcli rewrite structure '/%postname%/' >/dev/null
+# Comments closed: wp-comments-post.php still receives the posts (and
+# shriked records them), but WordPress stores nothing, so no visitor's
+# address or text accumulates in the database.
+for o in "default_comment_status closed" "default_ping_status closed" "default_pingback_flag 0" \
+    "comment_registration 1" "users_can_register 0"; do
+    # shellcheck disable=SC2086 # name and value
+    wpcli option update $o >/dev/null
+done
+wpcli option update blogdescription "Notes from a small web studio" >/dev/null
+wpcli post update 1 --comment_status=closed --ping_status=closed >/dev/null
+wpcli comment delete 1 --force >/dev/null 2>&1 || true
+wpcli post create --post_status=publish --comment_status=closed --ping_status=closed \
+    --post_title="Moving a shop to a new server" \
+    --post_content="Last month we moved a small shop to a new server. Plan the DNS change a day ahead and lower the TTL first." >/dev/null
+wpcli post create --post_status=publish --comment_status=closed --ping_status=closed \
+    --post_title="Why we keep plugins few" \
+    --post_content="Every plugin is code someone has to update. We start each site with as few as we can." >/dev/null
+
+log "Gitea: administrator and one public repository"
+wait_http http://172.30.0.11:3000/api/v1/version 300
+docker exec "$(dc ps -q gitea)" gitea admin user create --admin --username studio --password "$GITEA_ADMIN_PASSWORD" \
+    --email "studio@$domain" --must-change-password=false >/dev/null
+curl -sf -u "studio:$GITEA_ADMIN_PASSWORD" -H 'Content-Type: application/json' http://172.30.0.11:3000/api/v1/user/repos \
+    -d '{"name":"website","description":"Our studio website","auto_init":true,"readme":"Default","private":false}' >/dev/null
+
+log "phpMyAdmin"
+wait_http http://172.30.0.12/ 120
+
+log "nginx on 127.0.0.1 only, with the Shrike capture packages (detect mode, fail open)"
+mkdir -p /var/www/acme "$HP/www"
+site="$(echo "${domain%%.*}" | awk '{print toupper(substr($0, 1, 1)) substr($0, 2)}')"
+for f in "$here"/www/*; do
+    sed -e "s/__SITE__/$site/g" -e "s/__DOMAIN__/$domain/g" "$f" >"$HP/www/$(basename "$f")"
+done
+/usr/local/sbin/honeypot-nginx-conf --local >/etc/nginx/sites-available/honeypot.conf
+ln -sf /etc/nginx/sites-available/honeypot.conf /etc/nginx/sites-enabled/honeypot.conf
+apt-get install -y -q "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null
+# Honeypot only (product owner decision 5 of 2026-12-09, contract C7): no
+# redaction, every request recorded. Never on a host that serves real users.
+cat >/etc/shrike/shriked.yaml <<'YAML'
+# Honeypot (labs/honeypot/README.md). Nobody but attackers and crawlers
+# sends requests here; never copy this file to a host with real users.
+instance:
+  name: shrike-honeypot
+  labels: {source: honeypot}
+events:
+  redaction: none
+  clean_sample_ratio: 1.0
+  capture_body_bytes: 65536
+  max_bytes: 8589934592
+  max_age_days: 14
+YAML
+systemctl restart shriked
+ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf /etc/nginx/modules-enabled/50-mod-http-shrike.conf
+echo 'shrike on;' >/etc/nginx/conf.d/shrike.conf
+nginx -t
+systemctl start nginx
+wait_http http://127.0.0.1:7480/healthz 60
+# The shrike account exists now: the filter covers it too.
+/usr/local/sbin/honeypot-egress
+# nginx workers connect to the daemon within 5 s.
+sleep 6
+labels="$(grep -v '^#' /etc/honeypot/names | awk 'NF {print $1}')"
+for l in $labels; do
+    if [ "$l" = @ ]; then h="$domain"; else h="$l.$domain"; fi
+    wait_http http://127.0.0.1/ 60 "$h"
+done
+
+log "check: every name is recorded, redaction is off and says so"
+metric() { curl -s http://127.0.0.1:7480/metrics | awk -v m="$1" 'index($0, m) == 1 {s += $NF} END {print s + 0}'; }
+before="$(metric 'shrike_requests_total{site="default",action="allow"}')"
+for l in $labels; do
+    if [ "$l" = @ ]; then h="$domain"; else h="$l.$domain"; fi
+    curl -s -o /dev/null -w "  $h %{http_code}\n" -H "Host: $h" http://127.0.0.1/
+done
+sleep 2
+after="$(metric 'shrike_requests_total{site="default",action="allow"}')"
+names="$(echo "$labels" | wc -w)"
+[ $((after - before)) -ge "$names" ] || die "shriked saw $((after - before)) of $names requests: is the module enabled?"
+[ "$(metric shrike_events_redaction_disabled)" = 1 ] || die "shrike_events_redaction_disabled is not 1"
+journalctl -u shriked -b --no-pager -o cat | grep -q 'events.redaction is none' ||
+    die "shriked did not log the redaction error line (C7 decision 5)"
+
+log "check: fail open on a proxied name (blog), shriked stopped and hung"
+# Seconds a request to blog takes, or dies on a 5xx or no answer.
+timed() {
+    out="$(curl -s -o /dev/null -m 10 -w '%{http_code} %{time_total}' -H "Host: blog.$domain" http://127.0.0.1/)" ||
+        die "blog did not answer ($1)"
+    code="${out% *}"
+    if [ "$code" -lt 200 ] || [ "$code" -ge 500 ]; then die "blog answered $code ($1)"; fi
+    echo "${out#* }"
+}
+base=0
+for _ in 1 2 3; do t="$(timed baseline)"; base="$(echo "$base $t" | awk '{print ($2 > $1) ? $2 : $1}')"; done
+systemctl stop shriked
+timed "shriked stopped" >/dev/null
+systemctl start shriked
+wait_http http://127.0.0.1:7480/healthz 60
+sleep 6
+# A hung daemon (connections open, nothing answers) is the realistic case:
+# each request may wait the module's deadline (50 ms) and no more.
+kill -STOP "$(pidof shriked)"
+for i in 1 2 3; do
+    t="$(timed "shriked hung")"
+    echo "$t $base" | awk '{exit !($1 <= $2 + 0.5)}' ||
+        die "with shriked hung, request $i to blog took $t s (slowest baseline $base s)"
+done
+kill -CONT "$(pidof shriked)"
+log "fail open ok: slowest baseline ${base}s, hung requests within 0.5 s of it"
+
+log "online: nginx on every address"
+/usr/local/sbin/honeypot-nginx-conf >/etc/nginx/sites-available/honeypot.conf
+nginx -t
+systemctl reload nginx
+
+log "certificates (names whose DNS already points here) and timers"
+systemctl enable --now honeypot-tls.timer honeypot-export.timer >/dev/null
+systemctl start honeypot-tls.service || true
+# Start the alarm counters at 0: the checks above dropped packets on purpose.
+for t in iptables ip6tables; do
+    $t -t mangle -Z HONEYPOT-CONTAINERS
+    $t -Z HONEYPOT-HOST-OUT
+done
+# From the next boot on, nginx starts only after the containment is proved
+# again (boot-check); if it fails, nginx stays stopped.
+install -D -m 644 "$here/systemd/nginx-boot-check.conf" /etc/systemd/system/nginx.service.d/honeypot-boot-check.conf
+systemctl daemon-reload
+systemctl enable honeypot-boot-check.service >/dev/null
+date -u +%Y-%m-%dT%H:%M:%SZ >/etc/honeypot/installed
+log "done"

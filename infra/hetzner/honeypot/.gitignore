@@ -1,0 +1,8 @@
+# Provider downloads, and state or plans of a bare `tofu` call (scripts/infra
+# keeps them in $SHRIKE_INFRA_ENV_DIR/honeypot/). Never commit state: it holds
+# the server's addresses.
+/state/
+/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan

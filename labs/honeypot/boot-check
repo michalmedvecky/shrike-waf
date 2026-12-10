@@ -1,0 +1,31 @@
+#!/bin/sh
+# Runs at every boot, before nginx (honeypot-boot-check.service; nginx
+# requires it through the drop-in systemd/nginx-boot-check.conf). Waits for
+# Docker to bring the decoys back, then runs containment-check. If the check
+# fails, the decoys are stopped and this unit fails, so nginx does not start
+# and the server serves nothing after a reboot it cannot vouch for
+# (dev-docs/honeypot.md, "What to watch").
+set -u
+HP=/srv/honeypot
+
+fail() {
+    echo "boot-check: FAILED: $*; nginx stays stopped, decoys stopped (dev-docs/honeypot.md)" >&2
+    docker-compose --project-directory "$HP" -p honeypot -f "$HP/compose.yaml" stop >/dev/null 2>&1 || true
+    exit 1
+}
+
+# The decoys restart with Docker (restart: unless-stopped); phpMyAdmin
+# answering means the positive control can work.
+i=0
+until curl -s -o /dev/null -m 5 http://172.30.0.12/; do
+    i=$((i + 5))
+    [ "$i" -le 300 ] || fail "the decoys did not come back within 300 s"
+    sleep 5
+done
+/usr/local/sbin/honeypot-containment-check || fail "containment-check"
+# Start the alarm counters at 0 again: the check dropped packets on purpose.
+for t in iptables ip6tables; do
+    $t -t mangle -Z HONEYPOT-CONTAINERS
+    $t -Z HONEYPOT-HOST-OUT
+done
+echo "boot-check: containment verified; nginx may start"

@@ -110,6 +110,7 @@ FIXTURES = {
     "unknown-licence-auto": ("Unknown licence in split auto.",
         chain(setk("example-download", split="auto", attribution="Example dataset"), outcome("example-download", "cleared"))),
     "eval-only-outcome-auto": ("Review outcome eval_only but split auto.", outcome("example-corpus", "eval_only")),
+    "proposed-outcome-auto": ("Review outcome proposed but split auto.", outcome("example-corpus", "proposed")),
     "excluded-not-none": ("Excluded source in split test.", setk("example-excluded", split="test")),
     "public-model-not-auto": ("public_model true outside split auto.", setk("example-git", split="test")),
     "public-missing-pin": ("Public source without a pin.", setk("example-git", pin=None, paths=DEL)),

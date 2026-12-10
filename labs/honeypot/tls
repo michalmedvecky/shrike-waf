@@ -1,0 +1,60 @@
+#!/bin/sh
+# Gets a Let's Encrypt certificate for every honeypot name whose DNS
+# records point at this server (README.md), then rewrites the nginx
+# configuration. Run as root by honeypot-tls.timer every 15 minutes, so
+# certificates follow the A and AAAA records whenever the owner adds them.
+# Names without records, or with records pointing elsewhere, are skipped
+# (and retried next time): no request goes to Let's Encrypt for them, so a
+# missing record never uses up its failed-validation limit. Renewal is
+# Debian's certbot.timer.
+#
+# Registers with the address in /etc/honeypot/acme-email if present,
+# otherwise without one. Either way this accepts the Let's Encrypt
+# Subscriber Agreement for the operator who ran `setup`.
+set -eu
+etc=/etc/honeypot
+domain="$(cat "$etc/domain")"
+wan="$(ip route show default | awk '{print $5; exit}')"
+v4="$(ip -4 -o addr show dev "$wan" scope global | awk '{sub("/.*", "", $4); print $4; exit}')"
+v6="$(ip -6 -o addr show dev "$wan" scope global | awk '{sub("/.*", "", $4); print $4; exit}')"
+
+if [ -s "$etc/acme-email" ]; then
+    set -- --email "$(cat "$etc/acme-email")" --no-eff-email
+else
+    set -- --register-unsafely-without-email
+fi
+
+# Prints the sorted answers of type $2 for name $1 (CNAMEs followed).
+answers() { dig +short "$2" "$1" | grep -v '\.$' | sort -u | tr '\n' ' ' | sed 's/ $//'; }
+
+added=0
+labels="$(grep -v '^#' "$etc/names" | awk 'NF {print $1}')"
+for label in $labels; do
+    if [ "$label" = @ ]; then fqdn="$domain"; else fqdn="$label.$domain"; fi
+    [ ! -f "/etc/letsencrypt/live/$fqdn/fullchain.pem" ] || continue
+    a="$(answers "$fqdn" A)"
+    aaaa="$(answers "$fqdn" AAAA)"
+    # Let's Encrypt may validate over either family: both must be ours.
+    if [ "$a" != "$v4" ]; then
+        echo "tls: $fqdn: A is '${a:-none}', not $v4; skipped"
+        continue
+    fi
+    if [ -n "$aaaa" ] && [ "$aaaa" != "$v6" ]; then
+        echo "tls: $fqdn: AAAA is '$aaaa', not $v6; skipped"
+        continue
+    fi
+    echo "tls: $fqdn: records point here; requesting a certificate"
+    if certbot certonly --non-interactive --agree-tos "$@" --webroot -w /var/www/acme \
+        -d "$fqdn" --cert-name "$fqdn" --deploy-hook 'systemctl reload nginx' --quiet; then
+        added=$((added + 1))
+    else
+        echo "tls: $fqdn: certbot failed (journalctl -u honeypot-tls, /var/log/letsencrypt/)" >&2
+    fi
+done
+
+if [ "$added" -gt 0 ]; then
+    /usr/local/sbin/honeypot-nginx-conf >/etc/nginx/sites-available/honeypot.conf.new
+    mv /etc/nginx/sites-available/honeypot.conf.new /etc/nginx/sites-available/honeypot.conf
+    nginx -t -q && systemctl reload nginx
+    echo "tls: $added certificate(s) added; nginx serves HTTPS for them"
+fi
