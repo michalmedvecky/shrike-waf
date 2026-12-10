@@ -1,0 +1,108 @@
+{
+  "classes": [
+    "benign",
+    "sqli",
+    "xss",
+    "cmdi",
+    "traversal",
+    "ssti",
+    "xxe",
+    "other_attack"
+  ],
+  "evaluation": {
+    "attack_requests": 182340,
+    "benign_requests": 1000000,
+    "detection_rate": 0.9312,
+    "detection_rate_per_class": {
+      "cmdi": {
+        "rate": 0.9021,
+        "samples": 14820
+      },
+      "other_attack": {
+        "rate": 0.8133,
+        "samples": 9410
+      },
+      "sqli": {
+        "rate": 0.9654,
+        "samples": 71200
+      },
+      "ssti": {
+        "rate": 0.8811,
+        "samples": 3150
+      },
+      "traversal": {
+        "rate": 0.9402,
+        "samples": 21900
+      },
+      "xss": {
+        "rate": 0.9487,
+        "samples": 60410
+      },
+      "xxe": {
+        "rate": 0.9,
+        "samples": 1450
+      }
+    },
+    "evasion_detection_rate": 0.7415,
+    "evasion_requests": 12000,
+    "false_positive_rate": 0.00012,
+    "gates_passed": true,
+    "prefilter_cleared_attack_fields": 0.0004,
+    "previous": null,
+    "quantisation_detection_loss": 0.0021
+  },
+  "format": 1,
+  "licence": "Apache-2.0",
+  "line": "public",
+  "name": "general",
+  "normaliser_version": 2,
+  "parameters": 412808,
+  "prefilter_version": 1,
+  "source_commit": "0123456789abcdef0123456789abcdef01234567",
+  "thresholds": {
+    "high": {
+      "block": 0.91,
+      "detect": 0.55
+    },
+    "low": {
+      "block": 0.995,
+      "detect": 0.97
+    },
+    "medium": {
+      "block": 0.978,
+      "detect": 0.83
+    }
+  },
+  "tokens": {
+    "location_class_base": 256,
+    "location_class_count": 16,
+    "location_classes": {
+      "body_raw": 10,
+      "cookie": 4,
+      "cookie_name": 11,
+      "form": 5,
+      "form_name": 6,
+      "header": 3,
+      "json": 7,
+      "json_name": 8,
+      "multipart": 9,
+      "multipart_filename": 13,
+      "multipart_name": 12,
+      "path": 0,
+      "query": 1,
+      "query_name": 2
+    },
+    "padding": 272,
+    "sequence": 257,
+    "vocabulary": 273
+  },
+  "training_data_manifest_sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "version": "1.0.0",
+  "window": {
+    "bytes": 256,
+    "head": 4,
+    "max_per_field": 8,
+    "stride": 192,
+    "tail": 4
+  }
+}
