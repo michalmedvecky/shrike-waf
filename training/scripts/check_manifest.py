@@ -29,8 +29,8 @@ SOURCE_REQUIRED = {
     "attribution", "licence_review", "split", "live_traffic", "public_model",
 }
 SOURCE_OPTIONAL = {
-    "paths", "sha256", "generators", "targets", "inputs", "expected_requests",
-    "storage", "max_age_days",
+    "paths", "sha256", "generators", "targets", "inputs", "hosts",
+    "expected_requests", "storage", "max_age_days",
 }
 GENERATOR_FIELDS = {"name", "origin", "pin", "licence", "licence_url"}
 TARGET_FIELDS = {"name", "origin", "pin", "licence"}
@@ -46,6 +46,7 @@ URL_RE = re.compile(r"^https?://[^\s]+$")
 DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 GITHUB_HOSTS = {"github.com", "www.github.com"}
 
 # Licence labels that are not SPDX ids (training/data/README.md).
@@ -157,6 +158,12 @@ def _shape_source(s, where, errors):
         _shape_pinned(s["targets"], TARGET_FIELDS, f"{where}: targets", errors)
     if "inputs" in s and not (isinstance(s["inputs"], list) and s["inputs"] and all(isinstance(n, str) and NAME_RE.match(n) for n in s["inputs"])):
         bad("inputs", "must be a non-empty list of source names")
+    if "hosts" in s and not (
+        isinstance(s["hosts"], list) and s["hosts"]
+        and all(isinstance(h, str) and HOST_RE.match(h) for h in s["hosts"])
+        and len(set(s["hosts"])) == len(s["hosts"])
+    ):
+        bad("hosts", "must be a non-empty list of distinct lowercase host names, such as wp.lab.test")
     if "expected_requests" in s and not (_is_int(s["expected_requests"]) and s["expected_requests"] >= 0):
         bad("expected_requests", "must be a whole number, at least 0")
     r = s.get("licence_review")
@@ -273,6 +280,10 @@ def _rules_source(s, by_name, where, errors):
     if "inputs" in s and remote:
         add("inputs applies only to local sources built from other sources")
 
+    # Recordings of several applications, divided between sources by Host.
+    if "hosts" in s and remote:
+        add("hosts applies only to local sources recorded from several applications")
+
     # Volume planning for the benign test and validation sets (spec 10.3).
     if s["kind"] != "attack" and split != "none" and "expected_requests" not in s:
         add("benign and mixed sources need expected_requests (an estimate is fine)")
@@ -305,8 +316,14 @@ def check(doc, file="manifest"):
         if _shape_source(s, where, errors):
             valid.append((s, where))
     by_name = {s["name"]: s for s, _ in valid}
+    host_owner = {}
     for s, where in valid:
         _rules_source(s, by_name, where, errors)
+        for h in s.get("hosts", []):
+            if h in host_owner:
+                errors.append(f"{where}: host {h} is also in source {host_owner[h]}; "
+                              "each host belongs to exactly one source")
+            host_owner.setdefault(h, s["name"])
     return errors
 
 

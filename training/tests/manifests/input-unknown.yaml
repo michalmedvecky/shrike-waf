@@ -72,6 +72,8 @@ sources:
     licence: MIT
   inputs:
   - example-missing
+  hosts:
+  - app.lab.test
   licence_review:
     outcome: cleared
     notes: Example review.
