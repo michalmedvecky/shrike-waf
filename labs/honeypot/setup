@@ -128,9 +128,12 @@ Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-Time "03:30";
 EOF
 systemctl daemon-reload
-# The filter first (setup mode: root may pull images), then Docker, which
-# requires it.
+# The filter first, then Docker, which requires it. The boot unit is
+# started before the setup-mode reload: if it were still inactive, the
+# Docker restart would start it and load the steady state over setup mode,
+# and every image pull would be dropped.
 systemctl enable honeypot-egress.service >/dev/null
+systemctl start honeypot-egress.service
 /usr/local/sbin/honeypot-egress --setup
 systemctl restart docker
 
@@ -299,7 +302,16 @@ log "fail open ok: slowest baseline ${base}s, hung requests within 0.5 s of it"
 log "online: nginx on every address"
 /usr/local/sbin/honeypot-nginx-conf >/etc/nginx/sites-available/honeypot.conf
 nginx -t
-systemctl reload nginx
+# A restart, not a reload: a reload cannot bind the wildcard addresses while
+# the old workers hold 127.0.0.1:80 and :443, keeps the local-only config
+# and only logs the failure (first real run, 2026-12-10).
+systemctl restart nginx
+for port in 80 443; do
+    for addr in "0.0.0.0:$port" "[::]:$port"; do
+        ss -Hltn "sport = :$port" | awk '{print $4}' | grep -qxF "$addr" ||
+            die "nginx is not listening on $addr"
+    done
+done
 
 log "certificates (names whose DNS already points here) and timers"
 systemctl enable --now honeypot-tls.timer honeypot-export.timer >/dev/null
