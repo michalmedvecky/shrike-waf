@@ -128,9 +128,12 @@ Unattended-Upgrade::Automatic-Reboot "true";
 Unattended-Upgrade::Automatic-Reboot-Time "03:30";
 EOF
 systemctl daemon-reload
-# The filter first (setup mode: root may pull images), then Docker, which
-# requires it.
+# The filter first, then Docker, which requires it. The boot unit is
+# started before the setup-mode reload: if it were still inactive, the
+# Docker restart would start it and load the steady state over setup mode,
+# and every image pull would be dropped.
 systemctl enable honeypot-egress.service >/dev/null
+systemctl start honeypot-egress.service
 /usr/local/sbin/honeypot-egress --setup
 systemctl restart docker
 
