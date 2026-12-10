@@ -62,8 +62,10 @@ def torch_model():
     from torch import nn
 
     def _pointwise(conv, x):
-        # conv(x) for a 1x1 Conv1d, as a matrix product: PyTorch runs 1x1
-        # convolutions through NNPACK on some CPUs, many times slower.
+        # conv(x) for a 1x1 Conv1d, as a matrix product on CPU: PyTorch
+        # runs 1x1 convolutions through NNPACK on some CPUs, many times slower.
+        if x.is_cuda:
+            return conv(x)
         return torch.matmul(conv.weight[:, :, 0], x) + conv.bias.view(1, -1, 1)
 
     class Block(nn.Module):
@@ -79,7 +81,10 @@ def torch_model():
             # The same cross-correlation as self.depthwise(x), written as
             # one multiply-add per kernel tap: PyTorch's grouped, dilated
             # Conv1d is very slow on CPU (backward especially), and the CI
-            # run trains on CPU. The ONNX graph uses a grouped Conv.
+            # run trains on CPU. On a GPU the native kernel is the fast one.
+            # The ONNX graph uses a grouped Conv.
+            if x.is_cuda:
+                return self.depthwise(x)
             d, length = self.depthwise.dilation[0], x.shape[2]
             xp = torch.nn.functional.pad(x, (d * (KERNEL // 2), d * (KERNEL // 2)))
             w = self.depthwise.weight[:, 0, :]
