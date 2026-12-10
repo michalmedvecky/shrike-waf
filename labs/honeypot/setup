@@ -306,7 +306,12 @@ nginx -t
 # the old workers hold 127.0.0.1:80 and :443, keeps the local-only config
 # and only logs the failure (first real run, 2026-12-10).
 systemctl restart nginx
-ss -Hltn 'sport = :80' | grep -q -v '127.0.0.1' || die "nginx is not listening on the public addresses"
+for port in 80 443; do
+    for addr in "0.0.0.0:$port" "[::]:$port"; do
+        ss -Hltn "sport = :$port" | awk '{print $4}' | grep -qxF "$addr" ||
+            die "nginx is not listening on $addr"
+    done
+done
 
 log "certificates (names whose DNS already points here) and timers"
 systemctl enable --now honeypot-tls.timer honeypot-export.timer >/dev/null

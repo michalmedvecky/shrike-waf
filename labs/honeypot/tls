@@ -27,7 +27,16 @@ fi
 # Prints the sorted answers of type $2 for name $1 (CNAMEs followed).
 answers() { dig +short "$2" "$1" | grep -v '\.$' | sort -u | tr '\n' ' ' | sed 's/ $//'; }
 
+# Validation needs nginx to serve /.well-known/acme-challenge: with nginx
+# down every attempt would fail and count against Let's Encrypt's
+# failed-validation limit.
+if ! systemctl is-active --quiet nginx; then
+    echo "tls: nginx is not running; skipped"
+    exit 0
+fi
+
 added=0
+added_names=""
 labels="$(grep -v '^#' "$etc/names" | awk 'NF {print $1}')"
 for label in $labels; do
     if [ "$label" = @ ]; then fqdn="$domain"; else fqdn="$label.$domain"; fi
@@ -47,6 +56,7 @@ for label in $labels; do
     if certbot certonly --non-interactive --agree-tos "$@" --webroot -w /var/www/acme \
         -d "$fqdn" --cert-name "$fqdn" --deploy-hook 'systemctl reload nginx' --quiet; then
         added=$((added + 1))
+        added_names="$added_names $fqdn"
     else
         echo "tls: $fqdn: certbot failed (journalctl -u honeypot-tls, /var/log/letsencrypt/)" >&2
     fi
@@ -56,5 +66,19 @@ if [ "$added" -gt 0 ]; then
     /usr/local/sbin/honeypot-nginx-conf >/etc/nginx/sites-available/honeypot.conf.new
     mv /etc/nginx/sites-available/honeypot.conf.new /etc/nginx/sites-available/honeypot.conf
     nginx -t -q && systemctl reload nginx
+    # A reload that did not take effect only logs; check that each new name
+    # is now served with its own certificate.
+    sleep 2
+    failed=0
+    for fqdn in $added_names; do
+        if echo | openssl s_client -connect 127.0.0.1:443 -servername "$fqdn" 2>/dev/null |
+            openssl x509 -noout -ext subjectAltName 2>/dev/null | grep -qF "DNS:$fqdn"; then
+            echo "tls: $fqdn: served over HTTPS"
+        else
+            echo "tls: $fqdn: certificate obtained but nginx does not serve it (journalctl -u nginx)" >&2
+            failed=1
+        fi
+    done
+    [ "$failed" = 0 ] || exit 1
     echo "tls: $added certificate(s) added; nginx serves HTTPS for them"
 fi
