@@ -1,0 +1,7 @@
+# Local state, plans, provider downloads and the honeypot's known_hosts.
+# Never commit state: it holds the server's addresses.
+/state/
+/.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan

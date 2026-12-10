@@ -1,0 +1,8 @@
+[Unit]
+Description=Honeypot: Let's Encrypt certificates for names whose DNS points here
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/honeypot-tls

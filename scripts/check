@@ -6,7 +6,7 @@
 #        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
 #        scripts/check pipeline   (training pipeline end to end on fixtures; needs
 #                                  Python 3.10 or later with training/requirements.lock)
-#        scripts/check infra      (OpenTofu of infra/hetzner; needs tofu)
+#        scripts/check infra      (OpenTofu of infra/hetzner and its honeypot; needs tofu)
 #        scripts/check clients    (generated admin API clients are current; needs Go)
 #        scripts/check go         (controlplane/: vet, tests, contract suite
 #                                  self-tests, licences, advisories; needs Go
@@ -246,11 +246,15 @@ infra() {
     # OpenTofu (`tofu`; CI pins the version), so it is not part of `all`.
     # No credentials and no cloud access: providers come from the committed
     # lock file, the backend is not initialised.
-    d=infra/hetzner
-    tofu -chdir="$d" init -backend=false -input=false -lockfile=readonly >/dev/null
-    tofu -chdir="$d" fmt -check -recursive -diff
-    tofu -chdir="$d" validate
+    # The honeypot (infra/hetzner/honeypot) is a root module of its own.
+    for d in infra/hetzner infra/hetzner/honeypot; do
+        tofu -chdir="$d" init -backend=false -input=false -lockfile=readonly >/dev/null
+        tofu -chdir="$d" validate
+    done
+    tofu -chdir=infra/hetzner fmt -check -recursive -diff
     lab="labs/benign/setup labs/benign/record labs/benign/failopen-check labs/benign/shopdb-init.sh"
+    hp=labs/honeypot
+    lab="$lab $hp/setup $hp/egress $hp/tls $hp/export-daily $hp/status $hp/nginx-conf"
     for f in scripts/infra $lab; do sh -n "$f"; done
     # shellcheck disable=SC2086 # a word list
     if command -v shellcheck >/dev/null; then shellcheck scripts/infra $lab; fi

@@ -1,0 +1,50 @@
+#!/bin/sh
+# Packet filter of the honeypot host (README.md, "Containment"). Run as
+# root by honeypot-egress.service before Docker starts, and by `setup`.
+# Idempotent: it rebuilds its own chains each time.
+#
+# - Containers (bridge br-honeypot): may talk to each other and answer
+#   connections made to them (the host's nginx proxying in). Every other
+#   connection a container starts is dropped: to the internet, to the
+#   metadata service (169.254.169.254), and to the host itself (SSH,
+#   shriked's admin API, nginx). Done in the mangle table, which Docker
+#   never rewrites, so it holds before Docker's own rules exist.
+# - Host accounts that face the decoys (www-data runs the nginx workers,
+#   shrike runs the daemon) may not start connections to the internet.
+#   Root (apt, certbot) and _apt keep the outbound the cloud firewall
+#   allows.
+#
+# Drops are logged (rate limited) with the prefixes honeypot-container-drop
+# and honeypot-host-drop; `status` shows the counters. A container drop
+# means a decoy tried to reach out: read the runbook.
+set -eu
+BR=br-honeypot
+NET=172.30.0.0/24
+
+wan="$(ip route show default | awk '{print $5; exit}')"
+[ -n "$wan" ] || { echo "egress: no default route" >&2; exit 1; }
+
+for t in iptables ip6tables; do
+    $t -t mangle -N HONEYPOT-CONTAINERS 2>/dev/null || $t -t mangle -F HONEYPOT-CONTAINERS
+    $t -t mangle -C PREROUTING -i "$BR" -j HONEYPOT-CONTAINERS 2>/dev/null ||
+        $t -t mangle -I PREROUTING 1 -i "$BR" -j HONEYPOT-CONTAINERS
+    $t -N HONEYPOT-HOST-OUT 2>/dev/null || $t -F HONEYPOT-HOST-OUT
+    $t -C OUTPUT -o "$wan" -j HONEYPOT-HOST-OUT 2>/dev/null ||
+        $t -I OUTPUT 1 -o "$wan" -j HONEYPOT-HOST-OUT
+
+    $t -t mangle -A HONEYPOT-CONTAINERS -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+    if [ "$t" = iptables ]; then
+        # Container to container on the bridge; the bridge's own address is
+        # the host and stays closed.
+        $t -t mangle -A HONEYPOT-CONTAINERS -d "$NET" -m addrtype ! --dst-type LOCAL -j RETURN
+    fi
+    $t -t mangle -A HONEYPOT-CONTAINERS -m limit --limit 6/min -j LOG --log-prefix "honeypot-container-drop: "
+    $t -t mangle -A HONEYPOT-CONTAINERS -j DROP
+
+    for u in www-data shrike; do
+        id -u "$u" >/dev/null 2>&1 || continue
+        $t -A HONEYPOT-HOST-OUT -m owner --uid-owner "$u" -m conntrack --ctstate NEW \
+            -m limit --limit 6/min -j LOG --log-prefix "honeypot-host-drop: "
+        $t -A HONEYPOT-HOST-OUT -m owner --uid-owner "$u" -m conntrack --ctstate NEW -j DROP
+    done
+done

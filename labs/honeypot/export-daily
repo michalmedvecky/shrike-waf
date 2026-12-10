@@ -1,0 +1,49 @@
+#!/bin/sh
+# Daily export of the honeypot's events (README.md). Run as root by
+# honeypot-export.timer shortly after midnight UTC, and by
+# `scripts/infra honeypot pull` before it copies.
+#
+# Writes /var/lib/honeypot/exports/<day>/ for the previous UTC day:
+# export/ (`shriked events export`, contract C7: events.jsonl.gz and
+# manifest.json), metrics.txt and images.txt. Exports are chained: each
+# starts at the previous one's `until`, so a day the server was down is
+# picked up by the next export and nothing is exported twice. Nothing is
+# uploaded from here: the server holds no bucket credentials. The laptop
+# pulls the folders over SSH (`scripts/infra honeypot pull`), which marks
+# each one with .pulled once it is in the bucket.
+#
+# Retention on the server: pulled folders are deleted after 3 days, any
+# folder after 30 days (the event store keeps 14 days on its own).
+set -eu
+dir=/var/lib/honeypot/exports
+mkdir -p "$dir"
+chmod 700 "$dir"
+
+day="$(date -u -d yesterday +%Y-%m-%d)"
+until="$(date -u +%Y-%m-%dT00:00:00Z)"
+if [ -d "$dir/$day" ]; then
+    echo "export: $day already exported"
+else
+    tmp="/var/lib/shrike/export-honeypot-$day"
+    rm -rf "$tmp" "$dir/$day.partial"
+    if [ -s "$dir/last-until" ]; then
+        set -- --since "$(cat "$dir/last-until")"
+    else
+        set --
+    fi
+    runuser -u shrike -- shriked events export --out "$tmp" "$@" --until "$until"
+    mkdir -p "$dir/$day.partial"
+    mv "$tmp" "$dir/$day.partial/export"
+    curl -s -m 10 http://127.0.0.1:7480/metrics >"$dir/$day.partial/metrics.txt" || true
+    cp /srv/honeypot/images.txt "$dir/$day.partial/images.txt"
+    chown -R root:root "$dir/$day.partial"
+    jq -r .until "$dir/$day.partial/export/manifest.json" >"$dir/last-until.new"
+    mv "$dir/last-until.new" "$dir/last-until"
+    mv "$dir/$day.partial" "$dir/$day"
+    echo "export: $day: $(jq -r .event_count "$dir/$day/export/manifest.json") events, until $(cat "$dir/last-until")"
+fi
+
+find "$dir" -mindepth 1 -maxdepth 1 -type d -name '20*' -mtime +3 -exec test -e '{}/.pulled' ';' -print |
+    while read -r d; do rm -rf "$d"; echo "export: deleted pulled $d"; done
+find "$dir" -mindepth 1 -maxdepth 1 -type d -name '20*' -mtime +30 -print |
+    while read -r d; do rm -rf "$d"; echo "export: deleted $d (older than 30 days, never pulled)" >&2; done

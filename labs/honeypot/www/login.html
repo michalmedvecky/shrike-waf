@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Client area - __SITE__</title>
+<style>body{font-family:sans-serif;max-width:24rem;margin:3rem auto;padding:0 1rem}label,input{display:block;width:100%;margin:.3rem 0}</style>
+</head>
+<body>
+<h1>Client area</h1>
+<p class="error" hidden>Wrong e-mail or password.</p>
+<form method="post" action="/account/login">
+<label for="u">E-mail</label><input id="u" name="email" type="email" autocomplete="username">
+<label for="p">Password</label><input id="p" name="password" type="password" autocomplete="current-password">
+<input type="submit" value="Sign in">
+</form>
+<p><a href="/">Back</a></p>
+<script>if (location.search.indexOf("error=1") >= 0) document.querySelector(".error").hidden = false;</script>
+</body>
+</html>

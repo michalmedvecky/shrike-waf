@@ -19,6 +19,15 @@
 #                                         12 hours (dry run by default)
 #   scripts/infra ssh-config RUN          ssh config entries of a live RUN
 #
+#   scripts/infra honeypot plan           the long-lived honeypot (X14,
+#                                         dev-docs/honeypot.md): its plan
+#   scripts/infra honeypot up [--yes]     create, set up, print DNS records
+#   scripts/infra honeypot dns            gcloud commands for its DNS records
+#   scripts/infra honeypot status         health
+#   scripts/infra honeypot pull           copy the daily exports, upload to S3
+#   scripts/infra honeypot rebuild [--yes]  new server, same addresses
+#   scripts/infra honeypot down [--yes]   destroy it
+#
 # RUN is gate, benign or attack. Every command that creates or deletes
 # prints exactly what it will do (the OpenTofu plan, or the list of
 # resources) and stops there unless --yes is given. `run` always destroys
@@ -26,9 +35,9 @@
 #
 # Environment. Credentials are read from the environment only, never from
 # the command line or the repository:
-#   SHRIKE_INFRA_ENV_DIR      folder outside the repository holding hcloud.env
-#                             and s3.env (shell assignments); both are sourced
-#                             if present, without printing them
+#   SHRIKE_INFRA_ENV_DIR      folder outside the repository holding hcloud.env,
+#                             s3.env and honeypot.env (shell assignments); each
+#                             is sourced if present, without printing it
 #   HCLOUD_TOKEN              Hetzner Cloud API token (from hcloud.env)
 #   SHRIKE_SSH_ALLOWED_CIDRS  networks allowed to reach SSH, comma-separated,
 #                             for example 203.0.113.7/32 (required for plan,
@@ -50,9 +59,20 @@
 #   SHRIKE_GATE_OUT           results folder of `run gate` (default
 #                             dev-docs/bench-results/hetzner-<type>-<location>/<date>)
 #   TF_VAR_<name>             any other variable of infra/hetzner/variables.tf
+#                             (or infra/hetzner/honeypot/variables.tf)
+# Honeypot (honeypot.env; dev-docs/honeypot.md):
+#   SHRIKE_HONEYPOT_DOMAIN    the honeypot's domain (required for up, dns)
+#   SHRIKE_HONEYPOT_SSH_CIDRS public address of the jump host, x.x.x.x/32: the
+#                             only source allowed to reach SSH (plan, up)
+#   SHRIKE_HONEYPOT_JUMP      ssh host to jump through (default coppenhagen;
+#                             none to connect directly)
+#   SHRIKE_HONEYPOT_SSH_KEY   private key (default ~/.ssh/shrike_honeypot_ed25519)
+#   SHRIKE_HONEYPOT_DNS_ZONE  Google Cloud DNS zone name for the printed
+#                             gcloud commands (default: the placeholder ZONE)
+#   SHRIKE_HONEYPOT_ACME_EMAIL  optional contact for Let's Encrypt
 #
 # Tools: tofu (OpenTofu), ssh, tar, git, python3; hcloud for `reap`; rclone for
-# `run benign|attack`.
+# `run benign|attack` and `honeypot pull`.
 set -eu
 set +x # never trace: the credential files are sourced below
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
@@ -64,7 +84,7 @@ die() { echo "infra: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed ($2)"; }
 tf() { tofu -chdir="$tfdir" "$@"; }
 
-usage() { sed -n '2,25p' "$0" >&2; exit 2; }
+usage() { sed -n '2,34p' "$0" >&2; exit 2; }
 
 check_run() {
     case " $RUNS " in
@@ -83,7 +103,7 @@ load_env() {
     case "$d/" in
         "$root/"*) die "SHRIKE_INFRA_ENV_DIR is inside the repository; keep credential files outside it" ;;
     esac
-    for f in hcloud.env s3.env; do
+    for f in hcloud.env s3.env honeypot.env; do
         if [ -f "$d/$f" ]; then
             set -a
             # shellcheck disable=SC1090 # the product owner's file
@@ -393,6 +413,19 @@ h, mi, s = (int(x or 0) for x in m.groups())
 print(h * 3600 + mi * 60 + s)' "$1"
 }
 
+# Sets $debs to the two internal capture packages in $debdir (file names),
+# or fails.
+find_debs() {
+    debs=""
+    if [ -d "$debdir" ]; then
+        # shellcheck disable=SC2012 # plain file names
+        debs="$(cd "$debdir" && ls shrike_*_amd64.deb shrike-nginx-1.22.1_*_amd64.deb 2>/dev/null)" || true
+    fi
+    if [ "$(echo "$debs" | grep -c '^shrike_')" -ne 1 ] || [ "$(echo "$debs" | grep -c '^shrike-nginx-1.22.1_')" -ne 1 ]; then
+        die "SHRIKE_DEB_DIR ($debdir) must hold exactly one shrike_*_amd64.deb and one shrike-nginx-1.22.1_*_amd64.deb (scripts/package-deb on Debian 12)"
+    fi
+}
+
 # The benign lab (labs/benign/README.md): setup with the internal capture
 # packages, personas for $duration, fail-open check halfway, export, copy
 # off the server, summary, upload.
@@ -404,14 +437,7 @@ run_benign() {
     if [ -n "$(git -C "$root" status --porcelain -- labs/benign)" ]; then
         echo "infra: labs/benign has uncommitted changes; the run uses the committed version (HEAD)" >&2
     fi
-    # shellcheck disable=SC2012 # plain file names
-    debs=""
-    if [ -d "$debdir" ]; then
-        debs="$(cd "$debdir" && ls shrike_*_amd64.deb shrike-nginx-1.22.1_*_amd64.deb 2>/dev/null)" || true
-    fi
-    if [ "$(echo "$debs" | grep -c '^shrike_')" -ne 1 ] || [ "$(echo "$debs" | grep -c '^shrike-nginx-1.22.1_')" -ne 1 ]; then
-        die "SHRIKE_DEB_DIR ($debdir) must hold exactly one shrike_*_amd64.deb and one shrike-nginx-1.22.1_*_amd64.deb (scripts/package-deb on Debian 12)"
-    fi
+    find_debs
     if [ "$1" != 1 ]; then
         echo "run benign --yes will: create the benign run below, install the lab (labs/benign) and the packages"
         echo "$debs" | sed "s|^|  $debdir/|"
@@ -442,6 +468,271 @@ run_benign() {
     upload "$local_dir" "recordings/benign/$stamp"
     echo "== local copy: $local_dir (summary: $local_dir/summary.md)"
     [ "$st" = 0 ] || die "record exited with $st: the fail-open check failed ($local_dir/failopen.txt)"
+}
+
+# --- honeypot ---------------------------------------------------------------
+# One long-lived server (X14; infra/hetzner/honeypot, labs/honeypot, runbook
+# dev-docs/honeypot.md). Own OpenTofu state, own SSH key, no shrike-run
+# label: nothing above (down RUN, run, reap) can touch it, and nothing here
+# touches a run.
+
+hpdir="$tfdir/honeypot"
+hp_tf() { tofu -chdir="$hpdir" "$@"; }
+
+# Prepares OpenTofu for the honeypot. $1: "destroy" when the SSH networks
+# only need to be well formed.
+hp_setup() {
+    need tofu "https://opentofu.org/docs/intro/install/"
+    need python3 "used to read OpenTofu output"
+    load_env
+    hpkey="${SHRIKE_HONEYPOT_SSH_KEY:-$HOME/.ssh/shrike_honeypot_ed25519}"
+    [ -f "$hpkey.pub" ] || die "no public key at $hpkey.pub (SHRIKE_HONEYPOT_SSH_KEY). The honeypot has a key of its own: ssh-keygen -t ed25519 -f $hpkey -C shrike-honeypot"
+    jump="${SHRIKE_HONEYPOT_JUMP:-coppenhagen}"
+    cidrs="${SHRIKE_HONEYPOT_SSH_CIDRS:-}"
+    if [ -z "$cidrs" ]; then
+        [ "${1:-}" = destroy ] ||
+            die "SHRIKE_HONEYPOT_SSH_CIDRS is not set: the public address of the jump host ($jump) as x.x.x.x/32"
+        cidrs=192.0.2.0/32
+    fi
+    case "$cidrs" in
+        *[!0-9a-fA-F.:/,]*) die "SHRIKE_HONEYPOT_SSH_CIDRS may hold only CIDRs separated by commas" ;;
+    esac
+    TF_VAR_ssh_public_key_path="$hpkey.pub"
+    # shellcheck disable=SC2089,SC2090 # a JSON list: the quotes are meant literally
+    TF_VAR_ssh_allowed_cidrs="[\"$(echo "$cidrs" | sed 's/,/","/g')\"]"
+    # shellcheck disable=SC2090
+    export TF_VAR_ssh_public_key_path TF_VAR_ssh_allowed_cidrs
+    hp_tf init -input=false -lockfile=readonly >/dev/null
+    mkdir -p "$hpdir/state"
+    cfg="$hpdir/state/ssh_config"
+}
+
+hp_need_domain() {
+    domain="${SHRIKE_HONEYPOT_DOMAIN:-}"
+    case "$domain" in
+        "" | *[!a-z0-9.-]* | .* | *. | *..*)
+            die "SHRIKE_HONEYPOT_DOMAIN must be the honeypot's domain, lowercase (in honeypot.env; dev-docs/honeypot.md)" ;;
+    esac
+}
+
+hp_exists() { [ -f "$hpdir/state/terraform.tfstate" ] && [ "$(state_count_file "$hpdir/state/terraform.tfstate")" -gt 0 ]; }
+state_count_file() {
+    python3 -I -c 'import json, sys; print(len(json.load(open(sys.argv[1])).get("resources", [])))' "$1"
+}
+
+hp_field() {
+    hp_tf output -json server | python3 -I -c 'import json, sys; print(json.load(sys.stdin)[sys.argv[1]])' "$1"
+}
+
+# Writes $cfg: the honeypot through the jump host, with a known_hosts file
+# of its own; the user's ~/.ssh/config for the jump host.
+hp_ssh_config() {
+    {
+        echo "Host shrike-honeypot"
+        echo "  HostName $(hp_field public_ipv4)"
+        echo "  User ops"
+        echo "  IdentityFile $hpkey"
+        echo "  IdentitiesOnly yes"
+        echo "  UserKnownHostsFile $hpdir/state/known_hosts"
+        echo "  StrictHostKeyChecking accept-new"
+        echo "  BatchMode yes"
+        echo "  ConnectTimeout 15"
+        echo "  ServerAliveInterval 30"
+        [ "$jump" = none ] || echo "  ProxyJump $jump"
+        echo "Match all"
+        if [ -n "${SHRIKE_SSH_EXTRA_CONFIG:-}" ]; then
+            echo "  Include $SHRIKE_SSH_EXTRA_CONFIG"
+        fi
+        echo "  Include $HOME/.ssh/config"
+    } >"$cfg"
+}
+
+hp_wait() {
+    echo "== waiting for shrike-honeypot (SSH through ${jump})"
+    i=0
+    until rssh shrike-honeypot true 2>/dev/null; do
+        i=$((i + 1))
+        [ "$i" -le 60 ] || die "shrike-honeypot does not answer SSH after 5 minutes (is SHRIKE_HONEYPOT_SSH_CIDRS the public address of $jump?)"
+        sleep 5
+    done
+    st=0
+    rssh shrike-honeypot 'cloud-init status --wait' >/dev/null || st=$?
+    case "$st" in
+        0) ;;
+        2) echo "infra: cloud-init on shrike-honeypot finished with warnings (cloud-init status --long)" >&2 ;;
+        *) rssh shrike-honeypot 'cloud-init status --long' >&2 || true; die "cloud-init failed on shrike-honeypot" ;;
+    esac
+}
+
+# Prints the gcloud commands that create ($1 = create) or delete ($1 =
+# delete) the A and AAAA record of every name in labs/honeypot/names.
+hp_dns_commands() {
+    zone="${SHRIKE_HONEYPOT_DNS_ZONE:-ZONE}"
+    v4="$(hp_field public_ipv4)"
+    v6="$(hp_field public_ipv6)"
+    grep -v '^#' "$root/labs/honeypot/names" | awk 'NF {print $1}' | while read -r label; do
+        if [ "$label" = @ ]; then fqdn="$domain."; else fqdn="$label.$domain."; fi
+        if [ "$1" = create ]; then
+            echo "gcloud dns record-sets create $fqdn --zone=$zone --type=A --ttl=300 --rrdatas=$v4"
+            echo "gcloud dns record-sets create $fqdn --zone=$zone --type=AAAA --ttl=300 --rrdatas=$v6"
+        else
+            echo "gcloud dns record-sets delete $fqdn --zone=$zone --type=A"
+            echo "gcloud dns record-sets delete $fqdn --zone=$zone --type=AAAA"
+        fi
+    done
+}
+
+cmd_hp_dns() {
+    hp_setup destroy
+    hp_need_domain
+    hp_exists || die "the honeypot does not exist: scripts/infra honeypot up --yes"
+    echo "== DNS records for $domain (Google Cloud DNS; add them by hand, TTL 300)"
+    [ -n "${SHRIKE_HONEYPOT_DNS_ZONE:-}" ] ||
+        echo "   ZONE below is a placeholder: the managed zone's name (gcloud dns managed-zones list), or set SHRIKE_HONEYPOT_DNS_ZONE"
+    echo "   A record that already exists with another address: run the same line with 'update' instead of 'create'."
+    echo
+    hp_dns_commands create
+    echo
+    echo "The server asks Let's Encrypt for a name's certificate within 15 minutes of its records resolving to it"
+    echo "(honeypot-tls.timer); until then the name is served over HTTP. Check: scripts/infra honeypot status"
+}
+
+# Creates the honeypot and sets it up. $1: 1 to apply. $2: "rebuild" to
+# replace the server by a fresh one (same addresses, new disk).
+cmd_hp_up() {
+    hp_setup
+    hp_need_domain
+    need_token
+    debdir="${SHRIKE_DEB_DIR:-$root/target/deb}"
+    find_debs
+    if [ -n "$(git -C "$root" status --porcelain -- labs/honeypot)" ]; then
+        echo "infra: labs/honeypot has uncommitted changes; the server gets the committed version (HEAD)" >&2
+    fi
+    plan="state/up.tfplan"
+    if [ "$2" = rebuild ]; then
+        hp_exists || die "the honeypot does not exist: scripts/infra honeypot up --yes"
+        echo "== honeypot rebuild: OpenTofu will replace the server below by a new one (addresses kept, disk wiped)"
+        hp_tf plan -input=false -replace=hcloud_server.honeypot -out="$plan"
+    else
+        echo "== honeypot up: OpenTofu will create or change exactly the resources below in the Hetzner Cloud project of HCLOUD_TOKEN"
+        hp_tf plan -input=false -out="$plan"
+    fi
+    if [ "$1" != 1 ]; then
+        rm -f "$hpdir/$plan"
+        echo "With --yes it then sets the server up over SSH through $jump: decoys (labs/honeypot), nginx with"
+        echo "the packages below, shriked in detect mode with redaction off, for $domain:"
+        echo "$debs" | sed "s|^|  $debdir/|"
+        echo "and prints the DNS records to add. It runs until you run 'scripts/infra honeypot down --yes'"
+        echo "(about 6 EUR a month, dev-docs/honeypot.md). Nothing was created. Re-run with --yes."
+        return 0
+    fi
+    hp_tf apply -input=false "$plan"
+    rm -f "$hpdir/$plan"
+    [ "$2" != rebuild ] || rm -f "$hpdir/state/known_hosts"
+    hp_ssh_config
+    hp_wait
+    if rssh shrike-honeypot 'test -f /etc/honeypot/installed'; then
+        echo "== shrike-honeypot is already set up ($(rssh shrike-honeypot 'cat /etc/honeypot/installed')); nothing to install"
+    else
+        echo "== copy labs/honeypot (committed files only, $(git -C "$root" rev-parse --short HEAD)) and the packages"
+        git -C "$root" archive --format=tar HEAD labs/honeypot |
+            rssh shrike-honeypot 'rm -rf ~/honeypot && mkdir -p ~/honeypot/debs && tar -C ~/honeypot -x'
+        # shellcheck disable=SC2086 # file names without spaces
+        COPYFILE_DISABLE=1 tar -C "$debdir" -c $debs | rssh shrike-honeypot 'tar -C ~/honeypot/debs -x'
+        echo "== setup (about 10 minutes)"
+        email="${SHRIKE_HONEYPOT_ACME_EMAIL:-}"
+        case "$email" in *[!A-Za-z0-9@._+-]*) die "SHRIKE_HONEYPOT_ACME_EMAIL is not a plain e-mail address" ;; esac
+        rssh shrike-honeypot "sudo ~/honeypot/labs/honeypot/setup ~/honeypot/debs $domain $email"
+    fi
+    echo
+    cmd_hp_dns
+}
+
+cmd_hp_status() {
+    hp_setup destroy
+    hp_exists || { echo "honeypot: does not exist (no resources in $hpdir/state)"; return 0; }
+    echo "== server"
+    hp_tf output -json server | python3 -I -c 'import json, sys; [print(f"{k}: {v}") for k, v in json.load(sys.stdin).items()]'
+    v4="$(hp_field public_ipv4)"
+    echo "from here: http://$v4/ answers $(curl -s -o /dev/null -m 10 -w '%{http_code}' "http://$v4/" || echo 'nothing')"
+    hp_ssh_config
+    rssh shrike-honeypot 'sudo /usr/local/sbin/honeypot-status'
+}
+
+# Exports the previous day if not done yet, then copies every export the
+# laptop has not uploaded yet, uploads it to
+# s3://$S3_BUCKET/recordings/honeypot/<day>/ and marks it pulled on the
+# server. The bucket credentials stay on the laptop; the local copy is
+# deleted after the upload (it holds attackers' full requests).
+cmd_hp_pull() {
+    hp_setup destroy
+    need_s3
+    hp_exists || die "the honeypot does not exist"
+    hp_ssh_config
+    echo "== export on shrike-honeypot"
+    rssh shrike-honeypot 'sudo /usr/local/sbin/honeypot-export-daily'
+    # The export folder is root's (0700): list it through sudo.
+    # shellcheck disable=SC2016 # expands on the server
+    days="$(rssh shrike-honeypot 'sudo sh -c '\''cd /var/lib/honeypot/exports && for d in 20*; do
+        case "$d" in *.partial) continue ;; esac
+        if [ -d "$d" ] && [ ! -e "$d/.pulled" ]; then echo "$d"; fi; done'\''')"
+    if [ -z "$days" ]; then
+        echo "== nothing new to pull"
+        return 0
+    fi
+    for day in $days; do
+        case "$day" in 20[0-9][0-9]-[0-1][0-9]-[0-3][0-9]) ;; *) die "unexpected export folder '$day' on the server" ;; esac
+        local_dir="$root/target/infra/honeypot/$day"
+        rm -rf "$local_dir"
+        mkdir -p "$local_dir"
+        echo "== copy $day"
+        rssh shrike-honeypot "sudo tar -C /var/lib/honeypot/exports/$day -c --exclude=.pulled ." | tar -x -C "$local_dir"
+        [ -f "$local_dir/export/manifest.json" ] || die "$day has no export/manifest.json; left on the server"
+        upload "$local_dir" "recordings/honeypot/$day"
+        rssh shrike-honeypot "sudo touch /var/lib/honeypot/exports/$day/.pulled"
+        rm -rf "$local_dir"
+    done
+    echo "== pulled: $days"
+}
+
+cmd_hp_down() {
+    hp_setup destroy
+    need_token
+    plan="state/down.tfplan"
+    dns=""
+    if hp_exists && [ -n "${SHRIKE_HONEYPOT_DOMAIN:-}" ]; then
+        hp_need_domain
+        dns="$(hp_dns_commands delete)"
+    fi
+    echo "== honeypot down: OpenTofu will delete exactly the resources below, the server's disk with every"
+    echo "   export not pulled yet included (pull first: scripts/infra honeypot pull)"
+    hp_tf plan -destroy -input=false -out="$plan"
+    if [ "$1" != 1 ]; then
+        rm -f "$hpdir/$plan"
+        echo "Nothing was deleted. Re-run with --yes to delete the resources listed above."
+        return 0
+    fi
+    hp_tf apply -input=false "$plan"
+    rm -f "$hpdir/$plan" "$hpdir/state/known_hosts" "$cfg"
+    echo "== honeypot destroyed ($(state_count_file "$hpdir/state/terraform.tfstate") resources left in state)"
+    if [ -n "$dns" ]; then
+        echo "Delete its DNS records (they now point at addresses Hetzner may give to someone else):"
+        echo "$dns"
+    fi
+}
+
+cmd_honeypot() {
+    case "$1" in
+        plan) hp_setup; need_token; hp_tf plan -input=false ;;
+        up) cmd_hp_up "$2" "" ;;
+        rebuild) cmd_hp_up "$2" rebuild ;;
+        down) cmd_hp_down "$2" ;;
+        status) cmd_hp_status ;;
+        pull) cmd_hp_pull ;;
+        dns) cmd_hp_dns ;;
+        ssh-config) hp_setup destroy; hp_exists || die "the honeypot does not exist"; hp_ssh_config; cat "$cfg" ;;
+        *) die "unknown honeypot command '$1' (plan, up, status, dns, pull, rebuild, down, ssh-config)" ;;
+    esac
 }
 
 # --- reap -------------------------------------------------------------------
@@ -524,5 +815,6 @@ case "${1:-}" in
         esac
         ;;
     reap) [ $# -eq 1 ] || usage; cmd_reap "$yes" ;;
+    honeypot) [ $# -eq 2 ] || usage; cmd_honeypot "$2" "$yes" ;;
     *) usage ;;
 esac
