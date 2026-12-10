@@ -53,7 +53,7 @@ them.
 | `generators` | list, optional | The third-party tools that produced a local source (attack lab): `name`, `origin`, `pin`, `licence`, `licence_url` each. |
 | `targets` | list, optional | The applications a local source was recorded against: `name`, `origin`, `pin`, `licence` each. Target licences are informational: only requests are recorded, responses are discarded. |
 | `inputs` | list, optional | For local sources built from other sources (hard negatives, typed text in scripted traffic): the names of the sources whose content they contain. Restrictions flow from inputs to the derived source (rules 15 to 19). |
-| `hosts` | list, optional | For local sources recorded from several applications at once (the benign lab): the `Host` values whose requests belong to this source, lowercase, without port. One recording can feed several sources this way, for example a held-out application in split `test` beside the training applications. Requests whose host is in no source are not read. |
+| `hosts` | list, optional | For local sources recorded from several applications at once (the benign lab): the `Host` values whose requests belong to this source, lowercase, without port. One recording can feed several sources this way, for example a held-out application in split `test` beside the training applications. A request's host is the host of an absolute-form target when there is one (as nginx does), else the value of its one `Host` header, lowercased, with the port and a trailing dot removed. Requests with no host, with more than one `Host` header, or whose host is in no source are not read. The pipeline implements this in one place (`adapters.host_of`, training/README.md). |
 | `licence_review.outcome` | `cleared`, `eval_only`, `excluded` | The licence verdict. `cleared`: may be used for training. `eval_only`: may only be evaluated on. `excluded`: not used at all. |
 | `licence_review.notes` | text | Why: what the licence says, what was checked, what is uncertain. |
 | `licence_review.reviewed_at` | date | Day of the review, `YYYY-MM-DD`, quoted in YAML. |
@@ -218,6 +218,12 @@ that other lists copy rather than a payload family, so it is used for
 training. Family-level hold-outs inside a class (for example one database
 dialect or one encoding style) are defined by W10 inside the sources; they
 do not need manifest entries.
+
+`benign-lab-test` holds out an application (Nextcloud), not text: the
+personas type text from the same generator (`labs/benign/personas/labdata.py`)
+into every lab application, so it measures generalisation to an unseen
+application only. Unseen benign text is measured by `stackexchange` and
+`hard-negatives-test`.
 
 ## Volume
 

@@ -738,7 +738,9 @@ sources:
   # generator, not from the manifest inputs.
   #
   # W10 reads them as follows (training/README.md): client and peer
-  # addresses are loopback, one per persona, so they are never features;
+  # addresses are loopback, one /24 per persona almost always (two
+  # personas sharing a /24 just form one bigger group), so they are never
+  # features;
   # records are deduplicated before the split, and split by run and
   # persona, never by row, so near-duplicates from one persona's session
   # do not straddle train and validation.
@@ -825,7 +827,10 @@ sources:
       - cloud.lab.test
     licence_review:
       outcome: cleared
-      notes: Same as benign-lab. Test only, so Nextcloud stays absent from training.
+      notes: >-
+        Same as benign-lab. Test only, so Nextcloud stays absent from
+        training. It holds out the application, not the text: the personas
+        type text from the same generator into every lab application.
       reviewed_at: "2026-12-10"
     split: test
     live_traffic: false

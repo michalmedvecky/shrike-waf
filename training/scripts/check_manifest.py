@@ -320,7 +320,7 @@ def check(doc, file="manifest"):
     for s, where in valid:
         _rules_source(s, by_name, where, errors)
         for h in s.get("hosts", []):
-            if h in host_owner and host_owner[h] != s["name"]:
+            if h in host_owner:
                 errors.append(f"{where}: host {h} is also in source {host_owner[h]}; "
                               "each host belongs to exactly one source")
             host_owner.setdefault(h, s["name"])
