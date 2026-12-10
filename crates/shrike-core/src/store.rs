@@ -229,6 +229,15 @@ pub trait ArtifactStore: Send + Sync {
     /// Opens the artifact `reference` names. Fails if it does not exist, or
     /// if its contents do not match its digest.
     fn open(&self, reference: &ArtifactRef) -> Result<Artifact, StoreError>;
+
+    /// The size in bytes of the artifact `reference` names, without reading
+    /// it, so that an engine can refuse one that is too large before it is
+    /// read into memory. `Ok(None)` when the store cannot tell (the
+    /// default); then the engine checks the size after [`open`](Self::open).
+    fn size(&self, reference: &ArtifactRef) -> Result<Option<u64>, StoreError> {
+        let _ = reference;
+        Ok(None)
+    }
 }
 
 /// The error of a [`MetricsRegistry`] registration.

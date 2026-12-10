@@ -21,6 +21,7 @@ noop = ["dep:engine-noop"]
 # - shrike-core, shrike-proto: the pipeline and the connector protocol.
 # - shrike-api: the local admin API and metrics (W6), mounted by main.rs.
 # - shrike-events: the event store (W7a, contract C7).
+# - engine-ml: the ML engine (spec 9), always built in.
 # - engine-noop (feature `noop`): the test engine.
 # - tokio: the runtime (spec 6.1): sockets, timers, signals, channels.
 # - bytes: request bytes are shared zero-copy from the socket buffer.
@@ -35,6 +36,7 @@ noop = ["dep:engine-noop"]
 [dependencies]
 arc-swap = "1.7.1"
 bytes = "1.12.2"
+engine-ml = { path = "../engine-ml" }
 engine-noop = { path = "../engine-noop", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }

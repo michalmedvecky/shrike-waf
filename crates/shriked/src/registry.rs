@@ -2,10 +2,9 @@
 //! dependencies handed to each build.
 //!
 //! Engines register their metrics in the daemon's registry (W6), scoped to
-//! their engine config (contract C1). The state store and the artifact
-//! store given to engines are placeholders: none of the engines that exist
-//! yet uses them. The artifact store comes with the ML engine (W12), the
-//! state store with learning mode (M2). Each is one type here to replace.
+//! their engine config (contract C1). Engines read model bundles from the
+//! daemon's artifact store (spec 6.6), given with [`Registry::with_artifacts`].
+//! The state store is a placeholder until learning mode (M2) needs it.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -26,6 +25,7 @@ use shrike_core::{
 pub struct Registry {
     factories: BTreeMap<&'static str, Arc<dyn EngineFactory>>,
     stats: Option<Arc<Stats>>,
+    artifacts: Option<Arc<dyn ArtifactStore>>,
 }
 
 impl fmt::Debug for Registry {
@@ -40,11 +40,12 @@ impl Registry {
         Registry::default()
     }
 
-    /// The engines of this build: `noop` with the `noop` feature. The ML
-    /// engine joins with W12.
+    /// The engines of this build: `ml` (spec 9), and `noop` with the `noop`
+    /// feature.
     pub fn builtin() -> Self {
-        #[allow(unused_mut)]
         let mut r = Registry::new();
+        r.register(Arc::new(engine_ml::MlFactory))
+            .unwrap_or_else(|e| unreachable!("{e}"));
         #[cfg(feature = "noop")]
         r.register(Arc::new(engine_noop::NoopFactory))
             .unwrap_or_else(|e| unreachable!("{e}"));
@@ -73,6 +74,18 @@ impl Registry {
         self
     }
 
+    /// Engine instances built from now on read artifacts from `store`.
+    /// Without it, every artifact is reported missing.
+    pub fn with_artifacts(mut self, store: Arc<dyn ArtifactStore>) -> Self {
+        self.artifacts = Some(store);
+        self
+    }
+
+    /// Whether an artifact store was given.
+    pub fn has_artifacts(&self) -> bool {
+        self.artifacts.is_some()
+    }
+
     /// The daemon's counters, if given.
     pub(crate) fn stats(&self) -> Option<&Arc<Stats>> {
         self.stats.as_ref()
@@ -86,7 +99,10 @@ impl Registry {
         };
         EngineDeps {
             state: Arc::new(NoState),
-            artifacts: Arc::new(NoArtifacts),
+            artifacts: match &self.artifacts {
+                Some(a) => Arc::clone(a),
+                None => Arc::new(NoArtifacts),
+            },
             metrics,
             span: tracing::info_span!("engine", config = config, engine = kind),
         }
@@ -124,13 +140,13 @@ impl StateStore for NoState {
     }
 }
 
-/// Placeholder until the ML engine (W12) needs artifacts.
+/// Used when no artifact store was given (library users, tests).
 struct NoArtifacts;
 
 impl ArtifactStore for NoArtifacts {
     fn open(&self, r: &ArtifactRef) -> Result<Artifact, StoreError> {
         Err(StoreError::new(format!(
-            "artifact {r} not found: the artifact store is not available in this build"
+            "artifact {r} not found: no artifact store was given"
         )))
     }
 }
