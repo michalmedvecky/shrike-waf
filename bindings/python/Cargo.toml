@@ -1,4 +1,5 @@
-# Python bindings for the normaliser in shrike-core (spec 10.1, contract C5):
+# Python bindings for the normaliser, prefilter and windowing in shrike-core
+# (spec 10.1, contracts C5 and C6):
 # the Python module `shrike_core`, used by the training pipeline so that
 # training and serving share one implementation.
 #
@@ -7,7 +8,7 @@
 # maturin (pyproject.toml).
 [package]
 name = "shrike-core-py"
-description = "Python bindings for the Shrike normaliser."
+description = "Python bindings for the Shrike normaliser, prefilter and windowing."
 version = "0.0.0"
 edition = "2024"
 rust-version = "1.100"

@@ -114,9 +114,10 @@ build_shrike_core() {
     if [ -f "$lib.so" ]; then cp "$lib.so" "$PYTMP/shrike_core.abi3.so"; else cp "$lib.dylib" "$PYTMP/shrike_core.abi3.so"; fi
 }
 python_() {
-    # Python bindings (contract C5): lint, build the extension module, and
-    # check it against every golden vector of testdata/normaliser/ (the Rust
-    # normaliser runs the same vectors in `test`). Needs Python 3.10 or later.
+    # Python bindings (contracts C5 and C6): lint, build the extension
+    # module, and check it against every golden vector of testdata/normaliser/
+    # and testdata/windowing/ (the Rust tests run the same vectors in `test`).
+    # Needs Python 3.10 or later.
     cargo clippy --manifest-path bindings/python/Cargo.toml --all-targets --locked --features extension-module -- -D warnings
     build_shrike_core
     PYTHONPATH="$PYTMP" python3 -B -m unittest discover -s bindings/python/tests -t bindings/python/tests
@@ -153,6 +154,13 @@ golden() {
     python3 testdata/normaliser/generate.py "$tmp/normaliser" >/dev/null
     if ! diff -r "$tmp/normaliser/vectors" testdata/normaliser/vectors >&2; then
         echo "testdata/normaliser differs from generate.py output: run python3 testdata/normaliser/generate.py" >&2
+        exit 1
+    fi
+    # The same for the prefilter and windowing vectors
+    # (testdata/windowing/README.md).
+    python3 testdata/windowing/generate.py "$tmp/windowing" >/dev/null
+    if ! diff -r "$tmp/windowing/vectors" testdata/windowing/vectors >&2; then
+        echo "testdata/windowing differs from generate.py output: run python3 testdata/windowing/generate.py" >&2
         exit 1
     fi
 }

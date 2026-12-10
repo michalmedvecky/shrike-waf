@@ -19,6 +19,11 @@
 //! - [`normaliser`]: builds the normalised view (spec 3.2, contract C5,
 //!   `dev-docs/contracts/normaliser.md`); also usable without a
 //!   [`Transaction`], for the Python bindings and the training pipeline.
+//! - [`prefilter`]: which fields the ML engine clears without scoring
+//!   (spec 9.1 step 2, contract C6), and [`PREFILTER_VERSION`].
+//! - [`window`]: how the ML engine cuts a field into windows and token
+//!   sequences for the model (spec 9.1 step 4, 9.2, contract C6). Both are
+//!   also used by the training pipeline through the Python bindings.
 //! - [`pipeline`]: runs a transaction through a site's engines (spec 3.5,
 //!   3.6, 6.4). Used by the daemon; engines do not need it. Behind the
 //!   default-on cargo feature `pipeline`, which pulls in tokio.
@@ -94,8 +99,10 @@ pub mod phase;
 #[cfg(feature = "pipeline")]
 pub mod pipeline;
 pub mod policy;
+pub mod prefilter;
 pub mod store;
 pub mod transaction;
+pub mod window;
 
 pub mod base64;
 
@@ -120,6 +127,7 @@ pub use normalised::{
 };
 pub use phase::{Phase, PhaseSet};
 pub use policy::{Action, FailMode, FailureReason, Mode};
+pub use prefilter::PREFILTER_VERSION;
 pub use store::{
     Artifact, ArtifactRef, ArtifactStore, Counter, Gauge, Histogram, InvalidArtifactRef,
     MetricsError, MetricsRegistry, Sha256Digest, StateStore, StoreError,

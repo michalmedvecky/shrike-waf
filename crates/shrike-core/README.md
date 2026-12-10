@@ -21,8 +21,23 @@ Owner: team 1. Specified in sections 3 and 4 of the
 | `store` | `StateStore`, `ArtifactStore`, `ArtifactRef`, `MetricsRegistry` and its series handles. |
 | `pipeline` | `Site`, `Sites`, `Policy`, `EngineEntry`, `Exception`, `Run`, `Report`, `Observer`: runs a transaction through a site's engines. Used by the daemon; see [dev-docs/pipeline.md](../../dev-docs/pipeline.md). Behind the default-on cargo feature `pipeline`, the only part that needs tokio: crates that use only the types and the normaliser (Python bindings, training) build with `default-features = false`. |
 | `normaliser` | `normalise`, `decode` and the limits: builds the normalised view (spec 3.2). Contract C5, [dev-docs/contracts/normaliser.md](../../dev-docs/contracts/normaliser.md). |
+| `prefilter` | `prefilter_clears`, `PREFILTER_VERSION`: which fields the ML engine clears without scoring (spec 9.1 step 2). |
+| `window` | `windows`, `Window::tokens`, the window and token constants: how the ML engine cuts a field into model inputs (spec 9.1 step 4, 9.2). |
 
-Everything except `normaliser` and `pipeline` is also re-exported at the crate root.
+Everything except `normaliser`, `pipeline`, `prefilter` and `window` is also
+re-exported at the crate root, and `PREFILTER_VERSION` too.
+
+## Prefilter and windowing
+
+The rules are contract C6, the model bundle format
+([model-bundle.md](../../dev-docs/contracts/model-bundle.md)); the API is
+listed in [C5](../../dev-docs/contracts/normaliser.md#prefilter-and-windowing).
+The ML engine (W12) and the training pipeline (through the Python bindings)
+use the same functions. They are pinned by the golden vectors in
+[testdata/windowing](../../testdata/windowing/README.md)
+(`tests/windowing.rs`). Both are pure and bounded: the prefilter reads at
+most 256 bytes, the windowing touches at most 8 windows of 256 bytes
+whatever the field's length, and neither allocates.
 
 ## Normaliser
 

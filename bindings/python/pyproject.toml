@@ -7,7 +7,7 @@ build-backend = "maturin"
 
 [project]
 name = "shrike-core"
-description = "Python bindings for the Shrike normaliser"
+description = "Python bindings for the Shrike normaliser, prefilter and windowing"
 license = "Apache-2.0"
 requires-python = ">=3.10"
 dynamic = ["version"]

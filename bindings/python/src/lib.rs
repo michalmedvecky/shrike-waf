@@ -1,17 +1,26 @@
-//! Python bindings for the normaliser (spec 10.1, contract C5).
+//! Python bindings for the normaliser, the prefilter and the windowing
+//! (spec 10.1, contracts C5 and C6).
 //!
-//! The Python module `shrike_core` exposes the Rust normaliser of
+//! The Python module `shrike_core` exposes the Rust functions of
 //! `shrike-core` unchanged, so the training pipeline extracts exactly the
-//! fields the daemon inspects. Its interface is documented in
-//! `dev-docs/contracts/normaliser.md`; `tests/test_golden.py` checks it
-//! against every golden vector in `testdata/normaliser/`.
+//! fields the daemon inspects and cuts them into exactly the model inputs
+//! the ML engine scores. Its interface is documented in
+//! `dev-docs/contracts/normaliser.md`; `tests/test_golden.py` and
+//! `tests/test_windowing.py` check it against every golden vector in
+//! `testdata/normaliser/` and `testdata/windowing/`.
 
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 use shrike_core::normaliser::{self, MAX_FIELDS, MAX_JSON_DEPTH};
+use shrike_core::prefilter::prefilter_clears as clears;
+use shrike_core::window::{
+    self, LOCATION_CLASS_BASE, LOCATION_CLASS_COUNT, MAX_WINDOWS_PER_FIELD, PADDING_TOKEN,
+    SEQUENCE_LENGTH, VOCABULARY_SIZE, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
+};
 use shrike_core::{
-    BodyState, Bytes, Header, HttpVersion, LocationKind, NORMALISER_VERSION, Request,
+    BodyState, Bytes, Header, HttpVersion, LocationKind, NORMALISER_VERSION, PREFILTER_VERSION,
+    Request,
 };
 
 fn kind_by_name(name: &str) -> PyResult<LocationKind> {
@@ -106,12 +115,57 @@ fn decode<'py>(py: Python<'py>, kind: &str, value: &[u8]) -> PyResult<Bound<'py,
     Ok(PyBytes::new(py, &out))
 }
 
+/// prefilter_clears(value)
+/// --
+///
+/// Whether the prefilter clears a field whose decoded value is `value`
+/// (bytes), so that it is not scored (spec 9.1 step 2, `PREFILTER_VERSION`
+/// 1, contract C6). The rule does not depend on the field's kind.
+#[pyfunction]
+fn prefilter_clears(value: &[u8]) -> bool {
+    clears(value)
+}
+
+/// tokens(kind, value)
+/// --
+///
+/// The model inputs of one field of `kind` (a name from `LOCATION_KINDS`)
+/// with the decoded value `value` (bytes), exactly as the ML engine builds
+/// them: an empty list when the prefilter clears the value, else one list
+/// of `SEQUENCE_LENGTH` token ids per window the model scores (at most
+/// `MAX_WINDOWS_PER_FIELD`: the first `WINDOW_HEAD` and the last
+/// `WINDOW_TAIL` of a longer value, spec 9.1 step 4, contract C6): the
+/// location class token, the window's bytes, then `PADDING_TOKEN`.
+#[pyfunction]
+fn tokens(kind: &str, value: &[u8]) -> PyResult<Vec<Vec<u16>>> {
+    let kind = kind_by_name(kind)?;
+    if clears(value) {
+        return Ok(Vec::new());
+    }
+    Ok(window::windows(value)
+        .map(|w| w.tokens(kind).to_vec())
+        .collect())
+}
+
 /// The Python module `shrike_core`.
 #[pymodule(name = "shrike_core")]
 fn shrike_core_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalise, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
+    m.add_function(wrap_pyfunction!(prefilter_clears, m)?)?;
+    m.add_function(wrap_pyfunction!(tokens, m)?)?;
     m.add("NORMALISER_VERSION", NORMALISER_VERSION)?;
+    m.add("PREFILTER_VERSION", PREFILTER_VERSION)?;
+    m.add("WINDOW_BYTES", WINDOW_BYTES)?;
+    m.add("WINDOW_STRIDE", WINDOW_STRIDE)?;
+    m.add("MAX_WINDOWS_PER_FIELD", MAX_WINDOWS_PER_FIELD)?;
+    m.add("WINDOW_HEAD", WINDOW_HEAD)?;
+    m.add("WINDOW_TAIL", WINDOW_TAIL)?;
+    m.add("SEQUENCE_LENGTH", SEQUENCE_LENGTH)?;
+    m.add("VOCABULARY_SIZE", VOCABULARY_SIZE)?;
+    m.add("LOCATION_CLASS_BASE", LOCATION_CLASS_BASE)?;
+    m.add("LOCATION_CLASS_COUNT", LOCATION_CLASS_COUNT)?;
+    m.add("PADDING_TOKEN", PADDING_TOKEN)?;
     m.add("MAX_FIELDS", MAX_FIELDS)?;
     m.add("MAX_JSON_DEPTH", MAX_JSON_DEPTH)?;
     let kinds: Vec<&str> = LocationKind::ALL.iter().map(|k| k.as_str()).collect();

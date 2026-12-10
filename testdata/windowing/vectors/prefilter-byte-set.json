@@ -1,0 +1,12 @@
+{
+ "name": "prefilter-byte-set",
+ "description": "every byte of the set: letters, digits, _ - . , @ :",
+ "prefilter_version": 1,
+ "kind": "query",
+ "value": "ABCXYZabcxyz0123456789_-.,@:",
+ "length": 28,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}
