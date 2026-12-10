@@ -267,6 +267,12 @@ def _gates(rep, n_benign):
 
 def _weaknesses(rep):
     out = []
+    b = rep["benign"]
+    if b["false_positive_rate"] is not None and b["false_positive_rate"] > GATES["fpr"]:
+        out.append(f"False positives: {_fmt(b['false_positive_rate'])} of {b['requests']:,} held-out benign test "
+                   f"requests ({', '.join(b['sources'])}) reach the medium block threshold, far above the 0.02% "
+                   "target: the thresholds come from benign validation traffic of the training applications, "
+                   "and traffic of an application the model has not seen scores higher.")
     for name in ("attack", "validation_proxy"):
         for c, v in sorted(rep[name]["per_class"].items()):
             if v["rate"] is not None and v["rate"] < 0.8:
