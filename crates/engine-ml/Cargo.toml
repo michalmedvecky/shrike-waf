@@ -8,5 +8,28 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+# Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
+# - shrike-core: the engine interface, the prefilter and the windowing
+#   (contract C6: one implementation, shared with the training pipeline).
+# - ort: ONNX Runtime with the CPU provider (spec 9.2). Pinned exactly (C6:
+#   it has no stable release). `load-dynamic`: ONNX Runtime 1.31.0 is not
+#   linked at build time but loaded when the first ML engine instance is
+#   built, from the path build.rs records: Microsoft's official release,
+#   fetched and SHA-256 checked by scripts/fetch-onnxruntime, or the library
+#   a package installs (crates/engine-ml/README.md, "ONNX Runtime"). No
+#   download or TLS features, no ndarray, no tracing integration, no
+#   execution providers.
+# - serde, serde_json: the manifest and the vectors (strict JSON, C6).
+# - tracing: ONNX Runtime's own log lines go to the daemon's log.
+[dependencies]
+# Reads the loaded library's version (session.rs); the same version ort
+# itself uses to load it.
+libloading = "=0.9.1"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
+serde = "1.0.229"
+serde_json = "1.0.157"
+shrike-core = { path = "../shrike-core", default-features = false }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
 [lints]
 workspace = true

@@ -48,6 +48,20 @@ need `Conflicts:` with each other or per-version file names.
 `/usr/share/shrike/artifacts/` (spec 13.1) appears with the built-in model
 (W12).
 
+**ONNX Runtime (note from W12, for W15).** The ML engine loads ONNX
+Runtime 1.31.0 at run time from a path fixed when `shriked` is built. The
+release packages ship Microsoft's official release build, the one
+`scripts/fetch-onnxruntime` fetches with SHA-256 digests pinned in the
+repository: `libonnxruntime.so.1.31.0` installed as
+`/usr/lib/shrike/libonnxruntime.so.1.31.0` (root, 0644), with `shriked`
+built with `SHRIKE_ONNXRUNTIME_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0`
+(crates/engine-ml/README.md, "ONNX Runtime"; the path must be absolute,
+and the engine refuses a library whose version string is not exactly
+1.31.0). Its licence (MIT) and
+`ThirdPartyNotices.txt` from the same archive go into the package's
+copyright file. The internal capture package does not ship it: it runs no
+ML engine, and an `ml` engine config there fails with a clear error.
+
 **Rule:** nothing secret may be readable by the group `shrike` in
 `/etc/shrike`. `www-data` is in that group (for the socket), so it can read
 the 0640 YAML files. Secrets (the API token today; TLS keys and control
