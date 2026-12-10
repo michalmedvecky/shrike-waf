@@ -1,0 +1,14 @@
+[Unit]
+Description=Honeypot: prove the containment at boot before nginx serves anything
+After=docker.service honeypot-egress.service
+Requires=docker.service honeypot-egress.service
+Before=nginx.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=600
+ExecStart=/usr/local/sbin/honeypot-boot-check
+
+[Install]
+WantedBy=multi-user.target

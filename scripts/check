@@ -6,7 +6,10 @@
 #        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
 #        scripts/check pipeline   (training pipeline end to end on fixtures; needs
 #                                  Python 3.10 or later with training/requirements.lock)
-#        scripts/check infra      (OpenTofu of infra/hetzner; needs tofu)
+#        scripts/check model-vectors (model bundle fixture vectors match ONNX Runtime;
+#                                  needs Python 3.10 or later with
+#                                  testdata/model-bundle/requirements.lock)
+#        scripts/check infra      (OpenTofu of infra/hetzner and its honeypot; needs tofu)
 #        scripts/check clients    (generated admin API clients are current; needs Go)
 #        scripts/check go         (controlplane/: vet, tests, contract suite
 #                                  self-tests, licences, advisories; needs Go
@@ -50,7 +53,11 @@ lint() {
     # build it.
     cargo clippy -p shrike-core --no-default-features --all-targets --locked -- -D warnings
 }
-test_() { cargo test --workspace --locked; }
+test_() {
+    # The ML engine's tests load ONNX Runtime (crates/engine-ml/README.md).
+    scripts/fetch-onnxruntime >/dev/null
+    cargo test --workspace --locked
+}
 nostd() {
     # shrike-proto must build without std (spec 5): build it for a target
     # that has no standard library.
@@ -163,6 +170,22 @@ golden() {
         echo "testdata/windowing differs from generate.py output: run python3 testdata/windowing/generate.py" >&2
         exit 1
     fi
+    # The same for the model bundle fixtures (testdata/model-bundle/README.md):
+    # the model, the valid bundle and every invalid one, from vectors.jsonl.
+    python3 -B testdata/model-bundle/generate.py "$tmp/model-bundle" >/dev/null
+    for f in model.onnx cases.json valid invalid; do
+        if ! diff -r "$tmp/model-bundle/$f" "testdata/model-bundle/$f" >/dev/null; then
+            echo "testdata/model-bundle/$f differs from generate.py output: run python3 testdata/model-bundle/generate.py" >&2
+            exit 1
+        fi
+    done
+}
+model_vectors() {
+    # The fixture bundle's golden vectors (testdata/model-bundle/vectors.jsonl)
+    # are what ONNX Runtime computes from the fixture model, within 1e-5.
+    # Needs Python 3.10 or later with testdata/model-bundle/requirements.lock.
+    build_shrike_core
+    PYTHONPATH="$PYTMP" python3 -B testdata/model-bundle/vectors.py --check
 }
 
 manifest() {
@@ -254,11 +277,15 @@ infra() {
     # OpenTofu (`tofu`; CI pins the version), so it is not part of `all`.
     # No credentials and no cloud access: providers come from the committed
     # lock file, the backend is not initialised.
-    d=infra/hetzner
-    tofu -chdir="$d" init -backend=false -input=false -lockfile=readonly >/dev/null
-    tofu -chdir="$d" fmt -check -recursive -diff
-    tofu -chdir="$d" validate
+    # The honeypot (infra/hetzner/honeypot) is a root module of its own.
+    for d in infra/hetzner infra/hetzner/honeypot; do
+        tofu -chdir="$d" init -backend=false -input=false -lockfile=readonly >/dev/null
+        tofu -chdir="$d" validate
+    done
+    tofu -chdir=infra/hetzner fmt -check -recursive -diff
     lab="labs/benign/setup labs/benign/record labs/benign/failopen-check labs/benign/shopdb-init.sh"
+    hp=labs/honeypot
+    lab="$lab $hp/setup $hp/egress $hp/containment-check $hp/boot-check $hp/tls $hp/export-daily $hp/status $hp/nginx-conf"
     for f in scripts/infra $lab; do sh -n "$f"; done
     # shellcheck disable=SC2086 # a word list
     if command -v shellcheck >/dev/null; then shellcheck scripts/infra $lab; fi
@@ -269,7 +296,7 @@ for f in sys.argv[1:]:
 PY
 }
 
-FUZZ_TARGETS="decode roundtrip normalise_request normalise_json normalise_multipart"
+FUZZ_TARGETS="decode roundtrip normalise_request normalise_json normalise_multipart bundle_precheck"
 
 # nginx connector (connectors/nginx, tests/e2e). Linux only. The module is
 # built against a configured nginx source tree of exactly the version it is
@@ -431,6 +458,24 @@ for f in sorted(pathlib.Path("testdata/normaliser/vectors").glob("*.json")):
     if media == b"multipart/form-data":
         params = ct[0].split(b";", 1)[1].strip() if b";" in ct[0] else b""
         (root / "normalise_multipart" / (f.stem + ".bin")).write_bytes(params + b"\n" + body)
+# bundle_precheck: every fixture bundle, raw (mode 0) and, when it is a
+# readable tar, as its three checked members (mode 1).
+import struct, tarfile
+(root / "bundle_precheck").mkdir()
+bundles = sorted(pathlib.Path("testdata/model-bundle").glob("*/*.swm"))
+for f in bundles:
+    data = f.read_bytes()
+    (root / "bundle_precheck" / (f.stem + ".raw")).write_bytes(b"\0" + data)
+    try:
+        with tarfile.open(f) as t:
+            m = {i.name: t.extractfile(i).read() for i in t.getmembers() if i.isfile()}
+    except (tarfile.TarError, AttributeError):
+        continue
+    if not {"manifest.json", "model.onnx", "vectors.jsonl"} <= m.keys():
+        continue
+    parts = [m["manifest.json"], m["model.onnx"]]
+    (root / "bundle_precheck" / (f.stem + ".bin")).write_bytes(
+        b"\1" + b"".join(struct.pack("<I", len(p)) + p for p in parts) + m["vectors.jsonl"])
 EOF
 }
 
@@ -456,9 +501,12 @@ fuzz() {
         # limit (spec 6.3), and keeps runs fast. Every target is linear, so
         # one input taking 2 s (about a thousand times the slowest known
         # input, under ASan) is a regression, and so is 2 GB of memory.
+        # Bundles are larger: the fixture bundle is 140 KiB.
+        max_len=131072
+        [ "$t" = bundle_precheck ] && max_len=1048576
         CARGO_NET_OFFLINE=true cargo "+$FUZZ_TOOLCHAIN" fuzz run --fuzz-dir fuzz "$t" \
             "fuzz/corpus/$t" "$(fuzz_seed_dir "$t")" -- \
-            -max_total_time="$secs" -max_len=131072 -timeout=2 -rss_limit_mb=2048 \
+            -max_total_time="$secs" -max_len="$max_len" -timeout=2 -rss_limit_mb=2048 \
             -print_final_stats=1
     done
 }
@@ -479,7 +527,7 @@ fuzz_cmin() {
 
 usage() {
     echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]" >&2
-    echo "       scripts/check openapi|manifest|pipeline|infra|clients|go" >&2
+    echo "       scripts/check openapi|manifest|pipeline|model-vectors|infra|clients|go" >&2
     echo "       scripts/check contract URL [go test arguments]" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
@@ -504,6 +552,7 @@ case "${1:-all}" in
     openapi) openapi ;;
     manifest) manifest ;;
     pipeline) pipeline ;;
+    model-vectors) model_vectors ;;
     infra) infra ;;
     clients) clients ;;
     go) go_ ;;

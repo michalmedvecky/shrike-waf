@@ -1,0 +1,78 @@
+#!/bin/sh
+# Fetches Microsoft's official ONNX Runtime release for this machine into
+# .cache/onnxruntime/ and prints the path of the shared library.
+#
+# Usage: scripts/fetch-onnxruntime
+#
+# The ML engine (crates/engine-ml) loads ONNX Runtime at run time from the
+# path its build recorded: by default the library this script installs, or
+# $SHRIKE_ONNXRUNTIME_LIB if it was set when engine-ml was built (packages:
+# crates/engine-ml/README.md, "ONNX Runtime"). The archives come from the
+# GitHub release of microsoft/onnxruntime and are checked against the
+# SHA-256 digests pinned below. Nothing else is downloaded; a second run with
+# the library in place does nothing.
+set -eu
+
+VERSION=1.31.0
+BASE=https://github.com/microsoft/onnxruntime/releases/download/v$VERSION
+
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64)
+        NAME=onnxruntime-linux-x64-$VERSION
+        SHA256=cc5c72baf5ae5c8238a6841f0897227be2d02826b9cf98eaf02fdefaeeb03a57
+        LIB=libonnxruntime.so.$VERSION
+        ;;
+    Linux-aarch64 | Linux-arm64)
+        NAME=onnxruntime-linux-aarch64-$VERSION
+        SHA256=c5b8b3cca31f3d643a3b313b8f42e2d0f16a4fcefd02cda343d97bd5306afaab
+        LIB=libonnxruntime.so.$VERSION
+        ;;
+    Darwin-arm64)
+        NAME=onnxruntime-osx-arm64-$VERSION
+        SHA256=1031b36dd3bdaa8d976a6130d9cf2a05e9be320b93ae804f8427b91dc3432afc
+        LIB=libonnxruntime.$VERSION.dylib
+        ;;
+    *)
+        echo "fetch-onnxruntime: no pinned ONNX Runtime release for $(uname -s) $(uname -m)" >&2
+        exit 1
+        ;;
+esac
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+dest=$root/.cache/onnxruntime/$VERSION
+if [ -f "$dest/lib/$LIB" ] && [ "$(cat "$dest/.sha256" 2>/dev/null)" = "$SHA256" ]; then
+    echo "$dest/lib/$LIB"
+    exit 0
+fi
+
+tmp=$(mktemp -d "$root/.cache/onnxruntime-fetch.XXXXXX" 2>/dev/null || {
+    mkdir -p "$root/.cache"
+    mktemp -d "$root/.cache/onnxruntime-fetch.XXXXXX"
+})
+trap 'rm -rf "$tmp"' EXIT
+
+echo "fetch-onnxruntime: downloading $NAME.tgz" >&2
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    --retry 3 --output "$tmp/$NAME.tgz" "$BASE/$NAME.tgz"
+
+if command -v sha256sum >/dev/null 2>&1; then
+    got=$(sha256sum "$tmp/$NAME.tgz" | cut -d' ' -f1)
+else
+    got=$(shasum -a 256 "$tmp/$NAME.tgz" | cut -d' ' -f1)
+fi
+if [ "$got" != "$SHA256" ]; then
+    echo "fetch-onnxruntime: $NAME.tgz has SHA-256 $got, expected $SHA256" >&2
+    exit 1
+fi
+
+mkdir "$tmp/x"
+tar -xzf "$tmp/$NAME.tgz" -C "$tmp/x"
+if [ ! -f "$tmp/x/$NAME/lib/$LIB" ]; then
+    echo "fetch-onnxruntime: $NAME.tgz has no lib/$LIB" >&2
+    exit 1
+fi
+printf '%s\n' "$SHA256" >"$tmp/x/$NAME/.sha256"
+rm -rf "$dest"
+mkdir -p "$(dirname "$dest")"
+mv "$tmp/x/$NAME" "$dest"
+echo "$dest/lib/$LIB"

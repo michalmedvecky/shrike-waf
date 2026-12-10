@@ -1,0 +1,80 @@
+#!/bin/sh
+# Proves from inside a decoy container that the packet filter (egress)
+# holds (README.md, "Containment"). Run as root by `setup` before nginx
+# serves anything to the internet, and by hand at any time:
+#   sudo /usr/local/sbin/honeypot-containment-check
+# Exits 0 only if every check passes. An exit code alone cannot tell
+# "blocked" from "wget failed for another reason", so:
+# - a positive control must succeed first (container to container);
+# - every probe that must be blocked has to fail AND the filter's DROP
+#   counter has to rise by at least the number of probes;
+# - a DNS lookup has to fail AND the filter's DNS counter has to rise;
+# - containers must have no IPv6 address, and a probe to the host's IPv6
+#   link-local address on the bridge has to fail.
+set -eu
+project="${HONEYPOT_PROJECT:-honeypot}"
+
+fail() { echo "containment: FAIL: $*" >&2; exit 1; }
+ok() { echo "containment: ok: $*"; }
+
+container() {
+    docker ps -q -f "label=com.docker.compose.project=$project" -f "label=com.docker.compose.service=$1" | head -n 1
+}
+# Packets dropped by HONEYPOT-CONTAINERS: $1 = conn (everything but DNS) or dns.
+counter() {
+    iptables -t mangle -L HONEYPOT-CONTAINERS -v -x -n | awk -v want="$1" '
+        $3 == "DROP" { isdns = ($0 ~ /dpt:53( |$)/); if ((want == "dns") == isdns) s += $1 }
+        END { print s + 0 }'
+}
+
+probe="$(container gitea)"
+[ -n "$probe" ] || fail "the Gitea container (the probe, it has wget and nslookup) is not running"
+docker exec "$probe" sh -c 'command -v wget && command -v nslookup' >/dev/null ||
+    fail "no wget or nslookup in the Gitea container"
+iptables -t mangle -C PREROUTING -i br-honeypot+ -j HONEYPOT-CONTAINERS 2>/dev/null ||
+    fail "the jump to HONEYPOT-CONTAINERS is missing (honeypot-egress not loaded)"
+
+# 1. Positive control: the probe works where it should.
+docker exec "$probe" wget -q -T 5 -O /dev/null http://172.30.0.12/ ||
+    fail "positive control: the Gitea container cannot reach phpMyAdmin on its own bridge; the probes below would prove nothing"
+ok "positive control (container to container on br-honeypot)"
+
+# 2. Connections that must be dropped by the filter.
+public="$(ip route get 1.1.1.1 | awk '{for (i = 1; i < NF; i++) if ($i == "src") print $(i + 1)}')"
+set -- http://169.254.169.254/hetzner/v1/metadata http://1.1.1.1/ http://172.30.0.1/ "http://$public/" \
+    http://172.30.1.20:3306/
+before="$(counter conn)"
+for url in "$@"; do
+    if docker exec "$probe" wget -q -T 4 -O /dev/null "$url" 2>/dev/null; then
+        fail "a container reached $url"
+    fi
+done
+after="$(counter conn)"
+[ $((after - before)) -ge $# ] ||
+    fail "$# probes failed but the DROP counter rose only by $((after - before)): something other than the filter stopped them"
+ok "$# connections blocked by the filter (metadata service, internet, host on the bridge, host's public address, the other bridge; counter +$((after - before)))"
+
+# 3. DNS: Docker's resolver forwards from the container, so the filter
+# must see and drop it.
+before="$(counter dns)"
+if docker exec "$probe" nslookup -timeout=3 example.org >/dev/null 2>&1 ||
+    docker exec "$probe" nslookup example.org >/dev/null 2>&1; then
+    fail "a container resolved example.org"
+fi
+after="$(counter dns)"
+[ "$after" -gt "$before" ] ||
+    fail "the DNS lookup failed but the filter's DNS counter did not rise: Docker may forward DNS from the host namespace"
+ok "DNS lookups blocked by the filter (counter +$((after - before)))"
+
+# 4. IPv6.
+if [ -n "$(docker exec "$probe" cat /proc/net/if_inet6 2>/dev/null)" ]; then
+    fail "the Gitea container has an IPv6 address (compose.yaml disables IPv6 in every container)"
+fi
+ll="$(ip -6 -o addr show dev br-honeypot scope link 2>/dev/null | awk '{sub("/.*", "", $4); print $4; exit}')"
+if [ -n "$ll" ] && docker exec "$probe" wget -q -T 4 -O /dev/null "http://[$ll%eth0]/" 2>/dev/null; then
+    fail "a container reached the host over IPv6 ($ll)"
+fi
+msg="no IPv6 in containers"
+[ -z "$ll" ] || msg="$msg; probe to the host at $ll failed"
+ok "$msg"
+echo "containment: all checks passed"

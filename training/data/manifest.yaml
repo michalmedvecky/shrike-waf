@@ -645,6 +645,93 @@ sources:
     storage: *live_storage
     max_age_days: *live_max_age_days
 
+  # The honeypot (X14, #54; dev-docs/honeypot.md). Product owner decision of
+  # 2026-12-10: exports are pulled daily by the operator's laptop, kept 30
+  # days in the project's bucket, then moved to the DGX Spark; test only
+  # for the public model, the private model may train on it. As with
+  # live-capture, one source per use, split by capture time per build:
+  # honeypot-eval is the 14 days before the build's cut-off, honeypot
+  # everything older that is still within max_age_days. The honeypot is
+  # not a real site, but its visitors are real third parties, so it is
+  # handled like live traffic (#51). Its exports are unredacted by decision
+  # (C7 decision 5): the live import's redaction check needs an exception
+  # for these two sources before ingest reads them (team 2).
+  - name: honeypot
+    description: >-
+      Requests the internet sends to the honeypot's decoy applications (old
+      releases of WordPress, Gitea and phpMyAdmin, and a static site, on a
+      spare domain; dev-docs/honeypot.md) captured more than 14 days before
+      the build's cut-off, recorded by the capture build with redaction off
+      and exported daily with client addresses truncated. Mostly scanners,
+      exploit attempts, credential stuffing and crawlers; unlabelled.
+      Trains the private model only.
+    kind: mixed
+    origin: local
+    pin: null
+    licence: private
+    licence_url: null
+    attribution: null
+    targets: &honeypot_targets
+      - name: wordpress
+        origin: https://hub.docker.com/_/wordpress
+        pin: 5.8.3-php7.4-apache@sha256:70246a8dc8282bbe4f9d53d3e88f4b0a2287cdb84b8da356d8bf44542ae14f2d
+        licence: GPL-2.0-or-later
+      - name: gitea
+        origin: https://hub.docker.com/r/gitea/gitea
+        pin: 1.16.9-rootless@sha256:673a6ee92b2ce68f95164fc5ad073d7cf892640e67ae3a813ed1e49ce974ea1f
+        licence: MIT
+      - name: phpmyadmin
+        origin: https://hub.docker.com/_/phpmyadmin
+        pin: 5.1.1-apache@sha256:48e667339e129195358b61d47be4f65a84e513663604d8d64070e3e17ab9f6c9
+        licence: GPL-2.0-or-later
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Cleared by the product owner on 2026-12-10 for the private model
+        only. Requests third parties send to our own server; no licence
+        covers them, and they may hold personal data (addresses are
+        truncated in exports, payloads are kept). Handled under spec 10.5
+        like live traffic: never to a cloud API, never the public model.
+        Target pins are the digests compose.yaml pulls; images.txt in
+        every export records what ran.
+      reviewed_at: "2026-12-10"
+    split: auto
+    live_traffic: true
+    public_model: false
+    # Estimate: a new domain with public certificates draws a few thousand
+    # requests a day, most of them repeated probes.
+    expected_requests: 100000
+    storage: &honeypot_storage >-
+      30 days in the Hetzner Object Storage bucket of project shrike-dev
+      (recordings/honeypot/<day>/; uploaded by scripts/infra honeypot pull,
+      which also deletes days older than 30 days there), then the encrypted
+      volume on the DGX Spark; never in the repository
+    max_age_days: *live_max_age_days
+
+  - name: honeypot-eval
+    description: >-
+      Requests to the honeypot captured in the 14 days before the build's
+      cut-off, handled as honeypot. Test set of both models: spec 10.5.6
+      allows evaluating the public model on live traffic, since only
+      aggregate numbers are reported.
+    kind: mixed
+    origin: local
+    pin: null
+    licence: private
+    licence_url: null
+    attribution: null
+    targets: *honeypot_targets
+    licence_review:
+      outcome: cleared
+      notes: Same as honeypot. Evaluation only, for both models.
+      reviewed_at: "2026-12-10"
+    split: test
+    live_traffic: true
+    public_model: false
+    expected_requests: 40000
+    storage: *honeypot_storage
+    max_age_days: *live_max_age_days
+
   - name: benign-apps-train
     description: >-
       Scripted use (logins, posts, searches, uploads, settings) of open

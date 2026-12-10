@@ -1,0 +1,10 @@
+[Unit]
+Description=Honeypot: Let's Encrypt certificates for names whose DNS points here
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# HTTPS to Let's Encrypt is allowed only for this group (labs/honeypot/egress).
+SupplementaryGroups=honeypot-egress
+ExecStart=/usr/local/sbin/honeypot-tls

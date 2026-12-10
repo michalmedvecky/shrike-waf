@@ -1,0 +1,11 @@
+# Host names the honeypot serves, one per line: a label under the
+# honeypot's domain, or @ for the domain itself. Each needs an A and an
+# AAAA record (`scripts/infra honeypot dns` prints them) and gets its own
+# Let's Encrypt certificate once they resolve to the server (tls).
+# Name -> what answers (README.md): an upstream container address:port, or
+# `static` for the site served by nginx itself.
+@ static
+www static
+blog 172.30.0.10:80
+git 172.30.0.11:3000
+admin 172.30.0.12:80

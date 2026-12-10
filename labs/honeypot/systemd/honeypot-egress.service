@@ -1,0 +1,16 @@
+# Packet filter of the honeypot (labs/honeypot/egress). Docker requires it:
+# if it fails, no decoy starts.
+[Unit]
+Description=Honeypot packet filter (containers have no outbound)
+Before=docker.service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/honeypot-egress
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=docker.service

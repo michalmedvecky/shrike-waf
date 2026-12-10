@@ -1,0 +1,69 @@
+#!/bin/sh
+# Health of the honeypot, for `scripts/infra honeypot status` (README.md,
+# runbook dev-docs/honeypot.md). Run as root. Prints counts and states
+# only, no request content.
+set -u
+domain="$(cat /etc/honeypot/domain 2>/dev/null || echo '?')"
+metric() { curl -s -m 5 http://127.0.0.1:7480/metrics | awk -v m="$1" 'index($0, m) == 1 {s += $NF; n++} END {if (n) print s; else print "?"}'; }
+
+echo "== host"
+echo "domain: $domain"
+echo "uptime: $(uptime -p), load $(cut -d' ' -f1-3 /proc/loadavg)"
+df -h / | awk 'NR == 2 {print "disk /: " $3 " used of " $2 " (" $5 ")"}'
+free -m | awk '/^Mem:/ {print "memory: " $3 " MiB used of " $2 " MiB"}'
+echo "reboot required: $([ -f /var/run/reboot-required ] && echo yes || echo no)"
+
+echo "== services"
+for u in nginx shriked docker honeypot-egress honeypot-tls.timer honeypot-export.timer certbot.timer unattended-upgrades; do
+    printf '%-24s %s\n' "$u" "$(systemctl is-active "$u")"
+done
+docker ps -a --format '{{.Names}}\t{{.Status}}' | sort | sed 's/^/container /'
+
+echo "== shriked"
+echo "healthz: $(curl -s -m 5 http://127.0.0.1:7480/healthz || echo 'no answer')"
+echo "requests allow: $(metric 'shrike_requests_total{site="default",action="allow"}')"
+echo "requests fail_open: $(metric 'shrike_requests_total{site="default",action="fail_open"}')"
+echo "events written: $(metric shrike_events_written_total)"
+echo "events dropped: $(metric shrike_events_dropped_total)"
+echo "redaction disabled (must be 1 here): $(metric shrike_events_redaction_disabled)"
+echo "nginx workers connected: $(metric 'shrike_connector_connections{kind="unix"}')"
+echo "event store: $(du -sh /var/lib/shrike 2>/dev/null | cut -f1)"
+
+# Packets dropped by a chain of the packet filter (egress), IPv4 and IPv6
+# together. $1: table, $2: chain, $3: dns, conn (all but DNS) or all.
+drops() {
+    for t in iptables ip6tables; do $t -t "$1" -L "$2" -v -x -n 2>/dev/null; done | awk -v want="$3" '
+        $3 == "DROP" { isdns = ($0 ~ /dpt:53( |$)/)
+            if (want == "all" || (want == "dns") == isdns) s += $1 }
+        END { print s + 0 }'
+}
+echo "== containment (dev-docs/honeypot.md, \"What to watch\")"
+echo "filter loaded: $(iptables -t mangle -C PREROUTING -i br-honeypot+ -j HONEYPOT-CONTAINERS 2>/dev/null && echo yes || echo NO)"
+echo "container DNS lookups blocked (expected, any number): $(drops mangle HONEYPOT-CONTAINERS dns)"
+echo "container connections dropped (must stay 0; containment-check adds its own probes): $(drops mangle HONEYPOT-CONTAINERS conn)"
+echo "host connections dropped (must stay 0): $(drops filter HONEYPOT-HOST-OUT all)"
+
+echo "== certificates"
+grep -v '^#' /etc/honeypot/names | awk 'NF {print $1}' | while read -r l; do
+    if [ "$l" = @ ]; then f="$domain"; else f="$l.$domain"; fi
+    c="/etc/letsencrypt/live/$f/fullchain.pem"
+    if [ -f "$c" ]; then
+        printf '%-28s until %s\n' "$f" "$(openssl x509 -noout -enddate -in "$c" | cut -d= -f2)"
+    else
+        printf '%-28s none yet (HTTP only; DNS records missing or not propagated)\n' "$f"
+    fi
+done
+
+echo "== traffic (nginx access log since its last rotation)"
+log=/var/log/nginx/access.log
+echo "requests: $(wc -l <"$log" 2>/dev/null || echo 0)"
+echo "distinct client addresses: $(awk '{print $1}' "$log" 2>/dev/null | sort -u | wc -l)"
+echo "by status:"
+awk '{print $9}' "$log" 2>/dev/null | sort | uniq -c | sort -rn | head -6
+
+echo "== exports (/var/lib/honeypot/exports)"
+for d in /var/lib/honeypot/exports/20*; do
+    [ -d "$d" ] || continue
+    printf '%s %s events%s\n' "$(basename "$d")" "$(jq -r .event_count "$d/export/manifest.json" 2>/dev/null || echo '?')" \
+        "$([ -e "$d/.pulled" ] && echo ', pulled' || echo ', NOT pulled yet')"
+done

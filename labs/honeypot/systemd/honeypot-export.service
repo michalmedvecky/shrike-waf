@@ -1,0 +1,7 @@
+[Unit]
+Description=Honeypot: export the previous UTC day of events
+After=shriked.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/honeypot-export-daily

@@ -1,5 +1,6 @@
-# Fuzz targets for shrike-proto (spec 5.6, 11.1) and the normaliser in
-# shrike-core (spec 3.2, 11.1). Not a member of the root workspace: it needs a
+# Fuzz targets for shrike-proto (spec 5.6, 11.1), the normaliser in
+# shrike-core (spec 3.2, 11.1) and the model bundle checks in engine-ml
+# (contract C6). Not a member of the root workspace: it needs a
 # nightly toolchain and cargo-fuzz. Run it with `scripts/check fuzz`.
 [package]
 name = "shrike-fuzz"
@@ -12,6 +13,7 @@ publish = false
 cargo-fuzz = true
 
 [dependencies]
+engine-ml = { path = "../crates/engine-ml" }
 libfuzzer-sys = "0.4"
 shrike-core = { path = "../crates/shrike-core" }
 shrike-proto = { path = "../crates/shrike-proto" }
@@ -54,6 +56,13 @@ bench = false
 [[bin]]
 name = "normalise_multipart"
 path = "fuzz_targets/normalise_multipart.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bundle_precheck"
+path = "fuzz_targets/bundle_precheck.rs"
 test = false
 doc = false
 bench = false
