@@ -111,7 +111,9 @@ python3 -m shrike_training check-split --work WORK        # re-check a finished 
   the records above the default request budget of 32 windows (spec 9.1
   `max_windows`, which the engine applies, not the pipeline), and under
   `shrike_core` the module's `NORMALISER_VERSION`, `PREFILTER_VERSION`,
-  window parameters and token layout.
+  window parameters, token layout and the SHA-256 of the module file
+  (`module_sha256`, so a rebuilt module that changed behaviour without
+  raising a version is caught too).
 - **`split`** (spec 10.4):
   - a source in split `test` goes to test, whole, and nothing else does;
   - a source in split `auto` goes to train or validation by the record's
@@ -229,6 +231,9 @@ as `shrike_core.tokens` returned them.
   little-endian unsigned 16-bit token ids, one row of 257 ids
   (`SEQUENCE_LENGTH`) per window: the class token, the window's bytes,
   padding (C6, "Tokens"). Row `r` is ids `257 * r` to `257 * r + 256`.
+  The table has no header: the `shrike_core` entry of the stage's
+  `stage.json` is its format descriptor, so take the row width from
+  `tokens.sequence_length` there rather than hard-coding 257.
 - **Sharing:** rows are written once per distinct (kind, decoded value)
   within the file, in order of first use, and every field with that kind
   and value points at them. Benign traffic repeats most of its header
@@ -239,6 +244,10 @@ as `shrike_core.tokens` returned them.
   field["windows"])` with the standard library; with NumPy,
   `numpy.frombuffer(gzip.decompress(data), "<u2").reshape(-1, 257)` gives
   the rows as one matrix, ready for a training batch.
+- **Memory:** while a table is written, its index of distinct values costs
+  about 120 bytes each (cleared values included), so a file with 7
+  million distinct (kind, value) pairs needs about 0.9 GB. The checks
+  stream the table and keep 2 bytes per row (each row's class token).
 
 Why this format: the pipeline needs no package beyond PyYAML (nothing new
 in `requirements.lock`), the tables load straight into a tensor, and the
