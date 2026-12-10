@@ -6,7 +6,8 @@ below, so the repository holds code only (training/README.md).
 
 - `recordings/benign/<run>/`: two C7 exports (contract C7) of a made-up
   benign lab run: personas on loopback addresses, the lab hosts of the
-  manifest, one host no source lists, one request without Host, a redacted
+  manifest, one host no source lists, one request without Host and one
+  with two Host headers, a redacted
   header, bodies, a non-UTF-8 target, and repeats that differ only in a
   session token, so deduplication has work to do.
 - `sources/payloadsallthethings/`: a Git repository laid out like
@@ -104,6 +105,8 @@ def events(run):
                       b"partial upload", "truncated"))
     n += 1
     out.append(_event(run, n, 3, "GET", "/nohost", []))
+    n += 1
+    out.append(_event(run, n, 4, "GET", "/twohosts", [("Host", "wp.lab.test"), ("Host", "cloud.lab.test")]))
     return out
 
 

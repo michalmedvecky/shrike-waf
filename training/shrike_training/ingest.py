@@ -41,6 +41,10 @@ def run(manifest, raw, work, names=None):
         "sources": {},
         "not_read": {n: refusal(s) for n, s in sorted(manifest.sources.items()) if n not in chosen},
     }
+    # What was read, by content: each export's data hash and identity, each
+    # Git source's commit. Local sources have no hash in the manifest, so
+    # this is what ties the outputs to the exact captures.
+    inputs = {"manifest_sha256": manifest.sha256, "raw": str(raw), "exports": {}, "commits": {}}
     for name in sorted(chosen):
         source = manifest.source(name)
         rep = {}
@@ -53,4 +57,7 @@ def run(manifest, raw, work, names=None):
             raise
         rep["records"] = count
         report["sources"][name] = rep
-    return write_stage(work, "ingest", manifest, {"manifest_sha256": manifest.sha256, "raw": str(raw)}, report)
+        inputs["exports"].update(rep.get("exports", {}))
+        if "commit" in rep:
+            inputs["commits"][name] = rep["commit"]
+    return write_stage(work, "ingest", manifest, inputs, report)

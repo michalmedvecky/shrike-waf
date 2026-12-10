@@ -43,19 +43,24 @@ Each stage is a command with declared inputs and outputs (spec 10.2):
 
 Every stage also writes `WORK/<stage>/stage.json`: the manifest's hash, the
 hashes of its inputs and of every file it wrote, and a report (counts per
-source, what was dropped and why). A stage refuses to start when the stage
-before it is missing, when one of its files no longer matches its hash, or
-when the manifest changed since `ingest`, so flags never change under a run.
+source, what was dropped and why). For `ingest` the inputs are what was
+read, by content: each export's data `sha256`, `event_count`, `instance`,
+`since` and `until`, and each Git source's commit. Local sources have no
+hash in the manifest, so this is what ties a model back to the exact
+captures. A stage refuses to start when the stage before it is missing,
+when one of its files no longer matches its hash, when a stage it was built
+from ran again since (its recorded `stage.json` hash differs), or when the
+manifest changed since `ingest`, so the chain is checked end to end and
+flags never change under a run.
 
 ```sh
 cd training
 export PYTHONPATH=<dir holding the shrike_core module>   # see scripts/check build_shrike_core
-python3 -m shrike_training stages                         # inputs and outputs of each stage
 python3 -m shrike_training run --raw RAW --work WORK      # ingest, extract, split
 python3 -m shrike_training ingest --raw RAW --work WORK [--source NAME ...]
 python3 -m shrike_training extract --work WORK
-python3 -m shrike_training split --work WORK [--line public|private] [--validation-percent 10]
-python3 -m shrike_training check-split --work WORK
+python3 -m shrike_training split --work WORK [--line public|private]
+python3 -m shrike_training check-split --work WORK        # re-check a finished split, e.g. after copying WORK
 ```
 
 `RAW` is a local copy of the data, laid out like object storage:
@@ -74,17 +79,22 @@ python3 -m shrike_training check-split --work WORK
   without an adapter are listed in the report as not read.
   - C7 exports: `format_version` must be one the pipeline knows, the data
     file must match the export manifest's `sha256`, and the number of
-    events must equal `event_count`. Each event goes to the source whose
-    `hosts` list its `Host`; events of hosts no source lists are counted
-    and dropped. A live source would also refuse events flagged
-    `unredacted`.
+    events must equal `event_count`. Only benign lab captures are read: the
+    lab records with redaction off, so every event must carry the flag
+    `unredacted` (`redaction.unredacted_count` equals `event_count`); a
+    redacted export, from any other instance, is refused. Each event goes
+    to the source whose `hosts` list its host (`adapters.host_of`: the
+    host of an absolute-form target, else the one `Host` header,
+    lowercased, port and trailing dot removed). Events with no host or
+    more than one `Host` header, and events of hosts no source lists, are
+    counted and dropped; an event that does not parse fails ingest with
+    its run and line.
   - Git sources: the pinned commit must exist in the clone; files are read
     from that commit's tree, never from the working tree, and filtered by
     the manifest's `paths`. Each file's class comes from its directory
     (a directory without a class fails ingest).
-  - Downloads: `adapters.verify_download` checks the manifest's `sha256`
-    and returns the hash to record when it is still `null`. No download
-    adapter exists yet.
+  - Downloads: no adapter yet. The first one checks the manifest's
+    `sha256` and reports the hash to record while it is still `null`.
 - **`extract`** calls `shrike_core.normalise` for requests and
   `shrike_core.decode` for single values, so training sees exactly the
   fields the daemon inspects. A value without a location is decoded as a
@@ -97,16 +107,24 @@ python3 -m shrike_training check-split --work WORK
 - **`split`** (spec 10.4):
   - a source in split `test` goes to test, whole, and nothing else does;
   - a source in split `auto` goes to train or validation by the record's
-    group, chosen by a hash of the group name (default 10% validation), so
-    a group is never divided;
+    group, chosen by a hash of the group name (10% of the hash range goes
+    to validation, `VALIDATION_PERCENT`, fixed until calibration shows it
+    should change), so a group is never divided;
+  - every class found in two or more groups gets at least one validation
+    group: if the hash gave it none, its group with the lowest hash moves
+    to validation (`moved_to_validation` in the report); a class with one
+    group stays in train and is listed as `classes_without_validation`;
   - the public model line (default `--line public`) takes train and
     validation only from sources with `public_model: true` (spec 10.5.6);
   - a record whose deduplication key occurs in train is dropped from
     validation, and one whose key occurs in train or validation is dropped
-    from test; a key repeated across sources of one split is kept once.
+    from test; a key repeated across sources of one split is kept once,
+    and counted under `label_conflicts` when its labels differ.
 
-  `split` then runs `check-split`, which verifies all of the above on the
-  written files, and fails if anything is wrong.
+  `split` checks all of the above on the written files before it writes
+  `stage.json`. When the check fails, `stage.json` is not written, so no
+  later stage accepts the split. `check-split` runs the same check again on
+  a finished split.
 
 ### The benign lab captures
 
@@ -116,11 +134,12 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
   `Host`: `benign-lab` (split `auto`) takes the training applications,
   `benign-lab-test` (split `test`) takes Nextcloud (`cloud.lab.test`), so
   Nextcloud never reaches training.
-- Client and peer addresses are loopback, one per persona, truncated by the
-  export. They are never copied into a record, so no feature can be built
-  from them. A hash of the client address stands in for the persona in the
-  record's group.
-- The group is `<run>/<persona>`: one persona's requests in one run stay
+- Client and peer addresses are loopback, one /24 per persona almost
+  always (two personas sharing a /24 just form one bigger group), truncated
+  by the export. They are never copied into a record, so no feature can be
+  built from them. Personas are numbered per run in order of their
+  address's first appearance.
+- The group is `<run>/p<number>`: one persona's requests in one run stay
   on one side of the train and validation split, because they repeat each
   other.
 - Deduplication happens in `extract`, before the split. The normaliser
@@ -150,7 +169,7 @@ field value:
 
 ```json
 {"id": "benign-lab/20261209T164419Z/01JF...", "source": "benign-lab", "licence": "own",
- "label": "benign", "group": "20261209T164419Z/3f9a0c1d2e4b",
+ "label": "benign", "group": "20261209T164419Z/p17",
  "request": {"method": "POST", "target": "/api/items/3",
              "headers": [{"name": "Host", "value": "wp.lab.test"}, {"name": "Content-Type", "value": "application/json"}],
              "body": "{\"title\": \"note\"}", "body_state": "complete"}}

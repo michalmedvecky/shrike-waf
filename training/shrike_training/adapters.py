@@ -8,7 +8,9 @@ verifies the source's content against what pins it before reading:
   event_count (dev-docs/contracts/events.md, "Export").
 - Git sources: the manifest's commit pin; files are read from that commit's
   tree, never from the working tree, and filtered by the manifest's paths.
-- Downloads: the manifest's sha256 (verify_download).
+
+Downloads will be checked against the manifest's sha256 by the first
+download adapter.
 """
 
 import gzip
@@ -26,40 +28,30 @@ class SourceError(Exception):
     """A source's content is missing, does not match its pin or hash, or is malformed."""
 
 
-# ---------------------------------------------------------------- downloads
-
-
-def verify_download(source, path):
-    """Checks a download against the manifest's sha256.
-
-    Returns the file's hash. With sha256 still null (never ingested), the
-    hash is returned for the operator to write into the manifest
-    (training/data/README.md, field sha256); the ingest report lists it.
-    """
-    digest = sha256_file(path)
-    want = source.get("sha256")
-    if want is not None and digest != want:
-        raise SourceError(f"{path}: sha256 {digest} does not match the manifest's {want} for {source['name']}")
-    return digest
-
-
 # ---------------------------------------------------------- C7 event exports
 
 
 def host_of(target, headers):
-    """The request's host, lowercase, without port or trailing dot, or None."""
+    """The request's host, or None when it has none or is ambiguous.
+
+    The rule of the manifest's `hosts` field (training/data/README.md): the
+    host of an absolute-form target wins (as nginx does), else the value of
+    the one Host header; lowercased, port and trailing dot removed. More
+    than one Host header gives None, so such a request is not read. Raises
+    ValueError on an absolute-form target that does not parse.
+    """
     if target[:7].lower() == b"http://" or target[:8].lower() == b"https://":
         host = urllib.parse.urlsplit(target.decode("latin-1")).hostname
         return host.rstrip(".") if host else None
-    for name, value in headers:
-        if name.lower() == b"host":
-            v = value.decode("latin-1").strip().lower()
-            if v.startswith("["):
-                v = v[: v.find("]") + 1]
-            elif ":" in v:
-                v = v.rsplit(":", 1)[0]
-            return v.rstrip(".") or None
-    return None
+    values = [value for name, value in headers if name.lower() == b"host"]
+    if len(values) != 1:
+        return None
+    v = values[0].decode("latin-1").strip().lower()
+    if v.startswith("["):
+        v = v[: v.find("]") + 1]
+    elif ":" in v:
+        v = v.rsplit(":", 1)[0]
+    return v.rstrip(".") or None
 
 
 class EventsExport:
@@ -70,11 +62,17 @@ class EventsExport:
     holds every lab application, so each event goes to the source whose
     `hosts` list its Host; events of other hosts are counted, not read.
 
+    Only lab captures are read: the lab records with redaction off, so
+    every event of the export must carry the flag `unredacted`
+    (`redaction.unredacted_count == event_count`); a redacted export, from
+    any other instance, is refused.
+
     Client and peer addresses are never copied into records: in the lab
-    they are loopback, one per persona (issue #85), and they are not a
-    feature in any case. A hash of the client address stands in for the
-    persona in the record's group (run and persona), so the split keeps one
-    persona's requests on one side.
+    they are loopback, one /24 per persona almost always (issue #85), and
+    they are not a feature in any case. Personas are numbered per run in
+    order of their client address's first appearance, and the record's
+    group is `<run>/p<number>`, so the split keeps one persona's requests
+    on one side without any trace of the address.
     """
 
     location = ("recordings", "benign")
@@ -92,12 +90,22 @@ class EventsExport:
             raise SourceError(f"{base} holds no runs")
         owner = manifest.host_owner()
         report["runs"] = {}
+        report["exports"] = {}
         for run in runs:
-            yield from self._read_run(source, run, owner, report["runs"].setdefault(run.name, {}))
+            yield from self._read_run(source, run, owner, report["runs"].setdefault(run.name, {}), report["exports"])
 
-    def _read_run(self, source, run, owner, rep):
+    def _read_run(self, source, run, owner, rep, exports):
         meta = self._check_export(run)
+        # What was read, for the stage's inputs: the export's own identity.
+        exports[run.name] = {
+            "sha256": meta["data"]["sha256"],
+            "event_count": meta["event_count"],
+            "instance": meta.get("instance"),
+            "since": meta.get("since"),
+            "until": meta.get("until"),
+        }
         placeholder = meta["redaction"]["placeholder"]
+        personas = {}
         rep.update(events=0, read=0, other_source=0, no_host=0, unlisted_hosts={})
         with gzip.open(run / meta["data"]["file"], "rt", encoding="utf-8", newline="\n") as f:
             for n, line in enumerate(f, 1):
@@ -108,9 +116,13 @@ class EventsExport:
                     target = records.get_bytes(ev, "target")
                     headers = [(records.get_bytes(h, "name"), _header_value(h, placeholder)) for h in ev["headers"]]
                     body, state = _body(ev)
+                    host = host_of(target, headers)
                 except (json.JSONDecodeError, KeyError, TypeError, ValueError, records.RecordError) as e:
                     raise SourceError(f"{run}: event on line {n} is malformed: {e}") from None
-                host = host_of(target, headers)
+                # Numbered over every event, before routing, so all sources
+                # reading this run agree on the numbers.
+                client = (ev.get("client") or {}).get("address") or "-"
+                persona = personas.setdefault(client, len(personas))
                 if host is None:
                     rep["no_host"] += 1
                     continue
@@ -120,15 +132,13 @@ class EventsExport:
                     else:
                         rep["unlisted_hosts"][host] = rep["unlisted_hosts"].get(host, 0) + 1
                     continue
-                if source["live_traffic"] and "unredacted" in ev.get("flags", []):
-                    raise SourceError(f"{run}: event {ev['id']} was stored unredacted; live data must be redacted at capture (spec 10.5.3)")
                 rep["read"] += 1
                 yield records.request_record(
                     id=f"{source['name']}/{run.name}/{ev['id']}",
                     source=source["name"],
                     licence=source["licence"],
                     label="benign",
-                    group=f"{run.name}/{_persona(ev)}",
+                    group=f"{run.name}/p{persona}",
                     method=method,
                     target=target,
                     headers=headers,
@@ -145,11 +155,17 @@ class EventsExport:
         try:
             meta = json.loads(path.read_text(encoding="utf-8"))
             # Every field read below must be present.
-            _ = (meta["data"]["file"], meta["data"]["sha256"], meta["event_count"], meta["redaction"]["placeholder"])
+            _ = (meta["data"]["file"], meta["data"]["sha256"], meta["event_count"],
+                 meta["redaction"]["placeholder"], meta["redaction"]["unredacted_count"])
         except (json.JSONDecodeError, KeyError, TypeError) as e:
             raise SourceError(f"{path} is not a C7 export manifest: {e!r}") from None
         if meta.get("format") != self.FORMAT or meta.get("format_version") not in self.FORMAT_VERSIONS:
             raise SourceError(f"{path}: format {meta.get('format')!r} version {meta.get('format_version')!r} is not one this pipeline reads")
+        if meta["redaction"]["unredacted_count"] != meta["event_count"]:
+            raise SourceError(
+                f"{path}: {meta['redaction']['unredacted_count']} of {meta['event_count']} events unredacted; "
+                "a benign lab capture is recorded with redaction off, so this is not one"
+            )
         data = run / meta["data"]["file"]
         if data.parent != run or not data.is_file():
             raise SourceError(f"{run}: data file {meta['data']['file']!r} is missing")
@@ -157,12 +173,6 @@ class EventsExport:
         if digest != meta["data"]["sha256"]:
             raise SourceError(f"{data}: sha256 {digest} does not match the export manifest's {meta['data']['sha256']}")
         return meta
-
-
-def _persona(ev):
-    """A stand-in for the persona: a hash of the client address, which itself never enters a record."""
-    client = (ev.get("client") or {}).get("address") or "-"
-    return hashlib.sha256(client.encode("utf-8")).hexdigest()[:12]
 
 
 def _header_value(h, placeholder):

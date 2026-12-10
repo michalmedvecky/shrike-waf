@@ -4,30 +4,15 @@ Each stage writes into its own directory under the work directory and ends
 by writing `stage.json` there: the manifest's hash, the hashes of what it
 read, and the hash of every file it wrote. A stage refuses to start when the
 stage before it has no `stage.json`, when one of that stage's files no
-longer matches its hash, or when the manifest changed in between, so flags
-can never change under a run.
+longer matches its hash, when a stage it was built from ran again since
+(the recorded hash of that stage's `stage.json` differs), or when the
+manifest changed in between, so flags and inputs never change under a run.
+What each stage reads and writes is listed in training/README.md.
 """
 
 import hashlib
 import json
 import shutil
-
-# Stage -> (what it reads, what it writes), relative to the work directory
-# (RAW is the --raw directory). Shown by `python3 -m shrike_training stages`.
-STAGES = {
-    "ingest": (
-        ["training/data/manifest.yaml", "RAW/recordings/benign/<run>/", "RAW/sources/<source>/"],
-        ["ingest/<source>.jsonl.gz", "ingest/stage.json"],
-    ),
-    "extract": (
-        ["ingest/stage.json", "ingest/<source>.jsonl.gz"],
-        ["extract/<source>.jsonl.gz", "extract/stage.json"],
-    ),
-    "split": (
-        ["extract/stage.json", "extract/<source>.jsonl.gz"],
-        ["split/train.jsonl.gz", "split/validation.jsonl.gz", "split/test.jsonl.gz", "split/stage.json"],
-    ),
-}
 
 
 class StageError(Exception):
@@ -85,4 +70,7 @@ def read_stage(work, stage, manifest):
     for name, digest in doc["outputs"].items():
         if sha256_file(d / name) != digest:
             raise StageError(f"{d / name} does not match its hash in stage.json; rerun the {stage} stage")
+    for rel, digest in doc["inputs"].items():
+        if rel.endswith("/stage.json") and (not (work / rel).is_file() or sha256_file(work / rel) != digest):
+            raise StageError(f"{work / rel} changed since the {stage} stage ran; rerun the stages after {rel.split('/')[0]}")
     return doc

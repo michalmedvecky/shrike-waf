@@ -61,7 +61,7 @@ class Base(unittest.TestCase):
 
 class EndToEnd(Base):
     def test_run_and_check(self):
-        code, out, err = self.cli("run", "--raw", str(self.raw), "--validation-percent", "40")
+        code, out, err = self.cli("run", "--raw", str(self.raw))
         self.assertEqual(code, 0, err)
         self.assertIn("stops at normalised fields", out)
         code, out, err = self.cli("check-split")
@@ -106,7 +106,7 @@ class EndToEnd(Base):
         self.assertIn("live traffic", rep["not_read"]["live-capture"])
         run = rep["sources"]["benign-lab"]["runs"][fixtures.RUNS[0]]
         self.assertEqual(run["unlisted_hosts"], {fixtures.UNLISTED_HOST: fixtures.PERSONAS})
-        self.assertEqual(run["no_host"], 1)
+        self.assertEqual(run["no_host"], 2)  # no Host, and two Host headers
         self.assertGreater(run["other_source"], 0)
         pat = rep["sources"]["payloadsallthethings"]
         self.assertEqual(
@@ -115,6 +115,32 @@ class EndToEnd(Base):
              "Directory Traversal/Intruder/fixture-traversal.txt", "Command Injection/Intruder/fixture-cmdi.txt"},
         )
         self.assertEqual(pat["files"]["SQL Injection/Intruder/fixture-sqli.txt"]["values"], 3)
+
+    def test_ingest_records_what_it_read(self):
+        doc = ingest.run(self.manifest(), self.raw, self.work)
+        exports = doc["inputs"]["exports"]
+        self.assertEqual(set(exports), set(fixtures.RUNS))
+        for run in fixtures.RUNS:
+            meta = json.loads((self.raw / "recordings" / "benign" / run / "manifest.json").read_text())
+            self.assertEqual(exports[run]["sha256"], meta["data"]["sha256"])
+            self.assertEqual(exports[run]["event_count"], meta["event_count"])
+            self.assertEqual(exports[run]["instance"], "fixture")
+        self.assertEqual(doc["inputs"]["commits"], {"payloadsallthethings": self.pin})
+
+    def test_personas_are_numbered_per_run(self):
+        ingest.run(self.manifest(), self.raw, self.work)
+        for source in ("benign-lab", "benign-lab-test"):
+            groups = {r["group"] for r in read(self.work / "ingest" / f"{source}.jsonl.gz")}
+            for g in groups:
+                run, persona = g.split("/")
+                self.assertIn(run, fixtures.RUNS)
+                self.assertRegex(persona, r"^p[0-9]+$")
+        # Numbered over all events before routing, so both sources agree:
+        # persona 1 is the first client in each run, in both sources.
+        lab = {r["group"] for r in read(self.work / "ingest" / "benign-lab.jsonl.gz")}
+        test = {r["group"] for r in read(self.work / "ingest" / "benign-lab-test.jsonl.gz")}
+        self.assertEqual({g for g in test}, {f"{run}/p{i}" for run in fixtures.RUNS for i in range(fixtures.PERSONAS)})
+        self.assertLessEqual(test, lab)
 
     def test_ingest_record_details(self):
         ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
@@ -171,8 +197,26 @@ class Refusals(Base):
         meta_path = self.raw / "recordings" / "benign" / fixtures.RUNS[0] / "manifest.json"
         meta = json.loads(meta_path.read_text())
         meta["event_count"] += 1
+        meta["redaction"]["unredacted_count"] += 1
         meta_path.write_text(json.dumps(meta))
         with self.assertRaisesRegex(adapters.SourceError, "the export manifest says"):
+            ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
+
+    def test_redacted_export_is_refused(self):
+        meta_path = self.raw / "recordings" / "benign" / fixtures.RUNS[0] / "manifest.json"
+        meta = json.loads(meta_path.read_text())
+        meta["redaction"]["unredacted_count"] -= 1
+        meta_path.write_text(json.dumps(meta))
+        with self.assertRaisesRegex(adapters.SourceError, "not one"):
+            ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
+
+    def test_bad_absolute_target_names_run_and_line(self):
+        run = self.raw / "recordings" / "benign" / fixtures.RUNS[0]
+        evs = fixtures.events(fixtures.RUNS[0])
+        evs[3]["target"] = "http://[bad/x"
+        shutil.rmtree(run)
+        fixtures.write_export(run, evs)
+        with self.assertRaisesRegex(adapters.SourceError, f"{fixtures.RUNS[0]}: event on line 4 is malformed"):
             ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
 
     def test_export_unknown_format_version(self):
@@ -206,6 +250,14 @@ class Refusals(Base):
         with self.assertRaisesRegex(stage.StageError, "changed since the ingest stage"):
             extract.run(changed, self.work)
 
+    def test_rerun_of_an_earlier_stage_is_detected(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        extract.run(m, self.work)
+        ingest.run(m, self.raw, self.work, ["benign-lab"])  # a different ingest
+        with self.assertRaisesRegex(stage.StageError, "ingest/stage.json changed since the extract stage"):
+            split.run(m, self.work)
+
     def test_tampered_stage_output(self):
         ingest.run(self.manifest(), self.raw, self.work)
         out = self.work / "ingest" / "benign-lab.jsonl.gz"
@@ -235,10 +287,8 @@ class SplitRules(Base):
         before = self.run_all(m)["splits"]["test"]["dropped_overlap"]
         # The normaliser skips Host, so requests that differ only by host
         # already collapse; give one more test record the dedup key of a training record.
-        lab = read(self.work / "extract" / "benign-lab.jsonl.gz")
         test = read(self.work / "extract" / "benign-lab-test.jsonl.gz")
-        dest = {r["dedup_key"]: split.side(r["group"], 40) for r in lab}
-        train_key = next(k for k, d in dest.items() if d == "train")
+        train_key = next(r["dedup_key"] for r in read(self.work / "split" / "train.jsonl.gz") if r["source"] == "benign-lab")
         kept = {r["dedup_key"] for r in read(self.work / "split" / "test.jsonl.gz")}
         i = next(i for i, r in enumerate(test) if r["dedup_key"] in kept)
         test[i]["dedup_key"] = train_key
@@ -247,6 +297,35 @@ class SplitRules(Base):
         rep = split.run(m, self.work, "public", 40)
         self.assertEqual(rep["splits"]["test"]["dropped_overlap"], before + 1)
         self.assertNotIn(train_key, {r["dedup_key"] for r in read(self.work / "split" / "test.jsonl.gz")})
+
+    def test_failed_check_leaves_no_finished_split(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        extract.run(m, self.work)
+        # A record claiming a test source inside an auto source's file: split
+        # routes by file, the check reads the record's source and must fail.
+        path = self.work / "extract" / "benign-lab.jsonl.gz"
+        lab = read(path)
+        lab[0]["source"] = "benign-lab-test"
+        records.write_jsonl_gz(path, lab)
+        stage.write_stage(self.work, "extract", m, {}, json.loads((self.work / "extract" / "stage.json").read_text())["report"])
+        with self.assertRaisesRegex(stage.StageError, "split check failed"):
+            split.run(m, self.work)
+        with self.assertRaisesRegex(stage.StageError, "stage.json is missing"):
+            stage.read_stage(self.work, "split", m)
+
+    def test_label_conflicts_are_counted(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        extract.run(m, self.work)
+        path = self.work / "extract" / "benign-lab.jsonl.gz"
+        lab = read(path)
+        twin = dict(lab[0], id=lab[0]["id"] + "-twin", label="sqli")
+        records.write_jsonl_gz(path, lab + [twin])
+        stage.write_stage(self.work, "extract", m, {}, json.loads((self.work / "extract" / "stage.json").read_text())["report"])
+        rep = split.run(m, self.work)
+        conflicts = sum(r["label_conflicts"] for r in rep["splits"].values())
+        self.assertEqual(conflicts, 1)
 
     def test_check_catches_test_data_in_training(self):
         m = self.manifest()
@@ -306,16 +385,21 @@ class Units(unittest.TestCase):
         self.assertEqual(adapters.host_of(b"http://Git.Lab.Test/x", [(b"Host", b"other")]), "git.lab.test")
         self.assertEqual(adapters.host_of(b"/", [(b"Host", b"[::1]:80")]), "[::1]")
         self.assertIsNone(adapters.host_of(b"/", []))
+        self.assertIsNone(adapters.host_of(b"/", [(b"Host", b"a.lab.test"), (b"host", b"b.lab.test")]))
+        with self.assertRaises(ValueError):
+            adapters.host_of(b"http://[bad/x", [])
 
-    def test_verify_download(self):
-        with tempfile.TemporaryDirectory() as d:
-            f = pathlib.Path(d) / "data.zip"
-            f.write_bytes(b"dataset")
-            digest = stage.sha256_file(f)
-            self.assertEqual(adapters.verify_download({"name": "x", "sha256": None}, f), digest)
-            self.assertEqual(adapters.verify_download({"name": "x", "sha256": digest}, f), digest)
-            with self.assertRaisesRegex(adapters.SourceError, "does not match"):
-                adapters.verify_download({"name": "x", "sha256": "0" * 64}, f)
+    def test_every_class_with_two_groups_gets_validation(self):
+        groups = {f"g{i}": {"benign"} for i in range(5)}
+        groups.update({"x1": {"xxe"}, "x2": {"xxe"}, "s1": {"ssti"}})
+        sides, moved, single = split.assign_groups(groups, validation_percent=1)
+        for label in ("benign", "xxe"):
+            members = [g for g, ls in groups.items() if label in ls]
+            self.assertIn("validation", {sides[g] for g in members}, label)
+            self.assertIn("train", {sides[g] for g in members}, label)
+        self.assertEqual(single, ["ssti"])
+        self.assertEqual(sides["s1"], "train")
+        self.assertEqual(split.assign_groups(groups, validation_percent=1), (sides, moved, single))
 
     def test_dedup_folds_random_tokens(self):
         from shrike_training import dedup
@@ -333,13 +417,6 @@ class Units(unittest.TestCase):
             records.get_bytes({"v": "a", "v_base64": "YQ=="}, "v")
         with self.assertRaises(records.RecordError):
             records.value_record(id="x", source="s", licence="l", label="attack", group="g", value=b"v")
-
-    def test_stages_command_needs_no_module(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out):
-            self.assertEqual(cli.main(["stages"]), 0)
-        for name in stage.STAGES:
-            self.assertIn(name, out.getvalue())
 
 
 if __name__ == "__main__":
