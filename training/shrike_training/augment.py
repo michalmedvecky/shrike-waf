@@ -305,7 +305,7 @@ def check_files(manifest, work, line):
     for k in sorted(train_keys & (split_keys["validation"] | split_keys["test"]))[:20]:
         errors.append(f"train: dedup key {k} also occurs in validation or test")
 
-    evasion_keys = set()
+    evasion_keys, seen_keys = set(), train_keys | split_keys["validation"]
     for rec in records.read_jsonl_gz(d / "test-evasion.jsonl.gz"):
         where = f"test-evasion: record {rec['id']}"
         src = manifest.sources.get(rec["source"])
@@ -317,7 +317,7 @@ def check_files(manifest, work, line):
         if rec["dedup_key"] in evasion_keys:
             errors.append(f"{where}: duplicate of another test-evasion record")
         evasion_keys.add(rec["dedup_key"])
-        if rec["dedup_key"] in train_keys | split_keys["validation"]:
+        if rec["dedup_key"] in seen_keys:
             errors.append(f"{where}: dedup key also occurs in train or validation")
         if a and payload_hash(_payload_of(rec)) in train_payloads:
             errors.append(f"{where}: its payload occurs in a train variant")
