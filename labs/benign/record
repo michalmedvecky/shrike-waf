@@ -1,0 +1,50 @@
+#!/bin/sh
+# Records benign traffic in the lab (README.md): runs the personas for a
+# fixed time, checks fail-open halfway through (failopen-check), then
+# exports the recorded events with `shriked events export`.
+#
+# Usage (as root, after ./setup): ./record SECONDS OUT_DIR
+#
+# OUT_DIR receives persona-stats.json, failopen.txt, metrics-*.txt,
+# images.txt and export/ (events.jsonl.gz and manifest.json).
+set -eu
+here="$(cd "$(dirname "$0")" && pwd -P)"
+dur="${1:?usage: record SECONDS OUT_DIR}"
+out="${2:?usage: record SECONDS OUT_DIR}"
+LAB=/srv/lab
+case "$dur" in *[!0-9]*|'') echo "record: SECONDS must be a number" >&2; exit 2 ;; esac
+[ ! -e "$out" ] || { echo "record: $out exists" >&2; exit 2; }
+mkdir -p "$out"
+cp "$LAB/images.txt" "$out/"
+
+metrics() { curl -s -m 5 http://127.0.0.1:7480/metrics | grep -E '^shrike_' >"$out/metrics-$1.txt" || true; }
+
+echo "== record: personas for $dur s"
+metrics start
+python3 "$LAB/personas/lab_traffic.py" --accounts "$LAB/accounts.json" --duration "$dur" \
+    --personas "${LAB_PERSONAS:-40}" --stats "$out/persona-stats.json" >"$out/lab_traffic.log" 2>&1 &
+traffic=$!
+
+# Fail-open check halfway, while the personas keep going; it takes about
+# 5.5 minutes, so on short runs it starts early enough to end before them.
+at=$((dur / 2))
+[ $((at + 330)) -le "$dur" ] || at=$((dur - 330))
+[ "$at" -ge 60 ] || at=60
+sleep "$at"
+st=0
+"$here/failopen-check" "$out/failopen.txt" || st=$?
+wait "$traffic" || echo "record: lab_traffic exited with $?" >&2
+tail -1 "$out/lab_traffic.log"
+metrics end
+
+# The export leaves out events of the last minute (C7): wait for them.
+echo "== record: waiting 75 s, then export"
+sleep 75
+exp=/var/lib/shrike/export-lab
+rm -rf "$exp"
+sudo -u shrike shriked events export --out "$exp" --since 24h
+cp -R "$exp" "$out/export"
+rm -rf "$exp"
+cat "$out/export/manifest.json"
+echo
+exit "$st"

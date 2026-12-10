@@ -33,7 +33,8 @@ package_upgrade: false
 write_files:
   # The private network interface is often hot-plugged after cloud-init
   # has written the network config, and then stays down. Configure every
-  # en* interface (eth0 keeps its name) with DHCP; runcmd applies it.
+  # en* interface (eth0 keeps its name) with DHCP; runcmd applies it
+  # (Ubuntu only; the file is unused on Debian).
   - path: /etc/netplan/60-shrike-private.yaml
     permissions: "0600"
     content: |
@@ -63,7 +64,9 @@ write_files:
 %{ endif ~}
 
 runcmd:
-  - netplan apply
+  # Ubuntu uses netplan; Debian's images configure hot-plugged interfaces
+  # themselves (and have no netplan).
+  - [sh, -c, "if command -v netplan >/dev/null; then netplan apply; fi"]
   - systemctl try-reload-or-restart ssh
 %{ if role == "ref" ~}
   # Nothing else may run during a measurement (dev-docs/bench.md): the

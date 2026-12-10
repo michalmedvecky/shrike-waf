@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""Summarises a benign lab recording as Markdown, without any of its data.
+
+Usage: summarize RECORDING_DIR > summary.md
+
+RECORDING_DIR is what `record` wrote (export/, persona-stats.json,
+failopen.txt, images.txt, metrics-end.txt). The summary holds counts and
+distributions only: no target, header value or body content, so it can be
+committed (dev-docs/benign-lab/).
+"""
+
+import collections
+import gzip
+import json
+import os
+import re
+import sys
+
+
+def pct(n, total):
+    return f"{100 * n / total:.1f}%" if total else "-"
+
+
+def quantiles(values, qs=(0.5, 0.9, 0.99)):
+    if not values:
+        return ["-"] * len(qs)
+    v = sorted(values)
+    return [v[min(len(v) - 1, int(q * len(v)))] for q in qs]
+
+
+def header(ev, name):
+    for h in ev.get("headers") or []:
+        if h.get("name", "").lower() == name:
+            return h.get("value", "")
+    return ""
+
+
+def body_kind(ev):
+    if (ev.get("body") or {}).get("state") in (None, "none"):
+        return "no body"
+    ct = header(ev, "content-type").lower()
+    for key, label in (("multipart/", "multipart"), ("json", "JSON"), ("x-www-form-urlencoded", "form"),
+                       ("xml", "XML"), ("text/", "text"), ("octet-stream", "binary"), ("image/", "binary"),
+                       ("application/pdf", "binary"), ("git-", "git protocol")):
+        if key in ct:
+            return label
+    return "other" if ct else "no content type"
+
+
+def table(rows, head):
+    out = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    out += ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
+    return "\n".join(out)
+
+
+def main():
+    root = sys.argv[1]
+    exp = os.path.join(root, "export")
+    with open(os.path.join(exp, "manifest.json")) as f:
+        manifest = json.load(f)
+    data = os.path.join(exp, manifest["data"]["file"])
+
+    total = 0
+    per_app = collections.Counter()
+    methods = collections.Counter()
+    app_methods = collections.defaultdict(collections.Counter)
+    kinds = collections.Counter()
+    app_kinds = collections.defaultdict(collections.Counter)
+    states = collections.Counter()
+    flags = collections.Counter()
+    actions = collections.Counter()
+    engines = collections.Counter()
+    sizes, nheaders, nparams = [], [], []
+    with_query = 0
+    uas, nets = set(), set()
+    shapes = collections.defaultdict(set)
+    for line in gzip.open(data, "rt"):
+        ev = json.loads(line)
+        total += 1
+        app = header(ev, "host").split(":")[0].replace(".lab.test", "") or "(none)"
+        method = ev.get("method", "(binary)")
+        target = ev.get("target", "")
+        per_app[app] += 1
+        methods[method] += 1
+        app_methods[app][method] += 1
+        k = body_kind(ev)
+        kinds[k] += 1
+        app_kinds[app][k] += 1
+        body = ev.get("body") or {}
+        states[body.get("state", "none")] += 1
+        if body.get("size_bytes"):
+            sizes.append(body["size_bytes"])
+        for fl in ev.get("flags") or []:
+            flags[fl] += 1
+        actions[ev.get("action", "?")] += 1
+        engines.update({f"{x.get('engine')} ({x.get('config')}, {x.get('mode')}, {x.get('phase')})" for x in ev.get("decisions") or []})
+        nheaders.append(len(ev.get("headers") or []))
+        if "?" in target:
+            with_query += 1
+            nparams.append(target.split("?", 1)[1].count("&") + 1)
+        uas.add(header(ev, "user-agent"))
+        if ev.get("client"):
+            nets.add(ev["client"].get("address"))
+        # Path shape: numbers and long tokens folded, query names only.
+        path, _, query = target.partition("?")
+        path = re.sub(r"/[0-9]+", "/N", path)
+        path = re.sub(r"/[A-Za-z0-9._%-]{24,}", "/T", path)
+        names = sorted({p.split("=", 1)[0] for p in query.split("&") if p}) if query else []
+        shapes[app].add((method, path, tuple(names)))
+
+    size = manifest["data"]["size_bytes"]
+    out = [f"# Benign lab capture, {manifest['created_at'][:10]}", ""]
+    stats_path = os.path.join(root, "persona-stats.json")
+    stats = json.load(open(stats_path)) if os.path.exists(stats_path) else {}
+    if stats:
+        out += [f"Personas: {stats.get('personas')} concurrent, {stats.get('duration_s')} s from {stats.get('started')} "
+                f"to {stats.get('ended')}; {stats.get('requests')} requests sent by "
+                f"{stats.get('distinct_clients')} distinct persona identities (source address and user agent).", ""]
+    out += ["## Export", "",
+            f"{manifest['event_count']} events, `{manifest['data']['file']}` {size / 1e6:.1f} MB "
+            f"(gzip; {size / max(total, 1):.0f} bytes per event). Manifest (no data):", "",
+            "```json", json.dumps(manifest, indent=2), "```", ""]
+
+    out += ["## Events per application", ""]
+    rows = []
+    for app, n in per_app.most_common():
+        m = ", ".join(f"{k} {v}" for k, v in app_methods[app].most_common())
+        b = ", ".join(f"{k} {v}" for k, v in app_kinds[app].most_common())
+        rows.append([app, n, pct(n, total), len(shapes[app]), m, b])
+    out += [table(rows, ["host", "events", "share", "distinct shapes", "methods", "bodies"]), "",
+            "A shape is method, path with numbers and long tokens folded, and the set of query parameter names.", ""]
+
+    out += ["## Request shapes", "",
+            table([[k, v, pct(v, total)] for k, v in methods.most_common()], ["method", "events", "share"]), "",
+            table([[k, v, pct(v, total)] for k, v in kinds.most_common()], ["body", "events", "share"]), ""]
+    q = quantiles(sizes)
+    hq = quantiles(nheaders)
+    pq = quantiles(nparams)
+    out += [f"- Body states: {', '.join(f'{k} {v}' for k, v in states.most_common())}.",
+            f"- Body size (bytes, requests with a body): median {q[0]}, p90 {q[1]}, p99 {q[2]}, max {max(sizes) if sizes else '-'}.",
+            f"- Headers per request: median {hq[0]}, p90 {hq[1]}, p99 {hq[2]}.",
+            f"- Requests with a query string: {with_query} ({pct(with_query, total)}); parameters per query: median {pq[0]}, p90 {pq[1]}, p99 {pq[2]}.",
+            f"- Distinct user agents: {len(uas)}; distinct client networks (/24, as exported): {len(nets)}.",
+            f"- Engines (events that ran them): {', '.join(f'{k} {v}' for k, v in engines.most_common()) or 'none'}; daemon {manifest.get('shriked_version')}.",
+            f"- Actions: {', '.join(f'{k} {v}' for k, v in actions.most_common())}. Flags: {', '.join(f'{k} {v}' for k, v in flags.most_common()) or 'none'}.",
+            ""]
+
+    if stats:
+        by_app = collections.defaultdict(collections.Counter)
+        by_action = collections.Counter()
+        for r in stats["by_app_action_status"]:
+            cls = r["status"] if not r["status"].isdigit() else r["status"][0] + "xx"
+            by_app[r["app"]][cls] += r["count"]
+            by_action[(r["app"], r["action"])] += r["count"]
+        out += ["## Persona requests by response", "",
+                table([[a, sum(c.values()), ", ".join(f"{k} {v}" for k, v in sorted(c.items()))] for a, c in sorted(by_app.items())],
+                      ["app", "requests", "responses"]), "",
+                "Actions: " + ", ".join(f"{a}/{act} {n}" for (a, act), n in sorted(by_action.items())) + ".", ""]
+
+    for name, title in (("failopen.txt", "Fail-open check"), ("images.txt", "Application images (pinned tag and digest)")):
+        p = os.path.join(root, name)
+        if os.path.exists(p):
+            out += [f"## {title}", "", "```text", open(p).read().strip(), "```", ""]
+    p = os.path.join(root, "metrics-end.txt")
+    if os.path.exists(p):
+        keep = [line for line in open(p) if re.match(r"shrike_(requests_total|events_(written|dropped)_total|events_redaction_disabled|connector_connections)", line)]
+        out += ["## Daemon counters at the end (since the restart of the fail-open check)", "", "```text", "".join(keep).strip(), "```", ""]
+    print("\n".join(out))
+
+
+if __name__ == "__main__":
+    main()

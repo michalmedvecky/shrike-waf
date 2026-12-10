@@ -1,0 +1,213 @@
+#!/bin/sh
+# Sets up the benign traffic lab on a fresh Debian 12 server (README.md):
+# Debian's nginx and Docker, the applications of compose.yaml, synthetic
+# accounts and content, then the Shrike capture packages with the module
+# enabled for every virtual host.
+#
+# Usage (as root, from this folder): ./setup DEB_DIR
+#
+# DEB_DIR holds shrike_<version>_amd64.deb and
+# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb on Debian 12).
+# Run it once per server: the servers are ephemeral (scripts/infra run benign).
+set -eu
+here="$(cd "$(dirname "$0")" && pwd -P)"
+debs="$(cd "${1:?usage: setup DEB_DIR}" && pwd -P)"
+LAB=/srv/lab
+APP_HOSTS="wp git wiki cloud todo rest graphql www"
+export DEBIAN_FRONTEND=noninteractive
+
+log() { echo "== setup: $*"; }
+die() { echo "setup: $*" >&2; exit 1; }
+dc() { docker-compose --project-directory "$LAB" -p lab -f "$LAB/compose.yaml" "$@"; }
+
+[ "$(id -u)" = 0 ] || die "run as root"
+# shellcheck disable=SC1091 # present on every Debian
+. /etc/os-release
+[ "${VERSION_CODENAME:-}" = bookworm ] || die "needs Debian 12 (the internal .deb is built for it), not ${PRETTY_NAME:-?}"
+ls "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null ||
+    die "no shrike packages in $debs"
+
+# Waits up to $2 seconds until URL $1 answers with any HTTP status below 500.
+wait_http() {
+    i=0
+    until c="$(curl -s -o /dev/null -w '%{http_code}' -m 5 "$1")" && [ "$c" -ge 200 ] && [ "$c" -lt 500 ]; do
+        i=$((i + 5))
+        [ "$i" -le "$2" ] || die "$1 not ready after $2 s (last status ${c:-none})"
+        sleep 5
+    done
+}
+
+log "packages"
+apt-get update -q
+apt-get install -y -q --no-install-recommends nginx docker.io docker-compose apparmor python3 python3-requests \
+    curl git jq ca-certificates >/dev/null
+systemctl enable --now docker >/dev/null
+
+for h in $APP_HOSTS; do
+    grep -q " $h.lab.test\$" /etc/hosts || echo "127.0.0.1 $h.lab.test" >>/etc/hosts
+done
+
+log "lab files and synthetic secrets"
+mkdir -p "$LAB/data/vikunja/files" "$LAB/data/vikunja/db"
+chown -R 1000:1000 "$LAB/data/vikunja"
+cp "$here/compose.yaml" "$here/shopdb-init.sh" "$LAB/"
+chmod 755 "$LAB/shopdb-init.sh"
+rm -rf "$LAB/personas"
+cp -R "$here/personas" "$LAB/personas"
+if [ ! -f "$LAB/.env" ]; then
+    gen() { head -c 32 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 24; }
+    umask 077
+    {
+        echo "ADMIN_PASSWORD=Lab-$(gen)"
+        echo "DB_ROOT_PASSWORD=$(gen)"
+        echo "DB_PASSWORD=$(gen)"
+        echo "GITEA_SECRET=$(gen)$(gen)"
+        echo "VIKUNJA_SECRET=$(gen)$(gen)"
+        echo "HASURA_SECRET=$(gen)"
+    } >"$LAB/.env"
+    umask 022
+fi
+set -a
+# shellcheck disable=SC1091 # written above
+. "$LAB/.env"
+set +a
+
+log "pull images (pinned tags in compose.yaml)"
+n=0
+until dc pull -q; do
+    n=$((n + 1))
+    [ "$n" -lt 3 ] || die "docker-compose pull failed 3 times"
+    sleep 10
+done
+dc --profile tools pull -q wpcli
+dc up -d
+docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort >"$LAB/images.txt"
+
+log "nginx virtual hosts"
+cp "$here/nginx/lab.conf" /etc/nginx/sites-available/lab.conf
+# shellcheck disable=SC2016 # nginx variables, not shell ones
+sed 's/\$shrike_action \$shrike_reason/- -/' "$here/nginx/log.conf" >/etc/nginx/conf.d/lab-log.conf
+ln -sf /etc/nginx/sites-available/lab.conf /etc/nginx/sites-enabled/lab.conf
+rm -f /etc/nginx/sites-enabled/default
+python3 "$LAB/personas/gen_static.py" "$LAB/static"
+nginx -t
+# Restart, not reload: the package's default site holds *:80, and a reload
+# cannot bind 127.0.0.1:80 next to it (the old configuration would stay).
+systemctl restart nginx
+[ "$(curl -s -o /dev/null -w '%{http_code}' http://www.lab.test/robots.txt)" = 200 ] ||
+    die "nginx does not serve the lab's virtual hosts"
+
+# --- WordPress ----------------------------------------------------------------
+log "WordPress"
+wait_http http://127.0.0.1:8081/wp-admin/install.php 300
+wpcli() { dc --profile tools run --rm -T wpcli wp "$@"; }
+n=0
+until wpcli core is-installed 2>/dev/null || wpcli core install --url=http://wp.lab.test --title="Lab Garden Journal" \
+    --admin_user=labadmin --admin_password="$ADMIN_PASSWORD" --admin_email=admin@example.org --skip-email; do
+    n=$((n + 1))
+    [ "$n" -lt 12 ] || die "wp core install failed"
+    sleep 5
+done
+wpcli rewrite structure '/%postname%/'
+for o in "comment_moderation 0" "comment_previously_approved 0" "close_comments_for_old_posts 0" \
+    "comments_notify 0" "moderation_notify 0" "default_ping_status closed" "default_pingback_flag 0"; do
+    # shellcheck disable=SC2086 # name and value
+    wpcli option update $o >/dev/null
+done
+# One shared source address (the Docker gateway) for every persona: turn
+# off the per-address comment flood check, which would refuse most of them.
+docker exec "$(dc ps -q wp)" sh -c 'mkdir -p wp-content/mu-plugins &&
+    printf "<?php\nadd_filter(\"comment_flood_filter\", \"__return_false\");\n" >wp-content/mu-plugins/lab.php &&
+    chown -R www-data:www-data wp-content/mu-plugins'
+WP_ADMIN_APP_PASSWORD="$(wpcli user application-password create labadmin seed --porcelain | tr -d '\r\n')"
+grep -q '^WP_ADMIN_APP_PASSWORD=' "$LAB/.env" || echo "WP_ADMIN_APP_PASSWORD=$WP_ADMIN_APP_PASSWORD" >>"$LAB/.env"
+sed -i "s|^WP_ADMIN_APP_PASSWORD=.*|WP_ADMIN_APP_PASSWORD=$WP_ADMIN_APP_PASSWORD|" "$LAB/.env"
+
+# --- Gitea ----------------------------------------------------------------------
+log "Gitea"
+wait_http http://127.0.0.1:8082/api/healthz 300
+docker exec -u git "$(dc ps -q gitea)" gitea admin user create --admin --username labadmin \
+    --password "$ADMIN_PASSWORD" --email admin@example.org --must-change-password=false >/dev/null
+
+# --- MediaWiki ------------------------------------------------------------------
+log "MediaWiki"
+wait_http http://127.0.0.1:8083/ 300
+wiki="$(dc ps -q wiki)"
+docker exec "$wiki" chown -R www-data:www-data /var/www/data /var/www/html/images
+docker exec -u www-data "$wiki" php maintenance/run.php install --dbtype=sqlite --dbpath=/var/www/data \
+    --server=http://wiki.lab.test --scriptpath= --lang=en --pass="$ADMIN_PASSWORD" \
+    --confpath=/var/www/data "Lab Wiki" Labadmin >/dev/null
+docker exec "$wiki" sh -c 'cp /var/www/data/LocalSettings.php /var/www/html/LocalSettings.php && cat >>/var/www/html/LocalSettings.php <<"PHP"
+# Benign lab: personas share one source address, so no throttles.
+$wgRateLimits = [];
+$wgPasswordAttemptThrottle = false;
+$wgAccountCreationThrottle = 0;
+$wgEnableUploads = true;
+$wgPingback = false;
+PHP'
+
+# --- Nextcloud ------------------------------------------------------------------
+log "Nextcloud (installs itself on first start)"
+i=0
+until curl -s -m 5 -H 'Host: cloud.lab.test' http://127.0.0.1:8084/status.php | grep -q '"installed":true'; do
+    i=$((i + 5))
+    [ "$i" -le 600 ] || die "Nextcloud did not finish installing in 10 minutes"
+    sleep 5
+done
+occ() { docker exec -u www-data "$(dc ps -q cloud)" php occ "$@"; }
+occ config:system:set auth.bruteforce.protection.enabled --value=false --type=boolean >/dev/null
+occ config:system:set ratelimit.protection.enabled --value=false --type=boolean >/dev/null
+occ config:system:set has_internet_connection --value=false --type=boolean >/dev/null
+occ config:system:set appstoreenabled --value=false --type=boolean >/dev/null
+occ config:system:set overwrite.cli.url --value=http://cloud.lab.test >/dev/null
+occ app:disable password_policy >/dev/null 2>&1 || true
+occ app:disable firstrunwizard >/dev/null 2>&1 || true
+occ background:cron >/dev/null
+
+# --- Vikunja, shop API ----------------------------------------------------------
+log "Vikunja, PostgREST, Hasura"
+wait_http http://127.0.0.1:8085/api/v1/info 300
+wait_http http://127.0.0.1:8086/ 300
+wait_http http://127.0.0.1:8087/healthz 300
+
+# --- synthetic accounts and content --------------------------------------------
+log "seed accounts and content (not recorded: the module is not enabled yet)"
+python3 "$LAB/personas/seed.py" --env "$LAB/.env" --out "$LAB/accounts.json"
+
+# --- Shrike ---------------------------------------------------------------------
+log "Shrike capture packages"
+apt-get install -y -q "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null
+# Lab only (product owner decision 2026-12-09, contract C7): no redaction,
+# every clean request recorded. Synthetic data only; never on real traffic.
+cat >/etc/shrike/shriked.yaml <<'YAML'
+# Benign traffic lab (labs/benign/README.md). Synthetic data only.
+instance:
+  name: shrike-benign
+  labels: {source: benign_lab}
+events:
+  redaction: none
+  clean_sample_ratio: 1.0
+  capture_body_bytes: 65536
+  max_bytes: 17179869184
+  max_age_days: 7
+YAML
+systemctl restart shriked
+ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf /etc/nginx/modules-enabled/50-mod-http-shrike.conf
+echo 'shrike on;' >/etc/nginx/conf.d/shrike.conf
+cp "$here/nginx/log.conf" /etc/nginx/conf.d/lab-log.conf
+nginx -t
+systemctl reload nginx
+wait_http http://127.0.0.1:7480/healthz 60
+# nginx workers connect to the daemon within 5 s.
+sleep 6
+
+log "check that every host is recorded"
+before="$(curl -s http://127.0.0.1:7480/metrics | awk '/^shrike_requests_total\{.*action="allow"/ {s += $2} END {print s + 0}')"
+for h in $APP_HOSTS; do
+    curl -s -o /dev/null -w "  $h.lab.test %{http_code}\n" "http://$h.lab.test/"
+done
+sleep 2
+after="$(curl -s http://127.0.0.1:7480/metrics | awk '/^shrike_requests_total\{.*action="allow"/ {s += $2} END {print s + 0}')"
+[ $((after - before)) -ge 8 ] || die "shriked saw $((after - before)) of 8 requests: is the module enabled?"
+curl -s http://127.0.0.1:7480/metrics | grep -E '^shrike_(events_redaction_disabled|connector_connections)'
+log "done"

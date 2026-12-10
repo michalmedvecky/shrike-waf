@@ -8,8 +8,13 @@
 #   scripts/infra down RUN [--yes]        destroy the machines of RUN
 #   scripts/infra run gate [--yes]        up, W9 gate run (scripts/bench ref)
 #                                         with the new hosts, down
-#   scripts/infra run benign [--yes]      up, record (placeholder), upload
-#   scripts/infra run attack [--yes]      the recordings to S3, down
+#   scripts/infra run benign [--yes] [--duration 30m]
+#                                         up, benign lab (labs/benign) with
+#                                         the capture packages, personas for
+#                                         the duration, fail-open check,
+#                                         export, upload to S3, down
+#   scripts/infra run attack [--yes]      up, record (placeholder), upload
+#                                         the recordings to S3, down
 #   scripts/infra reap [--dry-run|--yes]  delete shrike resources older than
 #                                         12 hours (dry run by default)
 #   scripts/infra ssh-config RUN          ssh config entries of a live RUN
@@ -37,11 +42,16 @@
 #   SHRIKE_SSH_EXTRA_CONFIG   ssh config file included before ~/.ssh/config,
 #                             for hosts outside the run such as the build VM
 #                             of `run gate` (BENCH_BUILD_HOST)
+#   SHRIKE_DEB_DIR            folder with the internal capture packages for
+#                             `run benign` (default target/deb): one
+#                             shrike_*_amd64.deb and one
+#                             shrike-nginx-1.22.1_*_amd64.deb, built on
+#                             Debian 12 with scripts/package-deb
 #   SHRIKE_GATE_OUT           results folder of `run gate` (default
 #                             dev-docs/bench-results/hetzner-<type>-<location>/<date>)
 #   TF_VAR_<name>             any other variable of infra/hetzner/variables.tf
 #
-# Tools: tofu (OpenTofu), ssh, python3; hcloud for `reap`; rclone for
+# Tools: tofu (OpenTofu), ssh, tar, git, python3; hcloud for `reap`; rclone for
 # `run benign|attack`.
 set -eu
 set +x # never trace: the credential files are sourced below
@@ -54,7 +64,7 @@ die() { echo "infra: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed ($2)"; }
 tf() { tofu -chdir="$tfdir" "$@"; }
 
-usage() { sed -n '2,20p' "$0" >&2; exit 2; }
+usage() { sed -n '2,25p' "$0" >&2; exit 2; }
 
 check_run() {
     case " $RUNS " in
@@ -207,6 +217,7 @@ write_ssh_config() {
         echo "  StrictHostKeyChecking accept-new"
         echo "  BatchMode yes"
         echo "  ConnectTimeout 10"
+        echo "  ServerAliveInterval 30"
         tf output -raw ssh_config
         echo "Match all"
         if [ -n "${SHRIKE_SSH_EXTRA_CONFIG:-}" ]; then
@@ -241,7 +252,11 @@ wait_ready() {
     until rssh "$1" "ip -4 -o addr | grep -qF ' $ip/'"; do
         i=$((i + 1))
         [ "$i" -le 12 ] || die "$1 has no private address $ip after 1 minute"
-        rssh "$1" 'sudo netplan apply' >/dev/null 2>&1 || true
+        # shellcheck disable=SC2016 # expands on the remote host
+        rssh "$1" 'if command -v netplan >/dev/null; then sudo netplan apply; else
+            for n in $(ls /sys/class/net | grep "^en"); do
+                ip -4 -o addr show "$n" | grep -q inet || sudo dhclient -4 -nw "$n"
+            done; fi' >/dev/null 2>&1 || true
         sleep 5
     done
 }
@@ -336,6 +351,10 @@ run_lab() {
     r="$1"
     load_env
     need_s3
+    if [ "$r" = benign ]; then
+        run_benign "$2"
+        return
+    fi
     if [ "$2" != 1 ]; then
         echo "run $r --yes will: create the $r run below, record (placeholder), copy the recordings"
         echo "to target/infra/, upload them to s3://$S3_BUCKET/recordings/$r/<time>/, then destroy everything."
@@ -343,18 +362,15 @@ run_lab() {
         exit 0
     fi
     start_run "$r"
-    host=shrike-benign
-    if [ "$r" = attack ]; then
-        host=shrike-lab
-        wait_ready shrike-bastion
-    fi
+    host=shrike-lab
+    wait_ready shrike-bastion
     wait_ready "$host"
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     local_dir="$root/target/infra/$r-$stamp"
     mkdir -p "$local_dir"
-    [ "$r" != attack ] || isolation_check "$local_dir/isolation.txt"
-    # Placeholder until the recorders exist (X13 #53, attack lab #22): it
-    # only describes the host.
+    isolation_check "$local_dir/isolation.txt"
+    # Placeholder until the attack lab's recorder exists (#22): it only
+    # describes the host.
     echo "== record on $host (placeholder)"
     # shellcheck disable=SC2016 # expands on the remote host
     rssh "$host" 'mkdir -p ~/recordings && {
@@ -363,6 +379,69 @@ run_lab() {
     rssh "$host" 'tar -C ~/recordings -c .' | tar -x -C "$local_dir"
     upload "$local_dir" "recordings/$r/$stamp"
     echo "== local copy: $local_dir"
+}
+
+# Seconds of a duration such as 45m, 1h30m, 10m30s or 900 (seconds);
+# prints nothing and fails for anything else.
+duration_s() {
+    python3 -I -c '
+import re, sys
+m = re.fullmatch(r"(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s?)?", sys.argv[1])
+if not sys.argv[1] or not m:
+    sys.exit(1)
+h, mi, s = (int(x or 0) for x in m.groups())
+print(h * 3600 + mi * 60 + s)' "$1"
+}
+
+# The benign lab (labs/benign/README.md): setup with the internal capture
+# packages, personas for $duration, fail-open check halfway, export, copy
+# off the server, summary, upload.
+run_benign() {
+    debdir="${SHRIKE_DEB_DIR:-$root/target/deb}"
+    secs="$(duration_s "$duration")" ||
+        die "--duration '$duration' is not a duration: use for example 45m, 1h30m, 10m30s or 900 (seconds)"
+    [ "$secs" -ge 600 ] || die "--duration must be at least 10m: the fail-open check starts halfway and takes about 5 minutes"
+    if [ -n "$(git -C "$root" status --porcelain -- labs/benign)" ]; then
+        echo "infra: labs/benign has uncommitted changes; the run uses the committed version (HEAD)" >&2
+    fi
+    # shellcheck disable=SC2012 # plain file names
+    debs=""
+    if [ -d "$debdir" ]; then
+        debs="$(cd "$debdir" && ls shrike_*_amd64.deb shrike-nginx-1.22.1_*_amd64.deb 2>/dev/null)" || true
+    fi
+    if [ "$(echo "$debs" | grep -c '^shrike_')" -ne 1 ] || [ "$(echo "$debs" | grep -c '^shrike-nginx-1.22.1_')" -ne 1 ]; then
+        die "SHRIKE_DEB_DIR ($debdir) must hold exactly one shrike_*_amd64.deb and one shrike-nginx-1.22.1_*_amd64.deb (scripts/package-deb on Debian 12)"
+    fi
+    if [ "$1" != 1 ]; then
+        echo "run benign --yes will: create the benign run below, install the lab (labs/benign) and the packages"
+        echo "$debs" | sed "s|^|  $debdir/|"
+        echo "run the personas for $duration ($secs s) with a fail-open check halfway, export the events,"
+        echo "copy them to target/infra/, upload them to s3://$S3_BUCKET/recordings/benign/<time>/, then destroy everything."
+        cmd_up benign 0
+        exit 0
+    fi
+    start_run benign
+    host=shrike-benign
+    wait_ready "$host"
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    local_dir="$root/target/infra/benign-$stamp"
+    mkdir -p "$local_dir"
+    echo "== copy the lab (committed files only, $(git -C "$root" rev-parse --short HEAD)) and the packages to $host"
+    # Exactly the reviewed files: nothing untracked or edited reaches the server.
+    git -C "$root" archive --format=tar HEAD labs/benign |
+        rssh "$host" 'rm -rf ~/lab && mkdir -p ~/lab/debs && tar -C ~/lab -x'
+    # shellcheck disable=SC2086 # file names without spaces
+    COPYFILE_DISABLE=1 tar -C "$debdir" -c $debs | rssh "$host" 'tar -C ~/lab/debs -x'
+    echo "== setup (about 10 minutes)"
+    rssh "$host" 'sudo ~/lab/labs/benign/setup ~/lab/debs'
+    echo "== record for $duration"
+    st=0
+    rssh "$host" "sudo ~/lab/labs/benign/record $secs /home/ops/recordings/benign-$stamp" || st=$?
+    rssh "$host" "sudo chown -R ops: /home/ops/recordings && tar -C /home/ops/recordings/benign-$stamp -c ." | tar -x -C "$local_dir"
+    python3 -I "$root/labs/benign/summarize" "$local_dir" >"$local_dir/summary.md"
+    upload "$local_dir" "recordings/benign/$stamp"
+    echo "== local copy: $local_dir (summary: $local_dir/summary.md)"
+    [ "$st" = 0 ] || die "record exited with $st: the fail-open check failed ($local_dir/failopen.txt)"
 }
 
 # --- reap -------------------------------------------------------------------
@@ -412,23 +491,24 @@ cmd_reap() {
 
 yes=0
 dry=0
-for a in "$@"; do
-    case "$a" in
+duration=30m
+duration_given=0
+args=""
+while [ $# -gt 0 ]; do
+    case "$1" in
         --yes) yes=1 ;;
         --dry-run) dry=1 ;;
+        --duration) [ $# -ge 2 ] || die "--duration needs a value"; duration="$2"; duration_given=1; shift ;;
+        --duration=*) duration="${1#--duration=}"; duration_given=1 ;;
+        -*) die "unknown option $1" ;;
+        *) args="$args $1" ;;
     esac
-done
-args=""
-for a in "$@"; do
-    case "$a" in
-        --yes|--dry-run) ;;
-        -*) die "unknown option $a" ;;
-        *) args="$args $a" ;;
-    esac
+    shift
 done
 # shellcheck disable=SC2086 # plain words
 set -- $args
 [ "$yes" = 0 ] || [ "$dry" = 0 ] || die "--yes and --dry-run exclude each other"
+[ "$duration_given" = 0 ] || [ "${1:-} ${2:-}" = "run benign" ] || die "--duration applies to 'run benign' only"
 
 case "${1:-}" in
     plan) [ $# -eq 2 ] || usage; cmd_plan "$2" ;;
