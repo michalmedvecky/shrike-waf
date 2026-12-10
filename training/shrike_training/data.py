@@ -18,12 +18,32 @@ field it belongs to:
   request-level stages (calibrate, evaluate) still score such requests
   whole.
 
-Rows are shared between fields with the same kind and value, so one row can
-get two labels. A benign label wins over an attack label: the exact window
-occurs in benign traffic, so flagging it would flag that traffic too (the
-first real run had `Accept: */*`, sent by most API clients, labelled
-`other_attack` because an LDAP fuzz list holds `*/*`). Between two attack
-classes the first one seen wins. Both are counted in the report.
+A row is one window of one (kind, decoded value): fields of the same kind
+with byte-identical values share their rows (training/README.md, "Token
+tables"), so one row can get two labels. A common substring, or a window
+inside a longer value, never does. When an attack field and a benign field
+share a value:
+
+- the row is benign if that value occurs in benign records of curated
+  benign sources (manifest `kind: benign`) in at least two distinct groups:
+  it is ordinary traffic, and flagging it would flag that traffic too (the
+  first real run had `Accept: */*`, sent by most API clients, labelled
+  `other_attack` because an LDAP fuzz list holds `*/*`);
+- otherwise the row is not trained on (label -1). Benign occurrences from
+  sources that are not curated (live `presumed_benign` traffic, honeypots)
+  never turn a curated attack label into benign: an attacker who slipped a
+  payload past the current model into such traffic would otherwise
+  unlearn that exact payload.
+
+Every such row is listed in the report (`conflicts`: kind, class, the value
+for a public source, else its SHA-256), and `train` fails when they exceed
+`MAX_CONFLICT_SHARE` of the attack rows, which points to a mislabelled
+source. Between two attack classes the first one seen wins (counted).
+
+**Leakage guard** (spec 10.4, "the pipeline enforces this by source
+name"): `load` refuses a record whose source has `split: test` in the
+manifest unless the caller is `evaluate` (`allow_test=True`), so the rule
+holds where data is consumed, not only where it was split.
 """
 
 import gzip
@@ -79,18 +99,48 @@ class Requests:
         return len(self.ids)
 
 
-def load(records_path, width, requests=False):
+MAX_CONFLICT_SHARE = 0.01
+MIN_BENIGN_GROUPS = 2
+
+
+class LeakageError(ValueError):
+    pass
+
+
+def _value_label(f):
+    """How a conflict row's value is shown: the value for a public source, else its SHA-256."""
+    import hashlib
+
+    raw = records.get_bytes(f, "decoded")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
+def load(records_path, width, manifest, requests=False, allow_test=False):
     """(table, row labels, report[, Requests]) of a records file and its token table.
 
-    Row labels: -1 for a row no labelled field uses (never trained on).
+    Row labels: -1 for a row no labelled field uses, or whose labels
+    conflict without enough benign evidence (never trained on).
     """
     table = read_table(records_path_table(records_path), width)
-    labels = np.full(len(table), -1, dtype=np.int8)
     report = {"records": 0, "attack_requests_skipped": 0, "rows_benign_and_attack": 0,
-              "rows_two_attack_classes": 0}
+              "rows_two_attack_classes": 0, "conflicts": []}
     reqs = Requests() if requests else None
+    attack = np.full(len(table), -1, dtype=np.int8)   # first attack class seen per row
+    benign = np.zeros(len(table), dtype=bool)          # any benign field uses the row
+    groups = {}                                        # row -> curated benign groups (rows with an attack label only)
+    first_field = {}                                   # row -> (record, field) of its first attack use
+    curated, public = {}, {}
+    pending = []                                       # benign rows of curated records, resolved after the pass
     for rec in records.read_jsonl_gz(records_path):
         report["records"] += 1
+        src = rec["source"]
+        if src not in curated:
+            entry = manifest.source(src)
+            if entry.get("split") == "test" and not allow_test:
+                raise LeakageError(f"{records_path}: source {src} has split test in the manifest; only evaluate "
+                                   "may read it (spec 10.4)")
+            curated[src] = entry.get("kind") == "benign"
+            public[src] = bool(entry.get("public_model"))
         if reqs is not None:
             reqs.add(rec)
         cls = CLASS_ID[rec["label"]]
@@ -99,26 +149,51 @@ def load(records_path, width, requests=False):
             report["attack_requests_skipped"] += 1
             continue
         attack_fields = set(payload or ()) if cls != BENIGN else set()
+        trusted = cls == BENIGN and curated[src]
         for i, f in enumerate(rec["fields"]):
             start, count = f["windows"]
-            want = cls if i in attack_fields else BENIGN
-            for r in range(start, start + count):
-                have = labels[r]
-                if have == -1 or have == want:
-                    labels[r] = want
-                elif want == BENIGN:
-                    labels[r] = BENIGN
-                    report["rows_benign_and_attack"] += 1
-                elif have == BENIGN:
-                    report["rows_benign_and_attack"] += 1
-                else:
-                    report["rows_two_attack_classes"] += 1
+            if i in attack_fields:
+                for r in range(start, start + count):
+                    if attack[r] == -1:
+                        attack[r] = cls
+                        first_field[r] = (rec, f)
+                    elif attack[r] != cls:
+                        report["rows_two_attack_classes"] += 1
+            else:
+                benign[start:start + count] = True
+                if trusted and count:
+                    pending.append((start, count, rec.get("group", rec["id"])))
+    for start, count, group in pending:
+        for r in range(start, start + count):
+            if attack[r] != -1:
+                groups.setdefault(r, set()).add(group)
+    labels = np.where(attack >= 0, attack, np.where(benign, BENIGN, -1)).astype(np.int8)
+    for r in np.flatnonzero((attack >= 0) & benign):
+        n = len(groups.get(int(r), ()))
+        resolved = "benign" if n >= MIN_BENIGN_GROUPS else "not trained"
+        labels[r] = BENIGN if n >= MIN_BENIGN_GROUPS else -1
+        rec, f = first_field[int(r)]
+        raw, digest = _value_label(f)
+        report["conflicts"].append({
+            "row": int(r), "kind": f["kind"], "class": CLASSES[int(attack[r])], "curated_benign_groups": n,
+            "resolved": resolved,
+            **({"value": raw.decode("utf-8", "replace")[:120]} if public[rec["source"]] else {"sha256": digest})})
+    report["rows_benign_and_attack"] = len(report["conflicts"])
     used = labels >= 0
     report["rows"] = int(len(table))
     report["rows_labelled"] = int(used.sum())
+    report["rows_attack"] = int((attack >= 0).sum())
     report["rows_per_class"] = {c: int((labels == i).sum()) for i, c in enumerate(CLASSES)}
     out = (table, labels, report)
     return out + (reqs,) if requests else out
+
+
+def check_conflicts(report, name):
+    """Fails when conflicting rows exceed MAX_CONFLICT_SHARE of the attack rows (a mislabelled source)."""
+    n, attack_rows = len(report["conflicts"]), report["rows_attack"]
+    if attack_rows and n > MAX_CONFLICT_SHARE * attack_rows:
+        raise ValueError(f"{name}: {n} rows are both attack and benign, more than {MAX_CONFLICT_SHARE:.0%} of "
+                         f"{attack_rows} attack rows; a source is probably mislabelled (see the report's conflicts)")
 
 
 def request_scores(row_scores, reqs, max_windows=32):
@@ -127,6 +202,9 @@ def request_scores(row_scores, reqs, max_windows=32):
     The engine scores at most max_windows windows per request (spec 9.1)
     and raises a request over the budget to the detect threshold; `partial`
     marks those requests (none on the data so far, issue #102 point 4).
+    A partial request counts as a detection, never as a block: the engine
+    blocks only when the scored windows reach the block threshold
+    (`engine-ml` `decide`), so block-level numbers use `scores` alone.
     """
     scores = np.zeros(len(reqs), dtype=np.float64)
     partial = np.zeros(len(reqs), dtype=bool)

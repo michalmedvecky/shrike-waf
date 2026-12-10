@@ -11,9 +11,16 @@ for the validation numbers it logs. Writes `WORK/train/`:
 - `stage.json` with the report: data counts, hyperparameters, seed, device,
   library versions and timings.
 
-The model trained is the last epoch's: validation is logged, never used to
-pick an epoch, so its attacks stay an honest check of the later stages.
-Window labels come from `data.load` (issue #102).
+The model exported is the last epoch's: validation is logged, not used to
+pick an epoch, which keeps a first model free of selection bias. Spec 10.4
+forbids model selection on test, not on validation: early stopping on
+validation loss is allowed and planned, best with a validation split more
+independent of training (held-out groups or applications); never on test.
+Window labels come from `data.load` (issue #102); `train` fails when rows
+that are both attack and benign exceed `data.MAX_CONFLICT_SHARE`.
+
+- `check.npz`: PyTorch's probabilities for 32 validation windows, which
+  `export` checks the float graph against.
 
 Batches are drawn per epoch with fixed class proportions: half benign, half
 attacks, the attack half shared between the classes in proportion to the
@@ -68,8 +75,9 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     hp.update({k: v for k, v in {"epochs": epochs, "batch_size": batch_size, "lr": lr}.items() if v is not None})
 
     t0 = time.monotonic()
-    table, labels, train_rep = data.load(work / "augment" / "train.jsonl.gz", width)
-    vtable, vlabels, val_rep = data.load(work / "split" / "validation.jsonl.gz", width)
+    table, labels, train_rep = data.load(work / "augment" / "train.jsonl.gz", width, manifest)
+    data.check_conflicts(train_rep, "augment/train.jsonl.gz")
+    vtable, vlabels, val_rep = data.load(work / "split" / "validation.jsonl.gz", width, manifest)
     rows = np.flatnonzero(labels >= 0)
     if rows.size == 0:
         raise ValueError("no labelled training windows in augment/train.jsonl.gz")
@@ -136,6 +144,10 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     # Batch normalisation folded in, as NumPy arrays: what export reads, so
     # the later stages need no PyTorch.
     np.savez(out / "weights.npz", **M.folded_weights(state))
+    check_tokens = (vtable[vrows[:32]] if len(vrows) else table[rows[:32]]).astype(np.int64)
+    with torch.no_grad():
+        check_probs = net.cpu()(torch.from_numpy(check_tokens)).numpy()
+    np.savez(out / "check.npz", tokens=check_tokens, probabilities=check_probs)
     (out / "config.json").write_text(data.dumps(M.config()), encoding="utf-8")
     with open(out / "log.jsonl", "w", encoding="utf-8") as f:
         for e in log_lines:

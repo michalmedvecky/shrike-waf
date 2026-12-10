@@ -141,27 +141,90 @@ class Tiny(unittest.TestCase):
             export.run(self.manifest, other, log=lambda *_: None)
 
 
-class Units(unittest.TestCase):
-    def test_benign_wins_a_shared_row(self):
-        # Row 0 is a benign request's field and also a payload field (as `Accept: */*`
-        # and an LDAP fuzz value were); row 1 only a payload; record 3 an attack request.
-        def field(start, count):
-            return {"kind": "header", "name": "Accept", "decoded": "x", "windows": [start, count]}
+class _Manifest:
+    """The few manifest fields data.load reads."""
 
-        recs = [
-            {"id": "a", "label": "other_attack", "source": "s", "payload_fields": [0], "fields": [field(0, 1)]},
-            {"id": "b", "label": "benign", "source": "s", "payload_fields": None, "fields": [field(0, 1)]},
-            {"id": "c", "label": "sqli", "source": "s", "payload_fields": [0], "fields": [field(1, 1)]},
-            {"id": "d", "label": "xss", "source": "s", "payload_fields": None, "fields": [field(1, 1)]},
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = pathlib.Path(tmp) / "t.jsonl.gz"
-            records.write_jsonl_gz(path, recs)
-            data.records_path_table(path).write_bytes(gzip.compress(bytes(2 * 2 * 3)))
-            _table, labels, report = data.load(path, 3)
-        self.assertEqual(labels.tolist(), [data.BENIGN, data.CLASS_ID["sqli"]])
-        self.assertEqual(report["rows_benign_and_attack"], 1)
+    SOURCES = {"lab": {"kind": "benign", "split": "auto", "public_model": True},
+               "live": {"kind": "mixed", "split": "auto", "public_model": False},
+               "payloads": {"kind": "attack", "split": "auto", "public_model": True},
+               "held-out": {"kind": "benign", "split": "test", "public_model": True}}
+
+    def source(self, name):
+        return self.SOURCES[name]
+
+
+def _field(start, count, value="x"):
+    return {"kind": "header", "name": "Accept", "decoded": value, "windows": [start, count]}
+
+
+def _load(recs, rows, **kw):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "t.jsonl.gz"
+        records.write_jsonl_gz(path, recs)
+        data.records_path_table(path).write_bytes(gzip.compress(bytes(2 * rows * 3)))
+        return data.load(path, 3, _Manifest(), **kw)
+
+
+class Units(unittest.TestCase):
+    def test_shared_rows_need_curated_benign_groups(self):
+        # Row 0: a payload value also in two groups of a curated benign source (as `Accept: */*`
+        # was): benign. Row 1: also benign in one curated group only: not trained. Row 2: also
+        # in many groups of an uncurated source (live traffic): not trained. Row 3: a payload only.
+        def benign(i, src, group, row):
+            return {"id": f"b{i}", "label": "benign", "source": src, "group": group, "payload_fields": None,
+                    "fields": [_field(row, 1, f"v{row}")]}
+
+        recs = [{"id": f"a{r}", "label": "other_attack", "source": "payloads", "group": "p",
+                 "payload_fields": [0], "fields": [_field(r, 1, f"v{r}")]} for r in range(4)]
+        recs += [benign(0, "lab", "g1", 0), benign(1, "lab", "g2", 0), benign(2, "lab", "g1", 1)]
+        recs += [benign(10 + i, "live", f"h{i}", 2) for i in range(5)]
+        recs.append({"id": "req", "label": "xss", "source": "payloads", "group": "p", "payload_fields": None,
+                     "fields": [_field(3, 1, "v3")]})
+        _table, labels, report = _load(recs, 4)
+        attack = data.CLASS_ID["other_attack"]
+        self.assertEqual(labels.tolist(), [data.BENIGN, -1, -1, attack])
         self.assertEqual(report["attack_requests_skipped"], 1)
+        self.assertEqual([(c["row"], c["resolved"], c["curated_benign_groups"]) for c in report["conflicts"]],
+                         [(0, "benign", 2), (1, "not trained", 1), (2, "not trained", 0)])
+        self.assertEqual(report["conflicts"][0]["value"], "v0")  # a public source: the value itself
+        with self.assertRaises(ValueError):  # 3 conflicts of 4 attack rows: a mislabelled source
+            data.check_conflicts(report, "t")
+
+    def test_load_refuses_test_sources_outside_evaluate(self):
+        recs = [{"id": "t", "label": "benign", "source": "held-out", "group": "g", "payload_fields": None,
+                 "fields": [_field(0, 1)]}]
+        with self.assertRaises(data.LeakageError):
+            _load(recs, 1)
+        _table, labels, _report = _load(recs, 1, allow_test=True)
+        self.assertEqual(labels.tolist(), [data.BENIGN])
+
+    def test_graph_matches_pytorch(self):
+        # The hand-written ONNX graph against PyTorch on random weights and batch statistics.
+        import numpy as np
+
+        torch.manual_seed(0)
+        net = M.torch_model()
+        for m in net.modules():
+            if isinstance(m, torch.nn.BatchNorm1d):
+                m.running_mean.uniform_(-0.5, 0.5)
+                m.running_var.uniform_(0.5, 2.0)
+                m.weight.data.uniform_(0.5, 1.5)
+                m.bias.data.uniform_(-0.2, 0.2)
+        net.eval()
+        rng = np.random.default_rng(1)
+        tokens = np.full((64, M.SEQUENCE), M.PADDING, np.int64)
+        for i in range(64):
+            n = int(rng.integers(1, M.SEQUENCE))
+            tokens[i, 0] = 256 + rng.integers(0, 14)
+            tokens[i, 1:1 + n] = rng.integers(0, 256, n)
+        with torch.no_grad():
+            ref = net(torch.from_numpy(tokens)).numpy()
+        w = M.folded_weights(net.state_dict())
+        for quantised, tolerance in ((False, 1e-5), (True, 5e-3)):
+            s = onnxruntime.InferenceSession(M.onnx_model(w, quantised=quantised).SerializeToString(),
+                                             providers=["CPUExecutionProvider"])
+            got = s.run(["probabilities"], {"tokens": tokens})[0]
+            self.assertLess(float(np.abs(got - ref).max()), tolerance, f"quantised={quantised}")
 
     def test_threshold_at_fpr(self):
         scores = [i / 100 for i in range(100)]
@@ -192,7 +255,10 @@ class Units(unittest.TestCase):
         rows[33] = 0.9  # beyond the 32-window budget of request a
         s, partial = data.request_scores(rows, reqs)
         self.assertEqual(list(partial), [True, False])
-        self.assertEqual(s[0], 0.0)
+        self.assertEqual(s[0], 0.0)  # a partial request is not a block: its score stays its scored windows'
+        _t, det, _nb, _na = export.detection_at_medium_block(
+            np.array([0.0, 0.0]), partial, np.array([data.CLASS_ID["sqli"], 0]), np.array([True, True]))
+        self.assertEqual(det, 0.0)
 
     def test_quantise_roundtrip(self):
         import numpy as np

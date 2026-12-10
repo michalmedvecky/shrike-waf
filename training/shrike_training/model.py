@@ -15,7 +15,9 @@ The ONNX graph is written here node by node with `onnx.helper` rather than
 by `torch.onnx.export`: the graph is small, its opset, IR version and node
 set are then exactly what C6 allows (opset 17, default domain only, no
 functions, no control flow), and the bytes do not depend on the exporter's
-version. `onnx_model` checks that the graph reproduces the PyTorch model.
+version. `onnx_model` runs the ONNX checker; that the graph reproduces the
+PyTorch model is checked by a test on random weights (tests-pipeline,
+`test_graph_matches_pytorch`) and by `export` on the trained weights.
 
 Quantisation (spec 9.2 "8-bit quantised", C6): the weights of every `Conv`
 and `MatMul` and the embedding table are stored as int8, symmetric, one

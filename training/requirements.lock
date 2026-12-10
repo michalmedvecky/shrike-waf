@@ -21,8 +21,9 @@
 #
 # - PyTorch: the CPU build from PyTorch's own index on Linux (CI and the
 #   CPU-only tiny run, spec 10.1), the PyPI build on macOS. GPU training on
-#   the DGX Spark uses NVIDIA's PyTorch container instead (training/README.md,
-#   "Training on the DGX Spark").
+#   the DGX Spark uses requirements-gpu.lock: the same versions with PyTorch's
+#   CUDA build (training/README.md, "Training on the DGX Spark"); the two
+#   change together, and tests-pipeline/test_locks.py checks it.
 # - onnxruntime 1.31.0 is the ONNX Runtime the engine loads (contract C6,
 #   crates/engine-ml/README.md); the two change together.
 # - onnx builds and checks the exported graph and its quantisation.

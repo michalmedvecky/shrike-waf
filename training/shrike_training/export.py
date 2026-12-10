@@ -17,11 +17,21 @@
 **Quantisation check** (spec 10.2: at most 0.5 percentage points of
 detection at the medium block threshold). Both models score the validation
 split at request level as the engine aggregates (highest window over the
-first 32 windows of a request, `data.request_scores`). For each model the
-medium block threshold is fitted on its own benign validation scores (spec
-9.4: 0.01%), and detection is the share of validation attacks at or above
-it. The loss is float detection minus quantised detection; above 0.005
-the stage fails. Attack values the prefilter clears have no windows and
+first 32 windows of a request, `data.request_scores`). The medium block
+threshold is fitted on the float model's benign validation scores (spec
+9.4: 0.01%), and both models are measured at that one threshold, the same
+operating point: the loss is float detection minus quantised detection
+there; above 0.005 the stage fails. (With about 12,000 benign requests a
+threshold fitted on each model's own scores sits just above its top one or
+two benign requests, so it would mostly measure how those moved; it is
+reported, not gated.) A request over the window budget is never a block
+(`data.request_scores`).
+
+**Trained weights** (`check_reproduces_training`): `train` saves the
+probabilities PyTorch gives for 32 validation windows (`train/check.npz`);
+the float graph must reproduce them within `TRAIN_CHECK_TOLERANCE`, which
+ties the exported graph to the weights that were trained (a test also
+compares the graph with PyTorch on random weights). Attack values the prefilter clears have no windows and
 are left out of both (issue #102 point 2). This runs before `calibrate`,
 which replays the exported model through the Rust engine; the bundle's
 `quantisation_detection_loss` is this number.
@@ -111,14 +121,14 @@ def detection_at_medium_block(scores, partial, labels, has_windows):
     benign = (labels == data.BENIGN)
     attack = (~benign) & has_windows
     t, _allowed, _ok = data.threshold_at_fpr(scores[benign], data.TARGET_RATES["medium"]["block"])
-    hit = (scores >= t) | partial
+    hit = scores >= t  # a partial request is raised to detect, not to block
     det = float(hit[attack].mean()) if attack.any() else None
     return t, det, int(benign.sum()), int(attack.sum())
 
 
-def quantisation_check(float_bytes, quant_bytes, work, width):
+def quantisation_check(float_bytes, quant_bytes, work, width, manifest):
     path = work / "split" / "validation.jsonl.gz"
-    table, _labels, _rep, reqs = data.load(path, width, requests=True)
+    table, _labels, _rep, reqs = data.load(path, width, manifest, requests=True)
     labels = np.array(reqs.label, dtype=np.int64)
     has_windows = np.array([bool(r) for r in reqs.refs])
     out = {}
@@ -130,17 +140,19 @@ def quantisation_check(float_bytes, quant_bytes, work, width):
         out[name] = {"medium_block_threshold": t, "detection": det}
     out["benign_requests"], out["attack_requests"] = nb, na
     out["attack_values_cleared_by_prefilter"] = int(((labels != data.BENIGN) & ~has_windows).sum())
-    # Also both at the float model's threshold: the same operating point.
+    # The gate: both models at the float model's threshold, the same operating point.
     t = out["float"]["medium_block_threshold"]
     attack = (labels != data.BENIGN) & has_windows
     if attack.any():
-        s, p = scores["quantised"]
-        out["quantised_at_float_threshold"] = float(((s >= t) | p)[attack].mean())
+        s, _p = scores["quantised"]
+        out["quantised_at_float_threshold"] = float((s >= t)[attack].mean())
     if out["float"]["detection"] is None:
         out["loss"] = 0.0
         out["note"] = "no validation attacks with windows: the loss cannot be measured and is recorded as 0"
     else:
-        out["loss"] = out["float"]["detection"] - out["quantised"]["detection"]
+        out["loss"] = out["float"]["detection"] - out["quantised_at_float_threshold"]
+        out["loss_at_own_thresholds"] = out["float"]["detection"] - out["quantised"]["detection"]
+    out["gated_on"] = "both models at the float model's medium block threshold"
     out["max_loss"] = MAX_QUANTISATION_LOSS
     out["passed"] = out["loss"] <= MAX_QUANTISATION_LOSS
     return out
@@ -201,10 +213,9 @@ def golden_vectors(model_bytes, values, kinds):
     """vectors.jsonl records: each value at a kind (round robin), probabilities one window per call."""
     import shrike_core
 
-    ort = _runtime()
+    _runtime()
     s = bundlecheck.session(model_bytes)
-    assert ort is not None
-    out, total = [], 0
+    out, total, dropped = [], 0, 0
     for n, (label, value) in enumerate(values):
         kind = kinds[n % len(kinds)]
         windows = []
@@ -212,11 +223,26 @@ def golden_vectors(model_bytes, values, kinds):
             p = s.run(["probabilities"], {"tokens": np.array([seq], dtype=np.int64)})[0][0]
             windows.append([float(np.format_float_positional(np.float32(x), unique=True, trim="-")) for x in p])
         if total + len(windows) > MAX_TOTAL_WINDOWS:
+            dropped = len(values) - n
             break
         total += len(windows)
         out.append({"id": f"{label}-{n:04d}", "kind": kind, "label": label,
                     "value_base64": base64.b64encode(value).decode(), "windows": windows})
+    if dropped:
+        print(f"export: {dropped} golden values left out, the set reached {MAX_TOTAL_WINDOWS} windows")
     return out
+
+
+TRAIN_CHECK_TOLERANCE = 1e-4
+
+
+def check_reproduces_training(float_bytes, work):
+    """The largest difference between the float graph and PyTorch's probabilities saved by `train`."""
+    with np.load(work / "train" / "check.npz") as z:
+        tokens, probs = z["tokens"], z["probabilities"]
+    s = _runtime().InferenceSession(float_bytes, providers=["CPUExecutionProvider"])
+    got = s.run(["probabilities"], {"tokens": tokens.astype(np.int64)})[0]
+    return float(np.abs(got.astype(np.float64) - probs.astype(np.float64)).max())
 
 
 def coverage_errors(vectors, kinds):
@@ -294,9 +320,14 @@ def run(manifest, work, log=print):
     if len(quant_bytes) > bundlecheck.MAX_FILE_BYTES[1]:
         raise StageError(f"model.onnx is {len(quant_bytes)} bytes, C6 allows {bundlecheck.MAX_FILE_BYTES[1]}")
 
-    quant = quantisation_check(float_bytes, quant_bytes, work, width)
+    train_diff = check_reproduces_training(float_bytes, work)
+    if train_diff > TRAIN_CHECK_TOLERANCE:
+        raise StageError(f"the float graph differs from the trained PyTorch model by {train_diff:.3g} on the "
+                         f"windows train saved, at most {TRAIN_CHECK_TOLERANCE} is allowed")
+
+    quant = quantisation_check(float_bytes, quant_bytes, work, width, manifest)
     log(f"export: quantisation loss {quant['loss']:.4f} (float {quant['float']['detection']}, "
-        f"quantised {quant['quantised']['detection']})")
+        f"quantised {quant.get('quantised_at_float_threshold')} at the float threshold)")
     if not quant["passed"]:
         raise StageError(f"quantisation costs {quant['loss']:.4f} detection at the medium block threshold, "
                          f"at most {MAX_QUANTISATION_LOSS} is allowed (spec 10.2)")
@@ -321,6 +352,7 @@ def run(manifest, work, log=print):
         "parameters": n_params,
         "model_bytes": len(quant_bytes),
         "quantisation": quant,
+        "graph_vs_training_max_difference": train_diff,
         "vectors": {"records": len(vectors), "with_windows": sum(1 for v in vectors if v["windows"]),
                     "windows": sum(len(v["windows"]) for v in vectors),
                     "per_class": {c: sum(1 for v in vectors if v["label"] == c) for c in data.CLASSES}},

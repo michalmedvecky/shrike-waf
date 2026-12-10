@@ -379,11 +379,22 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
     its class and every other field benign; an attack request without
     `payload_fields` (the attack lab) is left out of window-level training
     and counted (`attack_requests_skipped`), because which field holds the
-    attack is not known. A row shared by an attack field and a benign field
-    is labelled benign (counted, `rows_benign_and_attack`): that exact window
-    occurs in benign traffic, so flagging it would flag that traffic too.
-    The request-level stages still score
-    attack requests whole.
+    attack is not known. The request-level stages still score attack
+    requests whole.
+  - **Shared rows:** a row is one window of one (kind, byte-identical
+    value), so a payload field and a benign field share rows only when
+    their values are identical (never for a substring). Such a row is
+    benign when the value occurs in benign records of curated benign
+    sources (manifest `kind: benign`) in at least two groups (as
+    `Accept: */*` does); otherwise it is not trained on. Benign occurrences
+    from other sources (live `presumed_benign` traffic, honeypots) never
+    turn a curated attack label into benign, which closes a poisoning path.
+    Every such row is listed in the train report (`conflicts`: kind, class,
+    the value or, for a source that is not public, its SHA-256), and `train`
+    fails when they exceed 1% of the attack rows (a mislabelled source).
+  - **Leakage guard** (spec 10.4): `data.load`, which every stage uses to
+    read records, refuses a record whose source has `split: test` unless
+    the caller is `evaluate`.
   - **Sampling:** each epoch draws as many windows as there are labelled
     rows: half benign, half attacks, the attack half shared between the
     classes by the square root of their sizes.
@@ -394,21 +405,34 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
     the `bundle` stage on.
   - **Experiment tracker:** `WORK/train/log.jsonl`, one line per epoch
     (loss, validation loss, window-level rates at 0.5). A local file, so
-    nothing about the data leaves the machine. Validation is logged, never
-    used to pick an epoch: the last epoch's model is the one exported.
+    nothing about the data leaves the machine. Validation is logged, not
+    used to pick an epoch: the last epoch's model is the one exported,
+    which keeps a first model free of selection bias. Early stopping on
+    validation loss is allowed by spec 10.4 and planned, best with a
+    validation split more independent of training; never on test.
+  - `WORK/train/check.npz`: PyTorch's probabilities for 32 validation
+    windows, for `export` to check.
 - **`export`** (`export.py`, `model.py`). The ONNX graph is written node by
   node (`onnx.helper`), not by `torch.onnx.export`: opset 17, IR version 8,
-  default domain only, no control flow, and the graph is checked against
-  the PyTorch model. Batch normalisation is folded into the convolutions.
+  default domain only, no control flow. Batch normalisation is folded into
+  the convolutions. **The graph against PyTorch:** a test compares it with
+  the PyTorch model on random weights and batch statistics (float within
+  1e-5, int8 within 5e-3), and `export` checks that the float graph
+  reproduces the probabilities `train` saved for the trained weights
+  (`check.npz`, within 1e-4).
   **Quantisation:** the weights of every `Conv` and `MatMul` and the
   embedding table are int8, symmetric, per output channel, dequantised in
   the graph by `DequantizeLinear` (the QDQ form, C6); activations stay
   float, which C6 allows, so the outputs agree closely between x86-64 and
   ARM64. **Quantisation check** (spec 10.2): float and quantised models
-  score the validation split at request level; each gets its medium block
-  threshold (0.01% of benign validation requests) and the share of
-  validation attacks at or above it; the stage fails if quantisation costs
-  more than 0.5 percentage points. **Golden vectors:** synthetic values
+  score the validation split at request level; the medium block threshold
+  is fitted on the float model (0.01% of benign validation requests), both
+  models are measured at it, and the stage fails if quantisation costs
+  more than 0.5 percentage points of detection there. (Thresholds fitted
+  on each model's own scores are reported too, not gated: on about 12,000
+  benign requests they sit just above the top one or two.) A request over
+  the window budget counts as a detection, never as a block, as in the
+  engine. **Golden vectors:** synthetic values
   from a fixed seed that cover every C6 requirement, plus up to 20 real
   decoded values per class from the train and validation splits (only
   sources allowed for the line, never live traffic, C6 B9); expected
@@ -416,8 +440,15 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   runs the golden check (`bundlecheck.golden`) on its own machine and
   records the architecture.
 - **`verify-vectors`**: the golden check of the exported files on another
-  machine; writes `WORK/verify/<arch>.json`. `bundle` needs a pass on
-  x86-64 and on aarch64 (C6, "Both architectures").
+  machine; writes `WORK/verify/<arch>.json` with the CPU flags. A pass is
+  needed on x86-64 and on aarch64 (C6, "Both architectures": any x86-64
+  CPU, since ONNX Runtime cannot switch its VNNI kernels off and a
+  weight-only quantised model runs no integer kernel).
+- **Lock files:** `tests-pipeline/test_locks.py` checks that both lock
+  files pin the same versions and that ONNX Runtime 1.31.0 is the same
+  everywhere it is pinned (the locks, `export.ORT_VERSION`,
+  `crates/engine-ml/build.rs`, `scripts/fetch-onnxruntime`, the bundle
+  fixtures' lock).
 - **`bundlecheck.py`** is the Python twin of the engine's loader
   (`crates/engine-ml/src/bundle/`): the same checks in the same order with
   the same error codes. `tests-pipeline/test_bundlecheck.py` runs it on
