@@ -274,7 +274,7 @@ timed() {
     out="$(curl -s -o /dev/null -m 10 -w '%{http_code} %{time_total}' -H "Host: blog.$domain" http://127.0.0.1/)" ||
         die "blog did not answer ($1)"
     code="${out% *}"
-    [ "$code" -ge 200 ] && [ "$code" -lt 500 ] || die "blog answered $code ($1)"
+    if [ "$code" -lt 200 ] || [ "$code" -ge 500 ]; then die "blog answered $code ($1)"; fi
     echo "${out#* }"
 }
 base=0
