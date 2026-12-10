@@ -44,6 +44,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # ONNX Runtime for engine-ml: the ort-sys build script downloads it,
+      # checks it against the SHA-256 pinned in ort-sys and keeps it here
+      # (crates/engine-ml/README.md, "ONNX Runtime").
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ort.pyke.io
+          key: ort-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ort-${{ runner.os }}-${{ runner.arch }}-
       - run: scripts/check lint
       - run: scripts/check test
       - run: scripts/check events-full-disk
@@ -278,6 +286,10 @@ jobs:
           workspaces: bindings/python
       - run: python3 -m pip install --require-hashes --only-binary ':all:' -r training/requirements.lock
       - run: scripts/check pipeline
+      # The model bundle fixture's golden vectors match ONNX Runtime
+      # (testdata/model-bundle/README.md).
+      - run: python3 -m pip install --require-hashes --only-binary ':all:' -r testdata/model-bundle/requirements.lock
+      - run: scripts/check model-vectors
 
   infra:
     # OpenTofu of infra/hetzner: format and validate only. No credentials,

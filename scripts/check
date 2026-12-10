@@ -6,6 +6,9 @@
 #        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
 #        scripts/check pipeline   (training pipeline end to end on fixtures; needs
 #                                  Python 3.10 or later with training/requirements.lock)
+#        scripts/check model-vectors (model bundle fixture vectors match ONNX Runtime;
+#                                  needs Python 3.10 or later with
+#                                  testdata/model-bundle/requirements.lock)
 #        scripts/check infra      (OpenTofu of infra/hetzner and its honeypot; needs tofu)
 #        scripts/check clients    (generated admin API clients are current; needs Go)
 #        scripts/check go         (controlplane/: vet, tests, contract suite
@@ -163,6 +166,22 @@ golden() {
         echo "testdata/windowing differs from generate.py output: run python3 testdata/windowing/generate.py" >&2
         exit 1
     fi
+    # The same for the model bundle fixtures (testdata/model-bundle/README.md):
+    # the model, the valid bundle and every invalid one, from vectors.jsonl.
+    python3 -B testdata/model-bundle/generate.py "$tmp/model-bundle" >/dev/null
+    for f in model.onnx cases.json valid invalid; do
+        if ! diff -r "$tmp/model-bundle/$f" "testdata/model-bundle/$f" >/dev/null; then
+            echo "testdata/model-bundle/$f differs from generate.py output: run python3 testdata/model-bundle/generate.py" >&2
+            exit 1
+        fi
+    done
+}
+model_vectors() {
+    # The fixture bundle's golden vectors (testdata/model-bundle/vectors.jsonl)
+    # are what ONNX Runtime computes from the fixture model, within 1e-5.
+    # Needs Python 3.10 or later with testdata/model-bundle/requirements.lock.
+    build_shrike_core
+    PYTHONPATH="$PYTMP" python3 -B testdata/model-bundle/vectors.py --check
 }
 
 manifest() {
@@ -483,7 +502,7 @@ fuzz_cmin() {
 
 usage() {
     echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]" >&2
-    echo "       scripts/check openapi|manifest|pipeline|infra|clients|go" >&2
+    echo "       scripts/check openapi|manifest|pipeline|model-vectors|infra|clients|go" >&2
     echo "       scripts/check contract URL [go test arguments]" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
@@ -508,6 +527,7 @@ case "${1:-all}" in
     openapi) openapi ;;
     manifest) manifest ;;
     pipeline) pipeline ;;
+    model-vectors) model_vectors ;;
     infra) infra ;;
     clients) clients ;;
     go) go_ ;;

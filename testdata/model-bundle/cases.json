@@ -1,0 +1,414 @@
+{
+ "classes-order": {
+  "code": "bundle.classes",
+  "description": "xss and sqli swapped"
+ },
+ "format-2": {
+  "code": "bundle.format",
+  "description": "format 2"
+ },
+ "golden-cleared": {
+  "code": "bundle.golden",
+  "description": "a value the prefilter clears with expected windows"
+ },
+ "golden-kind": {
+  "code": "bundle.golden",
+  "description": "a record whose kind (class token) was changed"
+ },
+ "golden-off-tolerance": {
+  "code": "bundle.golden",
+  "description": "one probability 0.03 off"
+ },
+ "golden-window-count": {
+  "code": "bundle.golden",
+  "description": "a record with one window too few"
+ },
+ "manifest-array": {
+  "code": "bundle.manifest",
+  "description": "manifest.json is an array"
+ },
+ "manifest-bad-commit": {
+  "code": "bundle.manifest",
+  "description": "source_commit is 39 digits"
+ },
+ "manifest-bad-line": {
+  "code": "bundle.manifest",
+  "description": "line is neither public nor private"
+ },
+ "manifest-bad-name": {
+  "code": "bundle.manifest",
+  "description": "name is not an RFC 1123 label"
+ },
+ "manifest-bad-sha": {
+  "code": "bundle.manifest",
+  "description": "training_data_manifest_sha256 is not lowercase hex"
+ },
+ "manifest-bad-version": {
+  "code": "bundle.manifest",
+  "description": "version is not MAJOR.MINOR.PATCH"
+ },
+ "manifest-bom": {
+  "code": "bundle.manifest",
+  "description": "manifest.json starts with a byte order mark"
+ },
+ "manifest-duplicate-evaluation": {
+  "code": "bundle.manifest",
+  "description": "key note twice in evaluation"
+ },
+ "manifest-duplicate-location-classes": {
+  "code": "bundle.manifest",
+  "description": "key path twice in location_classes"
+ },
+ "manifest-duplicate-top": {
+  "code": "bundle.manifest",
+  "description": "key name twice at the top level"
+ },
+ "manifest-format-string": {
+  "code": "bundle.manifest",
+  "description": "format is a string"
+ },
+ "manifest-gates-string": {
+  "code": "bundle.manifest",
+  "description": "evaluation.gates_passed is not a boolean"
+ },
+ "manifest-leading-zero-version": {
+  "code": "bundle.manifest",
+  "description": "version has a leading zero"
+ },
+ "manifest-licence-empty": {
+  "code": "bundle.manifest",
+  "description": "licence is empty"
+ },
+ "manifest-location-class-range": {
+  "code": "bundle.manifest",
+  "description": "a location class above 15"
+ },
+ "manifest-location-class-type": {
+  "code": "bundle.manifest",
+  "description": "a location class is a string"
+ },
+ "manifest-missing-evaluation-key": {
+  "code": "bundle.manifest",
+  "description": "evaluation.gates_passed missing"
+ },
+ "manifest-missing-key": {
+  "code": "bundle.manifest",
+  "description": "licence missing"
+ },
+ "manifest-normaliser-zero": {
+  "code": "bundle.manifest",
+  "description": "normaliser_version is below 1"
+ },
+ "manifest-not-json": {
+  "code": "bundle.manifest",
+  "description": "manifest.json is not JSON"
+ },
+ "manifest-not-utf8": {
+  "code": "bundle.manifest",
+  "description": "manifest.json is not UTF-8"
+ },
+ "manifest-parameters-zero": {
+  "code": "bundle.manifest",
+  "description": "parameters is 0"
+ },
+ "manifest-per-class-unknown": {
+  "code": "bundle.manifest",
+  "description": "detection_rate_per_class names the benign class"
+ },
+ "manifest-previous-bad": {
+  "code": "bundle.manifest",
+  "description": "evaluation.previous lacks detection_rate_delta"
+ },
+ "manifest-rate-range": {
+  "code": "bundle.manifest",
+  "description": "evaluation.detection_rate above 1"
+ },
+ "manifest-threshold-missing": {
+  "code": "bundle.manifest",
+  "description": "thresholds.high missing"
+ },
+ "manifest-threshold-negative": {
+  "code": "bundle.manifest",
+  "description": "a threshold below 0"
+ },
+ "manifest-threshold-range": {
+  "code": "bundle.manifest",
+  "description": "a threshold above 1"
+ },
+ "manifest-unknown-key": {
+  "code": "bundle.manifest",
+  "description": "an unknown top-level key"
+ },
+ "manifest-unknown-window-key": {
+  "code": "bundle.manifest",
+  "description": "an unknown key in window"
+ },
+ "model-card-empty": {
+  "code": "bundle.model_card",
+  "description": "MODEL_CARD.md is empty"
+ },
+ "model-card-not-utf8": {
+  "code": "bundle.model_card",
+  "description": "MODEL_CARD.md is not UTF-8"
+ },
+ "model-domain-ms": {
+  "code": "bundle.model",
+  "description": "opset import com.microsoft"
+ },
+ "model-empty": {
+  "code": "bundle.model",
+  "description": "model.onnx is empty"
+ },
+ "model-external-data": {
+  "code": "bundle.model",
+  "description": "an initializer with external data"
+ },
+ "model-function": {
+  "code": "bundle.model",
+  "description": "a local function"
+ },
+ "model-garbage": {
+  "code": "bundle.model",
+  "description": "model.onnx is not a protobuf"
+ },
+ "model-if-node": {
+  "code": "bundle.model",
+  "description": "an If node"
+ },
+ "model-input-fixed-batch": {
+  "code": "bundle.model",
+  "description": "batch dimension fixed to 1"
+ },
+ "model-input-name": {
+  "code": "bundle.model",
+  "description": "the input is named input_ids"
+ },
+ "model-input-shape": {
+  "code": "bundle.model",
+  "description": "the input has 256 columns"
+ },
+ "model-input-type": {
+  "code": "bundle.model",
+  "description": "the input is float"
+ },
+ "model-invalid-graph": {
+  "code": "bundle.model",
+  "description": "a node reads a value nothing produces"
+ },
+ "model-ir-7": {
+  "code": "bundle.model",
+  "description": "IR version 7"
+ },
+ "model-loop-node": {
+  "code": "bundle.model",
+  "description": "a Loop node"
+ },
+ "model-node-domain": {
+  "code": "bundle.model",
+  "description": "a node in domain com.microsoft"
+ },
+ "model-opset-16": {
+  "code": "bundle.model",
+  "description": "opset 16"
+ },
+ "model-opset-22": {
+  "code": "bundle.model",
+  "description": "opset 22"
+ },
+ "model-output-shape": {
+  "code": "bundle.model",
+  "description": "the output has 7 columns"
+ },
+ "model-two-inputs": {
+  "code": "bundle.model",
+  "description": "two inputs"
+ },
+ "model-two-opsets": {
+  "code": "bundle.model",
+  "description": "two opset imports"
+ },
+ "normaliser-version": {
+  "code": "bundle.normaliser_version",
+  "description": "trained with an older normaliser"
+ },
+ "prefilter-version": {
+  "code": "bundle.prefilter_version",
+  "description": "a newer prefilter version"
+ },
+ "size-model-card": {
+  "code": "bundle.size",
+  "description": "MODEL_CARD.md is one byte over 256 KiB"
+ },
+ "tar-base256-size": {
+  "code": "bundle.tar",
+  "description": "a GNU base-256 size field"
+ },
+ "tar-checksum": {
+  "code": "bundle.tar",
+  "description": "a wrong header checksum"
+ },
+ "tar-directory": {
+  "code": "bundle.tar",
+  "description": "a directory entry first"
+ },
+ "tar-dot-slash": {
+  "code": "bundle.tar",
+  "description": "entry named ./manifest.json"
+ },
+ "tar-duplicate": {
+  "code": "bundle.tar",
+  "description": "manifest.json twice"
+ },
+ "tar-empty": {
+  "code": "bundle.tar",
+  "description": "an empty file"
+ },
+ "tar-extra-entry": {
+  "code": "bundle.tar",
+  "description": "a fifth entry"
+ },
+ "tar-gnu-longname": {
+  "code": "bundle.tar",
+  "description": "a GNU long name entry"
+ },
+ "tar-gnu-magic": {
+  "code": "bundle.tar",
+  "description": "old GNU magic instead of ustar"
+ },
+ "tar-hardlink": {
+  "code": "bundle.tar",
+  "description": "MODEL_CARD.md is a hard link"
+ },
+ "tar-missing-entry": {
+  "code": "bundle.tar",
+  "description": "MODEL_CARD.md missing"
+ },
+ "tar-no-end": {
+  "code": "bundle.tar",
+  "description": "only one zero block at the end"
+ },
+ "tar-order": {
+  "code": "bundle.tar",
+  "description": "model.onnx before manifest.json"
+ },
+ "tar-padding": {
+  "code": "bundle.tar",
+  "description": "a non-zero byte in a file's padding"
+ },
+ "tar-pax": {
+  "code": "bundle.tar",
+  "description": "a pax extended header"
+ },
+ "tar-prefix": {
+  "code": "bundle.tar",
+  "description": "a non-empty ustar prefix field"
+ },
+ "tar-symlink": {
+  "code": "bundle.tar",
+  "description": "MODEL_CARD.md is a symbolic link"
+ },
+ "tar-trailing-data": {
+  "code": "bundle.tar",
+  "description": "a non-zero byte after the end of the archive"
+ },
+ "tar-truncated": {
+  "code": "bundle.tar",
+  "description": "the archive ends inside model.onnx"
+ },
+ "thresholds-detect-above-block": {
+  "code": "bundle.thresholds",
+  "description": "medium detect above medium block"
+ },
+ "thresholds-rising": {
+  "code": "bundle.thresholds",
+  "description": "high block above medium block"
+ },
+ "tokens-missing-kind": {
+  "code": "bundle.tokens",
+  "description": "location_classes lacks multipart_filename"
+ },
+ "tokens-padding": {
+  "code": "bundle.tokens",
+  "description": "padding token 0"
+ },
+ "tokens-unknown-kind": {
+  "code": "bundle.tokens",
+  "description": "location_classes names a kind the engine does not know"
+ },
+ "tokens-wrong-id": {
+  "code": "bundle.tokens",
+  "description": "cookie mapped to class 5"
+ },
+ "vectors-bad-base64": {
+  "code": "bundle.vectors",
+  "description": "value_base64 is not base64"
+ },
+ "vectors-bad-id": {
+  "code": "bundle.vectors",
+  "description": "an id with a space"
+ },
+ "vectors-bad-kind": {
+  "code": "bundle.vectors",
+  "description": "a kind the engine does not know"
+ },
+ "vectors-bad-label": {
+  "code": "bundle.vectors",
+  "description": "a label that is not a class"
+ },
+ "vectors-crlf": {
+  "code": "bundle.vectors",
+  "description": "lines end in CRLF"
+ },
+ "vectors-duplicate-id": {
+  "code": "bundle.vectors",
+  "description": "two records with one id"
+ },
+ "vectors-duplicate-key": {
+  "code": "bundle.vectors",
+  "description": "key id twice in a record"
+ },
+ "vectors-empty-line": {
+  "code": "bundle.vectors",
+  "description": "an empty line"
+ },
+ "vectors-missing-key": {
+  "code": "bundle.vectors",
+  "description": "a record without label"
+ },
+ "vectors-no-final-newline": {
+  "code": "bundle.vectors",
+  "description": "the last line has no LF"
+ },
+ "vectors-not-json": {
+  "code": "bundle.vectors",
+  "description": "a line that is not JSON"
+ },
+ "vectors-not-utf8": {
+  "code": "bundle.vectors",
+  "description": "a line that is not UTF-8"
+ },
+ "vectors-probability-range": {
+  "code": "bundle.vectors",
+  "description": "a probability of 2"
+ },
+ "vectors-seven-probabilities": {
+  "code": "bundle.vectors",
+  "description": "a window with 7 probabilities"
+ },
+ "vectors-too-few": {
+  "code": "bundle.vectors",
+  "description": "199 records with windows"
+ },
+ "vectors-unknown-key": {
+  "code": "bundle.vectors",
+  "description": "an unknown key in a record"
+ },
+ "vectors-value-too-long": {
+  "code": "bundle.vectors",
+  "description": "a value of 65,537 bytes"
+ },
+ "window-stride": {
+  "code": "bundle.window",
+  "description": "stride 128"
+ }
+}
