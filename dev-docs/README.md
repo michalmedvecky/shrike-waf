@@ -15,5 +15,7 @@ Written and maintained by the teams (see [AGENTS.md](../AGENTS.md)).
   built and tested (team 5).
 - `benign-lab/`: summaries of the benign lab's captures (team 5; the lab
   itself is `labs/benign/`).
+- `models/`: reports of real training runs, one per model (team 2; the
+  pipeline is `training/`).
 
 Each team may add its own folder, for example `dev-docs/daemon/`.
