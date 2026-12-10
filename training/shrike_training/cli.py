@@ -9,6 +9,9 @@ Usage (from training/, or with training/ on PYTHONPATH):
     python3 -m shrike_training augment --work WORK
     python3 -m shrike_training check-augment --work WORK
     python3 -m shrike_training run     --raw RAW --work WORK   (the four in order)
+    python3 -m shrike_training train   --work WORK [--epochs N] [--batch-size N] [--lr X] [--device auto|cpu|cuda]
+    python3 -m shrike_training export  --work WORK
+    python3 -m shrike_training verify-vectors --work WORK  (golden check on this machine's architecture)
 
 Every command takes --manifest (default training/data/manifest.yaml).
 Exit codes: 0 success, 1 failure, 2 usage error.
@@ -19,7 +22,7 @@ import json
 import pathlib
 import sys
 
-from . import adapters, augment, extract, ingest, split
+from . import adapters, augment, bundlecheck, extract, ingest, split
 from .manifest import DEFAULT_MANIFEST, Manifest, ManifestError
 from .stage import StageError
 
@@ -49,6 +52,13 @@ def _parser():
     cmd("augment", "variants of training attacks, and the test evasion subset")
     cmd("check-augment", "verify a finished augment stage again (spec 10.4, transform lists)")
     cmd("run", "ingest, extract, split and augment", raw=True, split=True)
+    c = cmd("train", "train the model with fixed seeds")
+    c.add_argument("--epochs", type=int)
+    c.add_argument("--batch-size", type=int)
+    c.add_argument("--lr", type=float)
+    c.add_argument("--device", default="auto", help="auto (CUDA if available, else CPU), cpu or cuda")
+    cmd("export", "ONNX export, int8 quantisation and its check, golden vectors")
+    cmd("verify-vectors", "run the golden check of the exported model on this machine (C6, both architectures)")
     return p
 
 
@@ -71,6 +81,26 @@ def main(argv=None):
             rep = augment.run(manifest, work)
             _summary("augment", {"train": rep["train"]["records"], "train_variants": rep["train"]["variants"],
                                  "test-evasion": rep["test_evasion"]["records"]})
+        if args.command == "train":
+            from . import train
+
+            rep = train.run(manifest, work, args.epochs, args.batch_size, args.lr, args.device)
+            _summary("train", {"parameters": rep["parameters"], "device": rep["device"],
+                               "seconds": rep["seconds"]["train"], "final": rep["final"]})
+        if args.command == "export":
+            from . import export
+
+            rep = export.run(manifest, work)
+            _summary("export", {"model_bytes": rep["model_bytes"], "quantisation_loss": rep["quantisation"]["loss"],
+                                "vectors": rep["vectors"]["records"], "arch": rep["golden_check"]["arch"]})
+        if args.command == "verify-vectors":
+            from . import export
+
+            rep = export.verify_run(manifest, work)
+            _summary("verify-vectors", {k: rep[k] for k in ("arch", "passed", "largest_difference", "cpu_flags")})
+            if not rep["passed"]:
+                print(rep["error"], file=sys.stderr)
+                return 1
         if args.command in ("check-split", "check-augment"):
             name = args.command.split("-")[1]
             errors = (split if name == "split" else augment).check(manifest, work)
@@ -79,7 +109,8 @@ def main(argv=None):
             if errors:
                 return 1
             print(f"{name}: check passed")
-    except (ManifestError, StageError, ingest.IngestError, adapters.SourceError, OSError, ValueError) as e:
+    except (ManifestError, StageError, ingest.IngestError, adapters.SourceError, bundlecheck.BundleError, OSError,
+            ValueError) as e:
         print(f"{args.command} failed: {e}", file=sys.stderr)
         return 1
     return 0
