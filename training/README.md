@@ -11,28 +11,180 @@ The training pipeline and its data (spec section 10). Owned by team 2 (ML).
 | `data/README.md` | What each manifest field means, the rules, how to add a source. |
 | `scripts/check_manifest.py` | Checks the manifest's shape and rules. CI runs it. |
 | `tests/` | Tests of the checker, with one broken manifest per rule, and `make_fixtures.py`, which regenerates them. |
-| `requirements-check.txt` | PyYAML, pinned by version and hash, for the checker in CI. |
+| `shrike_training/` | The pipeline (W10): stages `ingest`, `extract` and `split` of spec 10.2. |
+| `tests-pipeline/` | Tests of the pipeline, end to end on a synthetic dataset that `fixtures.py` builds in a temporary directory. |
+| `requirements.lock` | The pipeline's Python dependencies, pinned by version and hash (spec 10.1). |
 
 No data lives in this repository, and none ever will: the manifest only
-says where data comes from and how it may be used.
+says where data comes from and how it may be used, and the tests build
+their synthetic data at run time.
 
 Run the checks:
 
 ```sh
-scripts/check manifest
+scripts/check manifest    # the manifest and its checker
+scripts/check pipeline    # every stage end to end on fixtures, CPU only, seconds
 ```
 
-This needs Python 3 and PyYAML. To install exactly what CI uses:
-`python3 -m pip install --require-hashes --only-binary :all: -r training/requirements-check.txt`.
+Both need Python 3 and the packages of the lock file:
+`python3 -m pip install --require-hashes --only-binary :all: -r training/requirements.lock`.
+`pipeline` also builds the `shrike_core` module from `bindings/python`,
+which needs the Rust toolchain.
+
+## The pipeline
+
+Each stage is a command with declared inputs and outputs (spec 10.2):
+
+| Stage | Reads | Writes | Does |
+| --- | --- | --- | --- |
+| `ingest` | the manifest, `RAW/` | `WORK/ingest/<source>.jsonl.gz` | Reads every source the manifest lists that has an adapter, verifies it against its pin or hash, converts it to [common records](#record-formats). |
+| `extract` | `WORK/ingest/` | `WORK/extract/<source>.jsonl.gz` | Normalises each record with the Rust normaliser (`shrike_core`), deduplicates within each source. |
+| `split` | `WORK/extract/` | `WORK/split/{train,validation,test}.jsonl.gz` | Assigns train, validation and test by source name, never by row, and checks the result. |
+
+Every stage also writes `WORK/<stage>/stage.json`: the manifest's hash, the
+hashes of its inputs and of every file it wrote, and a report (counts per
+source, what was dropped and why). A stage refuses to start when the stage
+before it is missing, when one of its files no longer matches its hash, or
+when the manifest changed since `ingest`, so flags never change under a run.
+
+```sh
+cd training
+export PYTHONPATH=<dir holding the shrike_core module>   # see scripts/check build_shrike_core
+python3 -m shrike_training stages                         # inputs and outputs of each stage
+python3 -m shrike_training run --raw RAW --work WORK      # ingest, extract, split
+python3 -m shrike_training ingest --raw RAW --work WORK [--source NAME ...]
+python3 -m shrike_training extract --work WORK
+python3 -m shrike_training split --work WORK [--line public|private] [--validation-percent 10]
+python3 -m shrike_training check-split --work WORK
+```
+
+`RAW` is a local copy of the data, laid out like object storage:
+
+| Path | Contents | Read by |
+| --- | --- | --- |
+| `RAW/recordings/benign/<run>/` | One `shriked events export` (contract C7) per benign lab run: `manifest.json` and `events.jsonl.gz`, as `scripts/infra run benign` uploads them. | `benign-lab`, `benign-lab-test` |
+| `RAW/sources/<name>/` | A clone of a public Git source that contains its pinned commit. | `payloadsallthethings` |
+
+### What each stage enforces
+
+- **`ingest`** reads only sources the manifest lists, through the adapter
+  registered for the source's name (`shrike_training/adapters.py`), and
+  never a source in split `none`. Live traffic sources are refused: their
+  import (spec 10.5) runs only on the Spark and is not built yet. Sources
+  without an adapter are listed in the report as not read.
+  - C7 exports: `format_version` must be one the pipeline knows, the data
+    file must match the export manifest's `sha256`, and the number of
+    events must equal `event_count`. Each event goes to the source whose
+    `hosts` list its `Host`; events of hosts no source lists are counted
+    and dropped. A live source would also refuse events flagged
+    `unredacted`.
+  - Git sources: the pinned commit must exist in the clone; files are read
+    from that commit's tree, never from the working tree, and filtered by
+    the manifest's `paths`. Each file's class comes from its directory
+    (a directory without a class fails ingest).
+  - Downloads: `adapters.verify_download` checks the manifest's `sha256`
+    and returns the hash to record when it is still `null`. No download
+    adapter exists yet.
+- **`extract`** calls `shrike_core.normalise` for requests and
+  `shrike_core.decode` for single values, so training sees exactly the
+  fields the daemon inspects. A value without a location is decoded as a
+  query parameter value (`query`). Within a source, a record whose
+  [deduplication key](#deduplication) was seen before is dropped.
+  **Gap:** prefilter and windowing (spec 9.1 steps 2 and 4) do not exist in
+  `shrike-core` yet, so `extract` stops at normalised fields. They are not
+  written in Python, because a second implementation is the drift spec 10.1
+  forbids; issue #88 asks team 1 for them with bindings.
+- **`split`** (spec 10.4):
+  - a source in split `test` goes to test, whole, and nothing else does;
+  - a source in split `auto` goes to train or validation by the record's
+    group, chosen by a hash of the group name (default 10% validation), so
+    a group is never divided;
+  - the public model line (default `--line public`) takes train and
+    validation only from sources with `public_model: true` (spec 10.5.6);
+  - a record whose deduplication key occurs in train is dropped from
+    validation, and one whose key occurs in train or validation is dropped
+    from test; a key repeated across sources of one split is kept once.
+
+  `split` then runs `check-split`, which verifies all of the above on the
+  written files, and fails if anything is wrong.
+
+### The benign lab captures
+
+The lab captures (`labs/benign/`, issue #85) are read as follows:
+
+- One capture holds every lab application. The manifest divides it by
+  `Host`: `benign-lab` (split `auto`) takes the training applications,
+  `benign-lab-test` (split `test`) takes Nextcloud (`cloud.lab.test`), so
+  Nextcloud never reaches training.
+- Client and peer addresses are loopback, one per persona, truncated by the
+  export. They are never copied into a record, so no feature can be built
+  from them. A hash of the client address stands in for the persona in the
+  record's group.
+- The group is `<run>/<persona>`: one persona's requests in one run stay
+  on one side of the train and validation split, because they repeat each
+  other.
+- Deduplication happens in `extract`, before the split. The normaliser
+  skips `Host`, so the same request sent to two applications is one
+  record; when one of them is Nextcloud, the copy is dropped from test.
+
+### Deduplication
+
+Two records are duplicates when their normalised fields are equal after
+case folding and after the parts that sessions and tools fill in at random
+are replaced by placeholders: tokens of 12 or more letters, digits, `_` and
+`-` that contain a digit become `<t>`, and every run of digits becomes `0`
+(`shrike_training/dedup.py`). The key is never a model input. Tool-specific
+random values (sqlmap's 4-letter table aliases, sleep values) are not
+folded yet; they need the attack lab recordings.
+
+### Record formats
+
+All stage files are gzip-compressed JSON Lines, one record per line, keys
+sorted and no timestamp in the gzip header, so the same input gives
+byte-identical files. Bytes follow the convention of contracts C3 and C7:
+a value is stored under `<key>` when it is valid UTF-8 and under
+`<key>_base64` otherwise; exactly one is present.
+
+**Common record** (written by `ingest`), either a full request or a single
+field value:
+
+```json
+{"id": "benign-lab/20261209T164419Z/01JF...", "source": "benign-lab", "licence": "own",
+ "label": "benign", "group": "20261209T164419Z/3f9a0c1d2e4b",
+ "request": {"method": "POST", "target": "/api/items/3",
+             "headers": [{"name": "Host", "value": "wp.lab.test"}, {"name": "Content-Type", "value": "application/json"}],
+             "body": "{\"title\": \"note\"}", "body_state": "complete"}}
+{"id": "payloadsallthethings/SQL Injection/Intruder/x.txt:4", "source": "payloadsallthethings", "licence": "MIT",
+ "label": "sqli", "group": "payloadsallthethings/SQL Injection/Intruder/x.txt",
+ "value": {"bytes": "' or 1=1-- ", "location": null}}
+```
+
+| Field | Meaning |
+| --- | --- |
+| `id` | Unique within the run: source, then where the record came from (run and event id, file and line). |
+| `source` | The manifest source name. Every flag is looked up by it (spec 10.4). |
+| `licence` | The source's `licence`, carried for the model card and audits (spec 10.2). |
+| `label` | A class of spec 9.2: `benign`, `sqli`, `xss`, `cmdi`, `traversal`, `ssti`, `xxe`, `other_attack`. |
+| `group` | Records that must land on the same side of the split: a run and persona of a capture, one file of a payload list. Never a model input. |
+| `request` | `method`, `target`, `headers` (list of `name`/`value` in received order), `body` (absent when `body_state` is `none`), `body_state` (`none`, `complete`, `truncated`, as C5's `normalise` takes it). A redacted header value is the C7 placeholder for its length. |
+| `value` | `bytes` and `location`: a C5 location kind name, or `null` when the source does not say where the value goes. |
+
+**Extracted record** (written by `extract`, read and written by `split`):
+`id`, `source`, `licence`, `label` and `group` as above, plus
+`partial_parse` (the normaliser's flag), `dedup_key` (32 hex digits) and
+`fields`, a list of `{"kind", "name", "decoded"}` in the normaliser's
+order (`kind` is a C5 location kind name). The normaliser version is in
+`WORK/extract/stage.json`.
 
 ## What comes next
 
-- **W10, data pipeline:** stages `ingest`, `extract`, `split` and `augment`
-  of spec 10.2, an isolated lab that records attack traffic through
-  `shriked`, and the benign test set of at least one million requests. The
-  pipeline reads only sources listed in the manifest and enforces its flags
-  (`split`, `public_model`, `live_traffic`) and the obligations listed in
-  `data/README.md`. `ingest` fills in `sha256` for downloads.
+- **W10, rest of the data pipeline:** the `augment` stage of spec 10.2
+  (next pull request); adapters for the remaining manifest sources
+  (SecLists, FuzzDB, CRS regression tests, the research datasets, the
+  text corpora, hard negatives); prefilter and windowing in `extract` once
+  issue #88 lands; the isolated attack lab that records attack traffic
+  through `shriked` (#22); and the benign test set of at least one million
+  requests, or a written statement of what is missing to reach it.
 - **W11, model training:** stages `train`, `calibrate`, `export`,
   `evaluate` and `bundle`, and `make model`. The model card takes its
   attributions from the manifest, and the bundle records the manifest's
@@ -40,6 +192,3 @@ This needs Python 3 and PyYAML. To install exactly what CI uses:
 - **X12, private model line:** the same pipeline with `live-capture`
   included in training, on the DGX Spark only. Both models are evaluated on
   `live-capture-eval`.
-
-The pipeline's own dependencies will be pinned in a lock file (spec 10.1).
-`requirements-check.txt` covers only the checker until then.

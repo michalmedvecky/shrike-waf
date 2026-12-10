@@ -1,0 +1,56 @@
+"""Stage ingest: sources listed in the manifest to common records.
+
+Reads only sources the manifest lists, through the adapter registered for
+each name (adapters.ADAPTERS), and never a source in split `none`. Live
+traffic sources are refused in this version: their import (spec 10.5:
+redaction check, encrypted storage, retention, review queue) runs only on
+the Spark and is not built yet.
+"""
+
+from . import adapters, records
+from .stage import fresh_dir, write_stage
+
+
+def refusal(source):
+    """Why ingest will not read a source, or None."""
+    if source["split"] == "none":
+        return "split none: never read"
+    if source["live_traffic"]:
+        return "live traffic: imported only on the Spark under spec 10.5, not supported yet"
+    if source["name"] not in adapters.ADAPTERS:
+        return "no adapter yet"
+    return None
+
+
+class IngestError(Exception):
+    """A requested source may not or cannot be read."""
+
+
+def run(manifest, raw, work, names=None):
+    out = fresh_dir(work, "ingest")
+    if names:
+        chosen = []
+        for n in names:
+            why = refusal(manifest.source(n))
+            if why:
+                raise IngestError(f"source {n} is not read: {why}")
+            chosen.append(n)
+    else:
+        chosen = [n for n, s in sorted(manifest.sources.items()) if refusal(s) is None]
+    report = {
+        "sources": {},
+        "not_read": {n: refusal(s) for n, s in sorted(manifest.sources.items()) if n not in chosen},
+    }
+    for name in sorted(chosen):
+        source = manifest.source(name)
+        rep = {}
+        try:
+            count = records.write_jsonl_gz(
+                out / f"{name}.jsonl.gz", adapters.ADAPTERS[name].read(source, raw, manifest, rep)
+            )
+        except adapters.SourceError:
+            (out / f"{name}.jsonl.gz").unlink(missing_ok=True)
+            raise
+        rep["records"] = count
+        report["sources"][name] = rep
+    return write_stage(work, "ingest", manifest, {"manifest_sha256": manifest.sha256, "raw": str(raw)}, report)
