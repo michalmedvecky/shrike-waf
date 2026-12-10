@@ -1,4 +1,4 @@
-"""Tests of the W11 stages train and export, end to end on the fixtures.
+"""Tests of the W11 stages (train, export, calibrate, evaluate, bundle), end to end on the fixtures.
 
 Run: scripts/check pipeline. CPU only, fixed seeds, under a minute: the
 fixture data is tiny and the model trains for two epochs, which is enough to
@@ -8,6 +8,7 @@ exercise every stage, not to learn anything (spec 10.1).
 import base64
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import pathlib
@@ -30,7 +31,7 @@ except ImportError as e:  # the lock file installs all three
     raise unittest.SkipTest(f"the model stages need training/requirements.lock: {e}") from None
 
 import shrike_core  # noqa: E402
-from shrike_training import bundlecheck, cli, data, export, records  # noqa: E402
+from shrike_training import bundle, bundlecheck, cli, data, export, records, replay  # noqa: E402
 from shrike_training import model as M  # noqa: E402
 from shrike_training.manifest import Manifest  # noqa: E402
 from shrike_training.stage import StageError  # noqa: E402
@@ -40,7 +41,7 @@ EPOCHS = "2"
 
 
 
-def _run(cls, edit=None, stages=()):
+def _run(cls, edit=None, stages=("calibrate", "evaluate")):
     cls.tmp = pathlib.Path(tempfile.mkdtemp(prefix="shrike-model-"))
     cls.raw = cls.tmp / "raw"
     cls.work = cls.tmp / "work"
@@ -57,11 +58,17 @@ def _run(cls, edit=None, stages=()):
 
 
 class Tiny(unittest.TestCase):
-    """One run of the stages, shared by the tests of this class (training is the slow part)."""
+    """One run of every stage, shared by the tests of this class (training is the slow part).
+
+    The CPU-only tiny end-to-end run of spec 10.1: run, train, export,
+    calibrate, evaluate, bundle.
+    """
 
     @classmethod
     def setUpClass(cls):
         _run(cls)
+        # The CI machine has one architecture; the tests run from a working tree.
+        cls.bundle = bundle.run(cls.manifest, cls.work, allow_single_arch=True, allow_dirty=True)
 
     @classmethod
     def tearDownClass(cls):
@@ -69,6 +76,71 @@ class Tiny(unittest.TestCase):
 
     def stage(self, name):
         return json.loads((self.work / name / "stage.json").read_text())
+
+    def bundle_bytes(self):
+        return (self.work / "bundle" / self.bundle["file"]).read_bytes()
+
+    def test_calibrate(self):
+        rep = self.stage("calibrate")["report"]
+        bundlecheck.check_order(rep["thresholds"])
+        self.assertGreater(rep["benign_requests"], 0)
+        self.assertLessEqual(rep["engine_vs_pipeline_max_difference"], 1e-4)
+        self.assertEqual(rep["resolution"], 1 / rep["benign_requests"])
+
+    def test_evaluate(self):
+        rep = self.stage("evaluate")["report"]
+        self.assertFalse(rep["evaluation"]["gates_passed"])  # the benign test set is far below 1M
+        self.assertTrue(any("1,000,000" in g for g in rep["gaps"]))
+        self.assertGreater(rep["sets"]["benign"]["requests"], 0)
+        self.assertGreater(rep["sets"]["validation_proxy"]["requests"], 0)
+        self.assertGreater(rep["sets"]["validation_proxy_evasion"]["requests"], 0)
+        self.assertIn("# Evaluation report", (self.work / "evaluate" / "report.md").read_text())
+
+    def test_bundle_passes_every_check_and_is_canonical(self):
+        b = self.bundle_bytes()
+        m = bundlecheck.check_bundle(b, golden=True)
+        self.assertEqual(m["thresholds"], self.stage("calibrate")["report"]["thresholds"])
+        self.assertEqual(m["training_data_manifest_sha256"], self.manifest.sha256)
+        self.assertEqual(self.bundle["digest"], "sha256:" + hashlib.sha256(b).hexdigest())
+        # C6 CI check c: the bundle stage twice gives the same bytes.
+        again = bundle.run(self.manifest, self.work, allow_single_arch=True, allow_dirty=True)
+        self.assertEqual(again["digest"], self.bundle["digest"])
+        self.assertEqual(self.bundle_bytes(), b)
+
+    def test_model_card(self):
+        files = bundlecheck.read_tar(self.bundle_bytes())
+        card = files["MODEL_CARD.md"].decode()
+        self.assertEqual(bundle.card_errors(card), [])  # C6 CI check f
+        self.assertTrue(card.startswith("# general 0.1.0\n"))
+        self.assertIn("PayloadsAllTheThings, Copyright (c) 2019 Swissky, MIT License", card)
+        self.assertIn("1,000,000", card)
+
+    def test_card_errors(self):
+        good = "# x 1.0.0\n\n" + "\n\n".join(h + "\n\ntext" for h in bundle.CARD_HEADINGS) + "\n"
+        self.assertEqual(bundle.card_errors(good, host="buildhost"), [])
+        self.assertTrue(bundle.card_errors(good.replace("## Thresholds\n", ""), host="buildhost"))
+        self.assertTrue(bundle.card_errors(good + "built 2026-12-10T10:00\n", host="buildhost"))
+        self.assertTrue(bundle.card_errors(good + "from /home/me/work\n", host="buildhost"))
+        self.assertTrue(bundle.card_errors(good + "on buildhost\n", host="buildhost"))
+
+    def test_bundle_needs_both_architectures(self):
+        with self.assertRaises(StageError):
+            bundle.run(self.manifest, self.work, allow_single_arch=False, allow_dirty=True)
+
+    def test_replay_agrees_with_the_pipeline(self):
+        # A placed payload scores in the engine as its fields' windows score in ONNX Runtime.
+        import numpy as np
+
+        raw = replay.Raw(self.work)
+        rec = next(r for r in records.read_jsonl_gz(self.work / "split" / "validation.jsonl.gz")
+                   if r["label"] != "benign" and r["fields"][0]["windows"][1])
+        req, _kind = replay.placed_request(raw, rec)
+        (s, partial, _reason), = replay.score(self.work / "calibrate" / "candidate.swm", [req], 1)
+        self.assertFalse(partial)
+        fields, _ = shrike_core.normalise(*records.request_parts({"request": req}))
+        seqs = [seq for k, _n, _r, d in fields for seq in shrike_core.tokens(k, d)]
+        own = export.window_scores((self.work / "export" / "model.onnx").read_bytes(), np.array(seqs)).max()
+        self.assertAlmostEqual(s, own, delta=1e-4)
 
     def test_train_report(self):
         rep = self.stage("train")["report"]
@@ -139,6 +211,35 @@ class Tiny(unittest.TestCase):
         (other / "train" / "weights.npz").write_bytes(b"changed")
         with self.assertRaises(StageError):
             export.run(self.manifest, other, log=lambda *_: None)
+
+
+class TinyTestAttacks(unittest.TestCase):
+    """The payload source in split test: attack test set and evasion subset are not empty."""
+
+    @classmethod
+    def setUpClass(cls):
+        _run(cls, lambda s: s["payloadsallthethings"].update(split="test", public_model=False))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def test_attack_and_evasion_sets(self):
+        rep = json.loads((self.work / "evaluate" / "stage.json").read_text())["report"]
+        sets = rep["sets"]
+        self.assertGreater(sets["attack"]["requests"], 0)
+        self.assertGreater(sets["evasion"]["requests"], 0)
+        self.assertEqual(set(sets["evasion"]["per_group"]),
+                         {"sql_versioned_comments", "html_entities", "overlong_utf8", "fullwidth"})
+        e = rep["evaluation"]
+        self.assertEqual(e["attack_requests"], sets["attack"]["requests"])
+        self.assertTrue(set(e["detection_rate_per_class"]) <= set(data.CLASSES[1:]))
+        self.assertFalse(e["gates_passed"])
+
+    def test_evasion_requests_rebuild_exactly(self):
+        raw = replay.Raw(self.work)
+        for rec in records.read_jsonl_gz(self.work / "augment" / "test-evasion.jsonl.gz"):
+            self.assertEqual(replay.check_variant(rec, replay.variant_request(raw, rec)), [])
 
 
 class _Manifest:
