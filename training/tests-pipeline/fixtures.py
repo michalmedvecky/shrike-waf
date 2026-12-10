@@ -4,7 +4,7 @@ Nothing here is real data, and nothing is committed as data: every test
 builds its raw directory in a temporary directory from the generators
 below, so the repository holds code only (training/README.md).
 
-- `recordings/benign/<run>/`: two C7 exports (contract C7) of a made-up
+- `recordings/benign/<run>/export/`: two C7 exports (contract C7) of a made-up
   benign lab run: personas on loopback addresses, the lab hosts of the
   manifest, one host no source lists, one request without Host and one
   with two Host headers, a redacted
@@ -111,7 +111,10 @@ def events(run):
 
 
 def write_export(run_dir, evs):
-    """Writes evs as a C7 export: events.jsonl.gz, then manifest.json."""
+    """Writes evs as a C7 export: events.jsonl.gz, then manifest.json.
+
+    run_dir is the export's own directory, `<run>/export/` as
+    `scripts/infra run benign` uploads it."""
     run_dir.mkdir(parents=True)
     data = run_dir / "events.jsonl.gz"
     with gzip.open(data, "wt", encoding="utf-8", newline="\n") as f:
@@ -171,10 +174,15 @@ def payload_repo(path):
     return git("rev-parse", "HEAD")
 
 
+def export_dir(root, run):
+    """Where run's export lies in the raw directory."""
+    return root / "recordings" / "benign" / run / "export"
+
+
 def build_raw(root):
     """The raw directory; returns the payload repository's commit."""
     for run in RUNS:
-        write_export(root / "recordings" / "benign" / run, events(run))
+        write_export(export_dir(root, run), events(run))
     return payload_repo(root / "sources" / "payloadsallthethings")
 
 

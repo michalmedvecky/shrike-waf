@@ -57,8 +57,10 @@ def host_of(target, headers):
 class EventsExport:
     """Exports of `shriked events export` (contract C7), one per run.
 
-    Layout under the raw directory, mirroring object storage:
-    `recordings/benign/<run>/manifest.json` and its data file. One capture
+    Layout under the raw directory, mirroring object storage as
+    `scripts/infra run benign` uploads it: `recordings/benign/<run>/export/`
+    holds the export (`manifest.json` and its data file); the run's other
+    files (summary, metrics, persona stats) are not read. One capture
     holds every lab application, so each event goes to the source whose
     `hosts` list its Host; events of other hosts are counted, not read.
 
@@ -78,6 +80,7 @@ class EventsExport:
     location = ("recordings", "benign")
     FORMAT = "shrike-events"
     FORMAT_VERSIONS = (1,)
+    EXPORT_DIR = "export"
 
     def read(self, source, raw, manifest, report):
         if source["kind"] != "benign":
@@ -95,7 +98,8 @@ class EventsExport:
             yield from self._read_run(source, run, owner, report["runs"].setdefault(run.name, {}), report["exports"])
 
     def _read_run(self, source, run, owner, rep, exports):
-        meta = self._check_export(run)
+        export = run / self.EXPORT_DIR
+        meta = self._check_export(export)
         # What was read, for the stage's inputs: the export's own identity.
         exports[run.name] = {
             "sha256": meta["data"]["sha256"],
@@ -107,7 +111,7 @@ class EventsExport:
         placeholder = meta["redaction"]["placeholder"]
         personas = {}
         rep.update(events=0, read=0, other_source=0, no_host=0, unlisted_hosts={})
-        with gzip.open(run / meta["data"]["file"], "rt", encoding="utf-8", newline="\n") as f:
+        with gzip.open(export / meta["data"]["file"], "rt", encoding="utf-8", newline="\n") as f:
             for n, line in enumerate(f, 1):
                 rep["events"] += 1
                 try:
@@ -148,8 +152,8 @@ class EventsExport:
         if rep["events"] != meta["event_count"]:
             raise SourceError(f"{run}: {rep['events']} events, the export manifest says {meta['event_count']}")
 
-    def _check_export(self, run):
-        path = run / "manifest.json"
+    def _check_export(self, export):
+        path = export / "manifest.json"
         if not path.is_file():
             raise SourceError(f"{path} is missing; an export without it is incomplete (C7)")
         try:
@@ -166,9 +170,9 @@ class EventsExport:
                 f"{path}: {meta['redaction']['unredacted_count']} of {meta['event_count']} events unredacted; "
                 "a benign lab capture is recorded with redaction off, so this is not one"
             )
-        data = run / meta["data"]["file"]
-        if data.parent != run or not data.is_file():
-            raise SourceError(f"{run}: data file {meta['data']['file']!r} is missing")
+        data = export / meta["data"]["file"]
+        if data.parent != export or not data.is_file():
+            raise SourceError(f"{export}: data file {meta['data']['file']!r} is missing")
         digest = sha256_file(data)
         if digest != meta["data"]["sha256"]:
             raise SourceError(f"{data}: sha256 {digest} does not match the export manifest's {meta['data']['sha256']}")
