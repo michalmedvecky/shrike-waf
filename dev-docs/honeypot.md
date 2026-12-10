@@ -155,7 +155,7 @@ content. Look at it daily during the first week.
 
 | Line | Expect | If not |
 | --- | --- | --- |
-| `from here: http://<ip>/ answers` | `200` | The server or nginx is down: `status` over SSH, `journalctl -u nginx` |
+| `from here: http://<ip>/ answers` | `200` | The server or nginx is down: `status` over SSH, `journalctl -u nginx`. After a reboot, nginx starts only once `honeypot-boot-check` has proved the containment again; if that failed, nginx and the decoys stay stopped on purpose: `journalctl -u honeypot-boot-check`, then `rebuild --yes` (or `down --yes`) |
 | services | all `active` | `sudo systemctl status <unit>` on the server |
 | containers | all `Up` | `sudo docker logs <name>`; a container restarting in a loop points at its memory limit or a broken volume |
 | `filter loaded` | `yes` | The packet filter is gone (for example `nft flush ruleset` by hand): `down --yes` or `rebuild --yes`; do not just reload it |
@@ -168,6 +168,12 @@ content. Look at it daily during the first week.
 | `reboot required` | `no`, or `yes` for up to a day | Unattended upgrades reboot the server at 03:30 UTC when an update needs it. Still `yes` after that: `rebuild --yes` or `sudo reboot` |
 | certificates | a date for every name once DNS exists | A record missing or pointing elsewhere (`dig +short A <name>`); `journalctl -u honeypot-tls` |
 | exports | each day `pulled` | Run `pull` |
+
+**First-week checklist** (also post the results in #54):
+
+1. Day 1, after `up --yes`: `status` is all green, every name has a certificate once DNS exists, `pull` uploads the first day.
+2. After the first automatic reboot (`reboot required` back to `no`, uptime reset): `from here` answers `200`, `sudo journalctl -b -u honeypot-boot-check` says "containment verified", and `cloud-init status --long` on the server is `done`. Root has no HTTP in the steady state, so a cloud-init fetch after boot would be dropped: harmless, but it shows up in `host connections dropped` with root's uid in `sudo journalctl -k | grep honeypot-host-drop`. Note it in #54 if so.
+3. Day 7: the product owner decides whether it keeps running.
 
 ## Stop
 
@@ -272,3 +278,5 @@ statement and nothing else. Post every complaint and the answer in #54.
 | A name stays on HTTP | Its A record (or AAAA record) does not point at the server yet; `scripts/infra honeypot dns` shows the right values. `journalctl -u honeypot-tls` on the server |
 | `setup` fails with `containment: FAIL` | The line says which check: the positive control (the probe itself is broken), a blocked probe that did not raise the counter (something else stopped it, so the filter is unproven), or a container that reached out (the filter did not load: `systemctl status honeypot-egress`, `iptables -t mangle -S HONEYPOT-CONTAINERS`). nginx and the decoys are already stopped; `down --yes` or fix and `rebuild --yes` |
 | Lost local state | See [State](#state) |
+| Time drifts, or Let's Encrypt and apt fail although DNS is right | The addresses of Hetzner's resolvers (185.12.64.1/2, 2a01:4ff:ff00::add:1/2) and NTP servers (ntp1.hetzner.de, ntp2.hetzner.com, ntp3.hetzner.net) are written into `infra/hetzner/honeypot/main.tf` (cloud firewall) and `labs/honeypot/egress` (host filter). If Hetzner changes them, update both, `up --yes` (firewall) and `rebuild --yes` (host). Check with `timedatectl` and `sudo journalctl -k | grep honeypot-host-drop` |
+| `pull` stops with "less than 2.5 GiB free" | It needs room for the largest possible day before it copies anything. Free space on the laptop, then pull again; nothing was copied or marked |

@@ -292,7 +292,7 @@ server_field() {
 # failure there is reported instead of ending the trap early.
 cleanup() {
     st=$?
-    trap - EXIT INT TERM
+    trap - EXIT INT TERM HUP
     echo "== down $run (always, at the end of a run)"
     if ! (cmd_down "$run" 1); then
         echo "infra: DESTROY FAILED: servers of run $run may still exist and cost money." >&2
@@ -310,6 +310,7 @@ start_run() {
     trap cleanup EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
+    trap 'exit 129' HUP
     cmd_up "$run" 1
     write_ssh_config
 }
@@ -714,6 +715,11 @@ cmd_hp_pull() {
         local_dir="$root/target/infra/honeypot/$day"
         rm -rf "$local_dir"
         mkdir -p "$local_dir/export"
+        # The worst case (every cap below) plus 512 MiB must be free, so a
+        # copy can never fill this disk.
+        free_kib="$(df -Pk "$local_dir" | awk 'NR == 2 {print $4}')"
+        [ "$free_kib" -ge $(((2147483648 + 3 * 1048576 + 536870912) / 1024)) ] ||
+            die "$day: less than 2.5 GiB free in $root/target; free some space, then pull again (nothing was copied)"
         echo "== copy $day"
         # Four known files, each read with a size cap, never an archive the
         # server chose: a compromised server must not be able to write

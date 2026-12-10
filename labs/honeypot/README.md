@@ -62,7 +62,7 @@ used to reach other databases.
 
 | Layer | What it does |
 | --- | --- |
-| Hetzner Cloud Firewall (`infra/hetzner/honeypot/main.tf`) | Inbound: 80 and 443 from anywhere, 22 only from the jump host's address (a single /32 or /128). Outbound: DNS to Hetzner's resolvers, NTP to Hetzner's three servers, HTTP and HTTPS, ICMP; everything else dropped. No private network, so no path to the ephemeral runs or anything else in the project. |
+| Hetzner Cloud Firewall (`infra/hetzner/honeypot/main.tf`; Hetzner's resolver and NTP addresses are written there and in `egress`, see the runbook's troubleshooting if they change) | Inbound: 80 and 443 from anywhere, 22 only from the jump host's address (a single /32 or /128). Outbound: DNS to Hetzner's resolvers, NTP to Hetzner's three servers, HTTP and HTTPS, ICMP; everything else dropped. No private network, so no path to the ephemeral runs or anything else in the project. |
 | Packet filter on the host, containers (`egress`, `honeypot-egress.service`) | Two bridges: `br-honeypot` (172.30.0.0/24: blog, git, admin; nginx proxies here) and `br-honeypot-db` (172.30.1.0/24, internal: the database, blog and admin). Containers may talk to each other on the same bridge and answer connections made to them. Any other connection a container starts is dropped: the internet, the metadata service (169.254.169.254), the host (SSH, `shriked`'s admin API, nginx), the other bridge. DNS lookups are dropped too and counted apart: Docker's resolver forwards them from inside the container, and WordPress or Gitea make some, so they are expected, not an alarm. Lives in the mangle table, which Docker does not rewrite, and starts before Docker (Docker requires it, so if it fails no decoy starts). |
 | Packet filter on the host, host accounts (same script) | On the internet interface only replies, ICMP, DNS to Hetzner's resolvers (root, `_apt`, `systemd-timesync`), NTP to Hetzner (`systemd-timesync`), and HTTP/HTTPS for apt's download user `_apt` and the group `honeypot-egress`, which only `certbot.service` and `honeypot-tls.service` get (systemd `SupplementaryGroups`). Every other connection is dropped, root's, `www-data`'s (nginx) and `shrike`'s included. `setup` lets root use HTTP/HTTPS only while it pulls the images. |
 | Rule loading | Atomic (`iptables-restore --noflush` replaces only the filter's two chains), so a reload never leaves a gap. `nftables.service` is masked: its `flush ruleset` would wipe the filter and Docker's rules. Drops are logged (`honeypot-container-dns`, `honeypot-container-drop`, `honeypot-host-drop`) and counted in `status`. |
@@ -79,8 +79,10 @@ filter's drop counter; a DNS lookup that must fail and raise the DNS
 counter; and no IPv6 in the containers. Then nginx starts on 127.0.0.1 only
 for the recording and fail-open checks, and only after all of them pass
 does it listen on the public addresses. If any step fails, `setup` stops
-nginx and the decoys on its way out. `sudo honeypot-containment-check`
-repeats the check at any time.
+nginx and the decoys on its way out. The check runs again at every boot
+(`honeypot-boot-check.service`, `boot-check`), before nginx: nginx requires
+it, so if it fails nginx stays stopped and the decoys are stopped too.
+`sudo honeypot-containment-check` repeats the check at any time.
 
 **Residual risk.**
 
@@ -179,7 +181,8 @@ Subscriber Agreement, with `SHRIKE_HONEYPOT_ACME_EMAIL` as contact if set.
 | `nginx-conf` | `/usr/local/sbin/honeypot-nginx-conf` | Writes `/etc/nginx/sites-available/honeypot.conf` |
 | `egress` | `/usr/local/sbin/honeypot-egress` | The packet filter |
 | `containment-check` | `/usr/local/sbin/honeypot-containment-check` | Proves the filter from inside a container |
+| `boot-check` | `/usr/local/sbin/honeypot-boot-check` | The check at every boot, before nginx |
 | `tls` | `/usr/local/sbin/honeypot-tls` | Certificates once DNS points here |
 | `export-daily` | `/usr/local/sbin/honeypot-export-daily` | The daily export |
 | `status` | `/usr/local/sbin/honeypot-status` | Health, for `scripts/infra honeypot status` |
-| `systemd/` | `/etc/systemd/system/` | `honeypot-egress.service`, `honeypot-tls.timer`, `honeypot-export.timer`; `certbot-egress.conf` as the drop-in `certbot.service.d/honeypot-egress.conf` |
+| `systemd/` | `/etc/systemd/system/` | `honeypot-egress.service`, `honeypot-tls.timer`, `honeypot-export.timer`; `honeypot-boot-check.service`; `certbot-egress.conf` as the drop-in `certbot.service.d/honeypot-egress.conf`, `nginx-boot-check.conf` as `nginx.service.d/honeypot-boot-check.conf` |

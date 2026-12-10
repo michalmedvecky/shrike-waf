@@ -54,6 +54,7 @@ on_exit() {
 trap on_exit EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 # Waits up to $2 seconds until URL $1 answers with any HTTP status below 500.
 # $3: Host header (default: the host of the URL).
@@ -74,7 +75,7 @@ mkdir -p /etc/honeypot
 echo "$domain" >/etc/honeypot/domain
 cp "$here/names" /etc/honeypot/names
 if [ -n "$email" ]; then echo "$email" >/etc/honeypot/acme-email; fi
-for f in egress containment-check tls export-daily status nginx-conf; do
+for f in egress containment-check boot-check tls export-daily status nginx-conf; do
     install -m 755 "$here/$f" "/usr/local/sbin/honeypot-$f"
 done
 install -m 644 "$here"/systemd/*.service "$here"/systemd/*.timer /etc/systemd/system/
@@ -308,5 +309,10 @@ for t in iptables ip6tables; do
     $t -t mangle -Z HONEYPOT-CONTAINERS
     $t -Z HONEYPOT-HOST-OUT
 done
+# From the next boot on, nginx starts only after the containment is proved
+# again (boot-check); if it fails, nginx stays stopped.
+install -D -m 644 "$here/systemd/nginx-boot-check.conf" /etc/systemd/system/nginx.service.d/honeypot-boot-check.conf
+systemctl daemon-reload
+systemctl enable honeypot-boot-check.service >/dev/null
 date -u +%Y-%m-%dT%H:%M:%SZ >/etc/honeypot/installed
 log "done"
