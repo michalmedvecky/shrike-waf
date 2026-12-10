@@ -11,7 +11,7 @@ The training pipeline and its data (spec section 10). Owned by team 2 (ML).
 | `data/README.md` | What each manifest field means, the rules, how to add a source. |
 | `scripts/check_manifest.py` | Checks the manifest's shape and rules. CI runs it. |
 | `tests/` | Tests of the checker, with one broken manifest per rule, and `make_fixtures.py`, which regenerates them. |
-| `shrike_training/` | The pipeline (W10): stages `ingest`, `extract` and `split` of spec 10.2. |
+| `shrike_training/` | The pipeline (W10): stages `ingest`, `extract`, `split` and `augment` of spec 10.2. |
 | `tests-pipeline/` | Tests of the pipeline, end to end on a synthetic dataset that `fixtures.py` builds in a temporary directory. |
 | `requirements.lock` | The pipeline's Python dependencies, pinned by version and hash (spec 10.1). |
 
@@ -40,6 +40,7 @@ Each stage is a command with declared inputs and outputs (spec 10.2):
 | `ingest` | the manifest, `RAW/` | `WORK/ingest/<source>.jsonl.gz` | Reads every source the manifest lists that has an adapter, verifies it against its pin or hash, converts it to [common records](#record-formats). |
 | `extract` | `WORK/ingest/` | `WORK/extract/<source>.jsonl.gz` and `.tokens.gz` | Normalises each record with the Rust normaliser, runs every field through the Rust prefilter and windowing (`shrike_core`), deduplicates within each source. |
 | `split` | `WORK/extract/` | `WORK/split/{train,validation,test}.jsonl.gz` and `.tokens.gz` | Assigns train, validation and test by source name, never by row, and checks the result. |
+| `augment` | `WORK/split/`, `WORK/ingest/` | `WORK/augment/{train,test-evasion}.jsonl.gz` and `.tokens.gz` | Places training attack payloads into every location kind and applies the training obfuscations to them; builds the test evasion subset with held-out obfuscations; checks that nothing leaks. |
 
 Every stage also writes `WORK/<stage>/stage.json`: the manifest's hash, the
 hashes of its inputs and of every file it wrote, and a report (counts per
@@ -56,12 +57,19 @@ flags never change under a run.
 ```sh
 cd training
 export PYTHONPATH=<dir holding the shrike_core module>   # see scripts/check build_shrike_core
-python3 -m shrike_training run --raw RAW --work WORK      # ingest, extract, split
+python3 -m shrike_training run --raw RAW --work WORK      # ingest, extract, split, augment
 python3 -m shrike_training ingest --raw RAW --work WORK [--source NAME ...]
 python3 -m shrike_training extract --work WORK
 python3 -m shrike_training split --work WORK [--line public|private]
 python3 -m shrike_training check-split --work WORK        # re-check a finished split, e.g. after copying WORK
+python3 -m shrike_training augment --work WORK
+python3 -m shrike_training check-augment --work WORK
 ```
+
+On the DGX Spark the pipeline runs in a virtual environment of the CPython
+3.14 that `uv` installs (`uv python install 3.14`, then `uv venv` and the
+same `pip install` of the lock file), with `shrike_core` built there from
+`bindings/python` (`scripts/check build_shrike_core` shows the steps).
 
 `RAW` is a local copy of the data, laid out like object storage:
 
@@ -142,6 +150,96 @@ python3 -m shrike_training check-split --work WORK        # re-check a finished 
   `stage.json`. When the check fails, `stage.json` is not written, so no
   later stage accepts the split. `check-split` runs the same check again on
   a finished split.
+- **`augment`** (spec 10.2, 10.4; `augment.py`, `transforms.py`,
+  `placement.py`):
+  - only attack value records of train (payload-list lines) get variants.
+    Benign records are copied, never varied; attack requests are copied
+    and counted as `not_varied_requests` (their variants come with the
+    attack lab). Validation and test are not copied; later stages read
+    them from `split/`;
+  - **placement:** each payload is placed into a full request at every
+    location of `placement.PLACEMENTS`: query parameter, form body
+    (`application/x-www-form-urlencoded`), JSON string value, header
+    (`User-Agent`, `Referer`, `X-Forwarded-For`, `Accept-Language` or
+    `X-Requested-With`), cookie and path segment, with the path, parameter,
+    header or cookie name drawn from short fixed lists. Every `+` of a
+    payload first becomes `%20`: extract decodes a payload as a query
+    value, where `+` is a space (C5 G2), and the other locations have no
+    plus rule. The payload is then sent as written: only bytes that would
+    break the location (`&`, `#`, `+`, `=` in parameters, `;`, `,`, `"`,
+    `\` in cookies, `?` and `#` in paths, controls, spaces where they end a
+    value, spaces and tabs around a header value, which nginx strips, and
+    JSON string escapes) are escaped, and never `%`. So the payload's
+    field decodes to exactly what extract makes of the payload, in every
+    placement (a test asserts it). The request goes through
+    `shrike_core.normalise` and `tokens` like a captured one;
+    `payload_fields` names the field that holds the payload and
+    `augment.payload_offset` where the payload starts in it (after the
+    path prefix for `path`, else 0). A payload with a `location` is placed
+    only there (counted as `not_placeable` when that kind is not a
+    placement);
+  - **training transforms** (`transforms.TRAINING`): `over_encoded`
+    (ASCII punctuation percent-encoded four times), `case` (each letter's
+    case flipped with probability 1/2), `sql_comments` (runs of spaces
+    become `/**/`, `sqli` only), `whitespace` (each space a tab, LF, CRLF
+    or two spaces), `unicode_escape` (ASCII punctuation as `\u00XX`). Each
+    one that changes the payload gives one variant at a drawn placement,
+    after the plain payload at every placement;
+  - **URL and double URL encoding** (spec 10.2) are met by the normaliser,
+    not by variants: it percent-decodes up to three rounds in every
+    location (C5, "Decoding"), so one to three rounds of URL encoding reach
+    the model as the plain payload, and variants of them would only repeat
+    it. A test asserts this on the probe payloads
+    (`transforms.normaliser_undoes_url_encoding`) and fails if C5 ever
+    stops undoing them. What does reach the model is a fourth round: the
+    normaliser leaves one `%XX` visible and sets `partial_parse` (C5 G4),
+    which is `over_encoded`;
+  - **evasion subset** (spec 10.4): each attack value record of test gets
+    one variant per transform of `transforms.EVASION`, at a drawn
+    placement, into `test-evasion.jsonl.gz`: `sql_versioned_comments`
+    (SQL keywords wrapped in MySQL `/*!50000...*/`, `sqli` only),
+    `html_entities` (ASCII punctuation as decimal `&#NN;`),
+    `overlong_utf8` (two-byte overlong UTF-8 of ASCII punctuation, which
+    C5 keeps as bytes), `fullwidth` (printable ASCII as U+FF01 to U+FF5E).
+    They are chosen to share no structure with a training transform (no
+    hexadecimal escape, no inline comment, no whitespace). Only test
+    attacks are transformed with them; training data never is. The report
+    counts the records per transform, and the `evaluate` stage (W11)
+    is to report recall per transform from `augment.transform`, so one
+    family cannot hide behind the others;
+  - **the two lists stay disjoint:** `transforms.check_lists` refuses a
+    name or a family in both lists, and, on fixed probe payloads under
+    several seeds, any evasion output that decodes (as the normaliser
+    decodes a query value) to the payload itself or to a training output.
+    That last test catches exact equality only, not a semantic overlap;
+    the families and their review are what keep the lists apart in
+    meaning. `augment` runs the check before writing anything, and its
+    check runs it again;
+  - **no leak:** payloads are compared case and token folded as by
+    deduplication, without the path prefix. A train attack value record
+    whose payload equals any field of a validation or test attack is not
+    copied (`dropped_originals_payload_overlap`: split compares whole
+    records, so the same payload in another location passes it), and
+    neither is a variant with such a payload or with a dedup key of
+    validation or test; an evasion record is dropped when its key or
+    payload occurs in train (variants and attack requests included) or
+    validation; duplicates within each output are dropped;
+  - **deterministic:** one fixed seed (`augment.SEED`, in the report);
+    every random choice of a variant comes from a generator seeded with the
+    seed, the record id and the transform, so the output is byte-identical
+    on every run and one variant never depends on the others. A test pins
+    one generated value, so a change of CPython's `random` shows up.
+
+  Before `stage.json` is written, `augment` checks the written files:
+  train holds only auto sources allowed for the model line, only the
+  split's train records and variants of training transforms, no key of
+  validation or test and no payload of their attacks; `test-evasion` holds
+  only test sources and evasion transforms, no key of train or
+  validation and no train payload; every variant names the attack value
+  record of its split it was made from, with the same source, label and
+  group, and an id that matches; every window reference is valid.
+  `check-augment` runs it
+  again.
 
 ### The benign lab captures
 
@@ -216,6 +314,13 @@ field value:
 | `windows` | The record's windows, the sum of its fields' counts. The engine scores at most `max_windows` (32 by default) per request, in field order (spec 9.1). |
 | `payload_fields` | Indices into `fields` of the fields that carry the label: `[0]` for a value record; `null` for a request, whose label is the request's as a whole (every field of a benign request is benign; which field of an attack request holds the attack is not known). |
 
+**Variant record** (written by `augment`): an extracted record, with
+`source`, `licence`, `label` and `group` of the record it was made from,
+`id` `<that id>#<transform>@<placement>`, `payload_fields` naming the one
+field that holds the payload, and `augment`: `{"of": <that id>,
+"transform": <name, or plain>, "placement": <kind>}`. Records without
+`augment` are the split's own.
+
 The request, its fields and their windows stay together in one record,
 so a later stage can score windows, take the highest per field and per
 request, and calibrate at request level (spec 9.4). The versions the
@@ -223,7 +328,7 @@ windows were built with are under `shrike_core` in the stage report.
 
 ### Token tables
 
-Beside every records file `X.jsonl.gz` of `extract` and `split` lies its
+Beside every records file `X.jsonl.gz` of `extract`, `split` and `augment` lies its
 token table `X.tokens.gz`: the model inputs of the file's fields, exactly
 as `shrike_core.tokens` returned them.
 
@@ -259,16 +364,19 @@ deduplication, the checks and people reading the data need them.
 
 ## What comes next
 
-- **W10, rest of the data pipeline:** the `augment` stage of spec 10.2
-  (next pull request); adapters for the remaining manifest sources
-  (SecLists, FuzzDB, CRS regression tests, the research datasets, the
-  text corpora, hard negatives); the isolated attack lab that records attack traffic
-  through `shriked` (#22); and the benign test set of at least one million
-  requests, or a written statement of what is missing to reach it.
+- **W10, rest of the data pipeline:** adapters for the remaining manifest
+  sources (SecLists, FuzzDB, CRS regression tests, the research datasets,
+  the text corpora, hard negatives); the isolated attack lab that records
+  attack traffic through `shriked` (#22), which also gives the evasion
+  subset its first test attacks (no test attack source has an adapter yet,
+  so `test-evasion` is empty on real data today); variants of attack
+  requests (not only payload-list values); more evasion transforms; and
+  the benign test set of at least one million requests, or a written
+  statement of what is missing to reach it.
 - **W11, model training:** stages `train`, `calibrate`, `export`,
   `evaluate` and `bundle`, and `make model`. The model card takes its
   attributions from the manifest, and the bundle records the manifest's
-  hash (spec 9.3).
+  hash (spec 9.3). Issue #102 lists what W10 leaves to it: labels of attack requests (`payload_fields: null`), attacks the prefilter clears, evasion recall per transform, the request budget in calibration.
 - **X12, private model line:** the same pipeline with `live-capture`
   included in training, on the DGX Spark only. Both models are evaluated on
   `live-capture-eval`.

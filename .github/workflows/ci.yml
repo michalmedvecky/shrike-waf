@@ -268,7 +268,7 @@ jobs:
       - run: scripts/check manifest
 
   pipeline:
-    # W10: the training pipeline's ingest, extract and split stages end to
+    # W10: the training pipeline's ingest, extract, split and augment stages end to
     # end on synthetic fixtures, CPU only (spec 10.1), with the shrike_core
     # module built from bindings/python.
     name: training pipeline
