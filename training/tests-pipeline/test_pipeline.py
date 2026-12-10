@@ -20,7 +20,8 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 import fixtures  # noqa: E402
-from shrike_training import adapters, cli, extract, ingest, records, split, stage  # noqa: E402
+import shrike_core  # noqa: E402
+from shrike_training import adapters, cli, extract, ingest, records, split, stage, windows  # noqa: E402
 from shrike_training.manifest import Manifest, ManifestError  # noqa: E402
 
 LAB_TRAIN_HOSTS = {"wp.lab.test", "git.lab.test", "wiki.lab.test", "todo.lab.test", "www.lab.test"}
@@ -63,7 +64,7 @@ class EndToEnd(Base):
     def test_run_and_check(self):
         code, out, err = self.cli("run", "--raw", str(self.raw))
         self.assertEqual(code, 0, err)
-        self.assertIn("stops at normalised fields", out)
+        self.assertIn("extract windows: ", out)
         code, out, err = self.cli("check-split")
         self.assertEqual(code, 0, err)
 
@@ -174,6 +175,97 @@ class EndToEnd(Base):
         self.assertIn("../../etc/passwd", decoded)  # from ..%2f..%2fetc%2fpasswd
         self.assertTrue(all(len(r["fields"]) == 1 and r["fields"][0]["kind"] == "query"
                             for r in read(self.work / "extract" / "payloadsallthethings.jsonl.gz")))
+
+
+class Windows(Base):
+    """Prefilter and windowing through shrike_core.tokens (spec 9.1 steps 2 and 4)."""
+
+    def run_all(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        doc = extract.run(m, self.work)
+        split.run(m, self.work, "public", 40)
+        return m, doc
+
+    def test_extract_stores_exactly_what_shrike_core_returns(self):
+        _, doc = self.run_all()
+        self.assertEqual(doc["report"]["shrike_core"]["prefilter_version"], shrike_core.PREFILTER_VERSION)
+        self.assertEqual(doc["report"]["shrike_core"]["normaliser_version"], shrike_core.NORMALISER_VERSION)
+        for d, name in (("extract", "benign-lab"), ("extract", "payloadsallthethings"), ("split", "train"), ("split", "test")):
+            path = self.work / d / f"{name}.jsonl.gz"
+            table = windows.read_table(windows.table_path(path))
+            cleared = scored = 0
+            for rec in read(path):
+                total = 0
+                for f, (kind, _name, decoded) in zip(rec["fields"], windows.fields_of_record(rec)):
+                    want = shrike_core.tokens(kind, decoded)
+                    self.assertEqual(windows.rows(table, f["windows"]), want, (path, rec["id"], kind))
+                    self.assertEqual(f["windows"][1] == 0, shrike_core.prefilter_clears(decoded))
+                    cleared += f["windows"][1] == 0
+                    scored += f["windows"][1] > 0
+                    total += f["windows"][1]
+                self.assertEqual(rec["windows"], total)
+            self.assertGreater(scored, 0, path)
+            if name in ("benign-lab", "train"):
+                self.assertGreater(cleared, 0, path)  # plain values such as the persona number
+            self.assertEqual(windows.check_file(path), [])
+
+    def test_repeated_values_share_rows(self):
+        _, doc = self.run_all()
+        lab = doc["report"]["sources"]["benign-lab"]
+        # The user agents and Content-Type repeat across requests: one set of rows each.
+        self.assertLess(lab["table_rows"], lab["windows"])
+        refs = {}
+        for rec in read(self.work / "extract" / "benign-lab.jsonl.gz"):
+            for f, (kind, _name, decoded) in zip(rec["fields"], windows.fields_of_record(rec)):
+                if f["windows"][1]:
+                    refs.setdefault((kind, decoded), set()).add(tuple(f["windows"]))
+        self.assertTrue(all(len(r) == 1 for r in refs.values()))
+        self.assertEqual(len({r for rs in refs.values() for r in rs}), len(refs))
+
+    def test_payload_fields(self):
+        self.run_all()
+        for rec in read(self.work / "extract" / "payloadsallthethings.jsonl.gz"):
+            self.assertEqual(rec["payload_fields"], [0])
+        for rec in read(self.work / "extract" / "benign-lab.jsonl.gz"):
+            self.assertIsNone(rec["payload_fields"])
+
+    def test_long_values_are_windowed_by_shrike_core(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        path = self.work / "ingest" / "payloadsallthethings.jsonl.gz"
+        recs = read(path)
+        long_value = b"' union select " + b"a," * 1500 + b"b--"
+        recs.append(records.value_record(id="payloadsallthethings/long", source="payloadsallthethings", licence="MIT",
+                                         label="sqli", group="payloadsallthethings/long", value=long_value))
+        records.write_jsonl_gz(path, recs)
+        ing = json.loads((self.work / "ingest" / "stage.json").read_text())
+        stage.write_stage(self.work, "ingest", m, ing["inputs"], ing["report"])
+        doc = extract.run(m, self.work)
+        rec = next(r for r in read(self.work / "extract" / "payloadsallthethings.jsonl.gz") if r["id"].endswith("/long"))
+        self.assertEqual(rec["windows"], shrike_core.MAX_WINDOWS_PER_FIELD)
+        self.assertEqual(doc["report"]["sources"]["payloadsallthethings"]["max_windows_per_record"],
+                         shrike_core.MAX_WINDOWS_PER_FIELD)
+
+    def test_split_refuses_another_shrike_core(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        doc = extract.run(m, self.work)
+        doc["report"]["shrike_core"]["prefilter_version"] += 1
+        stage.write_stage(self.work, "extract", m, doc["inputs"], doc["report"])
+        with self.assertRaisesRegex(stage.StageError, "ran with shrike_core normaliser .* prefilter"):
+            split.run(m, self.work)
+
+    def test_check_catches_bad_window_references(self):
+        m, _ = self.run_all()
+        path = self.work / "split" / "train.jsonl.gz"
+        train = read(path)
+        rec = next(r for r in train if any(f["windows"][1] for f in r["fields"]))
+        f = next(f for f in rec["fields"] if f["windows"][1])
+        f["windows"] = [10_000, f["windows"][1]]
+        records.write_jsonl_gz(path, train)
+        stage.write_stage(self.work, "split", m, {}, json.loads((self.work / "split" / "stage.json").read_text())["report"])
+        self.assertTrue(any("outside the table" in e for e in split.check(m, self.work)))
 
 
 class Refusals(Base):
@@ -376,9 +468,10 @@ class SplitRules(Base):
     def test_output_is_deterministic(self):
         m = self.manifest()
         self.run_all(m)
-        first = {p.name: p.read_bytes() for p in (self.work / "split").glob("*.jsonl.gz")}
+        first = {p.name: p.read_bytes() for p in (self.work / "split").glob("*.gz")}
+        self.assertEqual(len(first), 6)  # three records files, three token tables
         self.run_all(m)
-        self.assertEqual(first, {p.name: p.read_bytes() for p in (self.work / "split").glob("*.jsonl.gz")})
+        self.assertEqual(first, {p.name: p.read_bytes() for p in (self.work / "split").glob("*.gz")})
 
 
 class Units(unittest.TestCase):

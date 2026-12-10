@@ -1,4 +1,4 @@
-"""Stage extract: common records to normalised fields, deduplicated.
+"""Stage extract: common records to normalised fields and token windows, deduplicated.
 
 Requests go through the Rust normaliser (`shrike_core.normalise`, contract
 C5), never a Python parser, so training sees exactly the fields the daemon
@@ -6,10 +6,13 @@ inspects (spec 10.1). A value record becomes one field of its location,
 decoded by `shrike_core.decode`; a value without a location is treated as
 a query parameter value, the most common place for an attack payload.
 
-The stage stops at normalised fields. Prefilter and windowing (spec 9.1
-steps 2 and 4) must come from shrike-core too, and they are not there yet
-(issue #88). They are not written in Python here, because a
-second implementation is exactly the drift spec 10.1 forbids.
+Each field then goes through the prefilter and the windowing of spec 9.1
+steps 2 and 4 with `shrike_core.tokens`, the engine's own code (issue
+#88); its token sequences go to the token table beside the records file
+(windows.py). Neither is written in Python, because a second
+implementation is exactly the drift spec 10.1 forbids. The stage report
+records the shrike_core versions, so later stages refuse a rebuilt module
+that would normalise or window differently.
 
 Duplicates within a source are dropped, keeping the first record
 (dedup.key); duplicates across sources are resolved by split.
@@ -20,29 +23,48 @@ import shrike_core
 from . import dedup, records
 from .ingest import refusal
 from .stage import fresh_dir, read_stage, sha256_file, write_stage
+from .windows import TokenTable, table_path, versions
 
 DEFAULT_LOCATION = "query"
-GAP = (
-    "stops at normalised fields: prefilter and windowing (spec 9.1 steps 2 and 4) "
-    "are not in shrike-core yet (issue #88)"
-)
 
 
 def fields_of(rec):
-    """(fields, partial_parse) of a common record; fields are (kind, name, decoded)."""
+    """(fields, partial_parse, payload_fields) of a common record; fields are (kind, name, decoded).
+
+    payload_fields lists the indices of the fields that carry the record's
+    label: the one field of a value record; None for a request, whose label
+    belongs to the request as a whole (training/README.md, "Record formats").
+    """
     if "request" in rec:
         method, target, headers, body, state = records.request_parts(rec)
         fields, partial = shrike_core.normalise(method, target, headers, body, state)
-        return [(k, n, d) for k, n, _raw, d in fields], partial
+        return [(k, n, d) for k, n, _raw, d in fields], partial, None
     kind = rec["value"]["location"] or DEFAULT_LOCATION
-    return [(kind, b"", shrike_core.decode(kind, records.get_bytes(rec["value"], "bytes")))], False
+    return [(kind, b"", shrike_core.decode(kind, records.get_bytes(rec["value"], "bytes")))], False, [0]
 
 
-def _extract(path, rep):
+def extracted(rec, fields, partial, payload, table, key=None):
+    """The extracted record of a common record's fields, its windows written to table."""
+    entries, total = table.fields(fields)
+    return {
+        "id": rec["id"],
+        "source": rec["source"],
+        "licence": rec["licence"],
+        "label": rec["label"],
+        "group": rec["group"],
+        "partial_parse": partial,
+        "dedup_key": key or dedup.key(fields),
+        "fields": entries,
+        "payload_fields": payload,
+        "windows": total,
+    }
+
+
+def _extract(path, rep, table):
     first_label = {}
     for rec in records.read_jsonl_gz(path):
         rep["records"] += 1
-        fields, partial = fields_of(rec)
+        fields, partial, payload = fields_of(rec)
         k = dedup.key(fields)
         if k in first_label:
             rep["duplicates"] += 1
@@ -52,29 +74,21 @@ def _extract(path, rep):
         first_label[k] = rec["label"]
         rep["written"] += 1
         rep["partial_parse"] += partial
-        rep["fields"] += len(fields)
-        yield {
-            "id": rec["id"],
-            "source": rec["source"],
-            "licence": rec["licence"],
-            "label": rec["label"],
-            "group": rec["group"],
-            "partial_parse": partial,
-            "dedup_key": k,
-            "fields": [records.put_bytes(records.put_bytes({"kind": kd}, "name", n), "decoded", d) for kd, n, d in fields],
-        }
+        yield extracted(rec, fields, partial, payload, table, k)
 
 
 def run(manifest, work):
     ing = read_stage(work, "ingest", manifest)
     out = fresh_dir(work, "extract")
-    report = {"normaliser_version": shrike_core.NORMALISER_VERSION, "gap": GAP, "sources": {}}
+    report = {"shrike_core": versions(), "sources": {}}
     for name in sorted(ing["report"]["sources"]):
         why = refusal(manifest.source(name))
         if why:
             raise records.RecordError(f"ingest output holds source {name}, which is not read: {why}")
-        rep = dict.fromkeys(("records", "written", "duplicates", "label_conflicts", "partial_parse", "fields"), 0)
-        records.write_jsonl_gz(out / f"{name}.jsonl.gz", _extract(work / "ingest" / f"{name}.jsonl.gz", rep))
-        report["sources"][name] = rep
+        rep = dict.fromkeys(("records", "written", "duplicates", "label_conflicts", "partial_parse"), 0)
+        path = out / f"{name}.jsonl.gz"
+        with TokenTable(table_path(path)) as table:
+            records.write_jsonl_gz(path, _extract(work / "ingest" / f"{name}.jsonl.gz", rep, table))
+        report["sources"][name] = rep | table.stats
     inputs = {"ingest/stage.json": sha256_file(work / "ingest" / "stage.json")}
     return write_stage(work, "extract", manifest, inputs, report)

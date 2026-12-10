@@ -59,7 +59,7 @@ def main(argv=None):
         if args.command in ("extract", "run"):
             doc = extract.run(manifest, work)
             _summary("extract", {n: r["written"] for n, r in doc["report"]["sources"].items()})
-            print(f"extract: {doc['report']['gap']}")
+            _summary("extract windows", {n: r["windows"] for n, r in doc["report"]["sources"].items()})
         if args.command in ("split", "run"):
             rep = split.run(manifest, work, args.line)
             _summary(f"split ({rep['line']} line)", {s: r["records"] for s, r in rep["splits"].items()})
