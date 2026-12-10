@@ -133,17 +133,29 @@ def check_variant(rec, req):
     return [] if got == want else [f"{rec['id']}: the rebuilt request does not normalise to the record's fields"]
 
 
-def score(bundle_path, requests, workers=None):
-    """[(score, partial, reason)] of each request, from the engine with this bundle."""
-    if not requests:
-        return []
+CHUNK = 50_000  # requests per ml-replay run, so a million-request set never sits in memory at once
+
+
+def score(bundle_path, requests, workers=None, thresholds=None):
+    """The engine's result for each request with this bundle: dicts of score, partial, reason, verdict, windows.
+
+    thresholds: {"detect": t, "block": t} for the engine's verdicts; None
+    gives 1 and 1, under which `score` is the request's highest field score
+    (crates/ml-replay/README.md).
+    """
     workers = workers or max(1, min(8, (os.cpu_count() or 2) // 2))
-    data = "".join(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n" for r in requests).encode()
-    p = subprocess.run([str(binary()), "--bundle", str(bundle_path), "--workers", str(workers)],
-                       input=data, capture_output=True, check=False)
-    if p.returncode != 0:
-        raise StageError(f"ml-replay failed: {p.stderr.decode(errors='replace').strip()[:2000]}")
-    out = [json.loads(line) for line in p.stdout.decode().splitlines()]
-    if len(out) != len(requests):
-        raise StageError(f"ml-replay returned {len(out)} scores for {len(requests)} requests")
-    return [(o["score"], o["partial"], o["reason"]) for o in out]
+    args = [str(binary()), "--bundle", str(bundle_path), "--workers", str(workers)]
+    if thresholds is not None:
+        args += ["--detect", repr(float(thresholds["detect"])), "--block", repr(float(thresholds["block"]))]
+    out = []
+    for i in range(0, len(requests), CHUNK):
+        chunk = requests[i:i + CHUNK]
+        data = "".join(json.dumps(r, separators=(",", ":"), sort_keys=True) + "\n" for r in chunk).encode()
+        p = subprocess.run(args, input=data, capture_output=True, check=False)
+        if p.returncode != 0:
+            raise StageError(f"ml-replay failed: {p.stderr.decode(errors='replace').strip()[:2000]}")
+        got = [json.loads(line) for line in p.stdout.decode().splitlines()]
+        if len(got) != len(chunk):
+            raise StageError(f"ml-replay returned {len(got)} results for {len(chunk)} requests")
+        out += got
+    return out

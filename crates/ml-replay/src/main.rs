@@ -8,23 +8,34 @@
 //! and the decision. Nothing is reimplemented here.
 //!
 //! ```text
-//! ml-replay --bundle PATH [--workers N] [--max-windows N] < requests.jsonl > scores.jsonl
+//! ml-replay --bundle PATH [--detect T] [--block T] [--workers N] [--max-windows N] < requests.jsonl > scores.jsonl
 //! ```
 //!
 //! Each input line is one request: `method`, `target`, `headers` (a list of
 //! `name`/`value`), `body` (optional) and `body_state` (`none`, `complete`,
 //! `truncated`); every byte string is under `<key>` when it is UTF-8, else
 //! under `<key>_base64` (the convention of contracts C3 and C7). Each
-//! output line, in input order, is `{"score": s, "partial": p, "reason": r}`.
+//! output line, in input order, is `{"score": s, "partial": p, "reason": r,
+//! "verdict": v, "windows": w}`: the engine's decision score and reason,
+//! whether the request was over the window budget, the engine's verdict
+//! (`block` or `pass`) and the number of windows it scored.
 //!
-//! The engine is built with explicit thresholds of 1 (detect and block), so
-//! a decision's score is the request's highest field score as the engine
-//! computes it, never raised to a threshold, with one exception the engine
-//! defines: a request over the window budget is raised to the detect
-//! threshold (spec 9.1), here 1, and flagged `partial`. The headers phase
-//! runs first; a request with a body then runs the body phase on the same
-//! transaction, as the daemon does, and the request's score is the higher
-//! of the two decisions' scores.
+//! The engine is built with explicit thresholds, `--detect` and `--block`
+//! (both 1 by default). With the defaults a decision's score is the
+//! request's highest field score as the engine computes it, never raised
+//! to a threshold, except for a request over the window budget, which the
+//! engine raises to the detect threshold (spec 9.1) and flags `partial`.
+//! With real thresholds the verdict is the engine's: a request is blocked
+//! only when a scored window reaches the block threshold, never because it
+//! is partial. The headers phase runs first; a request with a body then
+//! runs the body phase on the same transaction, as the daemon does; the
+//! request's score is the higher of the two decisions', its verdict
+//! `block` if either blocks.
+//!
+//! The score cache is off (`MlEngine::without_cache`), so each request is
+//! scored as if it were the first: its windows and score do not depend on
+//! the order or the concurrency of the replay. (In the daemon a cached
+//! field also skips the window budget; the replay is the stricter case.)
 //!
 //! The bundle must pass every load check of contract C6, golden vectors
 //! included; its manifest thresholds are not used.
@@ -34,13 +45,21 @@ use std::io::{BufRead, Write};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine_ml::MlFactory;
+use engine_ml::MlEngine;
 use serde_json::{Value, json};
 use shrike_core::{
-    Artifact, ArtifactRef, ArtifactStore, BodyState, Bytes, Client, Counter, Decision, Engine,
-    EngineCx, EngineDeps, EngineFactory, Gauge, Header, Histogram, HttpVersion, MetricsError,
-    MetricsRegistry, Phase, Request, StateStore, StoreError, Transaction, TransactionId,
+    Action, Artifact, ArtifactRef, ArtifactStore, BodyState, Bytes, Client, Counter, Decision,
+    Engine, EngineCx, EngineDeps, Gauge, Header, Histogram, HttpVersion, MetricsError,
+    MetricsRegistry, Outcome, Phase, Request, StateStore, StoreError, Transaction, TransactionId,
+    Verdict,
 };
+
+tokio::task_local! {
+    /// The windows the engine scored for the request this task replays: the
+    /// engine reports them once per request, in `observe`, to the histogram
+    /// `shrike_ml_windows_per_request` (C8), from this task.
+    static WINDOWS: std::cell::Cell<u64>;
+}
 
 /// The digest the engine config names; the store below serves the bundle
 /// for it without hashing (the bundle is a local file of the pipeline).
@@ -78,8 +97,16 @@ impl StateStore for NoState {
     }
 }
 
-/// Metrics are not reported.
+/// Metrics are not reported, except the windows of each request (`WINDOWS`).
 struct Discard;
+
+struct WindowsPerRequest;
+
+impl Histogram for WindowsPerRequest {
+    fn observe(&self, v: f64) {
+        let _ = WINDOWS.try_with(|w| w.set(v as u64));
+    }
+}
 
 impl Counter for Discard {
     fn inc_by(&self, _: u64) {}
@@ -105,12 +132,16 @@ impl MetricsRegistry for Discard {
     }
     fn histogram(
         &self,
-        _: &str,
+        name: &str,
         _: &str,
         _: &[(&str, &str)],
         _: &[f64],
     ) -> Result<Arc<dyn Histogram>, MetricsError> {
-        Ok(Arc::new(Discard))
+        if name == "shrike_ml_windows_per_request" {
+            Ok(Arc::new(WindowsPerRequest))
+        } else {
+            Ok(Arc::new(Discard))
+        }
     }
 }
 
@@ -184,6 +215,16 @@ fn parse(line: &str, n: u64) -> Result<(Transaction, Option<(Bytes, BodyState)>)
 
 async fn score(
     engine: &Arc<dyn Engine>,
+    tx: Transaction,
+    body: Option<(Bytes, BodyState)>,
+) -> Result<Value, String> {
+    WINDOWS
+        .scope(std::cell::Cell::new(0), score_in_scope(engine, tx, body))
+        .await
+}
+
+async fn score_in_scope(
+    engine: &Arc<dyn Engine>,
     mut tx: Transaction,
     body: Option<(Bytes, BodyState)>,
 ) -> Result<Value, String> {
@@ -210,12 +251,28 @@ async fn score(
     let partial = decisions
         .iter()
         .any(|d| d.has_tag(Decision::PARTIAL_INSPECTION));
-    Ok(json!({"score": best.score.get(), "partial": partial, "reason": best.reason.as_str()}))
+    let block = decisions.iter().any(|d| d.verdict == Verdict::Block);
+    let (score, reason) = (best.score.get(), best.reason.as_str().to_owned());
+    let outcome = Outcome::new(
+        if block { Action::Block } else { Action::Allow },
+        None,
+        None,
+        None,
+    );
+    engine.observe(&tx, &outcome, &mut cx).await;
+    let windows = WINDOWS.with(std::cell::Cell::get);
+    Ok(json!({
+        "score": score,
+        "partial": partial,
+        "reason": reason,
+        "verdict": if block { "block" } else { "pass" },
+        "windows": windows,
+    }))
 }
 
 fn usage() -> ! {
     eprintln!(
-        "usage: ml-replay --bundle PATH [--workers N] [--max-windows N] < requests.jsonl > scores.jsonl"
+        "usage: ml-replay --bundle PATH [--detect T] [--block T] [--workers N] [--max-windows N] < requests.jsonl > scores.jsonl"
     );
     std::process::exit(2);
 }
@@ -225,7 +282,7 @@ fn main() {
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
         match (k.as_str(), it.next()) {
-            ("--bundle" | "--workers" | "--max-windows", Some(v)) => {
+            ("--bundle" | "--workers" | "--max-windows" | "--detect" | "--block", Some(v)) => {
                 args.insert(k, v);
             }
             _ => usage(),
@@ -242,6 +299,14 @@ fn main() {
         .get("--max-windows")
         .map_or(Ok(32), |w| w.parse())
         .unwrap_or_else(|_| usage());
+    let threshold = |key: &str| -> f64 {
+        args.get(key)
+            .map_or(Ok(1.0), |t| t.parse::<f64>())
+            .ok()
+            .filter(|t| (0.0..=1.0).contains(t))
+            .unwrap_or_else(|| usage())
+    };
+    let (detect, block) = (threshold("--detect"), threshold("--block"));
     let bundle = match std::fs::read(path) {
         Ok(b) => b,
         Err(e) => {
@@ -257,12 +322,12 @@ fn main() {
     };
     let spec = json!({
         "model": format!("sha256:{DIGEST}"),
-        "thresholds": {"detect": 1.0, "block": 1.0},
+        "thresholds": {"detect": detect, "block": block},
         "max_windows": max_windows,
         "runtime": {"workers": workers},
     });
-    let engine: Arc<dyn Engine> = match MlFactory.build(&spec, &deps) {
-        Ok(e) => e,
+    let engine: Arc<dyn Engine> = match MlEngine::build(&spec, &deps) {
+        Ok(e) => Arc::new(e.without_cache()),
         Err(e) => {
             eprintln!("ml-replay: the engine refused the bundle: {e}");
             std::process::exit(1);

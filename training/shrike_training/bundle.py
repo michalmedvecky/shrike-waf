@@ -70,13 +70,38 @@ def git(*args):
     return p.stdout
 
 
-def source_commit(allow_dirty=False):
-    """HEAD, refusing a working tree with uncommitted changes (C6). allow_dirty: tests only."""
-    dirty = git("status", "--porcelain", "--untracked-files=no").strip()
-    if dirty and not allow_dirty:
-        raise StageError("the working tree has uncommitted changes; the bundle's source_commit must name "
-                         "the code that ran, so commit first:\n" + dirty[:1000])
-    return git("rev-parse", "HEAD").strip()
+CHAIN = ("ingest", "extract", "split", "augment", "train", "export", "calibrate", "evaluate")
+
+
+def source_commit(work, allow_dirty=False, repo=REPO):
+    """The commit every stage of the chain and this one ran from (C6 `source_commit`).
+
+    Refuses a working tree with changes (untracked files included: an
+    untracked module is imported but not committed), a stage that ran from
+    a tree with changes or outside Git, and stages that ran from different
+    commits, or from another commit than HEAD. allow_dirty: tests only.
+    """
+    from .stage import code_state
+
+    here = code_state(repo)
+    if allow_dirty:
+        return here["commit"] or "0" * 40
+    if here["commit"] is None:
+        raise StageError(f"{repo} is not a Git checkout; the bundle's source_commit must name the code that ran")
+    if here["dirty"]:
+        status = subprocess.run(["git", "-C", str(repo), "status", "--porcelain"], capture_output=True,
+                                text=True, check=False).stdout
+        raise StageError("the working tree has changes; the bundle's source_commit must name the code that "
+                         "ran, so commit first:\n" + status[:1000])
+    bad = []
+    for stage in CHAIN:
+        code = json.loads((work / stage / "stage.json").read_text(encoding="utf-8")).get("code") or {}
+        if code.get("dirty", True) or code.get("commit") != here["commit"]:
+            bad.append(f"{stage}: commit {code.get('commit')}, changes in the tree: {code.get('dirty', True)}")
+    if bad:
+        raise StageError(f"every stage must have run from the clean commit {here['commit']} (HEAD); rerun "
+                         "these from it:\n" + "\n".join(bad))
+    return here["commit"]
 
 
 def training_sources(split_doc):
@@ -96,7 +121,7 @@ def check_line(manifest, split_doc):
 
 
 _STAMP = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}|\b\d{8}T\d{6}Z?\b")
-_PATH = re.compile(r"(?<![\w.])(/home/|/Users/|/root/|/tmp/|/var/|[A-Za-z]:\\\\)")
+_PATH = re.compile(r"(?<![\w.])(/home/|/Users/|/root/|/tmp/|/var/|[A-Za-z]:\\)")
 
 
 def card_errors(card, host=None):
@@ -159,18 +184,24 @@ def model_card(m, manifest, split_doc, train_doc, export_doc, cal, ev):
         lines.append(f"| {g['gate']} | {g['threshold']} | {g['measured']} | {g['result']} |")
     lines += ["", f"Test sets: {e['benign_requests']:,} benign requests, {e['attack_requests']:,} attack requests, "
               f"{e['evasion_requests']:,} evasion requests. Quantisation cost "
-              f"{_pct(e['quantisation_detection_loss'])} detection at the medium block threshold."]
+              f"{_pct(e['quantisation_detection_loss'])} detection at the medium block threshold. "
+              "Attack values the prefilter clears never reach the model; they are counted by their own gate "
+              "and left out of the detection rates."]
     lines += [""] + [f"- {g}" for g in ev["gaps"]] + [""]
     th = m["thresholds"]
     lines += ["## Thresholds", "",
               "Calibrated on the benign validation set at request level through the real engine (spec 9.4), "
               f"on {cal['benign_requests']:,} requests: rates below 1 in {cal['benign_requests']:,} cannot be "
-              "measured on it, and those thresholds sit just above the highest benign score instead.", "",
-              "| Sensitivity | Detect | calibrated to | Block | calibrated to |", "| --- | --- | --- | --- | --- |"]
+              "measured on it, and those thresholds sit just above the highest benign score instead. "
+              "The 95% upper bound is what the calibration set guarantees about each threshold's rate "
+              "(Clopper-Pearson, two-sided).", "",
+              "| Sensitivity | Detect | calibrated to | 95% upper bound | Block | calibrated to | 95% upper bound |",
+              "| --- | --- | --- | --- | --- | --- | --- |"]
     for sens in ("low", "medium", "high"):
-        r = data.TARGET_RATES[sens]
-        lines.append(f"| `{sens}` | {th[sens]['detect']:.6f} | {_pct(r['detect'], 3)} | {th[sens]['block']:.6f} "
-                     f"| {_pct(r['block'], 3)} |")
+        r, h = data.TARGET_RATES[sens], cal["how"][sens]
+        lines.append(f"| `{sens}` | {th[sens]['detect']:.6f} | {_pct(r['detect'], 3)} "
+                     f"| {_pct(h['detect']['upper_bound_95'], 3)} | {th[sens]['block']:.6f} "
+                     f"| {_pct(r['block'], 3)} | {_pct(h['block']['upper_bound_95'], 3)} |")
     lines += ["", "To be plain about what these numbers mean (spec 9.4): at 0.01%, a site with a million requests "
               "a day would still see about a hundred false blocks a day from the general model alone. Exceptions, "
               "and later the site profile, bring that down for a specific site; this is why detect mode is the "
@@ -238,7 +269,7 @@ def run(manifest, work, name="general", version="0.1.0", allow_single_arch=False
     evaluation = dict(ev["report"]["evaluation"])
     evaluation["golden_check_architectures"] = sorted(arches)
     thresholds = cal["report"]["thresholds"]
-    commit = source_commit(allow_dirty)
+    commit = source_commit(work, allow_dirty)
     _, m = build(manifest, work, name, version, thresholds, evaluation, commit)
     card = model_card(m, manifest, sp, tr, ex, cal["report"], ev["report"])
     errors = card_errors(card)
