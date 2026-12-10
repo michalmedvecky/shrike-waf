@@ -24,11 +24,6 @@ allow = [
     "CC0-1.0",
     # MIT without the attribution clause: more permissive than MIT.
     "MIT-0",
-    # Community Data License Agreement, permissive: Mozilla's CA root
-    # certificates in webpki-roots. Reaches the graph only as a build
-    # dependency of ort-sys (engine-ml), which downloads ONNX Runtime over
-    # TLS at build time; nothing under it is linked into shriked.
-    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.9
 # The list is policy, not inventory: allowing a licence no dependency uses yet

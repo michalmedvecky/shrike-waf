@@ -11,6 +11,7 @@
 use std::fmt;
 
 use ort::session::Session;
+use ort::session::builder::PrepackedWeights;
 use shrike_core::ConfigError;
 use shrike_core::prefilter::prefilter_clears;
 use shrike_core::window::{SEQUENCE_LENGTH, windows};
@@ -181,10 +182,8 @@ impl fmt::Debug for Loaded {
     }
 }
 
-/// Runs checks 2 to 16 on `bytes` (check 1 is the artifact store's) and
-/// builds `sessions` sessions (at least one). Every session serves traffic,
-/// so the golden check runs on each.
-pub fn load(bytes: &[u8], sessions: usize) -> Result<Loaded, BundleError> {
+/// Checks 2 to 14a: everything before ONNX Runtime sees the model.
+fn before_runtime(bytes: &[u8]) -> Result<(tar::Entries<'_>, Manifest), BundleError> {
     // 2.
     if bytes.len() > MAX_BUNDLE_BYTES {
         return Err(BundleError::new(
@@ -226,24 +225,93 @@ pub fn load(bytes: &[u8], sessions: usize) -> Result<Loaded, BundleError> {
     }
     // 14a.
     onnx::check(entries.model)?;
-    // 14b.
-    let mut built = Vec::with_capacity(sessions.max(1));
-    for _ in 0..sessions.max(1) {
-        let s = session::build(entries.model).map_err(|e| BundleError::new(Code::Model, e))?;
+    Ok((entries, manifest))
+}
+
+/// Every check that does not need ONNX Runtime: 2 to 14a, then 15. For
+/// fuzzing (`fuzz/fuzz_targets/bundle_precheck.rs`) and tools; the engine
+/// uses [`load`].
+pub fn precheck(bytes: &[u8]) -> Result<(), BundleError> {
+    let (entries, _) = before_runtime(bytes)?;
+    vectors::parse(entries.vectors)?;
+    Ok(())
+}
+
+/// Runs checks 2 to 16 on `bytes` (check 1 is the artifact store's) and
+/// builds `sessions` sessions (at least one). Every session serves traffic,
+/// so the golden check runs on each.
+pub fn load(bytes: &[u8], sessions: usize) -> Result<Loaded, BundleError> {
+    let (entries, manifest) = before_runtime(bytes)?;
+    // 14b. The sessions are built, and below checked, in parallel, so that
+    // the time to apply a config does not grow with the number of workers.
+    // They share the pre-packed copies of the weights.
+    let model = entries.model;
+    // No `ort` call may come before ONNX Runtime is loaded.
+    session::load().map_err(|e| BundleError::new(Code::Model, e))?;
+    let weights = PrepackedWeights::new();
+    let mut built = parallel(sessions.max(1), |_| {
+        let s = session::build(model, &weights).map_err(|e| BundleError::new(Code::Model, e))?;
         session::check_io(&s).map_err(|e| BundleError::new(Code::Model, e))?;
-        built.push(s);
-    }
+        Ok(s)
+    })?;
     // 15.
     let vectors = vectors::parse(entries.vectors)?;
     // 16.
-    let mut golden_windows = 0;
-    for s in &mut built {
-        golden_windows = golden(s, &vectors)?;
-    }
+    let mut slots: Vec<&mut Session> = built.iter_mut().collect();
+    let counts = parallel_mut(&mut slots, |s| golden(s, &vectors))?;
+    let golden_windows = counts.first().copied().unwrap_or(0);
     Ok(Loaded {
         manifest,
         sessions: built,
         golden_windows,
+    })
+}
+
+/// Runs `f(0..n)` on `n` threads; the results in order, or the error of the
+/// lowest index (so that the reported error does not depend on timing).
+fn parallel<T: Send>(
+    n: usize,
+    f: impl Fn(usize) -> Result<T, BundleError> + Sync,
+) -> Result<Vec<T>, BundleError> {
+    if n == 1 {
+        return Ok(vec![f(0)?]);
+    }
+    std::thread::scope(|scope| {
+        let f = &f;
+        let handles: Vec<_> = (0..n).map(|i| scope.spawn(move || f(i))).collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(BundleError::new(Code::Model, "building a session panicked"))
+                })
+            })
+            .collect()
+    })
+}
+
+/// Runs `f` on every item on its own thread, like [`parallel`].
+fn parallel_mut<S: Send, T: Send>(
+    items: &mut [S],
+    f: impl Fn(&mut S) -> Result<T, BundleError> + Sync,
+) -> Result<Vec<T>, BundleError> {
+    if let [one] = items {
+        return Ok(vec![f(one)?]);
+    }
+    std::thread::scope(|scope| {
+        let f = &f;
+        let handles: Vec<_> = items
+            .iter_mut()
+            .map(|s| scope.spawn(move || f(s)))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| {
+                h.join().unwrap_or_else(|_| {
+                    Err(BundleError::new(Code::Golden, "the golden check panicked"))
+                })
+            })
+            .collect()
     })
 }
 
@@ -253,9 +321,9 @@ pub fn load(bytes: &[u8], sessions: usize) -> Result<Loaded, BundleError> {
 /// number of windows run.
 pub fn golden(session: &mut Session, vectors: &[vectors::Vector]) -> Result<usize, BundleError> {
     let err = |d: String| BundleError::new(Code::Golden, d);
-    // (record index, window index) of every window, with its tokens.
+    // (record index, window index) of every window. Tokens are built per
+    // batch, so memory stays at one batch whatever the number of records.
     let mut slots: Vec<(usize, usize)> = Vec::new();
-    let mut tokens: Vec<i64> = Vec::new();
     for (r, v) in vectors.iter().enumerate() {
         if prefilter_clears(&v.value) {
             if !v.windows.is_empty() {
@@ -276,18 +344,21 @@ pub fn golden(session: &mut Session, vectors: &[vectors::Vector]) -> Result<usiz
                 v.windows.len()
             )));
         }
-        for (w, window) in ws.enumerate() {
-            slots.push((r, w));
-            tokens.extend(window.tokens(v.kind).iter().map(|&t| i64::from(t)));
-        }
+        slots.extend((0..ws.len()).map(|w| (r, w)));
     }
     let mut failed: Vec<usize> = Vec::new();
     let mut first: Option<String> = None;
-    for (chunk, toks) in slots
-        .chunks(GOLDEN_BATCH)
-        .zip(tokens.chunks(GOLDEN_BATCH * SEQUENCE_LENGTH))
-    {
-        let probs = session::run(session, toks, chunk.len()).map_err(err)?;
+    let mut toks: Vec<i64> = Vec::with_capacity(GOLDEN_BATCH * SEQUENCE_LENGTH);
+    for chunk in slots.chunks(GOLDEN_BATCH) {
+        toks.clear();
+        for &(r, w) in chunk {
+            let v = &vectors[r];
+            if let Some(window) = windows(&v.value).nth(w) {
+                toks.extend(window.tokens(v.kind).iter().map(|&t| i64::from(t)));
+            }
+        }
+        debug_assert_eq!(toks.len(), chunk.len() * SEQUENCE_LENGTH);
+        let probs = session::run(session, &toks, chunk.len()).map_err(err)?;
         for (row, &(r, w)) in chunk.iter().enumerate() {
             let v = &vectors[r];
             for (c, (&got, &want)) in probs[row * CLASS_COUNT..(row + 1) * CLASS_COUNT]

@@ -383,10 +383,12 @@ the CPU provider loads from memory:
   own graph optimisation settings. The golden vectors are run on the very
   session that will serve traffic, so the check covers those settings.
 - **ONNX Runtime version.** W12 pins the `ort` crate with an exact
-  requirement (`=`, as it has no stable release) and through it one ONNX
-  Runtime version, which must support the chosen opset. The Python
-  `onnxruntime` in the training lock file is the same ONNX Runtime version;
-  the two change together.
+  requirement (`=`, as it has no stable release) and one ONNX Runtime
+  version, which must support the chosen opset: Microsoft's official
+  release, fetched with pinned SHA-256 digests by
+  `scripts/fetch-onnxruntime` and loaded at run time (release packages ship
+  the same build, C9). The Python `onnxruntime` in the training lock file
+  is the same ONNX Runtime version; the two change together.
 
 ## Golden vectors (`vectors.jsonl`)
 
@@ -486,19 +488,19 @@ fails the build (spec 4.1 rule 2, 9.3), so the running instance stays.
 | 2 | The bundle is at most 64 MiB. | `bundle.size` |
 | 3 | Tar rules 1 to 4: entry types, names, order, count, checksums, sizes, padding, end of archive. | `bundle.tar` |
 | 4 | Each file is within its size limit. | `bundle.size` |
-| 5 | `manifest.json` is UTF-8 JSON without duplicate keys, and passes checks equivalent to the schema (no unknown keys outside `evaluation`). | `bundle.manifest` |
+| 5 | `manifest.json` is UTF-8 JSON without duplicate keys, and passes checks equivalent to the schema (no unknown keys outside `evaluation`), except the schema's `const` values, which steps 6 to 11 check with their own codes. A threshold outside 0..1 fails here. | `bundle.manifest` |
 | 6 | `format` is one the engine supports (1). | `bundle.format` |
 | 7 | `normaliser_version` equals `NORMALISER_VERSION`. | `bundle.normaliser_version` |
 | 8 | `prefilter_version` equals `PREFILTER_VERSION`. | `bundle.prefilter_version` |
 | 9 | `window` equals the fixed parameters. | `bundle.window` |
 | 10 | `tokens` equals the token layout; `location_classes` maps every kind the engine knows to its id and names no other kind. | `bundle.tokens` |
 | 11 | `classes` equals the fixed class list. | `bundle.classes` |
-| 12 | Thresholds are finite, within 0..1 and ordered (B10). | `bundle.thresholds` |
+| 12 | Thresholds are ordered (B10); step 5 already checked that each is a number from 0 to 1. | `bundle.thresholds` |
 | 13 | `MODEL_CARD.md` is non-empty UTF-8. | `bundle.model_card` |
-| 14a | `model.onnx` decodes as a `ModelProto`, before any ONNX Runtime call: IR version 8 or later; `opset_import` holds only the default domain (`""` or `ai.onnx`), at one version from 17 to 21; every node's domain is the default one; no `If`, `Loop` or `Scan` node; no `functions`; no tensor with `data_location` `EXTERNAL` among initializers, sparse initializers or attribute tensors (subgraphs cannot occur, as control flow is refused). | `bundle.model` |
+| 14a | `model.onnx` decodes as a `ModelProto`, before any ONNX Runtime call: IR version 8 or later; `opset_import` holds only the default domain (`""` or `ai.onnx`), at one version from 17 to 21; every node's domain is the default one; no `If`, `Loop` or `Scan` node; no `functions`; no tensor with external data or `data_location` `EXTERNAL` among initializers, sparse initializers or attribute tensors; no graph-valued attribute (`g`, `graphs`) on any node; no `training_info`; no `metadata_props` entry with key `ort_config` (ONNX Runtime can read session options from it); no singular field that these checks read occurs twice (a protobuf parser merges repeated singular messages, so ONNX Runtime would see fields the checks did not). ONNX Runtime then loads the bytes in the ONNX format only (`session.load_model_format` = `ONNX`), never as an ORT-format model. | `bundle.model` |
 | 14b | ONNX Runtime builds a session from the bytes in memory; exactly one input `tokens` (int64, `[symbolic, 257]`) and one output `probabilities` (float32, `[symbolic, 8]`). | `bundle.model` |
-| 15 | `vectors.jsonl` parses, without duplicate keys; every record is valid; ids are unique; at most 10,000 records; at least 200 with non-empty `windows`. | `bundle.vectors` |
-| 16 | Every record's prefilter result and window count match, and every probability is finite and within 0.02. | `bundle.golden` |
+| 15 | `vectors.jsonl` parses, without duplicate keys; every record is valid, with at most 8 windows and on a line of at most 128 KiB; ids are unique; at most 10,000 records; at least 200 with non-empty `windows`. | `bundle.vectors` |
+| 16 | Every record's prefilter result and window count match, and every probability is finite and within 0.02, on every session the instance will serve traffic with. | `bundle.golden` |
 
 After step 16 the instance drops the bundle bytes ([Tar layout](#tar-layout),
 memory).

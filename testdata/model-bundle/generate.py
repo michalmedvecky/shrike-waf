@@ -82,6 +82,7 @@ def f_float(field, x):
 # ONNX enums.
 FLOAT, INT8, INT64 = 1, 3, 7
 ATTR_FLOAT, ATTR_INT, ATTR_STRING, ATTR_TENSOR, ATTR_GRAPH, ATTR_INTS = 1, 2, 3, 4, 5, 7
+ATTR_GRAPHS = 10
 
 
 def tensor(name, data_type, dims, raw=None, external=None):
@@ -219,6 +220,7 @@ def build_model(
     function=False,
     node_domain=None,
     classes=8,
+    extra_graph=b"",
 ):
     """The fixture model's bytes; the arguments make the broken variants."""
     emb = embedding()
@@ -253,6 +255,7 @@ def build_model(
     for name, elem_type, dims in extra_inputs:
         graph += f_bytes(11, value_info(name, elem_type, dims))
     graph += f_bytes(12, value_info("probabilities", FLOAT, output_dims))
+    graph += extra_graph
     model = f_varint(1, ir_version)
     model += f_bytes(2, "shrike-fixture") + f_bytes(3, "1")
     model += f_bytes(7, graph)
@@ -645,6 +648,40 @@ def cases():
         ("model-loop-node", build_model(extra_nodes=[node("Loop", ["", ""], ["y"])]), "a Loop node"),
         ("model-function", build_model(function=True), "a local function"),
         ("model-external-data", build_model(external_initializer=True), "an initializer with external data"),
+        # A parser merges a repeated singular message: the first graph's
+        # contrib node would reach ONNX Runtime unchecked.
+        ("model-graph-twice",
+         f_bytes(7, f_bytes(1, node("Gelu", ["tokens"], ["g"], domain="com.microsoft"))) + build_model(),
+         "two graph fields, the first with a com.microsoft node"),
+        ("model-node-domain-twice",
+         build_model(extra_nodes=[node("Identity", ["h"], ["h2"], domain="") + f_bytes(7, "com.microsoft")]),
+         "a node with two domain fields, the last com.microsoft"),
+        ("model-data-location-twice",
+         build_model(extra_graph=f_bytes(5, tensor("dl", FLOAT, [1], struct.pack("<f", 0))
+                                         + f_varint(14, 0) + f_varint(14, 1))),
+         "an initializer with data_location DEFAULT, then EXTERNAL"),
+        ("model-subgraph-attribute",
+         build_model(extra_nodes=[node("Identity", ["h"], ["h3"], [attr_graph("body", f_bytes(2, "g"))])]),
+         "a graph attribute on a node that is not control flow"),
+        ("model-subgraphs-attribute",
+         build_model(extra_nodes=[node("Identity", ["h"], ["h4"], [
+             f_bytes(1, "bodies") + f_bytes(11, f_bytes(2, "g")) + f_varint(20, ATTR_GRAPHS)])]),
+         "a graphs attribute"),
+        ("model-training-info", build_model() + f_bytes(20, f_bytes(1, f_bytes(2, "t"))), "training_info"),
+        ("model-attribute-external-data",
+         build_model(extra_nodes=[node("Constant", [], ["c"], [
+             f_bytes(1, "value") + f_bytes(5, tensor("c", FLOAT, [1], external=[("location", "c.bin")]))
+             + f_varint(20, ATTR_TENSOR)])]),
+         "an attribute tensor with external data"),
+        ("model-sparse-external-data",
+         build_model(extra_graph=f_bytes(15,
+             f_bytes(1, tensor("sv", FLOAT, [1], external=[("location", "s.bin")]))
+             + f_bytes(2, tensor("si", INT64, [1], struct.pack("<q", 0)))
+             + f_varint(3, 4))),
+         "a sparse initializer whose values are external data"),
+        ("model-ort-config",
+         build_model() + f_bytes(14, f_bytes(1, "ort_config") + f_bytes(2, '{"session_options": {}}')),
+         "metadata_props key ort_config (session options read from the model)"),
         # Step 14b: ONNX Runtime and the inputs and outputs.
         ("model-invalid-graph", build_model(gather_input="missing"), "a node reads a value nothing produces"),
         ("model-input-name", build_model(input_name="input_ids"), "the input is named input_ids"),
@@ -703,6 +740,13 @@ def cases():
     r[i] = dict(r[i], windows=[[2.0] + w[1:] for w in r[i]["windows"]])
     vec("vectors-probability-range", jsonl(r), "a probability of 2")
     vec("vectors-too-few", jsonl(small_records(199)), "199 records with windows")
+    r = [dict(x) for x in records]
+    i = next(k for k, x in enumerate(r) if x["windows"])
+    r[i] = dict(r[i], windows=r[i]["windows"] * 9)
+    vec("vectors-too-many-windows", jsonl(r), "a record with 9 windows (a field has at most 8)")
+    lines = small.split(b"\n", 1)
+    vec("vectors-line-too-long", lines[0][:-1] + b" " * (128 << 10) + b"}\n" + lines[1],
+        "a line of more than 128 KiB")
 
     # Step 16: the golden check.
     r = [dict(x) for x in records]

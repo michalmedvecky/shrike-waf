@@ -12,17 +12,17 @@ publish.workspace = true
 # - shrike-core: the engine interface, the prefilter and the windowing
 #   (contract C6: one implementation, shared with the training pipeline).
 # - ort: ONNX Runtime with the CPU provider (spec 9.2). Pinned exactly (C6:
-#   it has no stable release) and through it ONNX Runtime 1.31.0; the
-#   training pipeline's `onnxruntime` is the same version. `download-binaries`
-#   fetches pyke's prebuilt static ONNX Runtime for the target at build time,
-#   checked against a SHA-256 pinned in the ort-sys crate, and caches it in
-#   the user's cache directory (crates/engine-ml/README.md, "ONNX Runtime").
-#   `tls-rustls` is for that download only (a build dependency, never in the
-#   binary). No ndarray, no tracing integration, no execution providers.
+#   it has no stable release). `load-dynamic`: ONNX Runtime 1.31.0 is not
+#   linked at build time but loaded when the first ML engine instance is
+#   built, from the path build.rs records: Microsoft's official release,
+#   fetched and SHA-256 checked by scripts/fetch-onnxruntime, or the library
+#   a package installs (crates/engine-ml/README.md, "ONNX Runtime"). No
+#   download or TLS features, no ndarray, no tracing integration, no
+#   execution providers.
 # - serde, serde_json: the manifest and the vectors (strict JSON, C6).
 # - tracing: ONNX Runtime's own log lines go to the daemon's log.
 [dependencies]
-ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-17"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "load-dynamic", "api-17"] }
 serde = "1.0.229"
 serde_json = "1.0.157"
 shrike-core = { path = "../shrike-core", default-features = false }

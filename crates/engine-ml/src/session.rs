@@ -6,23 +6,39 @@ use std::sync::{Arc, OnceLock};
 use ort::logging::LogLevel;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
+pub use ort::session::builder::PrepackedWeights;
 use ort::value::{TensorElementType, TensorRef, ValueType};
 use shrike_core::window::SEQUENCE_LENGTH;
 
 /// The number of classes the model outputs.
 pub const CLASS_COUNT: usize = 8;
 
-/// The ONNX Runtime version the `ort` crate links (C6: the training
-/// pipeline's `onnxruntime` must be the same version).
+/// The ONNX Runtime version the engine loads (C6: the training pipeline's
+/// `onnxruntime` must be the same version). The library's file name carries
+/// it (`libonnxruntime.so.1.31.0`), and `ort` refuses a library older than
+/// its API version.
 pub const ORT_VERSION: &str = "1.31.0";
 
+/// Where ONNX Runtime is loaded from, fixed at build time (build.rs): the
+/// library `scripts/fetch-onnxruntime` installs, or the package's.
+pub const LIBRARY: &str = env!("SHRIKE_ONNXRUNTIME_LIB");
+
 /// ONNX Runtime allows one environment per process; every instance shares
-/// it. Telemetry is off, and ONNX Runtime's own log lines (warnings and
-/// errors only; they never contain request data) go to the daemon's log.
+/// it. The library is loaded on first use, so a daemon without an ML engine
+/// never loads it, and a missing library is a configuration error of the
+/// engine config, not a failed start. Telemetry is off, and ONNX Runtime's
+/// own log lines (warnings and errors only; they never contain request data)
+/// go to the daemon's log.
 fn environment() -> Result<&'static ort::environment::Environment, String> {
     static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
     ENV.get_or_init(|| {
-        ort::init()
+        if !std::path::Path::new(LIBRARY).is_file() {
+            return Err(format!(
+                "ONNX Runtime {ORT_VERSION} is not installed at {LIBRARY} (development: run scripts/fetch-onnxruntime)"
+            ));
+        }
+        ort::init_from(LIBRARY)
+            .map_err(|e| format!("loading ONNX Runtime failed: {}", bounded(e)))?
             .with_name("shrike")
             .with_telemetry(false)
             .with_logger(Arc::new(
@@ -50,17 +66,32 @@ fn bounded(e: impl std::fmt::Display) -> String {
     s.chars().take(200).collect()
 }
 
+/// Loads ONNX Runtime if it is not loaded yet.
+pub fn load() -> Result<(), String> {
+    environment().map(|_| ())
+}
+
 /// Builds a session from model bytes in memory with the engine's settings:
-/// CPU provider, one intra-op and one inter-op thread per call (spec 9.2),
-/// all graph optimisations.
-pub fn build(model: &[u8]) -> Result<Session, String> {
+/// CPU provider, one intra-op thread per call (spec 9.2), sequential
+/// execution (so no inter-op threads), all graph optimisations. Sessions of
+/// one bundle share `weights`, the pre-packed copies of their initialisers.
+///
+/// Only the ONNX protobuf format is accepted: without
+/// `session.load_model_format`, ONNX Runtime loads bytes that carry the ORT
+/// flatbuffer identifier (`ORTM` at offset 4) as an ORT-format model, which
+/// check 14a never sees.
+pub fn build(model: &[u8], weights: &PrepackedWeights) -> Result<Session, String> {
     let env = environment()?;
     let mut builder = Session::builder(env)
+        .and_then(|b| Ok(b.with_config_entry("session.load_model_format", "ONNX")?))
         .and_then(|b| Ok(b.with_intra_threads(1)?))
+        // Has no effect with sequential execution; set so that no default
+        // thread pool is created either way.
         .and_then(|b| Ok(b.with_inter_threads(1)?))
         .and_then(|b| Ok(b.with_parallel_execution(false)?))
         .and_then(|b| Ok(b.with_intra_op_spinning(false)?))
         .and_then(|b| Ok(b.with_optimization_level(GraphOptimizationLevel::All)?))
+        .and_then(|b| Ok(b.with_prepacked_weights(weights)?))
         .map_err(|e| {
             format!(
                 "configuring the ONNX Runtime session failed: {}",

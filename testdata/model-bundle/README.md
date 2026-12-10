@@ -37,7 +37,7 @@ Synthetic values from a fixed seed, covering every C6 requirement: at least
 than one window and 8 longer than 1600 bytes, 6 that the prefilter clears,
 non-UTF-8 bytes. `vectors.py` cuts them into windows with the `shrike_core`
 bindings (the engine's own prefilter and windowing) and runs each window
-through ONNX Runtime 1.31.0 (the version the engine links), one window per
+through ONNX Runtime 1.31.0 (the build the engine loads), one window per
 call, as the `export` stage does.
 
 ## Regenerating
@@ -77,5 +77,5 @@ bundle over 64 MiB (`bundle.size`, check 2) is built by the Rust test at run
 time, and `bundle.artifact` (check 1) is the artifact store's failure,
 tested with the engine.
 
-The size of the directory is 3.3 MB on disk, about 0.7 MB compressed in git:
+The size of the directory is 3.8 MB on disk, about 0.9 MB compressed in git:
 the invalid bundles of checks 15 and 16 need 200 valid records each.

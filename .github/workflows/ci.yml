@@ -44,14 +44,14 @@ jobs:
         with:
           persist-credentials: false
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # ONNX Runtime for engine-ml: the ort-sys build script downloads it,
-      # checks it against the SHA-256 pinned in ort-sys and keeps it here
+      # ONNX Runtime for the engine-ml tests: Microsoft's release, fetched
+      # and SHA-256 checked by scripts/fetch-onnxruntime (run by
+      # `scripts/check test`); cached by the script, which pins the digests
       # (crates/engine-ml/README.md, "ONNX Runtime").
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cache/ort.pyke.io
-          key: ort-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ort-${{ runner.os }}-${{ runner.arch }}-
+          path: .cache/onnxruntime
+          key: onnxruntime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-onnxruntime') }}
       - run: scripts/check lint
       - run: scripts/check test
       - run: scripts/check events-full-disk
@@ -65,7 +65,7 @@ jobs:
       fail-fast: false
       matrix:
         # Keep in step with FUZZ_TARGETS in scripts/check.
-        target: [decode, roundtrip, normalise_request, normalise_json, normalise_multipart]
+        target: [decode, roundtrip, normalise_request, normalise_json, normalise_multipart, bundle_precheck]
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:

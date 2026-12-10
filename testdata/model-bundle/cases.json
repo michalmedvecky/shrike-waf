@@ -143,6 +143,10 @@
   "code": "bundle.manifest",
   "description": "an unknown key in window"
  },
+ "model-attribute-external-data": {
+  "code": "bundle.model",
+  "description": "an attribute tensor with external data"
+ },
  "model-card-empty": {
   "code": "bundle.model_card",
   "description": "MODEL_CARD.md is empty"
@@ -150,6 +154,10 @@
  "model-card-not-utf8": {
   "code": "bundle.model_card",
   "description": "MODEL_CARD.md is not UTF-8"
+ },
+ "model-data-location-twice": {
+  "code": "bundle.model",
+  "description": "an initializer with data_location DEFAULT, then EXTERNAL"
  },
  "model-domain-ms": {
   "code": "bundle.model",
@@ -170,6 +178,10 @@
  "model-garbage": {
   "code": "bundle.model",
   "description": "model.onnx is not a protobuf"
+ },
+ "model-graph-twice": {
+  "code": "bundle.model",
+  "description": "two graph fields, the first with a com.microsoft node"
  },
  "model-if-node": {
   "code": "bundle.model",
@@ -207,6 +219,10 @@
   "code": "bundle.model",
   "description": "a node in domain com.microsoft"
  },
+ "model-node-domain-twice": {
+  "code": "bundle.model",
+  "description": "a node with two domain fields, the last com.microsoft"
+ },
  "model-opset-16": {
   "code": "bundle.model",
   "description": "opset 16"
@@ -215,9 +231,29 @@
   "code": "bundle.model",
   "description": "opset 22"
  },
+ "model-ort-config": {
+  "code": "bundle.model",
+  "description": "metadata_props key ort_config (session options read from the model)"
+ },
  "model-output-shape": {
   "code": "bundle.model",
   "description": "the output has 7 columns"
+ },
+ "model-sparse-external-data": {
+  "code": "bundle.model",
+  "description": "a sparse initializer whose values are external data"
+ },
+ "model-subgraph-attribute": {
+  "code": "bundle.model",
+  "description": "a graph attribute on a node that is not control flow"
+ },
+ "model-subgraphs-attribute": {
+  "code": "bundle.model",
+  "description": "a graphs attribute"
+ },
+ "model-training-info": {
+  "code": "bundle.model",
+  "description": "training_info"
  },
  "model-two-inputs": {
   "code": "bundle.model",
@@ -371,6 +407,10 @@
   "code": "bundle.vectors",
   "description": "an empty line"
  },
+ "vectors-line-too-long": {
+  "code": "bundle.vectors",
+  "description": "a line of more than 128 KiB"
+ },
  "vectors-missing-key": {
   "code": "bundle.vectors",
   "description": "a record without label"
@@ -398,6 +438,10 @@
  "vectors-too-few": {
   "code": "bundle.vectors",
   "description": "199 records with windows"
+ },
+ "vectors-too-many-windows": {
+  "code": "bundle.vectors",
+  "description": "a record with 9 windows (a field has at most 8)"
  },
  "vectors-unknown-key": {
   "code": "bundle.vectors",

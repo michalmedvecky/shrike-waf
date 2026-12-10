@@ -8,11 +8,18 @@
 //! fields these checks need are decoded; everything else is skipped by its
 //! wire type.
 //!
+//! A protobuf parser keeps the last occurrence of a repeated singular
+//! scalar and **merges** repeated occurrences of a singular message, so a
+//! model that repeats a singular field could show these checks one value
+//! and ONNX Runtime another. Every singular field read here must therefore
+//! occur at most once; exporters never write one twice.
+//!
 //! Field numbers are those of `onnx.proto3` (ONNX 1.x):
 //!
 //! | Message | Fields read |
 //! | --- | --- |
-//! | `ModelProto` | 1 `ir_version`, 7 `graph`, 8 `opset_import`, 20 `training_info`, 25 `functions` |
+//! | `ModelProto` | 1 `ir_version`, 7 `graph`, 8 `opset_import`, 14 `metadata_props`, 20 `training_info`, 25 `functions` |
+//! | `StringStringEntryProto` | 1 `key` |
 //! | `OperatorSetIdProto` | 1 `domain`, 2 `version` |
 //! | `GraphProto` | 1 `node`, 5 `initializer`, 15 `sparse_initializer` |
 //! | `NodeProto` | 4 `op_type`, 5 `attribute`, 7 `domain` |
@@ -113,6 +120,30 @@ fn utf8(b: &[u8]) -> String {
     String::from_utf8_lossy(b).chars().take(64).collect()
 }
 
+/// Field numbers of singular fields already seen in one message.
+#[derive(Default)]
+struct Seen(u64);
+
+impl Seen {
+    /// Fails when singular field `field` of message `message` occurs again.
+    fn once(&mut self, field: u64, message: &str, name: &str) -> Result<(), BundleError> {
+        debug_assert!(field < 64);
+        let bit = 1u64 << field;
+        if self.0 & bit != 0 {
+            return Err(err(format!(
+                "model.onnx repeats the singular field {message}.{name}"
+            )));
+        }
+        self.0 |= bit;
+        Ok(())
+    }
+}
+
+/// The `metadata_props` key from which ONNX Runtime reads session options
+/// when the environment variable `ORT_LOAD_CONFIG_FROM_MODEL` is set: a
+/// bundle must not configure the runtime.
+pub const ORT_CONFIG_KEY: &[u8] = b"ort_config";
+
 fn is_default_domain(d: &[u8]) -> bool {
     d.is_empty() || d == b"ai.onnx"
 }
@@ -125,20 +156,47 @@ pub fn check(model: &[u8]) -> Result<(), BundleError> {
     let mut ir_version = None;
     let mut graph = None;
     let mut opsets: Vec<(Vec<u8>, u64)> = Vec::new();
+    let mut seen = Seen::default();
     for f in fields(model) {
         match f? {
-            (1, Wire::Varint(v)) => ir_version = Some(v),
-            (7, Wire::Bytes(b)) => graph = Some(b),
+            (1, Wire::Varint(v)) => {
+                seen.once(1, "ModelProto", "ir_version")?;
+                ir_version = Some(v);
+            }
+            (7, Wire::Bytes(b)) => {
+                seen.once(7, "ModelProto", "graph")?;
+                graph = Some(b);
+            }
             (8, Wire::Bytes(b)) => {
                 let (mut domain, mut version) = (Vec::new(), 0);
+                let mut seen = Seen::default();
                 for g in fields(b) {
                     match g? {
-                        (1, Wire::Bytes(d)) => domain = d.to_vec(),
-                        (2, Wire::Varint(v)) => version = v,
+                        (1, Wire::Bytes(d)) => {
+                            seen.once(1, "OperatorSetIdProto", "domain")?;
+                            domain = d.to_vec();
+                        }
+                        (2, Wire::Varint(v)) => {
+                            seen.once(2, "OperatorSetIdProto", "version")?;
+                            version = v;
+                        }
                         _ => {}
                     }
                 }
                 opsets.push((domain, version));
+            }
+            (14, Wire::Bytes(b)) => {
+                let mut seen = Seen::default();
+                for g in fields(b) {
+                    if let (1, Wire::Bytes(key)) = g? {
+                        seen.once(1, "StringStringEntryProto", "key")?;
+                        if key == ORT_CONFIG_KEY {
+                            return Err(err(
+                                "model.onnx carries ONNX Runtime session options (metadata_props key ort_config)",
+                            ));
+                        }
+                    }
+                }
             }
             (20, _) => return Err(err("model.onnx holds training information")),
             (25, _) => return Err(err("model.onnx defines functions, which are not allowed")),
@@ -200,11 +258,18 @@ fn check_node(node: &[u8]) -> Result<(), BundleError> {
     let mut op = Vec::new();
     let mut domain: &[u8] = &[];
     let mut attributes = Vec::new();
+    let mut seen = Seen::default();
     for f in fields(node) {
         match f? {
-            (4, Wire::Bytes(b)) => op = b.to_vec(),
+            (4, Wire::Bytes(b)) => {
+                seen.once(4, "NodeProto", "op_type")?;
+                op = b.to_vec();
+            }
             (5, Wire::Bytes(b)) => attributes.push(b),
-            (7, Wire::Bytes(b)) => domain = b,
+            (7, Wire::Bytes(b)) => {
+                seen.once(7, "NodeProto", "domain")?;
+                domain = b;
+            }
             _ => {}
         }
     }
@@ -222,11 +287,19 @@ fn check_node(node: &[u8]) -> Result<(), BundleError> {
         )));
     }
     for a in attributes {
+        let mut seen = Seen::default();
         for f in fields(a) {
             match f? {
-                (5, Wire::Bytes(t)) => check_tensor(t, "an attribute tensor")?,
+                (5, Wire::Bytes(t)) => {
+                    seen.once(5, "AttributeProto", "t")?;
+                    check_tensor(t, "an attribute tensor")?;
+                }
                 (10, Wire::Bytes(t)) => check_tensor(t, "an attribute tensor")?,
-                (22 | 23, Wire::Bytes(t)) => check_sparse(t, "an attribute sparse tensor")?,
+                (22, Wire::Bytes(t)) => {
+                    seen.once(22, "AttributeProto", "sparse_tensor")?;
+                    check_sparse(t, "an attribute sparse tensor")?;
+                }
+                (23, Wire::Bytes(t)) => check_sparse(t, "an attribute sparse tensor")?,
                 (6 | 11, _) => {
                     return Err(err(format!(
                         "node {:?} has a subgraph attribute, which is not allowed",
@@ -241,11 +314,15 @@ fn check_node(node: &[u8]) -> Result<(), BundleError> {
 }
 
 fn check_tensor(t: &[u8], what: &str) -> Result<(), BundleError> {
+    let mut seen = Seen::default();
     for f in fields(t) {
         match f? {
             (13, _) => return Err(err(format!("{what} names external data"))),
-            (14, Wire::Varint(v)) if v != 0 => {
-                return Err(err(format!("{what} has data_location EXTERNAL")));
+            (14, Wire::Varint(v)) => {
+                seen.once(14, "TensorProto", "data_location")?;
+                if v != 0 {
+                    return Err(err(format!("{what} has data_location EXTERNAL")));
+                }
             }
             _ => {}
         }
@@ -254,9 +331,18 @@ fn check_tensor(t: &[u8], what: &str) -> Result<(), BundleError> {
 }
 
 fn check_sparse(t: &[u8], what: &str) -> Result<(), BundleError> {
+    let mut seen = Seen::default();
     for f in fields(t) {
-        if let (1 | 2, Wire::Bytes(b)) = f? {
-            check_tensor(b, what)?;
+        match f? {
+            (1, Wire::Bytes(b)) => {
+                seen.once(1, "SparseTensorProto", "values")?;
+                check_tensor(b, what)?;
+            }
+            (2, Wire::Bytes(b)) => {
+                seen.once(2, "SparseTensorProto", "indices")?;
+                check_tensor(b, what)?;
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -287,5 +373,15 @@ mod tests {
         ] {
             assert_eq!(check(input).unwrap_err().code, Code::Model, "{input:?}");
         }
+    }
+
+    #[test]
+    fn repeated_singular_fields_are_refused() {
+        // ir_version twice.
+        let e = check(b"\x08\x08\x08\x09").unwrap_err();
+        assert!(e.detail.contains("ModelProto.ir_version"), "{}", e.detail);
+        // Two (empty) graphs: a parser would merge them.
+        let e = check(b"\x08\x08\x3a\x00\x3a\x00").unwrap_err();
+        assert!(e.detail.contains("ModelProto.graph"), "{}", e.detail);
     }
 }

@@ -153,3 +153,20 @@ fn location_kinds_match_the_manifest_schema() {
         );
     }
 }
+
+/// ONNX Runtime loads bytes with the ORT flatbuffer identifier (`ORTM` at
+/// offset 4) as an ORT-format model unless the session forces the ONNX
+/// format, and such a model would bypass check 14a. A protobuf whose first
+/// field hides `ORTM` at offset 4 must load as the protobuf it is.
+#[test]
+fn ort_format_sniffing_is_off() {
+    let mut polyglot = b"\x12\x06AAORTM".to_vec();
+    assert_eq!(&polyglot[4..8], b"ORTM");
+    polyglot.extend_from_slice(&read("model.onnx"));
+    bundle::onnx::check(&polyglot).unwrap();
+    engine_ml::session::load().unwrap();
+    let weights = engine_ml::session::PrepackedWeights::new();
+    let s = engine_ml::session::build(&polyglot, &weights)
+        .expect("loaded as an ONNX protobuf, not sniffed as an ORT-format model");
+    engine_ml::session::check_io(&s).unwrap();
+}

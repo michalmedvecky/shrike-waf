@@ -11,6 +11,12 @@ pub const MAX_RECORDS: usize = 10_000;
 pub const MIN_WITH_WINDOWS: usize = 200;
 /// The longest decoded value of a record.
 pub const MAX_VALUE_BYTES: usize = 65_536;
+/// The most windows of one record (C6: at most 8 windows per field).
+pub const MAX_WINDOWS: usize = 8;
+/// The longest line. A record of the largest value (87,384 base64
+/// characters) with 8 windows of 8 probabilities fits with room to spare;
+/// the limit keeps a hostile line from becoming a huge JSON tree.
+pub const MAX_LINE_BYTES: usize = 128 << 10;
 
 /// One golden vector: a field and the expected probabilities of each of its
 /// windows.
@@ -60,6 +66,12 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Vector>, BundleError> {
         }
         if line.ends_with('\r') {
             return Err(err(format!("line {n} ends in CR LF, lines end in LF")));
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Err(err(format!(
+                "line {n} is {} bytes, at most {MAX_LINE_BYTES} are allowed",
+                line.len()
+            )));
         }
         let v = json::parse(line).map_err(|e| err(format!("line {n}: {e}")))?;
         let m = v
@@ -124,6 +136,12 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Vector>, BundleError> {
         let windows = field("windows")?
             .as_array()
             .ok_or_else(|| err(format!("vector {id:?}: windows must be an array")))?;
+        if windows.len() > MAX_WINDOWS {
+            return Err(err(format!(
+                "vector {id:?}: {} windows, a field has at most {MAX_WINDOWS}",
+                windows.len()
+            )));
+        }
         let mut parsed = Vec::with_capacity(windows.len());
         for (w, probs) in windows.iter().enumerate() {
             let probs = probs.as_array().filter(|a| a.len() == 8).ok_or_else(|| {

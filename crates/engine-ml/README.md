@@ -12,8 +12,10 @@ ML engine runtime. Owner: team 2. Specified in section 9 of the
   protobuf pre-check before ONNX Runtime sees the model (`onnx.rs`), the
   vectors (`vectors.rs`) and the golden check (`mod.rs`).
 - `src/session.rs`: the ONNX Runtime environment and sessions: CPU provider,
-  one intra-op and one inter-op thread per call (spec 9.2), all graph
-  optimisations, model from memory.
+  one intra-op thread per call and sequential execution (spec 9.2), all
+  graph optimisations, model from memory in the ONNX format only (never
+  sniffed as an ORT-format model), pre-packed weights shared by the
+  sessions of one bundle.
 
 **Supported bundle formats:** 1.
 
@@ -22,38 +24,37 @@ The prefilter, the windowing and the tokens are `shrike-core`'s
 
 ## ONNX Runtime
 
-The `ort` crate is pinned exactly (`=2.0.0-rc.15`, C6) and links ONNX
-Runtime **1.31.0** statically. The training pipeline's `onnxruntime` must be
-the same version (`testdata/model-bundle/requirements.lock` pins it for the
-fixtures).
+The engine runs **Microsoft's official ONNX Runtime 1.31.0 release**, the
+same build as the training pipeline's `onnxruntime` 1.31.0 wheel
+(`testdata/model-bundle/requirements.lock`); the two change together (C6).
+The `ort` crate is pinned exactly (`=2.0.0-rc.15`, C6) and used with
+`load-dynamic`: nothing is downloaded or linked at build time, and ONNX
+Runtime is loaded when the first ML engine instance is built.
 
-At build time, the `ort-sys` build script downloads pyke's prebuilt ONNX
-Runtime for the target from `cdn.pyke.io`, checks it against the SHA-256
-pinned in the `ort-sys` source (`build/download/dist.tsv`), and caches it in
-the user's cache directory (`~/.cache/ort.pyke.io` on Linux,
-`~/Library/Caches/ort.pyke.io` on macOS). Prebuilt binaries exist for the
-MVP's targets: `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu` and
-`aarch64-apple-darwin` (development). CI caches the directory
-(`.github/workflows/ci.yml`, job `rust`).
+- **Development and CI:** run `scripts/fetch-onnxruntime` once. It
+  downloads `onnxruntime-<os>-<arch>-1.31.0.tgz` from the
+  `microsoft/onnxruntime` GitHub release, checks it against the SHA-256
+  digest pinned in the script (Linux x86_64, Linux aarch64, macOS arm64),
+  and unpacks it into `.cache/onnxruntime/1.31.0/` (git-ignored).
+  `scripts/check test` runs it first, and CI caches the directory by the
+  script's contents.
+- **Where the engine looks:** the path is fixed when the crate is built
+  (`build.rs`), never read from the daemon's environment: the library the
+  script installs, or `$SHRIKE_ONNXRUNTIME_LIB` if set at build time.
+- **Packages (C9):** ship `libonnxruntime.so.1.31.0` from the same archive
+  as `/usr/lib/shrike/libonnxruntime.so.1.31.0` and build `shriked` with
+  `SHRIKE_ONNXRUNTIME_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0`. An
+  offline builder needs only the archive, checked against the same digest.
+- **Without the library**, building an `ml` engine config fails with
+  `bundle.model: ONNX Runtime 1.31.0 is not installed at <path> ...`; the
+  daemon and every other engine run as before.
 
-The download needs TLS at build time. `ort-sys` uses `ureq` with rustls for
-it (feature `tls-rustls`), which brings Mozilla's root certificates
-(`webpki-roots`, licence CDLA-Permissive-2.0, allowed in `deny.toml` for
-this). Nothing of the download path is linked into `shriked`. ONNX Runtime
-itself is MIT; `cargo deny` cannot see the downloaded library, so its
-licence is recorded here.
-
-A build without network access (an offline package builder, a mirror) has
-these options, none of which needs a change here:
-
-1. Prime the cache: copy `~/.cache/ort.pyke.io/dfbin/<target>/<sha256>/`
-   from a machine that built once. The hash is the pinned one, so the copy
-   is checked by its path name only; copy it from a trusted machine.
-2. Point `ORT_LIB_PATH` at a directory with a static ONNX Runtime 1.31.0
-   build (`libonnxruntime.a` and its dependencies), built from source or
-   taken from the same pyke archive. `ort-sys` then downloads nothing.
-3. Set `ORT_SKIP_DOWNLOAD=1` with option 2 to make an accidental download
-   an error.
-
-Vendoring the binary into the repository is not an option (size, and
-binaries in git).
+Why this and not pyke's prebuilt static library (`ort`'s default
+`download-binaries`): Microsoft's release is the reference build, its
+digests are pinned in this repository, and no download or TLS stack (ureq,
+rustls, aws-lc, the Mozilla root list) is compiled into every build.
+Microsoft publishes shared libraries only, so the engine loads one; loading
+it at run time, from a path fixed at build time, needs no rpath and turns a
+missing library into a configuration error instead of a daemon that cannot
+start. ONNX Runtime is MIT licensed; `cargo deny` cannot see it, so its
+licence is recorded here and in C9.

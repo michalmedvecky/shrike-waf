@@ -3,3 +3,5 @@
 /bindings/python/target/
 __pycache__/
 /tools/clientgen-rust/target/
+# ONNX Runtime fetched by scripts/fetch-onnxruntime.
+/.cache/
