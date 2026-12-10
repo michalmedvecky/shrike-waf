@@ -4,6 +4,8 @@
 # Usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]
 #        scripts/check openapi    (admin API lint; needs Node.js and npm)
 #        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
+#        scripts/check pipeline   (training pipeline end to end on fixtures; needs
+#                                  Python 3.10 or later with training/requirements.lock)
 #        scripts/check infra      (OpenTofu of infra/hetzner; needs tofu)
 #        scripts/check clients    (generated admin API clients are current; needs Go)
 #        scripts/check go         (controlplane/: vet, tests, contract suite
@@ -102,19 +104,31 @@ deny() {
     # workspace too, never shipped.
     cargo deny --manifest-path tools/clientgen-rust/Cargo.toml --config target/clientgen-deny.toml --locked check
 }
+# Builds the shrike_core extension module (contract C5) into a new
+# temporary directory, removed on exit, and sets PYTMP to it.
+build_shrike_core() {
+    cargo build --manifest-path bindings/python/Cargo.toml --release --locked --features extension-module
+    PYTMP="$(mktemp -d)"
+    trap 'rm -rf "${tmp:-}" "$PYTMP"' EXIT
+    lib=bindings/python/target/release/libshrike_core_py
+    if [ -f "$lib.so" ]; then cp "$lib.so" "$PYTMP/shrike_core.abi3.so"; else cp "$lib.dylib" "$PYTMP/shrike_core.abi3.so"; fi
+}
 python_() {
     # Python bindings (contracts C5 and C6): lint, build the extension
     # module, and check it against every golden vector of testdata/normaliser/
     # and testdata/windowing/ (the Rust tests run the same vectors in `test`).
     # Needs Python 3.10 or later.
-    m=bindings/python/Cargo.toml
-    cargo clippy --manifest-path "$m" --all-targets --locked --features extension-module -- -D warnings
-    cargo build --manifest-path "$m" --release --locked --features extension-module
-    pytmp="$(mktemp -d)"
-    trap 'rm -rf "${tmp:-}" "$pytmp"' EXIT
-    lib=bindings/python/target/release/libshrike_core_py
-    if [ -f "$lib.so" ]; then cp "$lib.so" "$pytmp/shrike_core.abi3.so"; else cp "$lib.dylib" "$pytmp/shrike_core.abi3.so"; fi
-    PYTHONPATH="$pytmp" python3 -B -m unittest discover -s bindings/python/tests -t bindings/python/tests
+    cargo clippy --manifest-path bindings/python/Cargo.toml --all-targets --locked --features extension-module -- -D warnings
+    build_shrike_core
+    PYTHONPATH="$PYTMP" python3 -B -m unittest discover -s bindings/python/tests -t bindings/python/tests
+}
+pipeline() {
+    # Training pipeline (W10, training/shrike_training): every stage end to
+    # end on synthetic fixtures built in a temporary directory, CPU only, in
+    # seconds (spec 10.1). Needs Python 3.10 or later and the packages of
+    # training/requirements.lock.
+    build_shrike_core
+    PYTHONPATH="$PYTMP" python3 -B -m unittest discover -s training/tests-pipeline -t training/tests-pipeline
 }
 events_full_disk() {
     # Spec 11.2 case 8 (C7 "Write errors"): the event store's filesystem
@@ -465,7 +479,7 @@ fuzz_cmin() {
 
 usage() {
     echo "usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]" >&2
-    echo "       scripts/check openapi|manifest|infra|clients|go" >&2
+    echo "       scripts/check openapi|manifest|pipeline|infra|clients|go" >&2
     echo "       scripts/check contract URL [go test arguments]" >&2
     echo "       scripts/check fuzz [seconds per target] [target...]" >&2
     echo "       scripts/check fuzz-cmin [target...]" >&2
@@ -489,6 +503,7 @@ case "${1:-all}" in
     deny-prep) deny_prep ;;
     openapi) openapi ;;
     manifest) manifest ;;
+    pipeline) pipeline ;;
     infra) infra ;;
     clients) clients ;;
     go) go_ ;;

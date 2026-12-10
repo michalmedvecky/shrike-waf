@@ -3,7 +3,7 @@
 
 Each case below is a field (kind and decoded value) with what the prefilter
 and the windowing must give for it, written out by hand from contract C6
-(dev-docs/contracts/model-bundle.md, PR #91): whether the prefilter clears
+(dev-docs/contracts/model-bundle.md): whether the prefilter clears
 it, how many windows the value has, and the byte range of each window the
 model scores. Only the token sequences are built mechanically from those
 ranges (class token, bytes, padding). The format of the files is described

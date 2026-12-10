@@ -3,9 +3,8 @@
 Fields (a location kind and a decoded value) with what the prefilter and the
 windowing must give for them (spec 9.1 steps 2 and 4, spec 9.2), one file per
 case in `vectors/`. They pin the rules of contract C6
-([PR #91](https://github.com/michalmedvecky/shrike-waf/pull/91),
-`dev-docs/contracts/model-bundle.md`, "Tokens", "Windowing" and "Prefilter
-version"): the Rust functions run them in
+([model-bundle.md](../../dev-docs/contracts/model-bundle.md), "Tokens",
+"Windowing" and "Prefilter version"): the Rust functions run them in
 `crates/shrike-core/tests/windowing.rs` and the Python bindings in
 `bindings/python/tests/test_windowing.py`, so the ML engine and the training
 pipeline cut fields into exactly the same model inputs.

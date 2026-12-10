@@ -463,8 +463,8 @@ Raw values and unchanged decoded values share the request's buffers
 What the ML engine does with a field after the normaliser: the prefilter
 (spec 9.1 step 2), the windows (step 4) and the token sequences the model
 reads (spec 9.2). Their rules are contract C6, the model bundle format
-([PR #91](https://github.com/michalmedvecky/shrike-waf/pull/91),
-`model-bundle.md`, "Tokens", "Windowing" and "Prefilter version"); this
+([model-bundle.md](model-bundle.md), "Tokens", "Windowing" and "Prefilter
+version"); this
 section lists only the API. They live in `shrike-core` next to the
 normaliser and the Python module exposes them, so the training pipeline
 builds exactly the inputs the engine scores (spec 10.1). Their golden

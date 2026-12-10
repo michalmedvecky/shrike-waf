@@ -161,7 +161,7 @@ W3 implements these; the full output rules are contract C5
 - The normaliser, the prefilter and the windowing all live in `shrike-core`
   (spec 10.1), each with its own version constant next to
   `NORMALISER_VERSION`: `PREFILTER_VERSION` and the window parameters came
-  with issue #88 (modules `prefilter` and `window`; rules in C6, API in
+  with issue #88 (modules `prefilter` and `window`; rules in C6, [model-bundle.md](model-bundle.md), API in
   [normaliser.md](normaliser.md#prefilter-and-windowing)).
 - W3 adds public functions usable without a `Transaction` (to normalise a
   request from its parts, and to decode one value of a location kind), for

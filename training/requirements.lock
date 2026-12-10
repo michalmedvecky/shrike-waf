@@ -1,6 +1,10 @@
-# Dependencies of training/scripts/check_manifest.py, the only Python CI runs
-# before the W10 pipeline (and its lock file) exists. Install with:
-#   python3 -m pip install --require-hashes --only-binary :all: -r training/requirements-check.txt
+# Lock file of the training pipeline's Python dependencies (spec 10.1):
+# every package pinned by version and hash. Install with:
+#   python3 -m pip install --require-hashes --only-binary :all: -r training/requirements.lock
+# The shrike_core module is not here: it is built from bindings/python
+# (pinned by its Cargo.lock), as scripts/check pipeline does. PyTorch joins
+# with the train stage (W11).
+#
 # Hashes are from PyPI for PyYAML 6.0.4 (MIT): the CPython 3.14 wheels for
 # Linux x86-64 and aarch64 and for macOS, plus the sdist. CI pins Python
 # 3.14.x, so a wheel always matches and nothing is built from source.

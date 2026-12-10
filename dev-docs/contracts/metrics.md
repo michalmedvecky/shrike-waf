@@ -96,7 +96,7 @@ place.
 | `shrike_ml_fields_total` | counter | `config`, `outcome`: `prefiltered`, `cached`, `scored` | Fields by how they were handled. |
 | `shrike_ml_windows_per_request` | histogram | `config` | Windows scored per request; buckets `1, 2, 4, 8, 16, 32`. |
 | `shrike_ml_inference_duration_seconds` | histogram | `config` | Time of one inference batch; the duration buckets above. |
-| `shrike_ml_model_info` | gauge | `config`, `name`, `version`, `digest` | Always `1`; `digest` is `sha256:<hex>` (C1 point 11). |
+| `shrike_ml_model_info` | gauge | `config`, `name`, `version`, `digest`, `gates_passed`: `true`, `false` | Always `1`; `digest` is `sha256:<hex>` (C1 point 11). `gates_passed` is the bundle manifest's `evaluation.gates_passed` (C6, [model-bundle.md](model-bundle.md)); alert on `shrike_ml_model_info{gates_passed="false"} == 1` to find a model that missed a release gate of spec 11.3. |
 
 ## Process
 
@@ -158,3 +158,9 @@ For the lead to confirm. Each adds to or interprets spec 6.8.
 7. Standard `process_*` metrics, for the memory gate and soak runs.
 8. `connector_connections{kind}` values are `unix` and `tcp`, the two
    listeners of C4.
+9. `shrike_ml_model_info` gets a `gates_passed` label (added with C6, PR
+   #91, approved there by the team 1, 3 and 5 leads): a bundle that missed
+   a release gate still loads (C6 B11), and this is how an operator or the
+   control plane sees it, without an admin API field or a config knob. Its
+   value comes from the bundle, so cardinality stays bounded. Spec 9.6
+   gains the label.

@@ -30,7 +30,7 @@ re-exported at the crate root, and `PREFILTER_VERSION` too.
 ## Prefilter and windowing
 
 The rules are contract C6, the model bundle format
-([PR #91](https://github.com/michalmedvecky/shrike-waf/pull/91)); the API is
+([model-bundle.md](../../dev-docs/contracts/model-bundle.md)); the API is
 listed in [C5](../../dev-docs/contracts/normaliser.md#prefilter-and-windowing).
 The ML engine (W12) and the training pipeline (through the Python bindings)
 use the same functions. They are pinned by the golden vectors in
