@@ -380,7 +380,9 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
     `payload_fields` (the attack lab) is left out of window-level training
     and counted (`attack_requests_skipped`), because which field holds the
     attack is not known. A row shared by an attack field and a benign field
-    is labelled with the attack. The request-level stages still score
+    is labelled benign (counted, `rows_benign_and_attack`): that exact window
+    occurs in benign traffic, so flagging it would flag that traffic too.
+    The request-level stages still score
     attack requests whole.
   - **Sampling:** each epoch draws as many windows as there are labelled
     rows: half benign, half attacks, the attack half shared between the

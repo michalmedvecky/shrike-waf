@@ -19,9 +19,11 @@ field it belongs to:
   whole.
 
 Rows are shared between fields with the same kind and value, so one row can
-get two labels. An attack label wins over benign (the value was seen
-carrying an attack), and between two attack classes the first one seen
-wins; both are counted in the report.
+get two labels. A benign label wins over an attack label: the exact window
+occurs in benign traffic, so flagging it would flag that traffic too (the
+first real run had `Accept: */*`, sent by most API clients, labelled
+`other_attack` because an LDAP fuzz list holds `*/*`). Between two attack
+classes the first one seen wins. Both are counted in the report.
 """
 
 import gzip
@@ -104,11 +106,11 @@ def load(records_path, width, requests=False):
                 have = labels[r]
                 if have == -1 or have == want:
                     labels[r] = want
-                elif want != BENIGN and have == BENIGN:
-                    labels[r] = want
-                    report["rows_benign_and_attack"] += 1
                 elif want == BENIGN:
-                    report["rows_benign_and_attack"] += have != BENIGN
+                    labels[r] = BENIGN
+                    report["rows_benign_and_attack"] += 1
+                elif have == BENIGN:
+                    report["rows_benign_and_attack"] += 1
                 else:
                     report["rows_two_attack_classes"] += 1
     used = labels >= 0

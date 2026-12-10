@@ -7,6 +7,7 @@ exercise every stage, not to learn anything (spec 10.1).
 
 import base64
 import contextlib
+import gzip
 import io
 import json
 import pathlib
@@ -141,6 +142,27 @@ class Tiny(unittest.TestCase):
 
 
 class Units(unittest.TestCase):
+    def test_benign_wins_a_shared_row(self):
+        # Row 0 is a benign request's field and also a payload field (as `Accept: */*`
+        # and an LDAP fuzz value were); row 1 only a payload; record 3 an attack request.
+        def field(start, count):
+            return {"kind": "header", "name": "Accept", "decoded": "x", "windows": [start, count]}
+
+        recs = [
+            {"id": "a", "label": "other_attack", "source": "s", "payload_fields": [0], "fields": [field(0, 1)]},
+            {"id": "b", "label": "benign", "source": "s", "payload_fields": None, "fields": [field(0, 1)]},
+            {"id": "c", "label": "sqli", "source": "s", "payload_fields": [0], "fields": [field(1, 1)]},
+            {"id": "d", "label": "xss", "source": "s", "payload_fields": None, "fields": [field(1, 1)]},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "t.jsonl.gz"
+            records.write_jsonl_gz(path, recs)
+            data.records_path_table(path).write_bytes(gzip.compress(bytes(2 * 2 * 3)))
+            _table, labels, report = data.load(path, 3)
+        self.assertEqual(labels.tolist(), [data.BENIGN, data.CLASS_ID["sqli"]])
+        self.assertEqual(report["rows_benign_and_attack"], 1)
+        self.assertEqual(report["attack_requests_skipped"], 1)
+
     def test_threshold_at_fpr(self):
         scores = [i / 100 for i in range(100)]
         t, allowed, ok = data.threshold_at_fpr(scores, 0.05)
