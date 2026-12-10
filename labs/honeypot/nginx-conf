@@ -6,11 +6,26 @@
 # Requests to the bare address or to unknown names get the static site, on
 # 443 with Debian's self-signed certificate.
 #
-# Usage: nginx-conf >/etc/nginx/sites-available/honeypot.conf
+# Usage: nginx-conf [--local] >/etc/nginx/sites-available/honeypot.conf
+#
+# --local listens on 127.0.0.1 only: `setup` checks recording and fail-open
+# behaviour with it before anything is served to the internet.
 set -eu
 etc="${HONEYPOT_ETC:-/etc/honeypot}"
 live="${HONEYPOT_LIVE:-/etc/letsencrypt/live}"
 domain="$(cat "$etc/domain")"
+local=0
+[ "${1:-}" != --local ] || local=1
+
+# listen lines for port $1 with extra parameters $2.
+listen() {
+    if [ "$local" = 1 ]; then
+        echo "    listen 127.0.0.1:$1$2;"
+    else
+        echo "    listen $1$2;"
+        echo "    listen [::]:$1$2;"
+    fi
+}
 
 static() {
     cat <<'EOF'
@@ -41,13 +56,15 @@ proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
 proxy_set_header X-Forwarded-Proto $scheme;
 proxy_http_version 1.1;
 proxy_read_timeout 60s;
-
 EOF
 
-printf 'server {\n    listen 80 default_server;\n    listen [::]:80 default_server;\n    server_name _;\n%s\n' "$acme"
+printf '\nserver {\n'
+listen 80 " default_server"
+printf '    server_name _;\n%s\n' "$acme"
 static
-printf '}\n\n'
-printf 'server {\n    listen 443 ssl http2 default_server;\n    listen [::]:443 ssl http2 default_server;\n    server_name _;\n'
+printf '}\n\nserver {\n'
+listen 443 " ssl http2 default_server"
+printf '    server_name _;\n'
 printf '    ssl_certificate /etc/ssl/certs/ssl-cert-snakeoil.pem;\n    ssl_certificate_key /etc/ssl/private/ssl-cert-snakeoil.key;\n'
 static
 printf '}\n'
@@ -55,11 +72,15 @@ printf '}\n'
 grep -v '^#' "$etc/names" | while read -r label target; do
     [ -n "$label" ] || continue
     if [ "$label" = @ ]; then fqdn="$domain"; else fqdn="$label.$domain"; fi
-    printf '\nserver {\n    listen 80;\n    listen [::]:80;\n    server_name %s;\n%s\n' "$fqdn" "$acme"
+    printf '\nserver {\n'
+    listen 80 ""
+    printf '    server_name %s;\n%s\n' "$fqdn" "$acme"
     if [ -f "$live/$fqdn/fullchain.pem" ]; then
         # shellcheck disable=SC2016 # an nginx variable
         printf '    location / { return 301 https://%s$request_uri; }\n}\n' "$fqdn"
-        printf '\nserver {\n    listen 443 ssl http2;\n    listen [::]:443 ssl http2;\n    server_name %s;\n' "$fqdn"
+        printf '\nserver {\n'
+        listen 443 " ssl http2"
+        printf '    server_name %s;\n' "$fqdn"
         printf '    ssl_certificate %s/%s/fullchain.pem;\n    ssl_certificate_key %s/%s/privkey.pem;\n' "$live" "$fqdn" "$live" "$fqdn"
         backend "$target"
         printf '}\n'

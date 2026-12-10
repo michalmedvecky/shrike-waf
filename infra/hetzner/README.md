@@ -173,7 +173,8 @@ the lab (it reaches the metadata service over the private network).
 
 The honeypot (X14) is the one server that is not ephemeral. It is a root
 module of its own in [`honeypot/`](honeypot/main.tf) with its own state
-(`honeypot/state/terraform.tfstate`), SSH key, firewall and no private
+(kept next to the credentials in `$SHRIKE_INFRA_ENV_DIR/honeypot/`, not in
+a checkout), SSH key, firewall and no private
 network, driven by `scripts/infra honeypot plan|up|dns|status|pull|rebuild|down`.
 It has no `shrike-run` label, so `down RUN` and `reap` cannot delete it,
 and `honeypot down` cannot delete a run. Runbook, cost and threat model:

@@ -29,9 +29,19 @@ echo "redaction disabled (must be 1 here): $(metric shrike_events_redaction_disa
 echo "nginx workers connected: $(metric 'shrike_connector_connections{kind="unix"}')"
 echo "event store: $(du -sh /var/lib/shrike 2>/dev/null | cut -f1)"
 
-echo "== containment (must stay 0; anything else: dev-docs/honeypot.md)"
-echo "container connections dropped: $(iptables -t mangle -L HONEYPOT-CONTAINERS -v -x -n 2>/dev/null | awk '$3 == "DROP" {print $1}')"
-echo "host account connections dropped: $(iptables -L HONEYPOT-HOST-OUT -v -x -n 2>/dev/null | awk '$3 == "DROP" {s += $1} END {print s + 0}')"
+# Packets dropped by a chain of the packet filter (egress), IPv4 and IPv6
+# together. $1: table, $2: chain, $3: dns, conn (all but DNS) or all.
+drops() {
+    for t in iptables ip6tables; do $t -t "$1" -L "$2" -v -x -n 2>/dev/null; done | awk -v want="$3" '
+        $3 == "DROP" { isdns = ($0 ~ /dpt:53( |$)/)
+            if (want == "all" || (want == "dns") == isdns) s += $1 }
+        END { print s + 0 }'
+}
+echo "== containment (dev-docs/honeypot.md, \"What to watch\")"
+echo "filter loaded: $(iptables -t mangle -C PREROUTING -i br-honeypot+ -j HONEYPOT-CONTAINERS 2>/dev/null && echo yes || echo NO)"
+echo "container DNS lookups blocked (expected, any number): $(drops mangle HONEYPOT-CONTAINERS dns)"
+echo "container connections dropped (must stay 0; containment-check adds its own probes): $(drops mangle HONEYPOT-CONTAINERS conn)"
+echo "host connections dropped (must stay 0): $(drops filter HONEYPOT-HOST-OUT all)"
 
 echo "== certificates"
 grep -v '^#' /etc/honeypot/names | awk 'NF {print $1}' | while read -r l; do

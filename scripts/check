@@ -254,7 +254,7 @@ infra() {
     tofu -chdir=infra/hetzner fmt -check -recursive -diff
     lab="labs/benign/setup labs/benign/record labs/benign/failopen-check labs/benign/shopdb-init.sh"
     hp=labs/honeypot
-    lab="$lab $hp/setup $hp/egress $hp/tls $hp/export-daily $hp/status $hp/nginx-conf"
+    lab="$lab $hp/setup $hp/egress $hp/containment-check $hp/tls $hp/export-daily $hp/status $hp/nginx-conf"
     for f in scripts/infra $lab; do sh -n "$f"; done
     # shellcheck disable=SC2086 # a word list
     if command -v shellcheck >/dev/null; then shellcheck scripts/infra $lab; fi

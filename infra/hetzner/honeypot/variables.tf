@@ -12,9 +12,9 @@ variable "ssh_allowed_cidrs" {
   }
   validation {
     condition = alltrue([
-      for c in var.ssh_allowed_cidrs : !can(cidrhost(c, 0)) || tonumber(split("/", c)[1]) >= (strcontains(c, ":") ? 48 : 24)
+      for c in var.ssh_allowed_cidrs : !can(cidrhost(c, 0)) || tonumber(split("/", c)[1]) == (strcontains(c, ":") ? 128 : 32)
     ])
-    error_message = "ssh_allowed_cidrs must name the jump host, not a wide network: at least /24 for IPv4 and /48 for IPv6."
+    error_message = "ssh_allowed_cidrs must name single hosts (the jump host): /32 for IPv4, /128 for IPv6."
   }
 }
 

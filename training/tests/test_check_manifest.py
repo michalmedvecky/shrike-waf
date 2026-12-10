@@ -47,6 +47,7 @@ NEGATIVE = {
     "unknown-licence-auto": "licence unknown requires split test or none",
     "eval-only-outcome-auto": "outcome eval_only requires split test",
     "excluded-not-none": "outcome excluded requires split none",
+    "proposed-outcome-auto": "outcome proposed requires split test or none",
     "public-model-not-auto": "public_model true requires split auto",
     # Rules 8 to 14: pins and provenance.
     "public-missing-pin": "public sources need a pin",

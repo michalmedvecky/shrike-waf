@@ -54,7 +54,7 @@ them.
 | `targets` | list, optional | The applications a local source was recorded against: `name`, `origin`, `pin`, `licence` each. Target licences are informational: only requests are recorded, responses are discarded. |
 | `inputs` | list, optional | For local sources built from other sources (hard negatives, typed text in scripted traffic): the names of the sources whose content they contain. Restrictions flow from inputs to the derived source (rules 15 to 19). |
 | `hosts` | list, optional | For local sources recorded from several applications at once (the benign lab): the `Host` values whose requests belong to this source, lowercase, without port. One recording can feed several sources this way, for example a held-out application in split `test` beside the training applications. A request's host is the host of an absolute-form target when there is one (as nginx does), else the value of its one `Host` header, lowercased, with the port and a trailing dot removed. Requests with no host, with more than one `Host` header, or whose host is in no source are not read. The pipeline implements this in one place (`adapters.host_of`, training/README.md). |
-| `licence_review.outcome` | `cleared`, `eval_only`, `excluded` | The licence verdict. `cleared`: may be used for training. `eval_only`: may only be evaluated on. `excluded`: not used at all. |
+| `licence_review.outcome` | `cleared`, `eval_only`, `excluded`, `proposed` | The licence verdict. `cleared`: may be used for training. `eval_only`: may only be evaluated on. `excluded`: not used at all. `proposed`: not decided yet (waiting for team 2 or the product owner); treated at most like `eval_only`. |
 | `licence_review.notes` | text | Why: what the licence says, what was checked, what is uncertain. |
 | `licence_review.reviewed_at` | date | Day of the review, `YYYY-MM-DD`, quoted in YAML. |
 | `split` | `auto`, `test`, `none` | Where the pipeline may put the source. `auto`: training or validation, as `split` decides. `test`: held out for the test set only; never used for training, calibration or model selection (spec 10.4). `none`: never read. |
@@ -123,6 +123,8 @@ Besides the schema (types, enums, required and unknown keys):
 21. `hosts` only on local sources.
 22. A host belongs to at most one source, so a request of a held-out
     application cannot also be filed under a training source.
+23. Review outcome `proposed` requires split `test` or `none`: an
+    undecided source is never trained on.
 
 `training/tests/` holds one broken manifest per rule, each failing only
 that rule. `training/tests/make_fixtures.py` regenerates them.

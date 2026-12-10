@@ -12,10 +12,13 @@ terraform {
     }
   }
 
-  # Local state of its own (state/terraform.tfstate, gitignored), separate
-  # from the ephemeral runs in the parent folder: `scripts/infra down RUN`
-  # cannot touch the honeypot, and `scripts/infra honeypot down` cannot
-  # touch a run.
+  # Local state of its own, separate from the ephemeral runs in the parent
+  # folder: `scripts/infra down RUN` cannot touch the honeypot, and
+  # `scripts/infra honeypot down` cannot touch a run. The state is long-lived
+  # and names the server's addresses, so it is kept next to the credentials,
+  # not in a checkout: scripts/infra runs `tofu init -reconfigure
+  # -backend-config=path=$SHRIKE_INFRA_ENV_DIR/honeypot/terraform.tfstate`.
+  # The path below is only the fallback for a bare `tofu` call.
   backend "local" {
     path = "state/terraform.tfstate"
   }

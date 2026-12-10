@@ -18,7 +18,13 @@ locals {
 
   # Hetzner's recursive resolvers: the only DNS servers the honeypot may ask.
   dns_resolvers = ["185.12.64.1/32", "185.12.64.2/32", "2a01:4ff:ff00::add:1/128", "2a01:4ff:ff00::add:2/128"]
-  anywhere      = ["0.0.0.0/0", "::/0"]
+  # Hetzner's NTP servers (ntp1.hetzner.de, ntp2.hetzner.com,
+  # ntp3.hetzner.net): the only time servers; setup points timesyncd at them.
+  ntp_servers = [
+    "213.239.239.164/32", "213.239.239.165/32", "213.239.239.166/32",
+    "2a01:4f8:0:a0a1::2:1/128", "2a01:4f8:0:a112::2:2/128", "2a01:4f8:0:a101::2:3/128",
+  ]
+  anywhere = ["0.0.0.0/0", "::/0"]
 }
 
 resource "hcloud_ssh_key" "honeypot" {
@@ -105,11 +111,11 @@ resource "hcloud_firewall" "honeypot" {
     destination_ips = local.anywhere
   }
   rule {
-    description     = "NTP"
+    description     = "NTP to Hetzner's servers"
     direction       = "out"
     protocol        = "udp"
     port            = "123"
-    destination_ips = local.anywhere
+    destination_ips = local.ntp_servers
   }
   rule {
     description     = "ICMP (path MTU discovery)"

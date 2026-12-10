@@ -5,4 +5,6 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+# HTTPS to Let's Encrypt is allowed only for this group (labs/honeypot/egress).
+SupplementaryGroups=honeypot-egress
 ExecStart=/usr/local/sbin/honeypot-tls

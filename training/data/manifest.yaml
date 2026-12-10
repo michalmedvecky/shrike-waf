@@ -645,8 +645,9 @@ sources:
     storage: *live_storage
     max_age_days: *live_max_age_days
 
-  # PROPOSAL for team 2 and the product owner (X14, #54): flags chosen as
-  # the most restrictive that still lets the data be evaluated on. The
+  # PROPOSAL for team 2 and the product owner (X14, #54), outcome
+  # `proposed` until they decide: flags chosen as the most restrictive that
+  # still lets the data be evaluated on (test split only). The
   # honeypot is not a real site, but its visitors are real third parties,
   # so it is handled like live traffic (#51). Its exports are unredacted
   # by decision (C7 decision 5), which the live import's redaction check
@@ -668,27 +669,30 @@ sources:
     targets:
       - name: wordpress
         origin: https://hub.docker.com/_/wordpress
-        pin: 5.8.3-php7.4-apache
+        pin: 5.8.3-php7.4-apache@sha256:70246a8dc8282bbe4f9d53d3e88f4b0a2287cdb84b8da356d8bf44542ae14f2d
         licence: GPL-2.0-or-later
       - name: gitea
         origin: https://hub.docker.com/r/gitea/gitea
-        pin: 1.16.9-rootless
+        pin: 1.16.9-rootless@sha256:673a6ee92b2ce68f95164fc5ad073d7cf892640e67ae3a813ed1e49ce974ea1f
         licence: MIT
       - name: phpmyadmin
         origin: https://hub.docker.com/_/phpmyadmin
-        pin: 5.1.1-apache
+        pin: 5.1.1-apache@sha256:48e667339e129195358b61d47be4f65a84e513663604d8d64070e3e17ab9f6c9
         licence: GPL-2.0-or-later
     licence_review:
-      outcome: cleared
+      outcome: proposed
       notes: >-
-        Requests third parties send to our own server; no licence covers
-        them, and they may hold personal data (addresses are truncated in
-        exports, payloads are kept). Handled under spec 10.5 like live
-        traffic: never to a cloud API, private model only. Test only until
-        team 2 and the product owner decide whether its attack requests
-        may train (proposal in #51: attack payloads only, headers and
-        addresses dropped). Target pins are tags until the first setup
-        records digests (images.txt in every export).
+        Not cleared: pending a decision of the product owner. Requests
+        third parties send to our own server; no licence covers them, and
+        they may hold personal data (addresses are truncated in exports,
+        payloads are kept). Handled under spec 10.5 like live traffic:
+        never to a cloud API, private model only, test split only. Open
+        with the product owner: where the exports are kept (the object
+        storage bucket, the DGX Spark, or both) and for how long, and
+        whether its attack requests may ever train (proposal in #51:
+        attack payloads only, headers and addresses dropped). Target pins
+        are the digests compose.yaml pulls; images.txt in every export
+        records what ran.
       reviewed_at: "2026-12-10"
     split: test
     live_traffic: true
@@ -697,9 +701,10 @@ sources:
     # draws a few thousand requests a day, most of them repeated probes.
     expected_requests: 20000
     storage: >-
-      Hetzner Object Storage bucket of project shrike-dev
-      (recordings/honeypot/<day>/), then the encrypted volume on the DGX
-      Spark; never in the repository
+      Pending a product owner decision (bucket, DGX Spark, or both, and
+      retention). Until then: the Hetzner Object Storage bucket of project
+      shrike-dev (recordings/honeypot/<day>/), uploaded by scripts/infra
+      honeypot pull; never in the repository
     max_age_days: *live_max_age_days
 
   - name: benign-apps-train

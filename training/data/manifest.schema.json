@@ -219,7 +219,8 @@
               "enum": [
                 "cleared",
                 "eval_only",
-                "excluded"
+                "excluded",
+                "proposed"
               ]
             },
             "notes": {
