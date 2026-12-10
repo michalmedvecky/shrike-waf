@@ -173,8 +173,9 @@ jobs:
         run: scripts/check bench-smoke
 
   python:
-    # Contract C5: the Python bindings return the golden normaliser vectors,
-    # which the Rust normaliser passes in the rust job.
+    # Contracts C5 and C6: the Python bindings return the golden normaliser,
+    # prefilter and windowing vectors, which the Rust code passes in the rust
+    # job.
     # 3.10 is the abi3 floor the module claims; 3.14 is current.
     name: python bindings (${{ matrix.arch }}, ${{ matrix.python }})
     strategy:

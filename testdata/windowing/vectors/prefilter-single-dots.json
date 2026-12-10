@@ -1,0 +1,12 @@
+{
+ "name": "prefilter-single-dots",
+ "description": "dots that are never adjacent are cleared",
+ "prefilter_version": 1,
+ "kind": "path",
+ "value": ".a.b.",
+ "length": 5,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

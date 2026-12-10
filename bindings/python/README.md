@@ -1,10 +1,12 @@
 # shrike_core (Python bindings)
 
-The Python module `shrike_core`: the normaliser of
-[`crates/shrike-core`](../../crates/shrike-core/README.md) for the training
-pipeline, so that training and serving extract the same fields (spec 10.1).
-Owner: team 1; consumer: team 2. The interface is
-[contract C5](../../dev-docs/contracts/normaliser.md).
+The Python module `shrike_core`: the normaliser, the prefilter and the
+windowing of [`crates/shrike-core`](../../crates/shrike-core/README.md) for
+the training pipeline, so that training and serving extract the same fields
+and cut them into the same model inputs (spec 10.1). Owner: team 1;
+consumer: team 2. The interface is
+[contract C5](../../dev-docs/contracts/normaliser.md) (the prefilter and
+windowing rules are C6).
 
 ```python
 import shrike_core
@@ -13,6 +15,9 @@ fields, partial_parse = shrike_core.normalise(
     b"GET", b"/search?q=1%27+OR+1%3D1", [(b"User-Agent", b"curl/8")])
 for kind, name, raw, decoded in fields:
     print(kind, name, decoded)
+    # The model inputs of the field: [] when the prefilter clears it, else
+    # one list of 257 token ids per window.
+    sequences = shrike_core.tokens(kind, decoded)
 ```
 
 ## Build and install
@@ -40,8 +45,9 @@ scripts/check python
 ```
 
 It runs clippy on this crate, builds the extension module, and runs
-`tests/test_golden.py` against every golden vector in
-`testdata/normaliser/` (the Rust normaliser runs the same vectors). CI runs
+`tests/test_golden.py` and `tests/test_windowing.py` against every golden
+vector in `testdata/normaliser/` and `testdata/windowing/` (the Rust tests
+run the same vectors). CI runs
 it on x86-64 and ARM64, and also builds and tests the maturin wheel.
 
 ## Layout

@@ -1,0 +1,12 @@
+{
+ "name": "prefilter-256-plain",
+ "description": "256 plain bytes are cleared (at most 256)",
+ "prefilter_version": 1,
+ "kind": "cookie",
+ "value": {"repeat": "a", "count": 256},
+ "length": 256,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

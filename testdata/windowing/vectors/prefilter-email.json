@@ -1,0 +1,12 @@
+{
+ "name": "prefilter-email",
+ "description": "a typical e-mail address is cleared",
+ "prefilter_version": 1,
+ "kind": "form",
+ "value": "alice.smith@example.com",
+ "length": 23,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

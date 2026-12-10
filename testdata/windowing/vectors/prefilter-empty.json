@@ -1,0 +1,12 @@
+{
+ "name": "prefilter-empty",
+ "description": "an empty value is always cleared",
+ "prefilter_version": 1,
+ "kind": "query",
+ "value": "",
+ "length": 0,
+ "cleared": true,
+ "window_count": 0,
+ "windows": [],
+ "tokens": []
+}

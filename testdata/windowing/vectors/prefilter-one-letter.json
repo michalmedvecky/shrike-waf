@@ -1,0 +1,12 @@
+{
+ "name": "prefilter-one-letter",
+ "description": "a single letter is cleared",
+ "prefilter_version": 1,
+ "kind": "query",
+ "value": "a",
+ "length": 1,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

@@ -458,6 +458,38 @@ In `shrike_core::normaliser` (rustdoc is the reference):
 Raw values and unchanged decoded values share the request's buffers
 (`Bytes`); nothing is copied for a value that decoding does not change.
 
+## Prefilter and windowing
+
+What the ML engine does with a field after the normaliser: the prefilter
+(spec 9.1 step 2), the windows (step 4) and the token sequences the model
+reads (spec 9.2). Their rules are contract C6, the model bundle format
+([PR #91](https://github.com/michalmedvecky/shrike-waf/pull/91),
+`model-bundle.md`, "Tokens", "Windowing" and "Prefilter version"); this
+section lists only the API. They live in `shrike-core` next to the
+normaliser and the Python module exposes them, so the training pipeline
+builds exactly the inputs the engine scores (spec 10.1). Their golden
+vectors are in [testdata/windowing](../../testdata/windowing/README.md); the
+Rust tests and the Python tests run them.
+
+In `shrike_core::prefilter` and `shrike_core::window` (rustdoc is the
+reference):
+
+| Item | Meaning |
+| --- | --- |
+| `PREFILTER_VERSION` (1, also at the crate root) | The prefilter rule's version, recorded in a bundle's manifest. |
+| `prefilter_clears(&[u8]) -> bool` | Whether a decoded value is cleared without scoring. Does not depend on the kind. |
+| `PREFILTER_MAX_BYTES` (256) | The longest non-empty value the prefilter can clear. |
+| `window::windows(&[u8]) -> Windows` | The windows the model scores, in order: an `ExactSizeIterator` of `Window` (at most 8; none for an empty value). Does not allocate and does not apply the prefilter. `Windows::total()` is the count before the head and tail selection. |
+| `Window::bytes()`, `start()`, `index()` | The window's 1 to 256 bytes, its offset in the value, and its position among all windows before selection. |
+| `Window::tokens(LocationKind) -> [u16; 257]` | The model input: class token, bytes, padding. |
+| `window::window_count(usize) -> usize` | Windows of a value of that length before selection. |
+| `window::location_token(LocationKind) -> u16` | `256 +` the kind's id. |
+| `WINDOW_BYTES` (256), `WINDOW_STRIDE` (192), `MAX_WINDOWS_PER_FIELD` (8), `WINDOW_HEAD` (4), `WINDOW_TAIL` (4) | The window parameters (the manifest's `window`). |
+| `SEQUENCE_LEN` (257), `VOCABULARY_SIZE` (273), `LOCATION_CLASS_BASE` (256), `LOCATION_CLASS_COUNT` (16), `PADDING_TOKEN` (272) | The token layout (the manifest's `tokens`). |
+
+The `max_windows` request budget (spec 9.1) is the engine's, not part of
+these functions.
+
 ## Python bindings
 
 The module `shrike_core` (CPython 3.10 or later, one abi3 build for all
@@ -487,13 +519,22 @@ shrike_core.decode("query", b"a+b%2527")  # b"a b'"
 | `NORMALISER_VERSION` | int, equal to the Rust constant. |
 | `LOCATION_KINDS` | tuple of the kind names in id order: `LOCATION_KINDS[i]` has id `i` (`LocationKind::as_u8`), the id the model's location tokens use. `LOCATION_KINDS.index(kind)` gives a field's id. |
 | `MAX_FIELDS`, `MAX_JSON_DEPTH` | ints. |
+| `prefilter_clears(value)` | `value`: bytes, a decoded value. True when the prefilter clears it ([Prefilter and windowing](#prefilter-and-windowing)). |
+| `windows(value)` | `value`: bytes. The windows the model scores, as a list of bytes (at most 8). Does not apply the prefilter. |
+| `tokens(kind, value)` | `kind`: a str from `LOCATION_KINDS`; `value`: bytes. The model inputs of the field exactly as the engine builds them: `[]` when the prefilter clears the value, else one list of 257 int token ids per window of `windows(value)`. |
+| `PREFILTER_VERSION`, `PREFILTER_MAX_BYTES` | ints, equal to the Rust constants. |
+| `WINDOW_BYTES`, `WINDOW_STRIDE`, `MAX_WINDOWS_PER_FIELD`, `WINDOW_HEAD`, `WINDOW_TAIL` | ints: the window parameters. |
+| `SEQUENCE_LENGTH`, `VOCABULARY_SIZE`, `LOCATION_CLASS_BASE`, `LOCATION_CLASS_COUNT`, `PADDING_TOKEN` | ints: the token layout (`SEQUENCE_LENGTH` is Rust's `SEQUENCE_LEN`). |
 
 Errors: `ValueError` for an unknown kind or body state, `TypeError` for a
 str where bytes are expected.
 
 **Equality with Rust.** `crates/shrike-core/tests/normaliser.rs` and
 `bindings/python/tests/test_golden.py` run the same golden vectors and both
-must match them exactly, field for field and in `partial_parse`; CI runs
+must match them exactly, field for field and in `partial_parse`; so do
+`crates/shrike-core/tests/windowing.rs` and
+`bindings/python/tests/test_windowing.py` for the prefilter and windowing
+vectors, window for window and token for token; CI runs
 both on every pull request (`scripts/check test`, `scripts/check python`),
 the Python side on CPython 3.10 and 3.14.
 

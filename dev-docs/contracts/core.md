@@ -20,12 +20,15 @@ to be interpreted or completed.
 | `phase` | `Phase`, `PhaseSet` |
 | `decision` | `Decision`, `Verdict`, `Score`, `InvalidScore`, `Reason`, `InvalidReason`, `Finding`, `InvalidFinding`, `InvalidTag` |
 | `policy` | `Mode`, `FailMode`, `Action`, `FailureReason` |
+| `prefilter` | `PREFILTER_VERSION` (re-exported at the root), `PREFILTER_MAX_BYTES`, `prefilter_clears` (spec 9.1 step 2, C6) |
+| `window` | `Windows`, `Window`, `Sequence`, `windows`, `window_count`, `location_token` and the window and token constants (spec 9.1 step 4, 9.2, C6) |
 | `engine` | traits `EngineFactory`, `Engine`; `EngineDeps`, `EngineCx`, `Outcome`, `Health`, `EngineError`, `EngineErrorKind`, `ConfigError`, `ConfigIssue` |
 | `store` | traits `StateStore`, `ArtifactStore`, `MetricsRegistry`, `Counter`, `Gauge`, `Histogram`; `ArtifactRef`, `Sha256Digest`, `Artifact`, `InvalidArtifactRef`, `StoreError`, `MetricsError` |
 | `pipeline` (default-on feature `pipeline`) | `EngineEntry`, `Policy`, `Site`, `Sites`, `Exception`, `ExceptionMatch`, `ExceptionAction`, `PathMatch`, `PathMatchKind`, `InvalidException`, `Run`, `Step`, `EngineRecord`, `Report`, `Observer` and the default constants (W4). Used by the daemon; engines never need it. Not re-exported at the root. Behaviour: [pipeline.md](../pipeline.md). |
 
-The crate root re-exports all of them except `pipeline`, plus `async_trait`
-and `Bytes`. The `normaliser` module (W3) holds the normaliser's functions
+The crate root re-exports all of them except `pipeline`, `window` and
+`prefilter` (of which only `PREFILTER_VERSION`), plus `async_trait` and
+`Bytes`. The `normaliser` module (W3) holds the normaliser's functions
 and limits; what it produces is contract C5, [normaliser.md](normaliser.md).
 
 ## JSON shapes
@@ -157,8 +160,9 @@ W3 implements these; the full output rules are contract C5
   fields instead of decoding them again.
 - The normaliser, the prefilter and the windowing all live in `shrike-core`
   (spec 10.1), each with its own version constant next to
-  `NORMALISER_VERSION` (`PREFILTER_VERSION` and the window parameters come
-  with W3 or W12).
+  `NORMALISER_VERSION`: `PREFILTER_VERSION` and the window parameters came
+  with issue #88 (modules `prefilter` and `window`; rules in C6, API in
+  [normaliser.md](normaliser.md#prefilter-and-windowing)).
 - W3 adds public functions usable without a `Transaction` (to normalise a
   request from its parts, and to decode one value of a location kind), for
   the Python bindings and the training `extract` stage.
