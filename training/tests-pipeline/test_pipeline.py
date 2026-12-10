@@ -269,6 +269,43 @@ class Windows(Base):
         stage.write_stage(self.work, "split", m, {}, json.loads((self.work / "split" / "stage.json").read_text())["report"])
         self.assertTrue(any("outside the table" in e for e in split.check(m, self.work)))
 
+    def test_check_reports_malformed_input_instead_of_crashing(self):
+        self.run_all()
+        path = self.work / "split" / "train.jsonl.gz"
+        train = read(path)
+        scored = [r for r in train if any(f["windows"][1] for f in r["fields"])]
+        cleared = next(r for r in train if any(f["windows"][1] == 0 for f in r["fields"]))
+        next(f for f in scored[0]["fields"] if f["windows"][1])["kind"] = "no_such_kind"
+        del scored[1]["windows"]
+        next(f for f in cleared["fields"] if f["windows"][1] == 0)["windows"] = [5, 0]
+        records.write_jsonl_gz(path, train)
+        errors = windows.check_file(path)
+        self.assertTrue(any("unknown kind 'no_such_kind'" in e for e in errors), errors)
+        self.assertTrue(any("malformed (KeyError" in e for e in errors), errors)
+        self.assertTrue(any("must be [0, 0]" in e for e in errors), errors)
+        # A truncated table is an error line too.
+        table = windows.table_path(path)
+        table.write_bytes(table.read_bytes()[:-20])
+        self.assertTrue(windows.check_file(path)[0].startswith("train.jsonl.gz: token table unreadable"))
+        self.assertEqual(len(windows.check_file(path, limit=1)), 1)
+
+    def test_first_tokens_streams_the_class_tokens(self):
+        self.run_all()
+        path = self.work / "split" / "train.jsonl.gz"
+        table = windows.read_table(windows.table_path(path))
+        first = windows.first_tokens(windows.table_path(path))
+        self.assertEqual(list(first), list(table[::shrike_core.SEQUENCE_LENGTH]))
+
+    def test_split_refuses_another_module_build(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        doc = extract.run(m, self.work)
+        self.assertEqual(doc["report"]["shrike_core"]["module_sha256"], stage.sha256_file(shrike_core.__file__))
+        doc["report"]["shrike_core"]["module_sha256"] = "0" * 64
+        stage.write_stage(self.work, "extract", m, doc["inputs"], doc["report"])
+        with self.assertRaisesRegex(stage.StageError, "another module build"):
+            split.run(m, self.work)
+
 
 def assert_rows_match(case, path):
     """Every field's stored rows are exactly shrike_core.tokens of its value."""
