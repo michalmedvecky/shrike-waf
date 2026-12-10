@@ -38,7 +38,7 @@ W12 as written.
 | B6 | `PREFILTER_VERSION` 1 is the spec 9.1 rule on decoded bytes, nothing more. | [Prefilter version](#prefilter-version) |
 | B7 | Model I/O: one input `tokens` (int64, `[batch, 257]`), one output `probabilities` (float32, `[batch, 8]`), one opset from 17 to 21, default domain only, no external data; the protobuf is checked before ONNX Runtime sees it. | [The model](#the-model-modelonnx) |
 | B8 | A golden vector is one field (kind and decoded value) with the expected probabilities of each of its windows; the tolerance is absolute, per class, per window; at least 200 vectors have windows. | [Golden vectors](#golden-vectors-vectorsjsonl) |
-| B9 | Golden vector values never come from live traffic, in either model line. **Pending the product owner** (question 1). | [Golden vectors](#golden-vectors-vectorsjsonl) |
+| B9 | Golden vector values never come from live traffic, in either model line. Confirmed by the product owner on 2026-12-10. | [Golden vectors](#golden-vectors-vectorsjsonl) |
 | B10 | Thresholds must satisfy `detect <= block`, and get no lower from `low` to `high`. | [Manifest](#manifest-manifestjson) |
 | B11 | The engine does not check the evaluation metrics or the release gates; the release process does (W13). `gates_passed` is a label of `shrike_ml_model_info`. | [What the engine checks](#what-the-engine-checks-on-build) |
 | B12 | Stable error codes in the `ConfigError` message. | [Error codes](#error-codes) |
@@ -441,12 +441,10 @@ The set must contain:
 
 Values come from sources whose manifest entry has `public_model: true`, or
 from synthetic values the stage generates, **in both model lines**: never
-from live traffic or anything derived from it. (B9) **Pending the product
-owner** ([open question](#open-questions)): spec 10.5 rule 2 would allow
-live-derived vectors in a private bundle, which stays on the product
-owner's infrastructure. The stricter rule binds until the product owner
-decides: vectors exist to prove that runtime and training agree, which
-public and synthetic values do fully, and a bundle without live content can
+from live traffic or anything derived from it. (B9, confirmed by the
+product owner on 2026-12-10.) Vectors exist to prove that runtime and
+training agree, which public and synthetic values do fully, and a bundle
+without live content can
 be handled like any other artifact (backups, support dumps).
 
 ## Model card (`MODEL_CARD.md`)
@@ -637,12 +635,8 @@ changes; the team 2 lead decided:
 
 ## Open questions
 
-1. **Golden vectors and live traffic (product owner, data handling).** The
-   draft forbids live-derived vector values in the private line too (B9),
-   stricter than spec 10.5 requires for a bundle that never leaves the
-   product owner's instances. The consumer leads find the stricter rule
-   coherent. The product owner confirms it or allows such vectors in
-   `private` bundles; until then the stricter rule binds.
+None. The product owner confirmed B9 (no live-derived golden vectors in
+either model line) on 2026-12-10.
 
 ## Changing this contract
 
