@@ -70,6 +70,9 @@ NEGATIVE = {
     "input-not-public": "public_model true requires every input to have public_model true; example-corpus",
     "input-live-not-live": "input example-live is live traffic, so this source must have live_traffic true",
     "inputs-on-public-source": "inputs applies only to local sources",
+    # Rules 21 and 22: hosts.
+    "hosts-on-public-source": "hosts applies only to local sources",
+    "host-in-two-sources": "host app.lab.test is also in source example-derived",
     # Rule 20: volume.
     "expected-requests-missing": "need expected_requests",
     "expected-requests-on-attack": "remove it from attack sources",
@@ -141,6 +144,8 @@ class ShapeChecks(unittest.TestCase):
         (3, ("generators", 0, "name"), "", "generators[0].name: must be a non-empty string"),
         (3, ("generators", 0, "origin"), "ftp://example.org/x", "generators[0].origin: must be an http(s) URL"),
         (3, ("inputs",), ["Not A Name"], "inputs must be a non-empty list of source names"),
+        (3, ("hosts",), ["Not_A_Host"], "hosts must be a non-empty list of distinct lowercase host names"),
+        (3, ("hosts",), ["a.lab.test", "a.lab.test"], "hosts must be a non-empty list of distinct"),
         (3, ("expected_requests",), -1, "expected_requests must be a whole number"),
         (4, ("storage",), "", "storage must be a non-empty string"),
     ]
@@ -238,6 +243,7 @@ class SchemaInSync(unittest.TestCase):
         self.assertEqual(defs["url"]["pattern"], cm.URL_RE.pattern)
         self.assertEqual(defs["date"]["pattern"], cm.DATE_RE.pattern)
         self.assertEqual(self.props["sha256"]["anyOf"][1]["pattern"], cm.SHA256_RE.pattern)
+        self.assertEqual(self.props["hosts"]["items"]["pattern"], cm.HOST_RE.pattern)
 
 
 if __name__ == "__main__":

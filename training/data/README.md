@@ -53,6 +53,7 @@ them.
 | `generators` | list, optional | The third-party tools that produced a local source (attack lab): `name`, `origin`, `pin`, `licence`, `licence_url` each. |
 | `targets` | list, optional | The applications a local source was recorded against: `name`, `origin`, `pin`, `licence` each. Target licences are informational: only requests are recorded, responses are discarded. |
 | `inputs` | list, optional | For local sources built from other sources (hard negatives, typed text in scripted traffic): the names of the sources whose content they contain. Restrictions flow from inputs to the derived source (rules 15 to 19). |
+| `hosts` | list, optional | For local sources recorded from several applications at once (the benign lab): the `Host` values whose requests belong to this source, lowercase, without port. One recording can feed several sources this way, for example a held-out application in split `test` beside the training applications. Requests whose host is in no source are not read. |
 | `licence_review.outcome` | `cleared`, `eval_only`, `excluded` | The licence verdict. `cleared`: may be used for training. `eval_only`: may only be evaluated on. `excluded`: not used at all. |
 | `licence_review.notes` | text | Why: what the licence says, what was checked, what is uncertain. |
 | `licence_review.reviewed_at` | date | Day of the review, `YYYY-MM-DD`, quoted in YAML. |
@@ -78,7 +79,9 @@ them.
   repository can be partly used), `generators` and `targets` (the lab's
   tools and applications are pinned, so a recording can be reproduced and
   its licence reasoning checked), `inputs` (derivation is checkable) and
-  `expected_requests` (whether the gates of spec 11.3 are measurable).
+  `expected_requests` (whether the gates of spec 11.3 are measurable),
+  and `hosts` (one benign lab capture holds training and held-out
+  applications, issue #85).
 
 ## Rules the checker enforces
 
@@ -117,6 +120,9 @@ Besides the schema (types, enums, required and unknown keys):
     model) carry over to anything derived from live traffic.
 20. `benign` and `mixed` sources that are read have `expected_requests`;
     `attack` sources do not.
+21. `hosts` only on local sources.
+22. A host belongs to at most one source, so a request of a held-out
+    application cannot also be filed under a training source.
 
 `training/tests/` holds one broken manifest per rule, each failing only
 that rule. `training/tests/make_fixtures.py` regenerates them.
@@ -230,8 +236,9 @@ Benign test set (split `test`):
 | `csic-2010` | 72,000 | Normal requests; one synthetic 2010 application |
 | `ecml-pkdd-2007` | 35,000 | Valid requests |
 | `benign-apps-test` | 20,000 | Scripted use collapses under deduplication |
-| **Total** | **1,727,000** | |
-| **Without live traffic** | **727,000** | Gap of about 0.27M, and most of it is field values, not whole requests |
+| `benign-lab-test` | 8,000 | Nextcloud in the benign lab captures |
+| **Total** | **1,735,000** | |
+| **Without live traffic** | **735,000** | Gap of about 0.27M, and most of it is field values, not whole requests |
 
 The one-million target is reached only with live traffic. Without it, the
 model card states the measured confidence interval of the false positive
@@ -246,10 +253,11 @@ validation part:
 | `hard-negatives` | 500,000 | Both |
 | `postgres-docs` | 100,000 | Both (field values) |
 | `benign-apps-train` | 50,000 | Both |
+| `benign-lab` | 20,000 | Both |
 | `tldr-pages` | 50,000 | Both (field values) |
 | `crs-regression-tests` | 300 | Both |
 
-For the public model, all of these together come to about 0.7M, and only
+For the public model, all of these together come to about 0.72M, and only
 part of that can go to validation; calibrating `low` at 0.001% is not
 measurable on public data alone. The product owner decided on 2026-12-07
 that the public model's thresholds may be calibrated on live traffic, so
