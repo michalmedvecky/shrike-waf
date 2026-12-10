@@ -67,7 +67,7 @@ python3 -m shrike_training check-split --work WORK        # re-check a finished 
 
 | Path | Contents | Read by |
 | --- | --- | --- |
-| `RAW/recordings/benign/<run>/` | One `shriked events export` (contract C7) per benign lab run: `manifest.json` and `events.jsonl.gz`, as `scripts/infra run benign` uploads them. | `benign-lab`, `benign-lab-test` |
+| `RAW/recordings/benign/<run>/export/` | One `shriked events export` (contract C7) per benign lab run: `manifest.json` and `events.jsonl.gz`, as `scripts/infra run benign` uploads them (the run's other files beside `export/` are not read). | `benign-lab`, `benign-lab-test` |
 | `RAW/sources/<name>/` | A clone of a public Git source that contains its pinned commit. | `payloadsallthethings` |
 
 ### What each stage enforces

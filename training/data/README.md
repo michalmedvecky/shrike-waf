@@ -227,7 +227,9 @@ application only. Unseen benign text is measured by `stackexchange` and
 
 ## Volume
 
-`expected_requests` is an estimate until W10 measures it. Spec 10.3 needs at
+`expected_requests` is an estimate until W10 measures it. Measured so far:
+`benign-lab` and `benign-lab-test`, on 2026-12-10
+([first ingest](../../dev-docs/benign-lab/2026-12-10-first-ingest.md)). Spec 10.3 needs at
 least one million benign test requests; calibration (spec 9.4) fits the
 `low` block threshold to 0.001%, which needs a benign validation set of a
 similar size.
@@ -242,9 +244,9 @@ Benign test set (split `test`):
 | `csic-2010` | 72,000 | Normal requests; one synthetic 2010 application |
 | `ecml-pkdd-2007` | 35,000 | Valid requests |
 | `benign-apps-test` | 20,000 | Scripted use collapses under deduplication |
-| `benign-lab-test` | 8,000 | Nextcloud in the benign lab captures |
-| **Total** | **1,735,000** | |
-| **Without live traffic** | **735,000** | Gap of about 0.27M, and most of it is field values, not whole requests |
+| `benign-lab-test` | 16,817 | Nextcloud in the benign lab captures; measured |
+| **Total** | **1,743,817** | |
+| **Without live traffic** | **743,817** | Gap of about 0.26M, and most of it is field values, not whole requests |
 
 The one-million target is reached only with live traffic. Without it, the
 model card states the measured confidence interval of the false positive
@@ -259,11 +261,11 @@ validation part:
 | `hard-negatives` | 500,000 | Both |
 | `postgres-docs` | 100,000 | Both (field values) |
 | `benign-apps-train` | 50,000 | Both |
-| `benign-lab` | 20,000 | Both |
+| `benign-lab` | 95,615 | Both; measured |
 | `tldr-pages` | 50,000 | Both (field values) |
 | `crs-regression-tests` | 300 | Both |
 
-For the public model, all of these together come to about 0.72M, and only
+For the public model, all of these together come to about 0.80M, and only
 part of that can go to validation; calibrating `low` at 0.001% is not
 measurable on public data alone. The product owner decided on 2026-12-07
 that the public model's thresholds may be calibrated on live traffic, so

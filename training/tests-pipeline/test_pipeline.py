@@ -121,7 +121,7 @@ class EndToEnd(Base):
         exports = doc["inputs"]["exports"]
         self.assertEqual(set(exports), set(fixtures.RUNS))
         for run in fixtures.RUNS:
-            meta = json.loads((self.raw / "recordings" / "benign" / run / "manifest.json").read_text())
+            meta = json.loads((fixtures.export_dir(self.raw, run) / "manifest.json").read_text())
             self.assertEqual(exports[run]["sha256"], meta["data"]["sha256"])
             self.assertEqual(exports[run]["event_count"], meta["event_count"])
             self.assertEqual(exports[run]["instance"], "fixture")
@@ -187,14 +187,14 @@ class Refusals(Base):
             ingest.run(m, self.raw, self.work, ["not-a-source"])
 
     def test_export_hash_mismatch(self):
-        data = self.raw / "recordings" / "benign" / fixtures.RUNS[1] / "events.jsonl.gz"
+        data = fixtures.export_dir(self.raw, fixtures.RUNS[1]) / "events.jsonl.gz"
         data.write_bytes(data.read_bytes() + b"\0")
         with self.assertRaisesRegex(adapters.SourceError, "does not match the export manifest"):
             ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
         self.assertFalse((self.work / "ingest" / "benign-lab.jsonl.gz").exists())
 
     def test_export_event_count_mismatch(self):
-        meta_path = self.raw / "recordings" / "benign" / fixtures.RUNS[0] / "manifest.json"
+        meta_path = fixtures.export_dir(self.raw, fixtures.RUNS[0]) / "manifest.json"
         meta = json.loads(meta_path.read_text())
         meta["event_count"] += 1
         meta["redaction"]["unredacted_count"] += 1
@@ -203,7 +203,7 @@ class Refusals(Base):
             ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
 
     def test_redacted_export_is_refused(self):
-        meta_path = self.raw / "recordings" / "benign" / fixtures.RUNS[0] / "manifest.json"
+        meta_path = fixtures.export_dir(self.raw, fixtures.RUNS[0]) / "manifest.json"
         meta = json.loads(meta_path.read_text())
         meta["redaction"]["unredacted_count"] -= 1
         meta_path.write_text(json.dumps(meta))
@@ -211,7 +211,7 @@ class Refusals(Base):
             ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
 
     def test_bad_absolute_target_names_run_and_line(self):
-        run = self.raw / "recordings" / "benign" / fixtures.RUNS[0]
+        run = fixtures.export_dir(self.raw, fixtures.RUNS[0])
         evs = fixtures.events(fixtures.RUNS[0])
         evs[3]["target"] = "http://[bad/x"
         shutil.rmtree(run)
@@ -219,8 +219,18 @@ class Refusals(Base):
         with self.assertRaisesRegex(adapters.SourceError, f"{fixtures.RUNS[0]}: event on line 4 is malformed"):
             ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
 
+    def test_export_outside_export_dir_is_refused(self):
+        # scripts/infra run benign uploads the export to <run>/export/; an
+        # export lying directly in <run>/ is not read.
+        run = self.raw / "recordings" / "benign" / fixtures.RUNS[0]
+        for f in fixtures.export_dir(self.raw, fixtures.RUNS[0]).iterdir():
+            f.rename(run / f.name)
+        fixtures.export_dir(self.raw, fixtures.RUNS[0]).rmdir()
+        with self.assertRaisesRegex(adapters.SourceError, "export/manifest.json is missing"):
+            ingest.run(self.manifest(), self.raw, self.work, ["benign-lab"])
+
     def test_export_unknown_format_version(self):
-        meta_path = self.raw / "recordings" / "benign" / fixtures.RUNS[0] / "manifest.json"
+        meta_path = fixtures.export_dir(self.raw, fixtures.RUNS[0]) / "manifest.json"
         meta = json.loads(meta_path.read_text())
         meta["format_version"] = 2
         meta_path.write_text(json.dumps(meta))

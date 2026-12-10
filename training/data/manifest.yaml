@@ -728,7 +728,7 @@ sources:
   # Benign lab captures (X13, labs/benign/): personas use eight applications
   # behind nginx with the capture build of shriked, and every request is
   # exported in the C7 format (dev-docs/contracts/events.md) to object
-  # storage under recordings/benign/<run>/. One capture holds all
+  # storage under recordings/benign/<run>/export/. One capture holds all
   # applications, so the events are divided between the two sources below
   # by Host (issue #85): Nextcloud is held out of training, as in
   # benign-apps-test. Events whose Host is in neither list are not read.
@@ -801,11 +801,11 @@ sources:
     split: auto
     live_traffic: false
     public_model: true
-    # Estimate until W10's ingest measures it: the first capture
-    # (2026-12-09) holds 171,528 events for these hosts, with low variety
-    # (dev-docs/benign-lab/2026-12-09-first-capture.md), so most collapse
-    # under deduplication.
-    expected_requests: 20000
+    # Measured by W10 on 2026-12-10 over the two captures of 2026-12-09
+    # (dev-docs/benign-lab/2026-12-10-first-ingest.md): 212,740 events of
+    # these hosts, 95,615 left after deduplication. Grows with each run,
+    # but less than linearly, as long as the lab's variety stays low.
+    expected_requests: 95615
 
   - name: benign-lab-test
     description: >-
@@ -835,9 +835,11 @@ sources:
     split: test
     live_traffic: false
     public_model: false
-    # Estimate: 20,908 events and 3,250 distinct shapes in the first
-    # capture.
-    expected_requests: 8000
+    # Measured by W10 on 2026-12-10 over the two captures of 2026-12-09
+    # (dev-docs/benign-lab/2026-12-10-first-ingest.md): 26,674 events,
+    # 16,818 after deduplication, 16,817 in the test split after records
+    # also in train or validation were removed.
+    expected_requests: 16817
 
   - name: hard-negatives
     description: >-
