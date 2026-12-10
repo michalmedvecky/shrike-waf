@@ -94,7 +94,7 @@ place.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `shrike_ml_fields_total` | counter | `config`, `outcome`: `prefiltered`, `cached`, `scored` | Fields by how they were handled. |
-| `shrike_ml_windows_per_request` | histogram | `config` | Windows scored per request; buckets `1, 2, 4, 8, 16, 32`. |
+| `shrike_ml_windows_per_request` | histogram | `config` | Windows scored per request, both phases together, observed once per request that needed inference; buckets `1, 2, 4, 8, 16, 32`. |
 | `shrike_ml_inference_duration_seconds` | histogram | `config` | Time of one inference batch; the duration buckets above. |
 | `shrike_ml_model_info` | gauge | `config`, `name`, `version`, `digest`, `gates_passed`: `true`, `false` | Always `1`; `digest` is `sha256:<hex>` (C1 point 11). `gates_passed` is the bundle manifest's `evaluation.gates_passed` (C6, [model-bundle.md](model-bundle.md)); alert on `shrike_ml_model_info{gates_passed="false"} == 1` to find a model that missed a release gate of spec 11.3. |
 

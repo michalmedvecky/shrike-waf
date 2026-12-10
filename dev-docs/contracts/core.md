@@ -281,3 +281,9 @@ marked **spec** should be written back into the spec by the architect.
 24. **Cancellation (spec).** Spec 3.6 says the daemon "stops waiting" at the
     deadline. That is pinned as dropping the `inspect` future, which makes
     cancel safety part of the engine contract.
+25. **Artifact size before reading (W12, additive).** `ArtifactStore::size`
+    returns an artifact's size without reading it (default `Ok(None)`: not
+    known), so the ML engine refuses a bundle over its 64 MiB limit (C6
+    step 2) without reading up to the 256 MiB upload limit into memory. The
+    daemon's store answers from the file's metadata. Existing stores need
+    no change.

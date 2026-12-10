@@ -240,12 +240,31 @@ impl Artifacts {
 /// file, its SHA-256 computed while reading. An upload whose bytes no
 /// longer match its name (a damaged disk, a file changed by hand) is
 /// refused rather than served under the wrong digest.
-impl ArtifactStore for Artifacts {
-    fn open(&self, reference: &ArtifactRef) -> Result<Artifact, StoreError> {
-        let path = match reference {
+impl Artifacts {
+    fn path_of(&self, reference: &ArtifactRef) -> PathBuf {
+        match reference {
             ArtifactRef::Builtin(name) => self.builtin.join(name),
             ArtifactRef::Sha256(d) => self.uploads.join(d.to_string()),
-        };
+        }
+    }
+}
+
+impl ArtifactStore for Artifacts {
+    fn size(&self, reference: &ArtifactRef) -> Result<Option<u64>, StoreError> {
+        match fs::metadata(self.path_of(reference)) {
+            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(_) => Err(StoreError::new(format!("artifact {reference} not found"))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Err(StoreError::new(format!("artifact {reference} not found")))
+            }
+            Err(e) => Err(StoreError::new(format!(
+                "artifact {reference} cannot be read: {e}"
+            ))),
+        }
+    }
+
+    fn open(&self, reference: &ArtifactRef) -> Result<Artifact, StoreError> {
+        let path = self.path_of(reference);
         let file = match fs::File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -321,6 +340,7 @@ mod tests {
         let r: ArtifactRef = format!("sha256:{foo}").parse().unwrap();
         assert!(a.get(&r).unwrap().is_some());
         // Engines read the bytes through ArtifactStore, digest checked.
+        assert_eq!(ArtifactStore::size(&a, &r).unwrap(), Some(3));
         let art = ArtifactStore::open(&a, &r).unwrap();
         assert_eq!(
             (&*art.contents, art.digest.to_string().as_str()),

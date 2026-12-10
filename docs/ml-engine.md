@@ -50,25 +50,34 @@ All are optional except `model`.
 | `locations` | `all` | Or a list of location kinds to score, for example `[query, form, json]`. |
 | `max_windows` | `32` | The most 256-byte windows scored per request, 1 to 256. Bounds the time per request. |
 | `runtime.provider` | `cpu` | Only `cpu` in this version. |
-| `runtime.workers` | `auto` | Inference threads: half the CPUs, at most 8; or 1 to 64. |
+| `runtime.workers` | `auto` | Inference threads: half the CPUs, at most 8; or 1 to 64. Each worker holds its own copy of the model, so more workers than CPUs only cost memory. |
 
 A field at or above the detect threshold is a finding; a request whose
-highest field reaches the block threshold gets verdict `block`. A request
-with more windows than `max_windows` is scored on the first ones, tagged
-`partial_inspection` and reported with reason `ml.budget`: raise
-`max_windows` if this shows in the events often.
+highest field reaches the block threshold gets verdict `block`.
+
+A request with more windows than `max_windows` is scored on the first
+ones and tagged `partial_inspection`, with a `budget` finding on the first
+field that was not scored. If no scored field reached the detect
+threshold, the reason is `ml.budget`. **Such a request is not blocked**,
+even in block mode, unless a scored field reaches the block threshold:
+padding a request with many fields can hide an attack in the fields that
+were not scored. Raise `max_windows` if `ml.budget` shows in the events
+often; the events carry the `partial_inspection` tag and the `budget`
+finding, so such requests can be found and reviewed.
 
 When every inference thread is busy and the queue is full, the engine
 answers at once with the error `overloaded`; unless a later engine
 enforces a verdict, the site's fail mode applies (`open`, allow, by
-default). Watch `shrike_engine_errors_total` with
-`reason="overloaded"` and raise `runtime.workers` if it grows.
+default). **Under fail mode `open` such a request is let through
+unscored**, so a client that keeps the engine busy gets traffic past it.
+Watch `shrike_engine_errors_total` with `reason="overloaded"` and raise
+`runtime.workers` if it grows.
 
 ## Metrics
 
 | Metric | Meaning |
 | --- | --- |
 | `shrike_ml_fields_total{config, outcome}` | Fields by outcome: `prefiltered` (plainly benign, not scored), `cached` (scored before), `scored`. |
-| `shrike_ml_windows_per_request{config}` | Windows scored per request phase. |
+| `shrike_ml_windows_per_request{config}` | Windows scored per request (both phases), for requests that needed inference. |
 | `shrike_ml_inference_duration_seconds{config}` | Time of one inference batch. |
-| `shrike_ml_model_info{config, name, version, digest, gates_passed}` | The bundle each config runs. `gates_passed="false"` means the model did not pass the quality gates of its training run; use it for testing only. |
+| `shrike_ml_model_info{config, name, version, digest, gates_passed}` | The bundle each config runs. `gates_passed="false"` means the model did not pass every release gate of its training run (spec 11.3); check its model card before blocking with it. |

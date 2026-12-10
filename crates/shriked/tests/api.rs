@@ -2049,7 +2049,7 @@ async fn ml_engine_from_an_uploaded_bundle() {
     assert_eq!(
         r.json()["engines"],
         json!([{"config": "m", "engine": "ml", "state": "ready",
-                "phases": ["request_headers", "request_body"]}])
+                "phases": ["request_headers", "request_body", "log"]}])
     );
 
     let mut c = Connector::connect(&env.config.connector.socket).await;

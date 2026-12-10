@@ -2,9 +2,11 @@
 //! and a hash of the decoded bytes, least recently used out.
 //!
 //! The key is exactly the model's input (C6 "Tokens": class token plus
-//! bytes), so a hit never changes a score. Keys are 128-bit SipHash values
-//! with keys drawn at random for every instance, so a client cannot craft a
-//! value that collides with a cached benign one.
+//! bytes), so a hit never changes a score. A key is two 64-bit SipHash-1-3
+//! values (std's `DefaultHasher`) of the class and the bytes, domain
+//! separated by a leading 0 or 1, under one key drawn at random for every
+//! instance: a client never sees a hash, and cannot craft a value that
+//! collides with a cached benign one.
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -127,7 +129,7 @@ impl Lru {
 
 /// The score cache of one engine instance. Starts empty.
 pub struct ScoreCache {
-    hashers: (RandomState, RandomState),
+    hasher: RandomState,
     lru: Mutex<Lru>,
 }
 
@@ -144,7 +146,7 @@ impl ScoreCache {
     pub fn new(capacity: usize) -> Self {
         let capacity = capacity.clamp(1, u32::MAX as usize - 1);
         ScoreCache {
-            hashers: (RandomState::new(), RandomState::new()),
+            hasher: RandomState::new(),
             lru: Mutex::new(Lru {
                 map: HashMap::with_capacity(capacity.min(CAPACITY)),
                 nodes: Vec::with_capacity(capacity.min(CAPACITY)),
@@ -157,8 +159,10 @@ impl ScoreCache {
 
     /// The key of a field: its location class and decoded bytes.
     pub fn key(&self, kind: LocationKind, decoded: &[u8]) -> Key {
-        let mut a = self.hashers.0.build_hasher();
-        let mut b = self.hashers.1.build_hasher();
+        let mut a = self.hasher.build_hasher();
+        let mut b = self.hasher.build_hasher();
+        0u8.hash(&mut a);
+        1u8.hash(&mut b);
         kind.as_u8().hash(&mut a);
         decoded.hash(&mut a);
         kind.as_u8().hash(&mut b);

@@ -10,8 +10,8 @@ use shrike_core::prefilter::prefilter_clears;
 use shrike_core::window::{SEQUENCE_LENGTH, windows};
 use shrike_core::{
     ArtifactRef, ConfigError, Counter, Decision, Engine, EngineCx, EngineDeps, EngineError,
-    EngineErrorKind, EngineFactory, Field, Finding, Health, Histogram, Phase, PhaseSet, Reason,
-    Score, Transaction, Verdict, async_trait,
+    EngineErrorKind, EngineFactory, Field, Finding, Health, Histogram, Outcome, Phase, PhaseSet,
+    Reason, Score, Transaction, Verdict, async_trait,
 };
 
 use crate::bundle::{self, BundleError, CLASSES, Code, ThresholdPair};
@@ -114,6 +114,23 @@ impl MlEngine {
             )
             .into_config_error());
         }
+        // C6 check 2 before the bytes are read, when the store knows the size.
+        match deps.artifacts.size(&config.model) {
+            Ok(Some(n)) if n > bundle::MAX_BUNDLE_BYTES as u64 => {
+                return Err(BundleError::new(
+                    Code::Size,
+                    format!(
+                        "the bundle is {n} bytes, at most {} are allowed",
+                        bundle::MAX_BUNDLE_BYTES
+                    ),
+                )
+                .into_config_error());
+            }
+            Ok(_) => {}
+            Err(e) => {
+                return Err(BundleError::new(Code::Artifact, e.message()).into_config_error());
+            }
+        }
         let artifact = deps
             .artifacts
             .open(&config.model)
@@ -167,7 +184,7 @@ impl MlEngine {
             windows: m
                 .histogram(
                     "shrike_ml_windows_per_request",
-                    "Windows the ML engine scored per request phase.",
+                    "Windows the ML engine scored per request, over all phases (requests that needed inference).",
                     &[],
                     &WINDOW_BUCKETS,
                 )
@@ -221,9 +238,12 @@ struct Progress {
     /// Fields of the view already handled by an earlier phase. The view
     /// after the body starts with exactly the headers-only fields (C1).
     seen: usize,
-    /// Windows scored so far in this transaction (the `max_windows` budget
+    /// Windows planned so far in this transaction (the `max_windows` budget
     /// is per request).
     windows: usize,
+    /// Windows that went through the model, over all phases: observed once
+    /// per request as `shrike_ml_windows_per_request` (C8) in `observe`.
+    scored_windows: usize,
 }
 
 /// One field to score, planned before inference.
@@ -240,7 +260,7 @@ struct Planned {
 }
 
 /// What became of one field.
-enum Outcome {
+enum FieldOutcome {
     Scored(FieldScore),
     /// Same value as an earlier field of this request.
     SameAs(usize),
@@ -323,14 +343,20 @@ impl MlEngine {
             {
                 findings.push(finding);
             }
-            if verdict != Verdict::Block {
-                score = score.max(detect);
+            // Precedence: the class of a block, then the class of a
+            // detection, then `ml.budget`, then `ml.benign`. The budget
+            // finding and the tag stay either way.
+            let note = format!(
+                "window budget of {} exceeded: {skipped} field{} not fully scored",
+                self.config.max_windows,
+                if skipped == 1 { " was" } else { "s were" }
+            );
+            if best_score >= detect {
+                message = Cow::Owned(format!("{message}; {note}"));
+            } else {
+                score = detect;
                 reason = BUDGET;
-                message = Cow::Owned(format!(
-                    "window budget of {} exceeded: {skipped} field{} not fully scored",
-                    self.config.max_windows,
-                    if skipped == 1 { " was" } else { "s were" }
-                ));
+                message = Cow::Owned(note);
             }
         }
         let mut d = Decision::new(
@@ -350,7 +376,10 @@ impl MlEngine {
 #[async_trait]
 impl Engine for MlEngine {
     fn phases(&self) -> PhaseSet {
-        PhaseSet::single(Phase::RequestHeaders).with(Phase::RequestBody)
+        // `log`: `observe` records the windows of the whole request (C8).
+        PhaseSet::single(Phase::RequestHeaders)
+            .with(Phase::RequestBody)
+            .with(Phase::Log)
     }
 
     async fn inspect(
@@ -369,7 +398,7 @@ impl Engine for MlEngine {
 
         let mut prefiltered = 0u64;
         let mut cached = 0u64;
-        let mut outcomes: Vec<(usize, Outcome)> = Vec::new();
+        let mut outcomes: Vec<(usize, FieldOutcome)> = Vec::new();
         let mut planned: Vec<Planned> = Vec::new();
         let mut in_request: HashMap<Key, usize> = HashMap::new();
         let mut tokens: Vec<i64> = Vec::new();
@@ -387,12 +416,12 @@ impl Engine for MlEngine {
             let key = self.cache.key(f.kind, &f.decoded);
             if let Some(hit) = self.cache.get(key) {
                 cached += 1;
-                outcomes.push((i, Outcome::Scored(hit)));
+                outcomes.push((i, FieldOutcome::Scored(hit)));
                 continue;
             }
             if let Some(&earlier) = in_request.get(&key) {
                 cached += 1;
-                outcomes.push((i, Outcome::SameAs(earlier)));
+                outcomes.push((i, FieldOutcome::SameAs(earlier)));
                 continue;
             }
             let ws = windows(&f.decoded);
@@ -428,11 +457,11 @@ impl Engine for MlEngine {
         cx.set_scratch(progress);
         self.metrics.prefiltered.inc_by(prefiltered);
         self.metrics.cached.inc_by(cached);
-        self.metrics.scored.inc_by(planned.len() as u64);
 
         let mut scored: HashMap<usize, FieldScore> = HashMap::new();
         if rows > 0 {
-            self.metrics.windows.observe(rows as f64);
+            // C1 "Budget, not deadline": `Deadline` only once the deadline
+            // has really passed, never earlier on an estimate.
             if cx.remaining().is_zero() {
                 return Err(EngineError::new(
                     EngineErrorKind::Deadline,
@@ -476,6 +505,11 @@ impl Engine for MlEngine {
                     "the model returned the wrong number of probabilities",
                 ));
             }
+            // Counted once inference succeeded: `scored` means scored.
+            self.metrics.scored.inc_by(planned.len() as u64);
+            if let Some(p) = cx.scratch_mut::<Progress>() {
+                p.scored_windows += rows;
+            }
             for p in &planned {
                 let mut best: Option<FieldScore> = None;
                 for (row, &(start, end)) in p.rows.clone().zip(&p.ranges) {
@@ -501,8 +535,8 @@ impl Engine for MlEngine {
         let mut results: Vec<(usize, FieldScore)> = Vec::new();
         for (i, o) in outcomes {
             match o {
-                Outcome::Scored(s) => results.push((i, s)),
-                Outcome::SameAs(j) => {
+                FieldOutcome::Scored(s) => results.push((i, s)),
+                FieldOutcome::SameAs(j) => {
                     if let Some(s) = scored.get(&j) {
                         results.push((i, *s));
                     }
@@ -512,6 +546,14 @@ impl Engine for MlEngine {
         results.extend(scored);
         results.sort_by_key(|(i, _)| *i);
         Ok(self.decide(fields, &results, unscored, skipped))
+    }
+
+    async fn observe(&self, _tx: &Transaction, _outcome: &Outcome, cx: &mut EngineCx<'_>) {
+        if let Some(p) = cx.scratch_mut::<Progress>()
+            && p.scored_windows > 0
+        {
+            self.metrics.windows.observe(p.scored_windows as f64);
+        }
     }
 
     fn health(&self) -> Health {

@@ -17,10 +17,11 @@ use std::time::{Duration, Instant};
 use engine_ml::MlFactory;
 use serde_json::{Value, json};
 use shrike_core::{
-    Artifact, ArtifactRef, ArtifactStore, BodyState, Bytes, Client, ConfigError, Counter, Decision,
-    Engine, EngineCx, EngineDeps, EngineErrorKind, EngineFactory, FieldRef, Finding, Gauge, Header,
-    Health, Histogram, HttpVersion, LocationKind, MetricsError, MetricsRegistry, Phase, Request,
-    Sha256Digest, StateStore, StoreError, Transaction, TransactionId, Verdict,
+    Action, Artifact, ArtifactRef, ArtifactStore, BodyState, Bytes, Client, ConfigError, Counter,
+    Decision, Engine, EngineCx, EngineDeps, EngineErrorKind, EngineFactory, FieldRef, Finding,
+    Gauge, Header, Health, Histogram, HttpVersion, LocationKind, MetricsError, MetricsRegistry,
+    Outcome, Phase, Request, Sha256Digest, StateStore, StoreError, Transaction, TransactionId,
+    Verdict,
 };
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -36,8 +37,21 @@ fn fixture(rel: &str) -> Vec<u8> {
 
 struct Store(BTreeMap<String, Arc<[u8]>>);
 
+/// An artifact the store reports as 65 MiB: its bytes are never read.
+const HUGE: &str = "2222222222222222222222222222222222222222222222222222222222222222";
+
 impl ArtifactStore for Store {
+    fn size(&self, r: &ArtifactRef) -> Result<Option<u64>, StoreError> {
+        match r {
+            ArtifactRef::Sha256(d) if d.to_string() == HUGE => Ok(Some(65 << 20)),
+            _ => Ok(None),
+        }
+    }
+
     fn open(&self, r: &ArtifactRef) -> Result<Artifact, StoreError> {
+        if matches!(r, ArtifactRef::Sha256(d) if d.to_string() == HUGE) {
+            panic!("a bundle over 64 MiB was read");
+        }
         let ArtifactRef::Sha256(d) = r else {
             return Err(StoreError::new(format!("artifact {r} not found")));
         };
@@ -226,9 +240,25 @@ fn tx(query: &[(&str, &[u8])], headers: &[(&str, &str)]) -> Transaction {
     )
 }
 
+/// The headers phase, then `observe` as the pipeline calls it after the
+/// verdict.
 async fn inspect(e: &Arc<dyn Engine>, t: &Transaction) -> Decision {
     let mut cx = EngineCx::new(Instant::now() + Duration::from_secs(5), &[]);
-    e.inspect(Phase::RequestHeaders, t, &mut cx).await.unwrap()
+    let d = e.inspect(Phase::RequestHeaders, t, &mut cx).await.unwrap();
+    e.observe(t, &allowed(), &mut cx).await;
+    d
+}
+
+fn allowed() -> Outcome {
+    Outcome::new(Action::Allow, None, None, None)
+}
+
+fn windows_observed(m: &Recorder) -> Vec<f64> {
+    m.series("shrike_ml_windows_per_request", &[])
+        .observed
+        .lock()
+        .unwrap()
+        .clone()
 }
 
 fn fields(m: &Recorder, outcome: &str) -> u64 {
@@ -246,7 +276,8 @@ async fn builds_with_metrics_and_health() {
     assert_eq!(e.health(), Health::Ready);
     assert!(e.phases().contains(Phase::RequestHeaders));
     assert!(e.phases().contains(Phase::RequestBody));
-    assert!(!e.phases().contains(Phase::Log));
+    // `log`: observe records the windows of the whole request.
+    assert!(e.phases().contains(Phase::Log));
     let info = env.metrics.series(
         "shrike_ml_model_info",
         &[
@@ -445,6 +476,33 @@ async fn window_budget_flags_partial_inspection() {
 }
 
 #[tokio::test]
+async fn a_detection_keeps_its_reason_over_the_budget() {
+    let env = env();
+    // Every attack is a detection, none blocks.
+    let e = build(
+        &env,
+        json!({"max_windows": 2, "thresholds": {"detect": 0.5, "block": 0.999999}}),
+    );
+    let t = tx(&[("a", b"<b>"), ("b", b"two value"), ("c", b"x y")], &[]);
+    let d = inspect(&e, &t).await;
+    assert_eq!(d.verdict, Verdict::Pass);
+    assert_eq!(
+        d.reason.as_str(),
+        "ml.xss",
+        "block class > detect class > budget > benign"
+    );
+    assert!(
+        d.message()
+            .starts_with("xss detected in 1 field; window budget of 2 exceeded"),
+        "{}",
+        d.message()
+    );
+    assert!(d.has_tag(Decision::PARTIAL_INSPECTION));
+    assert_eq!(finding_classes(&d), ["xss", "budget"]);
+    assert!(d.score.get() > 0.5);
+}
+
+#[tokio::test]
 async fn budget_never_hides_a_block() {
     let env = env();
     let e = build(&env, json!({"max_windows": 2}));
@@ -558,6 +616,14 @@ async fn body_phase_scores_only_the_new_fields() {
         .inspect(Phase::RequestBody, &t, &mut cx_scratch)
         .await
         .unwrap();
+    assert!(
+        windows_observed(&env.metrics).is_empty(),
+        "observed after the verdict"
+    );
+    e.observe(&t, &allowed(), &mut cx_scratch).await;
+    // One observation for the request: the path, q and the content type,
+    // then the form field.
+    assert_eq!(windows_observed(&env.metrics), [4.0]);
     assert_eq!(
         fields(&env.metrics, "scored"),
         after_headers + 1,
@@ -621,15 +687,16 @@ fn a_full_pool_is_overloaded() {
             &env.deps,
         )
         .unwrap();
-    // 128 requests at once, each with 64 distinct fields (no cache hits)
-    // and 256 windows; one worker and a queue of 2 cannot take them all.
-    let txs: Vec<Arc<Transaction>> = (0..128)
+    // 256 requests at once, each with 64 distinct fields (no cache hits)
+    // and 4 windows each (256 per request); one worker and a queue of 16
+    // cannot take them all.
+    let txs: Vec<Arc<Transaction>> = (0..256)
         .map(|r| {
             let query: Vec<(String, Vec<u8>)> = (0..64)
                 .map(|i| {
                     (
                         format!("p{i}"),
-                        format!("req {r} field {i} ").repeat(30).into_bytes(),
+                        format!("req {r} field {i} ").repeat(48).into_bytes(),
                     )
                 })
                 .collect();
@@ -691,6 +758,14 @@ async fn bundle_failures_are_config_errors_at_model() {
     let bad = format!("sha256:{}", "1".repeat(64));
     let e = build_err(&env, json!({"model": bad}));
     assert!(e.issues()[0].message.starts_with("bundle.golden: "), "{e}");
+    // Too large by the store's size: refused before a byte is read.
+    let e = build_err(&env, json!({"model": format!("sha256:{HUGE}")}));
+    assert!(
+        e.issues()[0]
+            .message
+            .starts_with("bundle.size: the bundle is 68157440 bytes"),
+        "{e}"
+    );
     let e = build_err(
         &env,
         json!({"model": format!("sha256:{DIGEST}"), "max_windows": 0}),

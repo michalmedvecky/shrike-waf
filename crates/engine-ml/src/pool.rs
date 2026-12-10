@@ -24,8 +24,12 @@ use tokio::sync::oneshot;
 
 use crate::session;
 
-/// Jobs that may wait per worker before the pool is full.
-pub const QUEUE_PER_WORKER: usize = 2;
+/// Jobs that may wait per worker before the pool is full. Deep enough that
+/// `overloaded` means "cannot keep up" rather than "a few requests arrived
+/// together": a waiting job is bounded by its deadline (a worker skips an
+/// expired one at almost no cost) and costs at most about 0.5 MB of tokens
+/// (256 windows of 257 tokens).
+pub const QUEUE_PER_WORKER: usize = 16;
 
 /// Why a job produced no probabilities.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -44,32 +44,38 @@ async fn a_full_queue_refuses_at_once() {
     let (p, durations) = pool(1);
     assert_eq!((p.workers(), p.alive()), (1, 1));
     let deadline = Instant::now() + Duration::from_secs(60);
-    // Large batches keep the single worker busy while the queue fills; the
-    // submissions take microseconds, each batch milliseconds.
+    // Batches of 512 windows take the single worker about a millisecond
+    // each; they are built before the loop, so the submissions take
+    // microseconds and the queue fills.
+    let n = 4 + QUEUE_PER_WORKER * 3;
+    let batches: Vec<Vec<i64>> = (0..n).map(|_| batch(512)).collect();
     let mut accepted = Vec::new();
     let mut refused = 0;
-    for _ in 0..(4 + QUEUE_PER_WORKER * 4) {
-        let start = Instant::now();
-        match p.submit(batch(4096), 4096, deadline) {
+    let start = Instant::now();
+    for b in batches {
+        match p.submit(b, 512, deadline) {
             Ok(rx) => accepted.push(rx),
             Err(Full) => refused += 1,
         }
-        assert!(
-            start.elapsed() < Duration::from_millis(50),
-            "submit never blocks"
-        );
     }
-    assert!(refused > 0, "the queue never filled");
+    // Generous: it catches a blocking submit, it does not measure speed.
     assert!(
-        accepted.len() <= 1 + QUEUE_PER_WORKER,
-        "{} accepted",
+        start.elapsed() < Duration::from_secs(1),
+        "submit never blocks"
+    );
+    // Whatever the scheduling: at most one batch running, a full queue,
+    // and the batches finished meanwhile.
+    let finished = durations.0.lock().unwrap().len();
+    assert!(
+        accepted.len() <= 1 + QUEUE_PER_WORKER + finished,
+        "{} accepted, {finished} finished",
         accepted.len()
     );
+    assert!(refused > 0, "the queue never filled");
     for rx in accepted {
         let probs = rx.await.unwrap().unwrap();
-        assert_eq!(probs.len(), 4096 * 8);
+        assert_eq!(probs.len(), 512 * 8);
     }
-    assert!(!durations.0.lock().unwrap().is_empty());
     // Drained: it accepts again.
     let rx = p.submit(batch(1), 1, deadline).unwrap();
     assert_eq!(rx.await.unwrap().unwrap().len(), 8);
