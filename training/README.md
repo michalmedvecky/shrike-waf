@@ -38,8 +38,8 @@ Each stage is a command with declared inputs and outputs (spec 10.2):
 | Stage | Reads | Writes | Does |
 | --- | --- | --- | --- |
 | `ingest` | the manifest, `RAW/` | `WORK/ingest/<source>.jsonl.gz` | Reads every source the manifest lists that has an adapter, verifies it against its pin or hash, converts it to [common records](#record-formats). |
-| `extract` | `WORK/ingest/` | `WORK/extract/<source>.jsonl.gz` | Normalises each record with the Rust normaliser (`shrike_core`), deduplicates within each source. |
-| `split` | `WORK/extract/` | `WORK/split/{train,validation,test}.jsonl.gz` | Assigns train, validation and test by source name, never by row, and checks the result. |
+| `extract` | `WORK/ingest/` | `WORK/extract/<source>.jsonl.gz` and `.tokens.gz` | Normalises each record with the Rust normaliser, runs every field through the Rust prefilter and windowing (`shrike_core`), deduplicates within each source. |
+| `split` | `WORK/extract/` | `WORK/split/{train,validation,test}.jsonl.gz` and `.tokens.gz` | Assigns train, validation and test by source name, never by row, and checks the result. |
 
 Every stage also writes `WORK/<stage>/stage.json`: the manifest's hash, the
 hashes of its inputs and of every file it wrote, and a report (counts per
@@ -99,11 +99,21 @@ python3 -m shrike_training check-split --work WORK        # re-check a finished 
   `shrike_core.decode` for single values, so training sees exactly the
   fields the daemon inspects. A value without a location is decoded as a
   query parameter value (`query`). Within a source, a record whose
-  [deduplication key](#deduplication) was seen before is dropped.
-  **Gap:** prefilter and windowing (spec 9.1 steps 2 and 4) do not exist in
-  `shrike-core` yet, so `extract` stops at normalised fields. They are not
-  written in Python, because a second implementation is the drift spec 10.1
-  forbids; issue #88 asks team 1 for them with bindings.
+  [deduplication key](#deduplication) was seen before is dropped. Every
+  field of a kept record then goes through `shrike_core.tokens(kind,
+  decoded)`: the prefilter and the windowing of spec 9.1 steps 2 and 4 and
+  the token layout of contract C6, the engine's own code. A cleared field
+  gets no windows, any other field one to eight token sequences, stored in
+  the [token table](#token-tables). Neither step exists in Python, because
+  a second implementation is the drift spec 10.1 forbids. The report
+  records, per source, the fields, the fields the prefilter cleared, the
+  windows, the table rows, the largest number of windows in one record and
+  the records above the default request budget of 32 windows (spec 9.1
+  `max_windows`, which the engine applies, not the pipeline), and under
+  `shrike_core` the module's `NORMALISER_VERSION`, `PREFILTER_VERSION`,
+  window parameters, token layout and the SHA-256 of the module file
+  (`module_sha256`, so a rebuilt module that changed behaviour without
+  raising a version is caught too).
 - **`split`** (spec 10.4):
   - a source in split `test` goes to test, whole, and nothing else does;
   - a source in split `auto` goes to train or validation by the record's
@@ -121,7 +131,14 @@ python3 -m shrike_training check-split --work WORK        # re-check a finished 
     from test; a key repeated across sources of one split is kept once,
     and counted under `label_conflicts` when its labels differ.
 
-  `split` checks all of the above on the written files before it writes
+  - every split gets its own token table, written again with
+    `shrike_core.tokens`; `split` refuses to start when the module's
+    versions differ from those `extract` recorded, so one data set never
+    mixes two normalisers or prefilters.
+
+  `split` checks all of the above on the written files, and that every
+  field's window rows lie in its table and start with the class token of
+  its kind, before it writes
   `stage.json`. When the check fails, `stage.json` is not written, so no
   later stage accepts the split. `check-split` runs the same check again on
   a finished split.
@@ -190,18 +207,62 @@ field value:
 
 **Extracted record** (written by `extract`, read and written by `split`):
 `id`, `source`, `licence`, `label` and `group` as above, plus
-`partial_parse` (the normaliser's flag), `dedup_key` (32 hex digits) and
-`fields`, a list of `{"kind", "name", "decoded"}` in the normaliser's
-order (`kind` is a C5 location kind name). The normaliser version is in
-`WORK/extract/stage.json`.
+
+| Field | Meaning |
+| --- | --- |
+| `partial_parse` | The normaliser's flag. |
+| `dedup_key` | 32 hex digits, [deduplication](#deduplication). |
+| `fields` | A list of `{"kind", "name", "decoded", "windows"}` in the normaliser's order (`kind` a C5 location kind name). `windows` is `[start, count]`: the field's rows in the token table; `count` 0 means the prefilter cleared the field (`start` is then 0). |
+| `windows` | The record's windows, the sum of its fields' counts. The engine scores at most `max_windows` (32 by default) per request, in field order (spec 9.1). |
+| `payload_fields` | Indices into `fields` of the fields that carry the label: `[0]` for a value record; `null` for a request, whose label is the request's as a whole (every field of a benign request is benign; which field of an attack request holds the attack is not known). |
+
+The request, its fields and their windows stay together in one record,
+so a later stage can score windows, take the highest per field and per
+request, and calibrate at request level (spec 9.4). The versions the
+windows were built with are under `shrike_core` in the stage report.
+
+### Token tables
+
+Beside every records file `X.jsonl.gz` of `extract` and `split` lies its
+token table `X.tokens.gz`: the model inputs of the file's fields, exactly
+as `shrike_core.tokens` returned them.
+
+- **Layout:** gzip (no timestamp, level 6) of a flat array of
+  little-endian unsigned 16-bit token ids, one row of 257 ids
+  (`SEQUENCE_LENGTH`) per window: the class token, the window's bytes,
+  padding (C6, "Tokens"). Row `r` is ids `257 * r` to `257 * r + 256`.
+  The table has no header: the `shrike_core` entry of the stage's
+  `stage.json` is its format descriptor, so take the row width from
+  `tokens.sequence_length` there rather than hard-coding 257.
+- **Sharing:** rows are written once per distinct (kind, decoded value)
+  within the file, in order of first use, and every field with that kind
+  and value points at them. Benign traffic repeats most of its header
+  values (user agents, `Accept`, cookies of one session), so a table holds
+  far fewer rows than the file's fields have windows; this is the engine's
+  score cache (spec 9.1 step 3) applied to storage.
+- **Reading:** `windows.read_table(path)` and `windows.rows(table,
+  field["windows"])` with the standard library; with NumPy,
+  `numpy.frombuffer(gzip.decompress(data), "<u2").reshape(-1, 257)` gives
+  the rows as one matrix, ready for a training batch.
+- **Memory:** while a table is written, its index of distinct values costs
+  about 120 bytes each (cleared values included), so a file with 7
+  million distinct (kind, value) pairs needs about 0.9 GB. The checks
+  stream the table and keep 2 bytes per row (each row's class token).
+
+Why this format: the pipeline needs no package beyond PyYAML (nothing new
+in `requirements.lock`), the tables load straight into a tensor, and the
+size stays small. A window costs 514 bytes before compression and padding
+compresses well; JSON Lines of token lists would be several times larger
+and slow to parse, and Parquet or NPZ would add a dependency for no gain
+at this size. The records keep their decoded values in JSON Lines, because
+deduplication, the checks and people reading the data need them.
 
 ## What comes next
 
 - **W10, rest of the data pipeline:** the `augment` stage of spec 10.2
   (next pull request); adapters for the remaining manifest sources
   (SecLists, FuzzDB, CRS regression tests, the research datasets, the
-  text corpora, hard negatives); prefilter and windowing in `extract` once
-  issue #88 lands; the isolated attack lab that records attack traffic
+  text corpora, hard negatives); the isolated attack lab that records attack traffic
   through `shriked` (#22); and the benign test set of at least one million
   requests, or a written statement of what is missing to reach it.
 - **W11, model training:** stages `train`, `calibrate`, `export`,

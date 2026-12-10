@@ -26,7 +26,7 @@ copied to another machine.
 
 import hashlib
 
-from . import records
+from . import records, windows
 from .ingest import refusal
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 
@@ -89,6 +89,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT):
     if line not in LINES:
         raise ValueError(f"line must be one of {', '.join(LINES)}")
     ext = read_stage(work, "extract", manifest)
+    windows.check_versions(ext, "extract")
     inputs = _sources(work, ext)
 
     # Pass 1: the groups of auto sources and their classes, then their sides.
@@ -123,13 +124,14 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT):
         "excluded_by_line": excluded,
         "moved_to_validation": moved,
         "classes_without_validation": single,
+        "shrike_core": windows.versions(),
         "splits": {},
     }
     for split in SPLITS:
         blocked = set() if split == "train" else keys["train"] | (keys["validation"] if split == "test" else set())
         rep = {"sources": {}, "dropped_overlap": 0, "dropped_duplicate": 0, "label_conflicts": 0}
 
-        def records_for(split=split, blocked=blocked, rep=rep):
+        def records_for(table, split=split, blocked=blocked, rep=rep):
             first_label = {}
             for name, path in inputs:
                 dest = destination(manifest.source(name), line)
@@ -149,9 +151,14 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT):
                     first_label[k] = rec["label"]
                     counts = rep["sources"].setdefault(name, {})
                     counts[rec["label"]] = counts.get(rec["label"], 0) + 1
+                    # The windows again, into this split's own table (same module, checked above).
+                    rec["fields"], rec["windows"] = table.fields(windows.fields_of_record(rec))
                     yield rec
 
-        rep["records"] = records.write_jsonl_gz(out / f"{split}.jsonl.gz", records_for())
+        path = out / f"{split}.jsonl.gz"
+        with windows.TokenTable(windows.table_path(path)) as table:
+            rep["records"] = records.write_jsonl_gz(path, records_for(table))
+        rep["windows"] = table.stats
         report["splits"][split] = rep
 
     errors = check_files(manifest, out, line)
@@ -193,6 +200,7 @@ def check_files(manifest, directory, line):
                 errors.append(f"{where}: duplicate of another {split} record")
             keys[split].add(rec["dedup_key"])
             groups[split].add(rec["group"])
+        errors.extend(windows.check_file(directory / f"{split}.jsonl.gz"))
     for k in sorted(keys["test"] & (keys["train"] | keys["validation"]))[:20]:
         errors.append(f"test: dedup key {k} also occurs in train or validation")
     for k in sorted(keys["validation"] & keys["train"])[:20]:
