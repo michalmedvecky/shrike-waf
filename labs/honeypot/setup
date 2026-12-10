@@ -302,7 +302,11 @@ log "fail open ok: slowest baseline ${base}s, hung requests within 0.5 s of it"
 log "online: nginx on every address"
 /usr/local/sbin/honeypot-nginx-conf >/etc/nginx/sites-available/honeypot.conf
 nginx -t
-systemctl reload nginx
+# A restart, not a reload: a reload cannot bind the wildcard addresses while
+# the old workers hold 127.0.0.1:80 and :443, keeps the local-only config
+# and only logs the failure (first real run, 2026-12-10).
+systemctl restart nginx
+ss -Hltn 'sport = :80' | grep -q -v '127.0.0.1' || die "nginx is not listening on the public addresses"
 
 log "certificates (names whose DNS already points here) and timers"
 systemctl enable --now honeypot-tls.timer honeypot-export.timer >/dev/null
