@@ -1,0 +1,234 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/michalmedvecky/shrike-waf/dev-docs/contracts/model-bundle/manifest.schema.json",
+  "title": "Shrike model bundle manifest, format 1",
+  "description": "Shape of manifest.json in a .swm model bundle (contract C6, dev-docs/contracts/model-bundle.md). The threshold ordering (detect <= block, and no threshold rising from low to high) and equality of location_classes with the engine's location kinds are checked by the engine and the bundle stage in addition to this schema.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "name",
+    "version",
+    "line",
+    "normaliser_version",
+    "prefilter_version",
+    "window",
+    "tokens",
+    "classes",
+    "thresholds",
+    "evaluation",
+    "training_data_manifest_sha256",
+    "source_commit",
+    "parameters",
+    "licence"
+  ],
+  "properties": {
+    "format": {
+      "description": "Bundle format version.",
+      "const": 1
+    },
+    "name": {
+      "description": "The model's name, an RFC 1123 label.",
+      "type": "string",
+      "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$"
+    },
+    "version": {
+      "description": "The model's version, MAJOR.MINOR.PATCH without leading zeros.",
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})\\.(0|[1-9][0-9]{0,8})$"
+    },
+    "line": {
+      "description": "Model line (spec 10.5 rule 6).",
+      "enum": ["public", "private"]
+    },
+    "normaliser_version": {
+      "description": "NORMALISER_VERSION the training data was normalised with.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "prefilter_version": {
+      "description": "PREFILTER_VERSION the training data was prefiltered with.",
+      "type": "integer",
+      "minimum": 1
+    },
+    "window": {
+      "description": "Window parameters; fixed in format 1.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bytes", "stride", "max_per_field", "head", "tail"],
+      "properties": {
+        "bytes": {"const": 256},
+        "stride": {"const": 192},
+        "max_per_field": {"const": 8},
+        "head": {"const": 4},
+        "tail": {"const": 4}
+      }
+    },
+    "tokens": {
+      "description": "Token layout; fixed in format 1.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "vocabulary",
+        "sequence",
+        "location_class_base",
+        "location_class_count",
+        "padding",
+        "location_classes"
+      ],
+      "properties": {
+        "vocabulary": {"const": 273},
+        "sequence": {"const": 257},
+        "location_class_base": {"const": 256},
+        "location_class_count": {"const": 16},
+        "padding": {"const": 272},
+        "location_classes": {
+          "description": "Location kind name to location class. In format 1 every kind maps to its id (C5).",
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "path",
+            "query",
+            "query_name",
+            "header",
+            "cookie",
+            "form",
+            "form_name",
+            "json",
+            "json_name",
+            "multipart",
+            "body_raw",
+            "cookie_name",
+            "multipart_name",
+            "multipart_filename"
+          ],
+          "properties": {
+            "path": {"const": 0},
+            "query": {"const": 1},
+            "query_name": {"const": 2},
+            "header": {"const": 3},
+            "cookie": {"const": 4},
+            "form": {"const": 5},
+            "form_name": {"const": 6},
+            "json": {"const": 7},
+            "json_name": {"const": 8},
+            "multipart": {"const": 9},
+            "body_raw": {"const": 10},
+            "cookie_name": {"const": 11},
+            "multipart_name": {"const": 12},
+            "multipart_filename": {"const": 13}
+          }
+        }
+      }
+    },
+    "classes": {
+      "description": "Output classes in output order (spec 9.2).",
+      "const": ["benign", "sqli", "xss", "cmdi", "traversal", "ssti", "xxe", "other_attack"]
+    },
+    "thresholds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["low", "medium", "high"],
+      "properties": {
+        "low": {"$ref": "#/$defs/thresholdPair"},
+        "medium": {"$ref": "#/$defs/thresholdPair"},
+        "high": {"$ref": "#/$defs/thresholdPair"}
+      }
+    },
+    "evaluation": {
+      "description": "Evaluation on the test set at medium sensitivity (spec 11.3). Rates are fractions from 0 to 1. Further keys may be added without a format change.",
+      "type": "object",
+      "additionalProperties": true,
+      "required": [
+        "benign_requests",
+        "attack_requests",
+        "false_positive_rate",
+        "detection_rate",
+        "detection_rate_per_class",
+        "evasion_detection_rate",
+        "evasion_requests",
+        "prefilter_cleared_attack_fields",
+        "quantisation_detection_loss",
+        "previous",
+        "gates_passed"
+      ],
+      "properties": {
+        "benign_requests": {"$ref": "#/$defs/count"},
+        "attack_requests": {"$ref": "#/$defs/count"},
+        "false_positive_rate": {"$ref": "#/$defs/fraction"},
+        "detection_rate": {"$ref": "#/$defs/fraction"},
+        "detection_rate_per_class": {
+          "type": "object",
+          "propertyNames": {"enum": ["sqli", "xss", "cmdi", "traversal", "ssti", "xxe", "other_attack"]},
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["samples", "rate"],
+            "properties": {
+              "samples": {"$ref": "#/$defs/count"},
+              "rate": {"$ref": "#/$defs/fraction"}
+            }
+          }
+        },
+        "evasion_detection_rate": {"$ref": "#/$defs/fraction"},
+        "evasion_requests": {"$ref": "#/$defs/count"},
+        "prefilter_cleared_attack_fields": {"$ref": "#/$defs/fraction"},
+        "quantisation_detection_loss": {
+          "description": "Detection lost by quantising, as a fraction; may be negative when quantising gained detection.",
+          "type": "number",
+          "minimum": -1,
+          "maximum": 1
+        },
+        "previous": {
+          "oneOf": [
+            {"type": "null"},
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["version", "detection_rate_delta"],
+              "properties": {
+                "version": {"$ref": "#/properties/version"},
+                "detection_rate_delta": {"type": "number", "minimum": -1, "maximum": 1}
+              }
+            }
+          ]
+        },
+        "gates_passed": {"type": "boolean"}
+      }
+    },
+    "training_data_manifest_sha256": {
+      "description": "SHA-256 of training/data/manifest.yaml at source_commit.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "source_commit": {
+      "description": "The repository commit the pipeline ran from.",
+      "type": "string",
+      "pattern": "^[0-9a-f]{40}$"
+    },
+    "parameters": {
+      "description": "Parameter count of the model (spec 9.2 limit: 3,000,000; checked by the export stage).",
+      "type": "integer",
+      "minimum": 1
+    },
+    "licence": {
+      "description": "SPDX licence expression of the model.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    }
+  },
+  "$defs": {
+    "fraction": {"type": "number", "minimum": 0, "maximum": 1},
+    "count": {"type": "integer", "minimum": 0},
+    "thresholdPair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["detect", "block"],
+      "properties": {
+        "detect": {"$ref": "#/$defs/fraction"},
+        "block": {"$ref": "#/$defs/fraction"}
+      }
+    }
+  }
+}
