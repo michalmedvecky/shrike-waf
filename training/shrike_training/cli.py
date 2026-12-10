@@ -6,7 +6,9 @@ Usage (from training/, or with training/ on PYTHONPATH):
     python3 -m shrike_training extract --work WORK
     python3 -m shrike_training split   --work WORK [--line public|private]
     python3 -m shrike_training check-split --work WORK
-    python3 -m shrike_training run     --raw RAW --work WORK   (the three in order)
+    python3 -m shrike_training augment --work WORK
+    python3 -m shrike_training check-augment --work WORK
+    python3 -m shrike_training run     --raw RAW --work WORK   (the four in order)
 
 Every command takes --manifest (default training/data/manifest.yaml).
 Exit codes: 0 success, 1 failure, 2 usage error.
@@ -17,7 +19,7 @@ import json
 import pathlib
 import sys
 
-from . import adapters, extract, ingest, split
+from . import adapters, augment, extract, ingest, split
 from .manifest import DEFAULT_MANIFEST, Manifest, ManifestError
 from .stage import StageError
 
@@ -44,7 +46,9 @@ def _parser():
     cmd("extract", "normalise records with shrike_core and deduplicate")
     cmd("split", "assign train, validation and test by source", split=True)
     cmd("check-split", "verify a finished split again, for example after copying WORK (spec 10.4)")
-    cmd("run", "ingest, extract and split", raw=True, split=True)
+    cmd("augment", "variants of training attacks, and the test evasion subset")
+    cmd("check-augment", "verify a finished augment stage again (spec 10.4, transform lists)")
+    cmd("run", "ingest, extract, split and augment", raw=True, split=True)
     return p
 
 
@@ -63,13 +67,18 @@ def main(argv=None):
         if args.command in ("split", "run"):
             rep = split.run(manifest, work, args.line)
             _summary(f"split ({rep['line']} line)", {s: r["records"] for s, r in rep["splits"].items()})
-        if args.command == "check-split":
-            errors = split.check(manifest, work)
+        if args.command in ("augment", "run"):
+            rep = augment.run(manifest, work)
+            _summary("augment", {"train": rep["train"]["records"], "train_variants": rep["train"]["variants"],
+                                 "test-evasion": rep["test_evasion"]["records"]})
+        if args.command in ("check-split", "check-augment"):
+            name = args.command.split("-")[1]
+            errors = (split if name == "split" else augment).check(manifest, work)
             for e in errors:
                 print(e, file=sys.stderr)
             if errors:
                 return 1
-            print("split: check passed")
+            print(f"{name}: check passed")
     except (ManifestError, StageError, ingest.IngestError, adapters.SourceError, OSError, ValueError) as e:
         print(f"{args.command} failed: {e}", file=sys.stderr)
         return 1

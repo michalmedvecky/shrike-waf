@@ -21,7 +21,9 @@ sys.path.insert(0, str(HERE))
 
 import fixtures  # noqa: E402
 import shrike_core  # noqa: E402
-from shrike_training import adapters, cli, extract, ingest, records, split, stage, windows  # noqa: E402
+from shrike_training import (  # noqa: E402
+    adapters, augment, cli, extract, ingest, placement, records, split, stage, transforms, windows,
+)
 from shrike_training.manifest import Manifest, ManifestError  # noqa: E402
 
 LAB_TRAIN_HOSTS = {"wp.lab.test", "git.lab.test", "wiki.lab.test", "todo.lab.test", "www.lab.test"}
@@ -91,7 +93,7 @@ class EndToEnd(Base):
 
     def test_client_addresses_never_reach_records(self):
         self.assertEqual(self.cli("run", "--raw", str(self.raw))[0], 0)
-        for stage_name in ("ingest", "extract", "split"):
+        for stage_name in ("ingest", "extract", "split", "augment"):
             for f in (self.work / stage_name).glob("*.jsonl.gz"):
                 with gzip.open(f, "rt") as fh:
                     text = fh.read()
@@ -266,6 +268,218 @@ class Windows(Base):
         records.write_jsonl_gz(path, train)
         stage.write_stage(self.work, "split", m, {}, json.loads((self.work / "split" / "stage.json").read_text())["report"])
         self.assertTrue(any("outside the table" in e for e in split.check(m, self.work)))
+
+
+def assert_rows_match(case, path):
+    """Every field's stored rows are exactly shrike_core.tokens of its value."""
+    table = windows.read_table(windows.table_path(path))
+    for rec in read(path):
+        for f, (kind, _name, decoded) in zip(rec["fields"], windows.fields_of_record(rec)):
+            case.assertEqual(windows.rows(table, f["windows"]), shrike_core.tokens(kind, decoded), (path, rec["id"]))
+    case.assertEqual(windows.check_file(path), [])
+
+
+class Augment(Base):
+    TRAINING = {t.name for t in transforms.TRAINING} | {"plain"}
+    EVASION = {t.name for t in transforms.EVASION}
+
+    def run_all(self, m=None):
+        m = m or self.manifest()
+        ingest.run(m, self.raw, self.work)
+        extract.run(m, self.work)
+        split.run(m, self.work, "public", 40)
+        return m, augment.run(m, self.work)
+
+    def test_train_variants(self):
+        m, rep = self.run_all()
+        self.assertEqual(sorted(p.name for p in (self.work / "augment").iterdir()),
+                         ["stage.json", "test-evasion.jsonl.gz", "test-evasion.tokens.gz", "train.jsonl.gz", "train.tokens.gz"])
+        train = read(self.work / "augment" / "train.jsonl.gz")
+        split_train = read(self.work / "split" / "train.jsonl.gz")
+        originals = [r for r in train if "augment" not in r]
+        self.assertEqual([r["id"] for r in originals], [r["id"] for r in split_train])
+        variants = [r for r in train if "augment" in r]
+        self.assertEqual(len(variants), rep["train"]["variants"])
+        self.assertGreater(len(variants), 0)
+        attacks = {r["id"]: r for r in split_train if r["label"] != "benign"}
+        for v in variants:
+            a = v["augment"]
+            self.assertIn(a["of"], attacks)
+            self.assertIn(a["transform"], self.TRAINING)
+            self.assertIn(a["placement"], placement.PLACEMENTS)
+            orig = attacks[a["of"]]
+            for key in ("source", "licence", "label", "group"):
+                self.assertEqual(v[key], orig[key])
+            (i,) = v["payload_fields"]
+            self.assertEqual(v["fields"][i]["kind"], a["placement"])
+            if a["transform"] == "sql_comments":
+                self.assertEqual(v["label"], "sqli")
+        # Every payload as it is at every placement, unless it collapsed into a duplicate.
+        plain = {(v["augment"]["of"], v["augment"]["placement"]) for v in variants if v["augment"]["transform"] == "plain"}
+        self.assertGreaterEqual(len(plain) + rep["train"]["dropped_duplicate"], len(attacks) * len(placement.PLACEMENTS))
+        self.assertEqual(set(rep["train"]["by_placement"]), set(placement.PLACEMENTS))
+        self.assertLessEqual(set(rep["train"]["by_transform"]), self.TRAINING)
+        self.assertFalse(any(v["label"] == "benign" for v in variants))
+        self.assertEqual(augment.check(m, self.work), [])
+        assert_rows_match(self, self.work / "augment" / "train.jsonl.gz")
+
+    def test_url_variants_decode_to_the_plain_payload(self):
+        _, rep = self.run_all()
+        # The normaliser decodes up to three rounds (C5): URL encoding reaches the model decoded.
+        self.assertGreater(rep["train"]["decodes_to_plain"].get("url", 0), 0)
+        for v in read(self.work / "augment" / "train.jsonl.gz"):
+            if v.get("augment", {}).get("transform") == "url":
+                (i,) = v["payload_fields"]
+                self.assertNotIn("%", v["fields"][i].get("decoded", "%"))
+
+    def test_deterministic(self):
+        m, _ = self.run_all()
+        first = {p.name: p.read_bytes() for p in (self.work / "augment").iterdir()}
+        augment.run(m, self.work)
+        self.assertEqual(first, {p.name: p.read_bytes() for p in (self.work / "augment").iterdir()})
+
+    def test_evasion_subset_from_test_attacks_only(self):
+        m = self.manifest(lambda s: s["payloadsallthethings"].update(split="test", public_model=False))
+        _, rep = self.run_all(m)
+        # No attack in train now, so no training variant; the evasion subset holds the payloads.
+        self.assertEqual(rep["train"]["variants"], 0)
+        evasion = read(self.work / "augment" / "test-evasion.jsonl.gz")
+        self.assertEqual(len(evasion), rep["test_evasion"]["records"])
+        self.assertGreater(len(evasion), 0)
+        self.assertEqual({v["augment"]["transform"] for v in evasion}, self.EVASION)
+        test_ids = {r["id"] for r in read(self.work / "split" / "test.jsonl.gz")}
+        for v in evasion:
+            self.assertEqual(v["source"], "payloadsallthethings")
+            self.assertIn(v["augment"]["of"], test_ids)
+        self.assertEqual(augment.check(m, self.work), [])
+        assert_rows_match(self, self.work / "augment" / "test-evasion.jsonl.gz")
+
+    def test_payloads_of_validation_and_test_attacks_never_reach_train(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        extract.run(m, self.work)
+        split.run(m, self.work, "public", 40)
+        # A validation attack whose field is the payload of a training record.
+        train = read(self.work / "split" / "train.jsonl.gz")
+        victim = next(r for r in train if r["label"] == "sqli")
+        payload = records.get_bytes(victim["fields"][0], "decoded")
+        path = self.work / "split" / "validation.jsonl.gz"
+        twin = dict(victim, id="elsewhere/1", group="elsewhere", dedup_key="0" * 32,
+                    fields=[records.put_bytes({"kind": "header", "name": "Referer", "windows": [0, 0]}, "decoded", payload)])
+        records.write_jsonl_gz(path, read(path) + [twin])
+        doc = json.loads((self.work / "split" / "stage.json").read_text())
+        stage.write_stage(self.work, "split", m, doc["inputs"], doc["report"])
+        rep = augment.run(m, self.work)
+        self.assertGreater(rep["train"]["dropped_payload_overlap"], 0)
+        folded = augment.payload_hash(payload)
+        for v in read(self.work / "augment" / "train.jsonl.gz"):
+            if "augment" in v:
+                (i,) = v["payload_fields"]
+                self.assertNotEqual(augment.payload_hash(records.get_bytes(v["fields"][i], "decoded")), folded)
+
+    def test_check_catches_list_and_split_violations(self):
+        m, _ = self.run_all()
+        path = self.work / "augment" / "train.jsonl.gz"
+        train = read(path)
+        v = next(r for r in train if "augment" in r)
+        v["augment"]["transform"] = "fullwidth"
+        test = read(self.work / "split" / "test.jsonl.gz")
+        records.write_jsonl_gz(path, train + test[:1])
+        errors = augment.check_files(m, self.work, "public")
+        self.assertTrue(any("fullwidth is not in the training list" in e for e in errors), errors)
+        self.assertTrue(any("may not reach train" in e for e in errors), errors)
+        self.assertTrue(any("also occurs in validation or test" in e for e in errors), errors)
+
+    def test_augment_refuses_a_stale_chain(self):
+        m, _ = self.run_all()
+        # A different extract (rerunning the same one gives byte-identical files).
+        ingest.run(m, self.raw, self.work, ["benign-lab", "payloadsallthethings"])
+        extract.run(m, self.work)
+        with self.assertRaisesRegex(stage.StageError, "extract/stage.json changed since the split stage"):
+            augment.run(m, self.work)
+        code, _, err = self.cli("check-augment")
+        self.assertEqual(code, 1)
+
+
+class Transforms(unittest.TestCase):
+    def test_lists_are_disjoint(self):
+        self.assertEqual(transforms.check_lists(), [])
+        self.assertFalse({t.name for t in transforms.TRAINING} & {t.name for t in transforms.EVASION})
+
+    def test_check_lists_catches_overlap(self):
+        url = transforms.TRAINING[0]
+        same_family = transforms.Transform("triple_url", url.family, lambda p, r: url(url(url(p, r), r), r))
+        errors = transforms.check_lists(evasion=transforms.EVASION + (same_family,))
+        self.assertTrue(any("families in both" in e for e in errors), errors)
+        # Another family name does not hide the same obfuscation: the outputs give it away.
+        renamed = transforms.Transform("percent", "percent-again", url.fn)
+        errors = transforms.check_lists(evasion=transforms.EVASION + (renamed,))
+        self.assertTrue(any("evasion transform percent gives" in e for e in errors), errors)
+        self.assertTrue(any("names repeat" in e for e in transforms.check_lists(evasion=(url,))))
+
+    def test_transforms_are_deterministic_and_change_probes(self):
+        import random
+        for t in transforms.TRAINING + transforms.EVASION:
+            changed = 0
+            for p in transforms.PROBES:
+                a, b = t(p, random.Random(3)), t(p, random.Random(3))
+                self.assertEqual(a, b, t.name)
+                changed += a != p
+                if t in transforms.EVASION:
+                    # The disjointness check compares outputs, so it needs every probe changed.
+                    self.assertNotEqual(a, p, (t.name, p))
+            self.assertGreater(changed, len(transforms.PROBES) // 2, t.name)
+
+    def test_examples(self):
+        import random
+        by = {t.name: t for t in transforms.TRAINING + transforms.EVASION}
+        rng = random.Random(0)
+        self.assertEqual(by["url"](b"' or 1", rng), b"%27%20or%201")
+        self.assertEqual(by["double_url"](b"'", rng), b"%2527")
+        self.assertEqual(by["sql_comments"](b"1  union select", rng), b"1/**/union/**/select")
+        self.assertEqual(by["unicode_escape"](b"<a>", rng), b"\\u003ca\\u003e")
+        self.assertEqual(by["iis_unicode"](b"<a>", rng), b"%u003ca%u003e")
+        self.assertEqual(by["html_entities"](b"<a>", rng), b"&#x3c;a&#x3e;")
+        self.assertEqual(by["overlong_utf8"](b"/.", rng), b"\xc0\xaf\xc0\xae")
+        self.assertEqual(by["fullwidth"](b"<a ", rng), "＜ａ ".encode())
+        self.assertFalse(by["sql_comments"].applies("xss"))
+
+
+class Placement(unittest.TestCase):
+    PAYLOADS = transforms.PROBES + (
+        b"a&b=c#d+e;f,g\"h\\i?j k",
+        b"line\r\nInjected: header\x00",
+        b"..%2f..%2fetc%2fpasswd",
+        b"caf\xc3\xa9 \xff\xfe",
+        b'{"nested": [1, 2]}',
+        b"   padded   ",
+    )
+
+    def test_payload_lands_in_one_field_percent_decoded(self):
+        import random
+        for kind in placement.PLACEMENTS:
+            for p in self.PAYLOADS:
+                with self.subTest(kind=kind, payload=p):
+                    method, target, headers, body, state, (fk, fn) = placement.place(kind, p, random.Random(1))
+                    fields, partial = shrike_core.normalise(method, target, headers, body, state)
+                    hits = [f for f in fields if f[0] == fk and f[1] == fn]
+                    self.assertEqual(len(hits), 1, fields)
+                    self.assertFalse(partial)
+                    # The payload as the normaliser percent-decodes any value (C5, step 3).
+                    want = shrike_core.decode("header", p)
+                    got = hits[0][3]
+                    if kind == "path":
+                        self.assertTrue(got.endswith(want), got)
+                        self.assertIn(got[: len(got) - len(want)], placement.PATH_PREFIXES)
+                    else:
+                        self.assertEqual(got, want)
+
+    def test_placement_is_deterministic(self):
+        import random
+        for kind in placement.PLACEMENTS:
+            self.assertEqual(placement.place(kind, b"x y", random.Random(5)), placement.place(kind, b"x y", random.Random(5)))
+        with self.assertRaises(ValueError):
+            placement.place("query_name", b"x", random.Random(0))
 
 
 class Refusals(Base):
