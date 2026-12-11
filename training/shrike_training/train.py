@@ -27,6 +27,19 @@ attacks, the attack half shared between the classes in proportion to the
 square root of their row counts, so small classes are seen often without
 being repeated as often as the largest one.
 
+**Attack requests** (the attack lab, issue #102 point 1) say which request
+is an attack, not which field. They train through a multiple-instance loss
+(`bag_loss`): each step also draws `bag_batch` requests (classes shared by
+the square root of their counts, like the windows) and, for each, takes
+the candidate window (`data.load`, `bags=True`: the windows the engine
+scores, minus every value curated benign traffic also has) that the model
+currently finds most attack-like, and trains that one window towards the
+request's class. One window is enough for the engine to flag a request (it
+takes the highest window score), so this is the label the request gives;
+the other candidates are left alone, neither attack nor benign. The bag
+rows go through the network in the same forward pass as the window batch,
+so batch normalisation sees one batch.
+
 Fixed seeds make a CPU run repeat exactly (`torch.use_deterministic_algorithms`);
 on a GPU some kernels are not bit-reproducible, which is why the bundle is
 reproducible only from the `bundle` stage on (C6, "Digest").
@@ -44,7 +57,38 @@ from . import model as M
 from .stage import fresh_dir, read_stage, sha256_file, write_stage
 
 SEED = 20261210
-DEFAULTS = {"epochs": 20, "batch_size": 512, "lr": 2e-3, "weight_decay": 1e-4, "benign_share": 0.5}
+DEFAULTS = {"epochs": 20, "batch_size": 512, "lr": 2e-3, "weight_decay": 1e-4, "benign_share": 0.5,
+            "bag_batch": 64, "bag_weight": 1.0}
+
+
+def bag_loss(logits, mask, y, torch):
+    """Multiple-instance loss of a batch of bags.
+
+    logits [B, L, classes], mask [B, L] (True for a real candidate), y [B].
+    For each bag, the candidate with the highest attack score (1 - p_benign)
+    is trained towards the bag's class with cross-entropy; the choice itself
+    carries no gradient.
+    """
+    with torch.no_grad():
+        score = 1.0 - torch.softmax(logits, dim=2)[:, :, data.BENIGN]
+        score = score.masked_fill(~mask, -1.0)
+        pick = score.argmax(dim=1)
+    chosen = logits[torch.arange(len(y), device=logits.device), pick]
+    return torch.nn.functional.cross_entropy(chosen, y)
+
+
+def _bag_tensors(bags, table, max_len, torch, dev):
+    """(bag tokens [U, width], index matrix [B, max_len] into them, mask, labels) on dev."""
+    rows = np.unique(np.concatenate([r for r, _c in bags]))
+    where = {int(r): i for i, r in enumerate(rows)}
+    idx = np.zeros((len(bags), max_len), dtype=np.int64)
+    mask = np.zeros((len(bags), max_len), dtype=bool)
+    for b, (r, _c) in enumerate(bags):
+        idx[b, :len(r)] = [where[int(x)] for x in r]
+        mask[b, :len(r)] = True
+    y = np.array([c for _r, c in bags], dtype=np.int64)
+    return (torch.from_numpy(table[rows].astype(np.int64)).to(dev), torch.from_numpy(idx).to(dev),
+            torch.from_numpy(mask).to(dev), torch.from_numpy(y).to(dev))
 
 
 def _class_probabilities(labels, benign_share):
@@ -75,9 +119,9 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     hp.update({k: v for k, v in {"epochs": epochs, "batch_size": batch_size, "lr": lr}.items() if v is not None})
 
     t0 = time.monotonic()
-    table, labels, train_rep = data.load(work / "augment" / "train.jsonl.gz", width, manifest)
+    table, labels, train_rep, bags = data.load(work / "augment" / "train.jsonl.gz", width, manifest, bags=True)
     data.check_conflicts(train_rep, "augment/train.jsonl.gz")
-    vtable, vlabels, val_rep = data.load(work / "split" / "validation.jsonl.gz", width, manifest)
+    vtable, vlabels, val_rep, vbags = data.load(work / "split" / "validation.jsonl.gz", width, manifest, bags=True)
     rows = np.flatnonzero(labels >= 0)
     if rows.size == 0:
         raise ValueError("no labelled training windows in augment/train.jsonl.gz")
@@ -107,6 +151,13 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     y_all = torch.from_numpy(rlabels).to(dev)
     vx = torch.from_numpy(vtable[vrows].astype(np.int64)).to(dev)
     vy = torch.from_numpy(vlabels[vrows].astype(np.int64)).to(dev)
+    max_len = max([len(r) for r, _c in bags + vbags], default=1)
+    if bags:
+        bx_all, b_idx, b_mask, b_y = _bag_tensors(bags, table, max_len, torch, dev)
+        bag_probs, bag_shares = _class_probabilities(np.array([c for _r, c in bags]), 0.0)
+    else:
+        bag_shares = {}
+    vbag = _bag_tensors(vbags, vtable, max_len, torch, dev) if vbags else None
     epoch_size = len(rows)
     steps = max(1, epoch_size // hp["batch_size"])
     opt = torch.optim.AdamW(net.parameters(), lr=hp["lr"], weight_decay=hp["weight_decay"])
@@ -121,10 +172,28 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         net.train()
         draw = np_rng.choice(len(rows), size=steps * hp["batch_size"], replace=True, p=probs)
         draw_t = torch.from_numpy(draw).to(dev)
-        total = 0.0
+        if bags:
+            bdraw_t = torch.from_numpy(np_rng.choice(len(bags), size=steps * hp["bag_batch"], replace=True,
+                                                     p=bag_probs)).to(dev)
+        total = total_bag = 0.0
         for s in range(steps):
             idx = draw_t[s * hp["batch_size"]:(s + 1) * hp["batch_size"]]
-            loss = loss_fn(net.logits(x_all[idx]), y_all[idx])
+            if bags:
+                bsel = bdraw_t[s * hp["bag_batch"]:(s + 1) * hp["bag_batch"]]
+                m = b_mask[bsel]
+                width_b = int(m.sum(dim=1).max())
+                m = m[:, :width_b]
+                bi = b_idx[bsel][:, :width_b]
+                # One forward pass for windows and bag candidates (batch normalisation).
+                logits = net.logits(torch.cat([x_all[idx], bx_all[bi[m]]]))
+                n = len(idx)
+                full = logits.new_zeros((len(bsel), width_b, logits.shape[1]))
+                full[m] = logits[n:]
+                lb = bag_loss(full, m, b_y[bsel], torch)
+                loss = loss_fn(logits[:n], y_all[idx]) + hp["bag_weight"] * lb
+                total_bag += float(lb.detach())
+            else:
+                loss = loss_fn(net.logits(x_all[idx]), y_all[idx])
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -132,7 +201,11 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
             total += float(loss.detach())
         entry = {"epoch": epoch + 1, "loss": total / steps, "lr": sched.get_last_lr()[0],
                  "seconds": round(time.monotonic() - t1, 1)}
+        if bags:
+            entry["bag_loss"] = total_bag / steps
         entry.update(_validate(net, vx, vy, loss_fn, torch))
+        if vbag is not None:
+            entry["val_attack_requests_at_0.5"] = _validate_bags(net, vbag, torch)
         log_lines.append(entry)
         log(f"train: epoch {entry['epoch']}/{hp['epochs']} loss {entry['loss']:.4f} "
             f"val_loss {entry.get('val_loss', float('nan')):.4f}")
@@ -159,6 +232,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         "architecture": M.config(),
         "parameters": n_params,
         "class_shares": shares,
+        "bag_class_shares": bag_shares,
         "steps_per_epoch": steps,
         "train_data": train_rep,
         "validation_data": val_rep,
@@ -194,6 +268,17 @@ def _validate(net, vx, vy, loss_fn, torch):
     if (~benign).any():
         out["val_attack_windows_at_0.5"] = float((score[~benign] >= 0.5).float().mean())
     return out
+
+
+def _validate_bags(net, vbag, torch):
+    """Share of validation attack requests whose best candidate window scores 0.5 or more (log only)."""
+    bx, bi, bm, _by = vbag
+    net.eval()
+    with torch.no_grad():
+        score = torch.cat([1.0 - torch.softmax(net.logits(bx[s:s + 4096]), dim=1)[:, data.BENIGN]
+                           for s in range(0, len(bx), 4096)])
+        best = score[bi].masked_fill(~bm, -1.0).max(dim=1).values
+    return float((best >= 0.5).float().mean())
 
 
 def load_weights(work):

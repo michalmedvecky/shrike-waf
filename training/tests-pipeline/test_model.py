@@ -31,7 +31,7 @@ except ImportError as e:  # the lock file installs all three
     raise unittest.SkipTest(f"the model stages need training/requirements.lock: {e}") from None
 
 import shrike_core  # noqa: E402
-from shrike_training import bundle, bundlecheck, cli, data, export, records, replay  # noqa: E402
+from shrike_training import bundle, bundlecheck, cli, data, export, records, replay, train  # noqa: E402
 from shrike_training import model as M  # noqa: E402
 from shrike_training.manifest import Manifest  # noqa: E402
 from shrike_training.stage import StageError  # noqa: E402
@@ -298,6 +298,47 @@ class TinyTestAttacks(unittest.TestCase):
             self.assertEqual(replay.check_variant(rec, replay.variant_request(raw, rec)), [])
 
 
+class TinyBags(unittest.TestCase):
+    """Attack requests without payload_fields train through the multiple-instance loss."""
+
+    @classmethod
+    def setUpClass(cls):
+        _run(cls, stages=())
+        # Attack requests as the attack lab records them: an ordinary request
+        # (every value also in curated benign traffic) with one injected field.
+        path = cls.work / "augment" / "train.jsonl.gz"
+        recs = list(records.read_jsonl_gz(path))
+        benign = [r for r in recs if r["source"] == "benign-lab"][:6]
+        payload = next(r for r in recs if r["label"] == "sqli" and r.get("payload_fields") == [0] and
+                       r["fields"][0]["windows"][1] > 0)
+        lab = [dict(r, id=f"{r['id']}-attack", source="payloadsallthethings", label="sqli", payload_fields=None,
+                    fields=r["fields"] + [dict(payload["fields"][0], kind="query", name="id")])
+               for r in benign[:5]]
+        lab.append(dict(benign[5], id=f"{benign[5]['id']}-crawl", source="payloadsallthethings", label="sqli"))
+        records.write_jsonl_gz(path, recs + lab)
+        doc = json.loads((cls.work / "augment" / "stage.json").read_text())
+        from shrike_training import stage
+
+        stage.write_stage(cls.work, "augment", cls.manifest, doc["inputs"], doc["report"])
+        code = cli.main(["train", "--manifest", str(cls.manifest_path), "--work", str(cls.work), "--epochs", "1",
+                         "--device", "cpu"])
+        assert code == 0
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def test_bags_are_trained_and_reported(self):
+        rep = json.loads((self.work / "train" / "stage.json").read_text())["report"]
+        t = rep["train_data"]
+        self.assertEqual(t["attack_requests_skipped"], 6)
+        self.assertEqual(t["attack_requests_bagged"], 5)
+        self.assertEqual(t["attack_requests_no_candidates"], 1)  # the crawl: only ordinary values
+        self.assertEqual(rep["bag_class_shares"]["sqli"], 1.0)
+        log = json.loads((self.work / "train" / "log.jsonl").read_text().splitlines()[-1])
+        self.assertIn("bag_loss", log)
+
+
 class _Manifest:
     """The few manifest fields data.load reads."""
 
@@ -346,6 +387,45 @@ class Units(unittest.TestCase):
         self.assertEqual(report["conflicts"][0]["value"], "v0")  # a public source: the value itself
         with self.assertRaises(ValueError):  # 3 conflicts of 4 attack rows: a mislabelled source
             data.check_conflicts(report, "t")
+
+    def test_attack_request_bags_leave_out_curated_benign_values(self):
+        # Row 0: a value of curated benign traffic (a session header). Row 1: the injected value.
+        # Row 2: a value benign only in uncurated traffic (live): still a candidate.
+        lab = {"id": "b", "label": "benign", "source": "lab", "group": "g", "payload_fields": None,
+               "fields": [_field(0, 1, "v0")]}
+        live = {"id": "l", "label": "benign", "source": "live", "group": "h", "payload_fields": None,
+                "fields": [_field(2, 1, "v2")]}
+        req = {"id": "r", "label": "sqli", "source": "payloads", "group": "p", "payload_fields": None,
+               "fields": [_field(0, 1, "v0"), _field(1, 1, "v1"), _field(2, 1, "v2"), _field(1, 1, "v1")]}
+        crawl = {"id": "c", "label": "sqli", "source": "payloads", "group": "p", "payload_fields": None,
+                 "fields": [_field(0, 1, "v0")]}
+        _table, labels, report, bags = _load([lab, live, req, crawl], 3, bags=True)
+        self.assertEqual(labels.tolist(), [data.BENIGN, -1, data.BENIGN])  # no window label from requests
+        self.assertEqual([(r.tolist(), c) for r, c in bags], [([1, 2], data.CLASS_ID["sqli"])])
+        self.assertEqual(report["attack_requests_skipped"], 2)
+        self.assertEqual(report["attack_requests_bagged"], 1)
+        self.assertEqual(report["attack_requests_no_candidates"], 1)
+        self.assertEqual(report["bag_rows"], 2)
+
+    def test_engine_rows_apply_the_budget_in_field_order(self):
+        fields = [_field(0, 2), _field(5, 0), _field(0, 2), _field(2, 3)]
+        self.assertEqual(data.engine_rows(fields), [0, 1, 2, 3, 4])
+        self.assertEqual(data.engine_rows(fields, max_windows=3), [0, 1, 2])
+
+    def test_bag_loss_trains_only_the_most_attack_like_candidate(self):
+        import torch
+
+        # Two bags of three candidates; the second bag's third slot is padding.
+        logits = torch.tensor([[[3.0, 0, 0, 0], [0, 2.0, 0, 0], [1.0, 0, 0, 0]],
+                               [[0, 0, 1.0, 0], [2.0, 0, 0, 0], [0, 0, 0, 9.0]]], requires_grad=True)
+        mask = torch.tensor([[True, True, True], [True, True, False]])
+        y = torch.tensor([1, 2])
+        loss = train.bag_loss(logits, mask, y, torch)
+        want = torch.nn.functional.cross_entropy(torch.stack([logits[0, 1], logits[1, 0]]), y)
+        self.assertAlmostEqual(float(loss), float(want), places=6)
+        loss.backward()
+        touched = (logits.grad.abs().sum(dim=2) > 0).tolist()
+        self.assertEqual(touched, [[False, True, False], [True, False, False]])
 
     def test_load_refuses_test_sources_outside_evaluate(self):
         recs = [{"id": "t", "label": "benign", "source": "held-out", "group": "g", "payload_fields": None,
