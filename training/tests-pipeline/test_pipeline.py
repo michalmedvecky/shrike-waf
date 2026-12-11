@@ -805,8 +805,9 @@ class AttackLabSplit(Base):
                    if r["label"] == "sqli")
         target = next(t for t in (f"target{i}" for i in range(1000))
                       if split._hash(f"{self.RUN}/{t}") > split._hash(pat))
-        lab = [self.request("attack-lab", "ghauri", f"g{i}", "sqli", target, f"/vulnerable?id=1%27+OR+{i}%3D{i}--+")
-               for i in range(5)]
+        # Distinct after deduplication, which folds digit runs: words, not numbers.
+        lab = [self.request("attack-lab", "ghauri", f"g{i}", "sqli", target, f"/vulnerable?id=1%27+OR+%27{w}%27%3D%27{w}")
+               for i, w in enumerate(("alpha", "bravo", "charlie", "delta", "echo"))]
         # A crawl inside ghauri's window: no field the prefilter flags.
         lab.append(self.request("attack-lab", "ghauri", "crawl", "sqli", target, "/about"))
         test = [self.request("attack-lab-test", "sqlmap", "s0", "sqli", "mutillidae", "/index.php?page=1%27+AND+SLEEP(5)--+"),
