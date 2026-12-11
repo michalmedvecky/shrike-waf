@@ -463,7 +463,7 @@ run_attack() {
     # and that the bastion no longer forwards.
     isolation_check "$local_dir/isolation.txt"
     # shellcheck disable=SC2016 # expands on the bastion
-    rssh shrike-bastion 'echo "bastion ip_forward: $(sysctl -n net.ipv4.ip_forward)"
+    rssh shrike-bastion 'echo "bastion ip_forward: $(cat /proc/sys/net/ipv4/ip_forward)"
         echo "bastion masquerade rules: $(sudo iptables -t nat -S POSTROUTING | grep -c MASQUERADE)"
         echo "bastion forward policy: $(sudo iptables -S FORWARD | sed -n "s/^-P FORWARD //p")"
         echo "bastion sysctl.d nat file: $(ls /etc/sysctl.d/90-shrike-nat.conf 2>/dev/null | wc -l)"' >>"$local_dir/isolation.txt"
