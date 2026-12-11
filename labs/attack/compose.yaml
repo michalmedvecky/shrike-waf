@@ -68,11 +68,8 @@ services:
     image: docker.io/webpwnized/mutillidae:www-2.12.7@sha256:71c1e63420311da0d4561a2592afdb1a12ac28c58d2307d3c0aa7844f9b30441
     mem_limit: 512m
     depends_on: [mutillidae-db, mutillidae-ldap]
-    environment:
-      DB_HOST: mutillidae-db
-      DB_PORT: "3306"
-      LDAP_HOST: mutillidae-ldap
-      LDAP_PORT: "389"
+    # The image finds its database and directory by the host names of the
+    # upstream compose file (`database`, `directory`): aliases below.
     networks:
       apps: {ipv4_address: 172.31.0.13}
       backend: {}
@@ -82,14 +79,14 @@ services:
     image: docker.io/webpwnized/mutillidae:database-2.12.7@sha256:bd79b51b9a29eb852b2f85bed2629407df6355d7f729b66913e0abe1b7a99ed6
     mem_limit: 512m
     networks:
-      backend: {}
+      backend: {aliases: [database]}
 
   mutillidae-ldap:
     <<: *limits
     image: docker.io/webpwnized/mutillidae:ldap-2.12.7@sha256:51d9e8c39aaa3f7670f52601d14bd6d30c2f83aabb390ad3b00484bbf8ce701e
     mem_limit: 256m
     networks:
-      backend: {}
+      backend: {aliases: [directory]}
 
   # --- sink.lab.test (training) and sink-test.lab.test (HELD-OUT, split
   # test): a generated application with one endpoint per attack class, so

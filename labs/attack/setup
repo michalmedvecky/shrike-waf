@@ -182,6 +182,12 @@ nginx -t
 systemctl restart nginx
 wait_http sink 120
 for h in $APP_HOSTS; do wait_http "$h" 300; done
+# Mutillidae creates its schema on first use of this page. Straight to the
+# container, not through nginx, so setup traffic is not recorded.
+log "initialise the Mutillidae database"
+curl -s -o /dev/null -m 120 http://172.31.0.13/set-up-database.php || die "Mutillidae database setup failed"
+t="$(curl -s -o /dev/null -m 20 -w '%{time_total}' http://172.31.0.13/index.php)" || die "Mutillidae does not answer after its database setup"
+echo "  mutillidae index.php in ${t}s"
 
 log "Shrike capture packages (installed while the route is still open, for their dependencies)"
 apt-get install -y -q "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null
