@@ -70,7 +70,7 @@ RUN set -eu; \
     [ "$(git -C /opt/payloads/patt rev-parse HEAD)" = 08ea40e77db3f42ef8f20c65196f3936a19b6c86 ]; \
     git clone --quiet --filter=blob:none --no-checkout https://github.com/fuzzdb-project/fuzzdb /opt/payloads/fuzzdb; \
     git -C /opt/payloads/fuzzdb sparse-checkout init --no-cone; \
-    git -C /opt/payloads/fuzzdb sparse-checkout set '/attack/*'; \
+    git -C /opt/payloads/fuzzdb sparse-checkout set '/attack/'; \
     git -C /opt/payloads/fuzzdb checkout --quiet 5656ab25dc6bb43bae32236fab775658a90d7380; \
     [ "$(git -C /opt/payloads/fuzzdb rev-parse HEAD)" = 5656ab25dc6bb43bae32236fab775658a90d7380 ]; \
     rm -rf /opt/payloads/patt/.git /opt/payloads/fuzzdb/.git

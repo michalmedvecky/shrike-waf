@@ -55,19 +55,19 @@ TARGETS = {
 PATT = "/opt/payloads/patt"
 FUZZDB = "/opt/payloads/fuzzdb/attack"
 LISTS = {
-    "sqli": f"{PATT}/SQL Injection/Intruder/Generic_SQLI.txt",
-    "xss": f"{PATT}/XSS Injection/Intruder/XSS_Polyglots.txt",
+    "sqli": f"{PATT}/SQL Injection/Intruder/Auth_Bypass.txt",
+    "xss": f"{PATT}/XSS Injection/Intruders/IntrudersXSS.txt",
     "cmdi": f"{PATT}/Command Injection/Intruder/command_exec.txt",
     "traversal": f"{FUZZDB}/path-traversal/path-traversal-windows.txt",
-    "ssti": f"{PATT}/Server Side Template Injection/Intruder/ssti.txt",
+    "ssti": f"{PATT}/Server Side Template Injection/Intruder/ssti.fuzz",
     "ldap": f"{PATT}/LDAP Injection/Intruder/LDAP_FUZZ.txt",
     "nosql": f"{PATT}/NoSQL Injection/Intruder/NoSQL.txt",
-    "ssrf": f"{FUZZDB}/http-protocol/ssrf-target.txt",
+    "redirect": f"{FUZZDB}/redirect/redirect-urls-template.txt",
 }
 # The sink route each payload class is replayed against (sink/app.py).
 SINK_ROUTE = {"sqli": "/sqli?id=FUZZ", "xss": "/xss?q=FUZZ", "cmdi": "/cmd?host=FUZZ",
               "traversal": "/path?file=FUZZ", "ssti": "/tpl?name=FUZZ",
-              "ldap": "/dir?filter=FUZZ", "nosql": "/dir?user=FUZZ", "ssrf": "/fetch?url=FUZZ"}
+              "ldap": "/dir?filter=FUZZ", "nosql": "/dir?user=FUZZ", "redirect": "/fetch?url=FUZZ"}
 
 
 def now():
@@ -75,8 +75,13 @@ def now():
 
 
 def container(service):
-    out = subprocess.run(["docker", "ps", "-q", "-f", f"name=lab-{service}-1"],
-                         capture_output=True, text=True).stdout.strip()
+    # By compose labels, so it works with docker-compose v1 (Debian, which
+    # names containers lab_<service>_1) and v2 alike.
+    out = subprocess.run(
+        ["docker", "ps", "-q",
+         "-f", "label=com.docker.compose.project=lab",
+         "-f", f"label=com.docker.compose.service={service}"],
+        capture_output=True, text=True).stdout.strip()
     return out.splitlines()[0] if out else ""
 
 
@@ -244,7 +249,7 @@ def plan(d):
     for cls in ("sqli", "xss", "cmdi", "traversal", "ssti"):
         d.ffuf(cls, "sink", cls)
         d.ffuf(cls, "sink-test", cls)
-    for cls in ("ldap", "nosql", "ssrf"):  # fold into other_attack (spec 9.2)
+    for cls in ("ldap", "nosql", "redirect"):  # fold into other_attack (spec 9.2)
         d.ffuf(cls, "sink", "other_attack")
         d.ffuf(cls, "sink-test", "other_attack")
 
