@@ -872,9 +872,16 @@ class AttackLabSplit(Base):
         test = read(self.work / "split" / "test.jsonl.gz")
         self.assertEqual({r["id"] for r in test if r["source"] == "attack-lab-test"},
                          {f"attack-lab-test/{self.RUN}/sqlmap/s0", f"attack-lab-test/{self.RUN}/sqlmap/s1"})
+        # split writes the windows again with shrike_core (which flags the
+        # path): clear s1 by hand once more in a copy for evaluate.
+        for r in test:
+            if r["id"].endswith("sqlmap/s1"):
+                r["fields"] = [dict(f, windows=[0, 0]) for f in r["fields"]]
+                r["windows"] = 0
+        copy = self.tmp / "test-unflagged.jsonl.gz"
+        records.write_jsonl_gz(copy, test)
         side = {}
-        attacks, _cleared, fields = evaluate._attack_sets(replay.Raw(self.work), self.work / "split" / "test.jsonl.gz",
-                                                          "attack-test", side)
+        attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side)
         self.assertEqual(side["unflagged_requests"],
                          {"requests": 1, "per_source": {"attack-lab-test": 1}, "per_tool": {"sqlmap": 1}})
         self.assertEqual(attacks.label, ["sqli"])
