@@ -117,7 +117,7 @@ apt-get install -y -q --no-install-recommends nginx docker.io docker-compose app
     curl jq ca-certificates python3 python3-requests >/dev/null
 mkdir -p /etc/docker
 cat >/etc/docker/daemon.json <<'JSON'
-{"ipv6": false, "no-new-privileges": true, "log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}
+{"ipv6": false, "mtu": 1400, "no-new-privileges": true, "log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}
 JSON
 systemctl enable --now docker >/dev/null
 systemctl restart docker
@@ -133,7 +133,13 @@ cp -R "$here/sink" "$here/tools" "$here/driver" "$here/nginx" "$LAB/"
 
 log "build the pinned sink and tool images (the only internet step besides pulls)"
 docker build -q -t shrike-attack-sink:local "$LAB/sink" >/dev/null
-docker build -q -t shrike-attack-tools:local "$LAB/tools" >/dev/null
+# Retried: a dropped connection mid-build resumes from the layer cache.
+n=0
+until docker build -q -t shrike-attack-tools:local "$LAB/tools" >/dev/null; do
+    n=$((n + 1))
+    [ "$n" -lt 3 ] || die "building the tool image failed 3 times"
+    sleep 20
+done
 
 log "pull the application images (pinned by digest in compose.yaml)"
 n=0

@@ -38,7 +38,9 @@ RUN cd /tmp && mkdir x \
 # --- Python and Perl tools, pinned to the manifest's commits. ---------------
 # clone_at URL DIR COMMIT: clone, check out the commit, verify, drop .git.
 RUN set -eu; mkdir -p /opt/tools; clone_at() { \
-        git clone --quiet "$1" "$2"; \
+        n=0; until git clone --quiet "$1" "$2"; do \
+            n=$((n + 1)); [ "$n" -lt 4 ] || exit 1; rm -rf "$2"; sleep $((n * 10)); \
+        done; \
         git -C "$2" checkout --quiet "$3"; \
         got="$(git -C "$2" rev-parse HEAD)"; \
         [ "$got" = "$3" ] || { echo "$2: got $got, want $3" >&2; exit 1; }; \
