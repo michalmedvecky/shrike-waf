@@ -11,39 +11,50 @@ questions for team 2.
 - **No egress, proven, not assumed.** The lab exists to be attacked, so its
   isolation is checked, not trusted. It has no public interface; its only
   route to the internet is through the bastion's NAT during `setup`, torn
-  down before any attack traffic is sent. The images are pulled before that
-  route closes, as the honeypot pulls its images before its egress filter
-  closes ([dev-docs/honeypot.md](../honeypot.md)). The containment check uses
-  a positive control (a tool container must reach nginx on the lab network)
-  so that a probe that is merely broken cannot pass as "blocked"; then every
-  probe to the internet, the metadata service and DNS must fail, from a
-  container and from the host. `setup` runs it before the lab is ready and
-  `record` runs it again before sending traffic; either failing stops the
-  run.
+  down before any attack traffic is sent, and the containers are sealed
+  (`DOCKER-USER`, host `INPUT`) before the first one starts. The images are
+  pulled before the route closes, as the honeypot pulls its images before
+  its egress filter closes ([dev-docs/honeypot.md](../honeypot.md)). The
+  containment check uses positive controls (TCP to nginx, an ICMP echo on
+  the bridge) so that a probe that is merely broken cannot pass as
+  "blocked"; then every probe (TCP, ICMP, raw UDP DNS and IPv6 to the
+  internet, the metadata service, the bastion's private address, the host's
+  sshd and admin API) must fail, from both tool containers and from the
+  host. `setup` runs it before the lab is ready and `record` runs it again
+  before sending traffic; `run attack` asserts that the bastion forwards
+  nothing any more. Any failure stops the run. Dead-man timers power both
+  servers off if the laptop goes away.
 
 - **Same recording path as the benign lab.** The capture build records
   through nginx exactly as in the benign lab, and `shriked events export`
   writes the C7 format, so W10 ingest reads the export unchanged. The lab
-  adds one sidecar file (`ground-truth.jsonl`); it does not change the export
-  format.
+  adds sidecar files (`ground-truth.jsonl`, `excluded-windows.jsonl`,
+  `lab-commit.txt`); it does not change the export format.
 
 - **Labels outside the request.** A request must not carry its own label, or
   the model could learn the label marker instead of the attack. The driver
   runs the tools one at a time and records each run's window (tool, class,
-  target, start, end) in the sidecar. An event is labelled by the window its
-  capture `time` falls in. A header stripped before recording was considered
-  and rejected: a stripping bug would leak it into training, and a time
-  window cannot. The guard gap keeps windows disjoint, so a label is never
-  ambiguous.
+  target, host, start, end) in the sidecar. An event is labelled by the
+  window its capture `time` falls in **and whose host is its Host**, so a
+  request to another application (a vhost probe, a straggler) is never
+  labelled by the wrong window. GNU `timeout -s KILL` and a kill of every
+  leftover process end each run before its window closes; the fail-open
+  check's probes are excluded by their own window. A header stripped before
+  recording was considered and rejected: a stripping bug would leak it into
+  training, and a time window cannot. The tools' own User-Agent strings are
+  a label proxy of a different kind; the adapter replaces every User-Agent
+  value with an ordinary browser string.
 
-- **Held out by target application.** Spec 10.4 wants attack tools, families
-  and applications absent from training in the test set. The brief asks for
-  the hold-out to be by target application, so that the test applications are
-  never trained on. The driver attacks the training targets (DVWA, Juice
-  Shop, WebGoat, the sink) and the held-out targets (Mutillidae II, a second
-  sink instance), and the adapter routes every event to the train or test
-  source by its target. The ground truth also keeps the tool, so a per-tool
-  hold-out can still be built later (below).
+- **Held out by target application, and by tool where decision 0006 says
+  so.** Spec 10.4 wants attack tools, families and applications absent from
+  training in the test set. The lead decision on #107 holds out by target
+  application (DVWA, Juice Shop, WebGoat and the sink train; Mutillidae II
+  and a second sink instance test), which replaced the per-tool `lab-*`
+  placeholders. The held-out tools (sqlmap, evaluation only; ZAP; dalfox;
+  nuclei's unreviewed tag runs) run only against Mutillidae II, and the
+  adapter drops them from the train sources whatever their target, so the
+  rule does not depend on the driver. The ground truth keeps the tool, so
+  detection can be reported per tool and per target.
 
 - **Coverage of every class.** The interactive tools exercise the real
   applications deeply, but their class coverage depends on the app. To
@@ -53,21 +64,23 @@ questions for team 2.
   them). The sink is not exploitable: only the request is recorded.
 
 - **Licences.** Recording the requests a tool sends at runtime is our own
-  data (decision 0006 rule 4), licence `own`. sqlmap is the exception its own
-  authors' reading of its licence creates: it is run only against the
-  held-out targets (`attack-lab-test`, split test), never into training. The
-  tools and payload lists are pinned in `labs/attack/tools/Dockerfile` and in
-  the manifest `generators`.
+  data (decision 0006 rule 4), licence `own`. The product owner allowed
+  training on the recordings of commix, XSStrike, SSTImap and ghauri on
+  2026-12-11, sqlmap evaluation only. nikto (GPL-2.0) was not part of that
+  decision; its windows stay out of training (`PENDING_TOOLS`) until it is
+  made. The tools and payload lists are pinned in
+  `labs/attack/tools/Dockerfile` and in the manifest `generators`.
 
 ## Manifest sources
 
-`training/data/manifest.yaml` gains four sources, all `origin: local`,
-`licence: own`, recorded with redaction off (C7):
+`training/data/manifest.yaml` has four sources, all `origin: local`,
+`licence: own`, recorded with redaction off (C7), each listing the runs it
+reads (`runs`):
 
 | Source | kind | split | public_model | targets |
 | --- | --- | --- | --- | --- |
-| `attack-lab` | attack | auto | true (PROPOSAL) | DVWA, Juice Shop, WebGoat, sink |
-| `attack-lab-test` | attack | test | false | Mutillidae II, sink-test |
+| `attack-lab` | attack | auto | true | DVWA, Juice Shop, WebGoat, sink (training tools only; nikto pending) |
+| `attack-lab-test` | attack | test | false | Mutillidae II, sink-test (all tools) |
 | `attack-lab-benign` | benign | auto | true | the training targets |
 | `attack-lab-benign-test` | benign | test | false | the held-out targets |
 
@@ -75,86 +88,100 @@ The adapter is `AttackLabExport` in
 `training/shrike_training/adapters.py`, with unit tests in
 `training/tests-pipeline/test_attack_lab.py`.
 
-## Open questions for team 2
+## Decisions on #107 and what is still open
 
-1. **Aggregate vs. per-tool sources.** The manifest already had per-tool
-   `lab-*` entries (hold-out by tool: ghauri/nuclei train, sqlmap/ZAP test).
-   The four new sources hold out by target instead, which the brief asked
-   for. Both are expressible from the same recording, because the ground
-   truth keeps both the tool and the target. The team-2 lead should decide
-   which scheme the public model uses; the `lab-*` entries have no adapter
-   yet, so only the aggregate sources are read today. Issue #22.
+Decided by the team-2 and team-5 leads on #107:
 
-2. **Window-level labels for attack requests (#102).** An attack *request*'s
-   label belongs to the request, not to a particular field, so `train` must
-   decide how its windows are labelled (multiple-instance loss, or only the
-   fields the current model or the CRS flags). The ground truth gives the
-   class per request; it does not say which field carries the attack. The
-   `payload_fields: null` convention of #102 applies.
+1. **Source scheme:** hold out by target application, as above; the tool is
+   held out where decision 0006 requires it.
+2. **Label noise:** an attack-labelled request in which the prefilter flags
+   no field is not trained, neither as benign nor as attack; `evaluate`
+   reports these as a separate count (team 2, `extract`/`evaluate`).
+3. **Volume skew:** `split` caps training rows per (tool, class) with a
+   deterministic sample and records the cap in `stage.json` (team 2; the
+   record ids carry the tool, `<source>/<run>/<tool>/<event>`). Rebalancing
+   the driver for SSTI and XXE: #108.
+4. **Rule 4:** decided by the product owner on 2026-12-11 (decision 0006),
+   except nikto, which is pending.
+5. **Response status:** events carry none, so a 5xx burst cannot be
+   attributed: #109 (team 1).
 
-3. **Dedup of tool runtime values (#93, dedup.py).** sqlmap's and ghauri's
-   random table aliases and sleep values are not folded by the deduplicator
-   yet; the first real capture is the input to tune that.
+Still open:
 
-4. **Volume and variety.** `expected_requests` for the benign baselines is a
-   planning estimate; W10 measures the real figures on the first ingest.
-   Record them here, as `dev-docs/benign-lab/` does.
+- **Window-level labels for attack requests (#102).** An attack request's
+  label belongs to the request, not to a particular field; decision 2 above
+  settles which requests are trained, and `train` still decides how their
+  windows are labelled. The `payload_fields: null` convention of #102
+  applies.
+- **Dedup of tool runtime values (#93, dedup.py).** sqlmap's and ghauri's
+  random table aliases and sleep values are not folded by the deduplicator
+  yet.
+- **The held-out sink** shares every path with the training sink, so W10's
+  deduplication leaves it little beyond the baseline and the XXE posts.
+  Different payload lists per instance would make it measure something.
 
-## First run (2026-12-11, 2 h, PR #107 head)
+## Run 20261211T115127Z (2 h, after the #107 review)
 
-`scripts/infra run attack --yes --duration 2h`: a CCX33 lab and a CX23
-bastion in nbg1, about 2 h 45 min in all (setup about 15 minutes, export,
-upload and destroy). Containment passed in `setup`, from the laptop after
-the bastion's NAT was turned off (no resolver, no route, no public address)
-and again before any traffic; the fail-open check passed halfway, under full
-tool load (p99 at most 56 ms during the stop, kill and hang outages). The
-upload went to `recordings/attack/20261211T090513Z/`; everything was
-destroyed and `scripts/infra reap --dry-run` showed nothing left.
+`scripts/infra run attack --yes --duration 2h` from the reviewed head: a
+CCX33 lab and a CX23 bastion in nbg1, about 2 h 20 min in all. Containment
+passed in `setup` (positive controls and every probe, from both tool
+containers and the host), from the laptop (no resolver, no route, no public
+address), and again before any traffic; the bastion's forwarding was off
+(`ip_forward` 0, no NAT rule, FORWARD policy DROP, no `sysctl.d` file). The
+fail-open check passed halfway under full tool load (p99 at most 61 ms,
+during the hang). The upload went to `recordings/attack/20261211T115127Z/`
+(lab commit in `lab-commit.txt`); everything was destroyed and
+`scripts/infra reap --dry-run` showed nothing left. This is the only run the
+manifest lists; the earlier runs (the first 2 h run and the debugging runs,
+made with older drivers) are not read.
 
-360,751 events (24 MB gzip), all but 32 inside a ground-truth window
-(7 rounds, 465 runs). Requests per intended class: other_attack 168,735,
-sqli 102,202, xss 30,960, cmdi 29,641, traversal 22,981, ssti 2,497,
-benign 2,160, xxe 1,543. Per tool: nikto 155,452, nuclei 99,463, sqlmap
-56,867 (held-out target only), ghauri 28,777, commix 5,892, ffuf 4,774,
-XSStrike 3,996, baseline 2,160, ZAP 1,437, dalfox 1,061, the XXE POSTs 840.
-Per target: Mutillidae II 173,091, Juice Shop 89,258, WebGoat 89,115, sink
-3,167, sink-test 3,167, DVWA 2,921. Train 184,461, test 176,258.
+296,000 events (16 MB gzip): 290,349 in a ground-truth window with their
+own host, 5,645 in the excluded fail-open window, none in a window of
+another host, 6 in no window (7 rounds, 391 runs; no run left a process
+behind; 27 runs ended by `timeout -s KILL`). Per intended class:
+other_attack 165,601, sqli 83,876, cmdi 15,064, xss 12,862, traversal
+7,540, ssti 2,184, benign 2,160, xxe 1,062. Per tool: nikto 155,381 (train
+108,772, held-out 46,609), ghauri 47,236, sqlmap 31,572, nuclei-tags 30,544,
+commix 6,162, ZAP 5,706, ffuf 4,774, XSStrike 4,055, baseline 2,160, nuclei
+DAST 1,607, the XXE posts 840, dalfox 312. Per target: Mutillidae II
+153,084, WebGoat 73,174, Juice Shop 55,120, sink 3,167, sink-test 3,167,
+DVWA 2,637. The held-out tools appear only with split `test`.
 
-W10 on the DGX Spark (`ingest`, then `extract`, this branch's adapter):
+W10 on the DGX Spark (`ingest`, then `extract`, this branch):
 
 | Source | ingested | written after dedup | windows | label conflicts |
 | --- | --- | --- | --- | --- |
-| `attack-lab` | 183,021 | 60,249 | 218,033 | 5,477 |
-| `attack-lab-test` | 175,538 | 70,695 | 333,820 | 2,042 |
-| `attack-lab-benign` | 1,440 | 211 | 862 | 0 |
-| `attack-lab-benign-test` | 720 | 130 | 509 | 0 |
+| `attack-lab` | 23,886 | 7,689 | 33,113 | 0 |
+| `attack-lab-test` | 155,531 | 83,776 | 344,345 | 2,972 |
+| `attack-lab-benign` | 1,440 | 495 | 1,985 | 0 |
+| `attack-lab-benign-test` | 720 | 303 | 1,188 | 0 |
 
-Written records per class, train / test: cmdi 11,414 / 7,979, other_attack
-16,175 / 11,398, sqli 8,336 / 36,819, ssti 413 / 754, traversal 11,514 /
-5,959, xss 12,060 / 7,605, xxe 337 / 181, benign 211 / 130.
+`attack-lab` read 23,886 events and left out 108,772 nikto events (pending
+the product owner) and no held-out-tool event (the driver no longer sends
+any to a training target). Written records per class, train / test: sqli
+5,578 / 27,989, cmdi 566 / 8,125, ssti 537 / 805, xss 519 / 6,534,
+other_attack 266 / 36,063, traversal 217 / 4,143, xxe 6 / 117, benign 495 /
+303.
 
 What this run shows, for the next ones:
 
-- **Window labels are noisy at the request level.** A tool also sends
-  requests that carry no attack inside its window (a crawl, a plain first
-  request, the same scanner probe in runs labelled with different classes);
-  extract counts the identical ones as label conflicts (above). The
-  non-identical neutral requests stay labelled with their window's class.
-  Team 2 should decide whether `train` drops attack-labelled requests with
-  no field flagged by the prefilter or the CRS, or uses a per-request
-  weak label (issue #102); the ground truth keeps the tool, so a per-tool
-  filter is possible too.
-- **Volume is skewed** towards nikto (`other_attack`) and sqlmap/nuclei on
-  Mutillidae; SSTI and XXE are thin. `split`/`train` should cap per tool and
-  class; the next runs can lower nikto's share in the driver.
-- **DVWA is thin** because the tools succeed quickly there (ghauri confirms
-  the injection and stops). Asking the tools to enumerate after a finding
-  would add volume.
-- **The benign baseline is small** (211 and 130 distinct requests after
-  dedup); the benign lab remains the main benign source, and several runs
-  are needed to reach the manifest's estimates.
-- Under the heaviest load an application answered 5xx for a while (nginx
-  counted about 6,000 5xx in one minute); the recording is unaffected, but
-  the summary cannot attribute it (events carry no response status).
+- **The training side is thin** now that the held-out tools, nuclei's tag
+  runs and nikto stay out of it: 7,689 distinct attack records, mostly
+  ghauri's SQL injection, and almost no XXE. The test side is ten times
+  larger. Rebalancing the driver (more training-tool runs and injection
+  points, the sink's lists, SSTI and XXE) is #108; the product owner's
+  answer on nikto changes `other_attack` by itself.
+- **Label conflicts are gone on the training side** (0, from 5,477 in the
+  first run, where nikto and nuclei's tag runs sent the same probes under
+  several classes); 2,972 remain on the test side for the same reason.
+- **The benign baseline** gives 495 and 303 distinct records (the
+  User-Agent replacement makes more of them distinct than before); the
+  benign lab remains the main benign source.
+- **Responses:** the summary still cannot attribute 5xx answers under load
+  (#109).
 
-Cost: about $1.50 for all runs of this PR (the debugging runs included).
+The first 2 h run (2026-12-11 morning, the PR's earlier head) produced
+360,751 events with dalfox and ZAP against training targets and nuclei's
+tag runs in training; the review found that, and it is not read.
+
+Cost: about $2.50 for all runs of this PR (the debugging runs included).

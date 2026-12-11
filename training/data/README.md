@@ -290,8 +290,9 @@ Benign test set (split `test`):
 | `ecml-pkdd-2007` | 35,000 | Valid requests |
 | `benign-apps-test` | 20,000 | Scripted use collapses under deduplication |
 | `benign-lab-test` | 16,817 | Nextcloud in the benign lab captures; measured |
-| **Total** | **1,743,817** | |
-| **Without live traffic** | **743,817** | Gap of about 0.26M, and most of it is field values, not whole requests |
+| `attack-lab-benign-test` | 720 | One 2 h attack-lab run (20261211T115127Z); measured, 303 distinct after extract |
+| **Total** | **1,744,537** | |
+| **Without live traffic** | **744,537** | Gap of about 0.26M, and most of it is field values, not whole requests |
 
 The one-million target is reached only with live traffic. Without it, the
 model card states the measured confidence interval of the false positive

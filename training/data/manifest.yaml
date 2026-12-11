@@ -343,7 +343,7 @@ sources:
         pin: 7e198f39189f33e1912f7cbb60e24e42635ca06a # tag v2026.5
         licence: GPL-2.0-or-later
     runs: &attack_runs
-      - 20261211T090513Z
+      - 20261211T115127Z
     licence_review:
       outcome: cleared
       notes: >-
