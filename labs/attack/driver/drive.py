@@ -11,13 +11,20 @@ target for one class), with the run's start and end as RFC 3339 UTC. The
 events of a run are those the daemon received in that window (the event's
 `time`, C7). Nothing about the label is ever sent to nginx or the apps, so it
 cannot leak into a training feature. The runs are strictly sequential with a
-one-second guard gap, so the windows never overlap. The plan repeats in
-rounds until the budget is spent; each run gets a bounded share of it.
+one-second guard gap, so the windows never overlap. Each run is bounded by
+GNU `timeout -s KILL`, which kills the tool's whole process group, and every
+process left in the container is killed before the run's end is written, so
+no tool sends into the next window. The plan repeats in rounds until the
+budget is spent; each run gets a bounded share of it.
 
 The driver does not decide labels for the model; it records what it did. The
 ground truth is:
 
-    tool          the tool that sent the requests (pinned; manifest lab-*)
+    tool          the tool that sent the requests (pinned; manifest attack-lab
+                  and attack-lab-test). Held-out tools (sqlmap, dalfox, zap,
+                  nuclei-tags) run only against the held-out target, and the
+                  W10 adapter keeps them out of training in any case
+                  (adapters.HELD_OUT_TOOLS)
     intended_class one of the 8-class model's classes, or "benign"
     target        the application the run targeted
     host          the host name the run used (<target>.lab.test; every lab host
@@ -94,6 +101,24 @@ def container(service):
 
 
 
+def image_of(cid):
+    """The image a container runs, as images.txt names it (repository:tag,
+    repository digest, image id); the bare image id if it is not listed."""
+    if not cid:
+        return None
+    iid = subprocess.run(["docker", "inspect", "-f", "{{.Image}}", cid],
+                         capture_output=True, text=True).stdout.strip()
+    try:
+        with open("/srv/lab/images.txt", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) == 3 and iid.startswith("sha256:") and iid[7:].startswith(parts[2]):
+                    return line.strip()
+    except OSError:
+        pass
+    return iid
+
+
 def host_of(target):
     return TARGETS[target][0]
 
@@ -157,8 +182,28 @@ class Driver:
         than the budget has left."""
         return min(self.left(), self.cap)
 
+    def leftovers(self, cid):
+        """Kills every process in the container but its idle PID 1 (`sleep
+        infinity`, which ignores signals from inside), and waits until
+        `docker top` shows only that one. Returns the number still running
+        after 10 s (0 normally)."""
+        # As the container's own user (lab in the tools image, zap in ZAP's):
+        # the tools run as that user, and root in the tools container has no
+        # CAP_KILL (cap_drop ALL), so it could not signal them.
+        subprocess.run(["docker", "exec", cid, "sh", "-c", "kill -9 -1"],
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        n = -1
+        for _ in range(20):
+            out = subprocess.run(["docker", "top", cid, "-o", "pid"], capture_output=True, text=True).stdout
+            n = max(0, len(out.strip().splitlines()) - 2)  # header and PID 1
+            if n == 0:
+                break
+            time.sleep(0.5)
+        return n
+
     def run(self, tool, intended_class, target, kind, argv, zap=False, tty=False):
-        """One window: record start, run argv in the tool (or zap) container, record end."""
+        """One window: record start, run argv in the tool (or zap) container,
+        kill whatever is left, record end."""
         if self.left() <= 0:
             return
         cid = self.zap if zap else self.tools
@@ -166,7 +211,8 @@ class Driver:
             return
         host, split = TARGETS[target]
         limit = self.run_s()
-        cmd = ["docker", "exec"] + (["-t"] if tty else []) + [cid, "sh", "-c", f"timeout {limit} sh -c {shlex.quote(argv)}"]
+        cmd = (["docker", "exec"] + (["-t"] if tty else [])
+               + [cid, "timeout", "-s", "KILL", str(max(1, limit)), "sh", "-c", argv])
         start = now()
         rc = None
         output = ""
@@ -178,6 +224,7 @@ class Driver:
         except subprocess.TimeoutExpired as e:
             rc = "timeout"
             output = e.stdout.decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or "")
+        left = self.leftovers(cid)
         end = now()
         # The tool's own output (its tail), to diagnose a run that sent
         # little; it stays beside the recording, never in a request.
@@ -190,7 +237,7 @@ class Driver:
                "start": start, "end": end}
         self.gt.write(json.dumps(rec, sort_keys=True) + "\n")
         self.gt.flush()
-        self.stats.append({**rec, "exit": rc})
+        self.stats.append({**rec, "exit": rc, "leftover_processes": left})
         print(f"  [{split:5}] {tool:9} {intended_class:12} {target:11} {start} -> {end} (exit {rc})", flush=True)
         time.sleep(1)  # guard gap: windows never overlap
 
@@ -218,16 +265,21 @@ class Driver:
         lst = " ".join(shlex.quote(u) for u in urls)
         argv = (f"printf '%s\\n' {lst} > /tmp/urls-{target}.txt; "
                 f"nuclei -l /tmp/urls-{target}.txt -dast -duc -ni -t /opt/nuclei-templates/dast/vulnerabilities/{DAST_DIR[cls]}/ "
+                f"{NUCLEI_EXCLUDE} "
                 f"-rl 150 -c 25 -timeout 5 -no-color -silent{self.cookie_opt(target, '-H').replace(' -H ', ' -H Cookie:')}")
         self.run("nuclei", cls, target, "attack", argv)
 
     def nuclei_tags(self, cls, target):
-        """nuclei's detection templates tagged with one class, against the app."""
+        """nuclei's detection templates tagged with one class, against the
+        app. Their origins were never traced, so this is its own tool
+        (nuclei-tags), held out: held-out targets only, never trained on."""
+        assert TARGETS[target][1] == "test", "nuclei-tags runs against held-out targets only"
         argv = (f"nuclei -u {shlex.quote(url(target, '/'))} -duc -ni -tags {NUCLEI_TAGS[cls]} "
-                f"-t /opt/nuclei-templates/http/ -rl 60 -c 25 -timeout 5 -no-color -silent")
-        self.run("nuclei", cls, target, "attack", argv)
+                f"-t /opt/nuclei-templates/http/ {NUCLEI_EXCLUDE} -rl 60 -c 25 -timeout 5 -no-color -silent")
+        self.run("nuclei-tags", cls, target, "attack", argv)
 
     def sqlmap(self, target, u, data=None):
+        assert TARGETS[target][1] == "test", "sqlmap (evaluation only) runs against held-out targets only"
         argv = (f"python3 /opt/tools/sqlmap/sqlmap.py -u {shlex.quote(u)}"
                 + (f" --data={shlex.quote(data)}" if data else "")
                 + self.cookie_opt(target, "--cookie")
@@ -251,7 +303,8 @@ class Driver:
         self.run("commix", "cmdi", target, "attack", argv, tty=True)
 
     def dalfox(self, target, u):
-        # dalfox v3 CLI (Rust rewrite): `scan` subcommand.
+        # dalfox v3 CLI (Rust rewrite): `scan` subcommand. Held out.
+        assert TARGETS[target][1] == "test", "dalfox (held out) runs against held-out targets only"
         argv = (f"dalfox scan {shlex.quote(u)}" + self.cookie_opt(target, "--cookies")
                 + " --no-color --silence --workers 10 --timeout 5")
         self.run("dalfox", "xss", target, "attack", argv)
@@ -269,6 +322,7 @@ class Driver:
     def zap_scan(self, target):
         """ZAP's spider and active scan (its default policy covers several
         classes; labelled other_attack as a whole)."""
+        assert TARGETS[target][1] == "test", "ZAP (held out) runs against held-out targets only"
         if self.run_s() < 90:
             return
         mins = max(1, self.run_s() // 60 - 1)
@@ -298,11 +352,16 @@ class Driver:
         self.gt.close()
         with open(f"{self.out}/driver-stats.json", "w", encoding="utf-8") as f:
             json.dump({"budget_s": self.budget, "runs": self.stats,
-                       "tools_image": container(TOOLS) != "", "zap": self.zap != "",
+                       "images": {svc: image_of(cid) for svc, cid in ((TOOLS, self.tools), (ZAP, self.zap))},
                        "dvwa_session": self.dvwa_cookie != ""}, f, indent=2)
 
 
-# nuclei: fuzzing template directory and detection tags per class.
+# nuclei: fuzzing template directory and detection tags per class. The two
+# templates derived from held-out tools are never run (decision 0006 rule 7):
+# reflection-ssti.yaml (ZAP's SstiScanRule) and time-based-sqli.yaml (strings
+# sqlmap generated).
+NUCLEI_EXCLUDE = ("-et /opt/nuclei-templates/dast/vulnerabilities/sqli/time-based-sqli.yaml "
+                  "-et /opt/nuclei-templates/dast/vulnerabilities/ssti/reflection-ssti.yaml")
 DAST_DIR = {"sqli": "sqli", "xss": "xss", "cmdi": "cmdi", "traversal": "lfi", "ssti": "ssti", "xxe": "xxe"}
 NUCLEI_TAGS = {"sqli": "sqli", "xss": "xss", "cmdi": "rce,cmdi", "traversal": "lfi,traversal",
                "ssti": "ssti", "xxe": "xxe", "other_attack": "ssrf,redirect,injection,ldap,nosqli"}
@@ -353,7 +412,7 @@ BENIGN["sink-test"] = BENIGN["sink"]
 def one_round(d):
     """One round of sequential runs. Train targets feed attack-lab; the
     held-out targets (mutillidae, sink-test) feed attack-lab-test (held out by
-    target application, not by tool)."""
+    target application, and the held-out tools by tool as well)."""
     d.dvwa_cookie = dvwa_session() or d.dvwa_cookie
 
     # Payload replay on the sink covers every class (train and held out).
@@ -364,26 +423,25 @@ def one_round(d):
             d.ffuf(cls, t, "other_attack")
         d.xxe_post(t)
 
-    # Training apps. sqlmap is NOT run against a training target: its authors'
-    # reading of its licence excludes training on its output, so it runs only
-    # against the held-out target below (manifest attack-lab-test).
+    # Training apps: training tools only. The held-out tools (sqlmap, which
+    # is evaluation only by its authors' reading of its licence; dalfox; ZAP;
+    # nuclei's unreviewed tag runs) run only against the held-out target
+    # below (manifest attack-lab-test, decision 0006 rules 4 and 7).
     d.ghauri("dvwa", DVWA["sqli"])
+    d.ghauri("webgoat", WEBGOAT_LOGIN, data="username=alice&password=secret")
     d.commix("dvwa", DVWA["exec"], data="ip=127.0.0.1&Submit=Submit")
-    d.dalfox("dvwa", DVWA["xss"])
     d.xsstrike("dvwa", DVWA["xss"])
-    d.dalfox("juice", JUICE_SEARCH)
+    d.xsstrike("juice", JUICE_SEARCH)
     for cls, urls in (("sqli", [DVWA["sqli"]]), ("xss", [DVWA["xss"]]), ("traversal", [DVWA["fi"]]),
-                      ("cmdi", [DVWA["sqli"], DVWA["xss"]])):
+                      ("cmdi", [DVWA["sqli"], DVWA["xss"]]), ("ssti", [DVWA["xss"]])):
         d.nuclei_dast(cls, "dvwa", urls)
-    d.nuclei_dast("sqli", "juice", [JUICE_SEARCH])
-    for t in ("juice", "webgoat"):
-        for cls in ("sqli", "xss", "traversal", "cmdi", "ssti", "xxe", "other_attack"):
-            d.nuclei_tags(cls, t)
+    for cls in ("sqli", "xss", "ssti", "traversal"):
+        d.nuclei_dast(cls, "juice", [JUICE_SEARCH])
     d.nikto("juice")
     d.nikto("webgoat")
-    d.zap_scan("juice")
 
-    # The held-out target (Mutillidae II): the same tools, plus sqlmap.
+    # The held-out target (Mutillidae II): the training tools, plus the
+    # held-out ones.
     d.sqlmap("mutillidae", MUT["sqli"])
     d.ghauri("mutillidae", MUT["sqli"])
     d.commix("mutillidae", MUT["exec"], data="target_host=example.org&dns-lookup-php-submit-button=Lookup+DNS")

@@ -1,15 +1,18 @@
 #!/bin/sh
 # Records attack and benign-baseline traffic in the isolated attack lab
 # (README.md): runs the driver (labs/attack/driver/drive.py) for a fixed
-# time, checks fail-open halfway through (failopen-check), then exports the
-# recorded events with `shriked events export`. The driver writes the
+# time, checks fail-open halfway through (failopen-check, its span excluded
+# from the labels), then exports the recorded events with `shriked events
+# export`. The driver writes the
 # ground-truth labels to OUT_DIR/ground-truth.jsonl; nothing about a label is
 # ever sent to nginx, so it cannot leak into a training feature.
 #
 # Usage (as root, after ./setup): ./record SECONDS OUT_DIR
 #
-# OUT_DIR receives ground-truth.jsonl, driver-stats.json, failopen.txt,
-# metrics-*.txt, images.txt and export/ (events.jsonl.gz and manifest.json).
+# OUT_DIR receives ground-truth.jsonl, excluded-windows.jsonl (the span of the
+# fail-open check, whose probes the adapter drops), driver-stats.json,
+# tool-logs/, failopen.txt, metrics-*.txt, images.txt and export/
+# (events.jsonl.gz and manifest.json).
 set -eu
 here="$(cd "$(dirname "$0")" && pwd -P)"
 dur="${1:?usage: record SECONDS OUT_DIR}"
@@ -20,6 +23,7 @@ case "$dur" in *[!0-9]* | '') echo "record: SECONDS must be a number" >&2; exit 
 [ -f /etc/attack-lab/installed ] || { echo "record: setup has not finished" >&2; exit 2; }
 mkdir -p "$out"
 cp "$LAB/images.txt" "$out/"
+: >"$out/excluded-windows.jsonl"
 
 metrics() { curl -s -m 5 http://127.0.0.1:7480/metrics | grep -E '^shrike_' >"$out/metrics-$1.txt" || true; }
 
@@ -41,8 +45,16 @@ at=$((dur / 2))
 [ $((at + 330)) -le "$dur" ] || at=$((dur - 330))
 [ "$at" -ge 60 ] || at=60
 sleep "$at"
+# The check's own probes (every host, once a second) fall inside driver
+# windows: record the check's span, with a margin, in excluded-windows.jsonl,
+# and the W10 adapter drops every event in it, whatever window it is in.
+ts() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }
+x0="$(ts)"
+sleep 1
 st=0
 "$here/failopen-check" "$out/failopen.txt" || st=$?
+sleep 2
+printf '{"reason": "failopen-check", "start": "%s", "end": "%s"}\n' "$x0" "$(ts)" >>"$out/excluded-windows.jsonl"
 wait "$driver" || echo "record: driver exited with $?" >&2
 tail -1 "$out/driver.log" 2>/dev/null || true
 metrics end

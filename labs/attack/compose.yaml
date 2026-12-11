@@ -1,8 +1,8 @@
 # Applications and tools of the isolated attack lab (README.md). Every image
-# is pinned by digest. `setup` does not pull them: the lab server has no
-# route to the internet, so the images are copied in from the bastion
-# (scripts/infra run attack) and loaded before this file is used. `setup`
-# records what is present in /srv/lab/images.txt.
+# is pinned by digest. `setup` pulls them and builds the sink and tool images
+# on the lab while its temporary route through the bastion is open, seals the
+# containers (DOCKER-USER) before the first one starts, and records what is
+# present in /srv/lab/images.txt; then it closes the route for good.
 #
 # Topology. One bridge `apps` (br-attack, 172.31.0.0/24) carries the
 # deliberately vulnerable applications, the generated sink, the attack-tool
@@ -113,9 +113,11 @@ services:
   # 8-class model even where an interactive tool is thin (XXE, SSTI, LDAP,
   # NoSQL, SSRF, which fold into `other_attack`). It is not a real
   # vulnerability: it parses the input enough that a request looks like the
-  # attack and answers 200, nothing more. Built from labs/attack/sink on the
-  # bastion (SINK_IMAGE); the two instances are the same image on two hosts,
-  # so the held-out instance shares no path with the training one.
+  # attack and answers 200, nothing more. Built from labs/attack/sink by
+  # `setup` (SINK_IMAGE). The two instances are the same image on two host
+  # names; they share every path, so after W10's deduplication the held-out
+  # instance adds little beyond the baseline and the XXE posts (Host is not a
+  # feature).
   sink:
     <<: *limits
     image: ${SINK_IMAGE:-shrike-attack-sink:local}

@@ -113,7 +113,7 @@ case_() {
 }
 
 {
-    echo "fail-open check, $(date -u +%Y-%m-%dT%H:%M:%SZ), personas running"
+    echo "fail-open check, $(date -u +%Y-%m-%dT%H:%M:%SZ), driver running (span excluded from the labels)"
     echo "shrike_timeout: nginx default (50 ms); shriked restart: Restart=on-failure, RestartSec=1s"
 } >"$report"
 

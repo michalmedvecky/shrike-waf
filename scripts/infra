@@ -249,6 +249,13 @@ write_ssh_config() {
         echo "  BatchMode yes"
         echo "  ConnectTimeout 10"
         echo "  ServerAliveInterval 30"
+        # Before any Include: ssh takes the first value, so a user's
+        # "ForwardAgent yes" can never hand the laptop's agent to the
+        # deliberately vulnerable lab or the bastion.
+        echo "  ForwardAgent no"
+        echo "  ForwardX11 no"
+        echo "  ClearAllForwardings yes"
+        echo "  PermitLocalCommand no"
         tf output -raw ssh_config
         echo "Match all"
         if [ -n "${SHRIKE_SSH_EXTRA_CONFIG:-}" ]; then
@@ -402,6 +409,9 @@ run_lab() {
 # interface. setup pulls the images through the bastion, then closes the
 # route and proves the lab has no egress; the driver runs the tools; the
 # events are exported and uploaded. Always destroyed (start_run's trap).
+# Turns the bastion's forwarding off for good (run as root on the bastion).
+nat_off='iptables -P FORWARD DROP; iptables -F FORWARD; iptables -t nat -F POSTROUTING; sysctl -qw net.ipv4.ip_forward=0; rm -f /etc/sysctl.d/90-shrike-nat.conf'
+
 run_attack() {
     debdir="${SHRIKE_DEB_DIR:-$root/target/deb}"
     secs="$(duration_s "$duration")" ||
@@ -425,9 +435,20 @@ run_attack() {
     host=shrike-lab
     wait_ready shrike-bastion
     wait_ready "$host"
+    # Dead-man: if the laptop sleeps or dies mid-run, both servers turn the
+    # bastion's NAT off and power off by themselves after the run's duration
+    # plus two hours. Powered-off servers still cost money until deleted:
+    # run `scripts/infra reap` after any interrupted run.
+    dead=$((secs + 7200))
+    rssh shrike-bastion "sudo systemd-run --quiet --unit=shrike-deadman --on-active=${dead}s /bin/sh -c '$nat_off; systemctl poweroff'"
+    rssh "$host" "sudo systemd-run --quiet --unit=shrike-deadman --on-active=${dead}s systemctl poweroff"
+    echo "== dead-man timers set: both servers power off in $((dead / 60)) minutes"
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
     local_dir="$root/target/infra/attack-$stamp"
     mkdir -p "$local_dir"
+    # Which lab made this run: the W10 adapter reads only runs listed in the
+    # manifest, and this records the code behind each.
+    git -C "$root" rev-parse HEAD >"$local_dir/lab-commit.txt"
     bastion_ip="$(server_field shrike-bastion private_ip)"
     echo "== copy the lab (committed files only, $(git -C "$root" rev-parse --short HEAD)) and the packages to $host"
     git -C "$root" archive --format=tar HEAD labs/attack |
@@ -437,9 +458,19 @@ run_attack() {
     echo "== setup (pull images, build tools, close egress, prove containment; about 15 minutes)"
     rssh "$host" "sudo ~/lab/labs/attack/setup ~/lab/debs $bastion_ip"
     echo "== turn off the bastion's NAT: the lab's route out is closed on both ends"
-    rssh shrike-bastion 'sudo iptables -t nat -F POSTROUTING && sudo sysctl -qw net.ipv4.ip_forward=0'
-    # After setup the lab must have no egress: prove it from the laptop too.
+    rssh shrike-bastion "sudo sh -c '$nat_off'"
+    # After setup the lab must have no egress: prove it from the laptop too,
+    # and that the bastion no longer forwards.
     isolation_check "$local_dir/isolation.txt"
+    # shellcheck disable=SC2016 # expands on the bastion
+    rssh shrike-bastion 'echo "bastion ip_forward: $(sysctl -n net.ipv4.ip_forward)"
+        echo "bastion masquerade rules: $(sudo iptables -t nat -S POSTROUTING | grep -c MASQUERADE)"
+        echo "bastion forward policy: $(sudo iptables -S FORWARD | sed -n "s/^-P FORWARD //p")"
+        echo "bastion sysctl.d nat file: $(ls /etc/sysctl.d/90-shrike-nat.conf 2>/dev/null | wc -l)"' >>"$local_dir/isolation.txt"
+    tail -n 4 "$local_dir/isolation.txt"
+    for want in "ip_forward: 0" "masquerade rules: 0" "forward policy: DROP" "sysctl.d nat file: 0"; do
+        grep -q "^bastion $want\$" "$local_dir/isolation.txt" || die "the bastion still forwards (bastion $want expected); stopping"
+    done
     echo "== record for $duration"
     st=0
     rssh "$host" "sudo ~/lab/labs/attack/record $secs /home/ops/recordings/attack-$stamp" || st=$?

@@ -30,7 +30,7 @@ SOURCE_REQUIRED = {
 }
 SOURCE_OPTIONAL = {
     "paths", "sha256", "generators", "targets", "inputs", "hosts",
-    "expected_requests", "storage", "max_age_days",
+    "expected_requests", "storage", "max_age_days", "runs",
 }
 GENERATOR_FIELDS = {"name", "origin", "pin", "licence", "licence_url"}
 TARGET_FIELDS = {"name", "origin", "pin", "licence"}
@@ -46,6 +46,8 @@ URL_RE = re.compile(r"^https?://[^\s]+$")
 DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
+# A recording run as scripts/infra stamps it: 20261211T090513Z.
+RUN_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
 HOST_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
 GITHUB_HOSTS = {"github.com", "www.github.com"}
 
@@ -164,6 +166,12 @@ def _shape_source(s, where, errors):
         and len(set(s["hosts"])) == len(s["hosts"])
     ):
         bad("hosts", "must be a non-empty list of distinct lowercase host names, such as wp.lab.test")
+    if "runs" in s and not (
+        isinstance(s["runs"], list) and s["runs"]
+        and all(isinstance(r, str) and RUN_RE.match(r) for r in s["runs"])
+        and len(set(s["runs"])) == len(s["runs"])
+    ):
+        bad("runs", "must be a non-empty list of distinct run stamps, such as 20261211T090513Z")
     if "expected_requests" in s and not (_is_int(s["expected_requests"]) and s["expected_requests"] >= 0):
         bad("expected_requests", "must be a whole number, at least 0")
     r = s.get("licence_review")
@@ -285,6 +293,8 @@ def _rules_source(s, by_name, where, errors):
     # Recordings of several applications, divided between sources by Host.
     if "hosts" in s and remote:
         add("hosts applies only to local sources recorded from several applications")
+    if "runs" in s and remote:
+        add("runs applies only to local sources recorded in runs (the attack lab)")
 
     # Volume planning for the benign test and validation sets (spec 10.3).
     if s["kind"] != "attack" and split != "none" and "expected_requests" not in s:

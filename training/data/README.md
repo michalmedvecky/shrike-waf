@@ -54,6 +54,7 @@ them.
 | `targets` | list, optional | The applications a local source was recorded against: `name`, `origin`, `pin`, `licence` each. Target licences are informational: only requests are recorded, responses are discarded. |
 | `inputs` | list, optional | For local sources built from other sources (hard negatives, typed text in scripted traffic): the names of the sources whose content they contain. Restrictions flow from inputs to the derived source (rules 15 to 19). |
 | `hosts` | list, optional | For local sources recorded from several applications at once (the benign lab): the `Host` values whose requests belong to this source, lowercase, without port. One recording can feed several sources this way, for example a held-out application in split `test` beside the training applications. A request's host is the host of an absolute-form target when there is one (as nginx does), else the value of its one `Host` header, lowercased, with the port and a trailing dot removed. Requests with no host, with more than one `Host` header, or whose host is in no source are not read. The pipeline implements this in one place (`adapters.host_of`, training/README.md). |
+| `runs` | list, optional | For local sources recorded in runs (the attack lab): the run stamps (`20261211T090513Z`) the adapter reads. A run that is not listed is never read, so a debugging run or one made with another driver cannot reach a dataset by being in the raw directory. |
 | `licence_review.outcome` | `cleared`, `eval_only`, `excluded`, `proposed` | The licence verdict. `cleared`: may be used for training. `eval_only`: may only be evaluated on. `excluded`: not used at all. `proposed`: not decided yet (waiting for team 2 or the product owner); treated at most like `eval_only`. |
 | `licence_review.notes` | text | Why: what the licence says, what was checked, what is uncertain. |
 | `licence_review.reviewed_at` | date | Day of the review, `YYYY-MM-DD`, quoted in YAML. |
@@ -120,7 +121,7 @@ Besides the schema (types, enums, required and unknown keys):
     model) carry over to anything derived from live traffic.
 20. `benign` and `mixed` sources that are read have `expected_requests`;
     `attack` sources do not.
-21. `hosts` only on local sources.
+21. `hosts` and `runs` only on local sources.
 22. A host belongs to at most one source, so a request of a held-out
     application cannot also be filed under a training source.
 23. Review outcome `proposed` requires split `test` or `none`: an
@@ -192,24 +193,26 @@ tool has one on each side:
 | `sqli` | ghauri, nuclei | sqlmap, ZAP |
 | `xss` | XSStrike, nuclei | dalfox, ZAP |
 | `cmdi` | commix, nuclei | ZAP |
-| `traversal` | nuclei | ZAP |
-| `ssti` | nuclei | tplmap, ZAP |
-| `xxe` | nuclei | ZAP |
-| `other_attack` | payload lists only (LDAP, SSI, NoSQL, format string, open redirect) | none |
+| `traversal` | nuclei, ffuf lists | ZAP |
+| `ssti` | nuclei | ZAP (tplmap/SSTImap if added) |
+| `xxe` | nuclei, scripted XXE posts | ZAP |
+| `other_attack` | payload lists (LDAP, SSI, NoSQL, format string, open redirect); nikto once the product owner decides on it | none |
 
-Held-out tools also run against Mutillidae II, which no training tool
-attacks, so a model cannot score well by recognising the target's paths. The
-training targets (DVWA, Juice Shop, WebGoat) also get scripted benign use in
-`benign-apps-train`, so their paths occur in both classes. W10 should still
-report detection on Mutillidae separately: the gap between that number and
-the number on the training targets measures how much the model leans on
-target context.
+In the attack lab ([Attack lab sources](#attack-lab-sources-22)) the
+held-out tools run only against the held-out target (Mutillidae II), and
+the adapter drops any window of a held-out tool from the train sources
+whatever its target (`adapters.HELD_OUT_TOOLS`), so the rule does not depend
+on the driver. nuclei's tag runs over `http/` use templates nobody has
+reviewed, so they count as a held-out tool (`nuclei-tags`) until they are.
+W10 should report detection on Mutillidae separately: the gap between that
+number and the number on the training targets measures how much the model
+leans on target context.
 
 Two caveats on the table. ghauri's templates follow sqlmap's (see the
-`lab-ghauri` notes), so the sqlmap hold-out measures a different tool with
+`attack-lab` notes), so the sqlmap hold-out measures a different tool with
 similar templates; ZAP is the cleaner held-out sqli tool. The nuclei
 templates derived from ZAP (SSTI) and sqlmap (time-based SQL injection) are
-left out of `lab-nuclei` for the same reason.
+excluded from the lab's nuclei runs (`-et`) for the same reason.
 
 Held-out evaluation rests on four things: the held-out tools and their own
 payload generators, the held-out target (Mutillidae II), the evasion subset
@@ -244,13 +247,28 @@ trained on:
 | `attack-lab-benign` | benign | auto | the training targets (baseline) |
 | `attack-lab-benign-test` | benign | test | the held-out targets (baseline) |
 
-This differs from the per-tool `lab-*` entries, which hold out by tool and
-have no adapter yet. Both are expressible from the same recording, because
-the ground truth keeps the tool as well as the target; which scheme the
-public model uses is the team-2 lead's decision (dev-docs/attack-lab/,
-issue #22). Training on the tool recordings is a product-owner decision
-(decision 0006 rule 4), so the attack sources are a PROPOSAL; sqlmap is run
-only against the held-out targets, never into training.
+The hold-out by application is the lead decision on #107; it replaced the
+per-tool `lab-*` placeholders, and the held-out tools stay held out inside
+it (see above). The ground truth keeps the tool, so detection can be
+reported per tool and per target. The product owner allowed training on
+the recordings of commix, XSStrike, SSTImap and ghauri on 2026-12-11
+(decision 0006 rule 4; sqlmap evaluation only). nikto was not part of that
+decision: its windows are kept out of the train sources
+(`adapters.PENDING_TOOLS`) until the product owner answers, a PROPOSAL.
+
+The adapter reads only the runs a source lists in `runs`, and each run must
+carry its `lab-commit.txt` (the lab commit that made it) and
+`excluded-windows.jsonl`. It labels an event by the window that covers its
+capture time and has its Host; events in an excluded window (the fail-open
+check), in no window, or for another host (a scanner probing virtual hosts)
+are counted and dropped, and more than 1 % of events in no window fails the
+run. It replaces every `User-Agent` value with an ordinary browser string
+chosen by a hash of the event id: in the lab the header names the tool or
+the baseline's one browser, a proxy for the label. Record ids carry the tool
+(`<source>/<run>/<tool>/<event>`) so `split` can cap rows per tool and class
+(lead decision on #107). Attack-labelled requests in which the prefilter
+flags no field are not trained (lead decision on #107; `extract` and
+`evaluate`, team 2).
 
 ## Volume
 

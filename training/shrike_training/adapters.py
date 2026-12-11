@@ -207,11 +207,50 @@ def _epoch(ts):
     return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
 
 
-def load_ground_truth(path):
-    """The driver's windows (labs/attack/driver/drive.py), sorted by start,
-    as (start, end, record). Raises if any two windows overlap: the driver
-    runs strictly sequentially, so overlap means a corrupt sidecar and the
-    label of an event in the overlap would be ambiguous."""
+# Tools the attack-lab driver runs (labs/attack/driver/drive.py). Training
+# tools may feed the train sources; held-out tools never do, whatever target
+# they were run against (decision 0006 rules 4 and 7, data README "Held-out
+# tools and families"): sqlmap is evaluation only, ZAP and dalfox are the
+# held-out tools of their classes, tplmap/SSTImap would be the held-out SSTI
+# tools, and nuclei's tag runs over http/ use templates nobody has reviewed.
+# A window of any other tool is refused, so a new tool needs a decision here.
+# The product owner allowed training on the recordings of commix, XSStrike,
+# SSTImap and ghauri on 2026-12-11 (decision 0006, Consequences).
+# Tools whose recordings wait for a product-owner decision under decision
+# 0006 rule 4 (nikto, GPL-2.0, was not part of the 2026-12-11 decision): kept
+# out of the train sources like a held-out tool until it is made.
+TRAIN_TOOLS = frozenset({"baseline", "ffuf", "payload-xxe", "ghauri", "commix", "xsstrike", "nuclei"})
+PENDING_TOOLS = frozenset({"nikto"})
+HELD_OUT_TOOLS = frozenset({"sqlmap", "dalfox", "zap", "tplmap", "sstimap", "nuclei-tags"})
+
+# More events than this share outside every window (and outside the excluded
+# windows) means a broken sidecar or a clock problem, not lab noise.
+MAX_UNLABELLED_SHARE = 0.01
+
+# What the lab's User-Agent values are replaced with: ordinary browser
+# strings, one chosen per event by a hash of its id. In the lab the header
+# names the tool (ffuf, nikto, sqlmap...) or the baseline's one browser, a
+# proxy for the label; dropping it instead would make "no User-Agent" the
+# proxy, since every other source has one.
+LAB_USER_AGENTS = (
+    b"Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0",
+    b"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    b"Mozilla/5.0 (Macintosh; Intel Mac OS X 14_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+    b"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+    b"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    b"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1",
+)
+
+
+def lab_user_agent(event_id):
+    """The browser User-Agent that replaces a lab event's own (LAB_USER_AGENTS)."""
+    d = hashlib.sha256(str(event_id).encode()).digest()
+    return LAB_USER_AGENTS[d[0] % len(LAB_USER_AGENTS)]
+
+
+def _windows(path, required):
+    """Lines of a window sidecar as (start, end, record), sorted; `required`
+    are the keys each record must carry."""
     import json as _json
     wins = []
     with open(path, encoding="utf-8") as f:
@@ -222,15 +261,39 @@ def load_ground_truth(path):
             try:
                 w = _json.loads(line)
                 start, end = _epoch(w["start"]), _epoch(w["end"])
-                _ = (w["tool"], w["intended_class"], w["target"], w["split_target"], w["kind"])
+                _ = tuple(w[k] for k in required)
             except (ValueError, KeyError, TypeError) as e:
                 raise SourceError(f"{path}: window on line {n} is malformed: {e}") from None
+            if end < start:
+                raise SourceError(f"{path}: window on line {n} ends before it starts")
             wins.append((start, end, w))
-    wins.sort()
+    wins.sort(key=lambda x: (x[0], x[1]))
+    return wins
+
+
+def load_ground_truth(path):
+    """The driver's windows (labs/attack/driver/drive.py), sorted by start,
+    as (start, end, record). Raises if any two windows overlap: the driver
+    runs strictly sequentially, so overlap means a corrupt sidecar and the
+    label of an event in the overlap would be ambiguous. Windows may touch
+    (one's start equal to the previous one's end); an event at that instant
+    belongs to the later window. Raises on a tool that is neither a training
+    nor a held-out tool."""
+    wins = _windows(path, ("tool", "intended_class", "target", "host", "split_target", "kind"))
     for (_, e0, _w0), (s1, _, _w1) in zip(wins, wins[1:]):
         if s1 < e0:
             raise SourceError(f"{path}: ground-truth windows overlap; the driver must run sequentially")
+    for _, _, w in wins:
+        if w["tool"] not in TRAIN_TOOLS | PENDING_TOOLS | HELD_OUT_TOOLS:
+            raise SourceError(f"{path}: tool {w['tool']!r} is neither a training, a pending nor a held-out tool "
+                              "(adapters.TRAIN_TOOLS, PENDING_TOOLS, HELD_OUT_TOOLS)")
     return wins
+
+
+def _in_any(wins, starts, t):
+    import bisect
+    i = bisect.bisect_right(starts, t) - 1
+    return i if 0 <= i < len(wins) and wins[i][0] <= t <= wins[i][1] else None
 
 
 class AttackLabExport:
@@ -238,12 +301,21 @@ class AttackLabExport:
     ground-truth sidecar, one run each.
 
     Layout under the raw directory, as object storage holds it:
-    `recordings/attack/<run>/export/` is the C7 export; `ground-truth.jsonl`
-    beside it maps the driver runs to labels (labs/attack/README.md). An
-    event belongs to the run (window) whose [start, end] covers its `time`;
-    its label is that run's `intended_class` (attack) or `benign` (the
-    baseline hard negatives). Events in no window (fail-open probes, setup
-    noise) are counted, not read.
+    `recordings/attack/<run>/` holds `export/` (the C7 export),
+    `ground-truth.jsonl` (the driver's windows: tool, class, target, host),
+    `excluded-windows.jsonl` (when the lab sent traffic of its own, the
+    fail-open check; its events are dropped) and `lab-commit.txt` (the commit
+    of the lab that made the run). Only the runs the source lists in `runs`
+    are read, so a run made with another driver is never ingested by
+    accident; each must carry all four.
+
+    An event belongs to the window whose [start, end] covers its `time` AND
+    whose host is the event's host; its label is that window's
+    `intended_class` (attack) or `benign` (the baseline hard negatives).
+    Events in an excluded window, in no window, or for another host (a
+    scanner probing virtual hosts) are counted, not read. More than 1 % of
+    events in no window fails the run: a broken sidecar or clock would
+    otherwise drop everything quietly.
 
     One recording feeds four sources, held out by target application so a
     test target is never trained on:
@@ -253,12 +325,17 @@ class AttackLabExport:
         attack-lab-benign      benign baseline, training targets  (auto)
         attack-lab-benign-test benign baseline, held-out targets  (test)
 
-    Each instance reads only the (kind, split_target) pair it is registered
-    for. The label is recorded entirely outside the request (the sidecar), so
-    it never reaches a model feature. Client and peer addresses are never
-    copied into records (the lab is synthetic and they are not a feature);
-    the record's group is `<run>/<target>`, so the split keeps one target's
-    requests together.
+    Held-out tools (HELD_OUT_TOOLS) never reach a train source, whatever
+    target they ran against, nor do tools still waiting for a decision under
+    decision 0006 rule 4 (PENDING_TOOLS). The label is recorded entirely outside the
+    request (the sidecar). Every User-Agent value is replaced by an ordinary
+    browser string chosen by a hash of the event id (LAB_USER_AGENTS): in the
+    lab it names the tool (ffuf, nikto, sqlmap...) or the baseline's one
+    browser, a proxy for the label rather than a property of the attack.
+    Client and peer addresses are never copied (the lab is synthetic and they
+    are not a feature). The record's group is `<run>/<target>`, so the split
+    keeps one target's requests together; its id carries the tool
+    (`<source>/<run>/<tool>/<event>`), for a cap per tool and class.
     """
 
     location = ("recordings", "attack")
@@ -266,6 +343,8 @@ class AttackLabExport:
     FORMAT_VERSIONS = (1,)
     EXPORT_DIR = "export"
     GROUND_TRUTH = "ground-truth.jsonl"
+    EXCLUDED = "excluded-windows.jsonl"
+    COMMIT = "lab-commit.txt"
 
     def __init__(self, kind, split_target):
         self.want_kind = kind              # "attack" or "benign"
@@ -275,31 +354,49 @@ class AttackLabExport:
         want = "benign" if self.want_kind == "benign" else "attack"
         if source["kind"] != want:
             raise SourceError(f"{source['name']}: expected a {want} source, not {source['kind']}")
+        listed = source.get("runs")
+        if not listed:
+            raise SourceError(f"{source['name']}: lists no runs; an attack-lab source reads only the runs it lists")
         base = raw.joinpath(*self.location)
         if not base.is_dir():
             raise SourceError(f"{base} is missing: copy the attack-lab captures from object storage there")
-        runs = sorted(p for p in base.iterdir() if p.is_dir())
-        if not runs:
-            raise SourceError(f"{base} holds no runs")
+        present = {p.name for p in base.iterdir() if p.is_dir()}
+        missing = [r for r in listed if r not in present]
+        if missing:
+            raise SourceError(f"{base}: listed runs missing: {', '.join(missing)}")
+        report["unlisted_runs"] = sorted(present - set(listed))
         report["runs"] = {}
         report["exports"] = {}
-        for run in runs:
-            yield from self._read_run(source, run, report["runs"].setdefault(run.name, {}), report["exports"])
+        for name in listed:
+            yield from self._read_run(source, base / name, report["runs"].setdefault(name, {}), report["exports"])
 
     def _read_run(self, source, run, rep, exports):
-        import bisect
         export = run / self.EXPORT_DIR
         meta = _check_unredacted_export(export)
-        gt_path = run / self.GROUND_TRUTH
-        if not gt_path.is_file():
-            raise SourceError(f"{gt_path} is missing: an attack-lab run without its ground truth cannot be labelled")
-        wins = load_ground_truth(gt_path)
+        data = export / meta["data"]["file"]
+        if data.parent != export or not data.is_file():
+            raise SourceError(f"{export}: data file {meta['data']['file']!r} is missing")
+        digest = sha256_file(data)
+        if digest != meta["data"]["sha256"]:
+            raise SourceError(f"{data}: sha256 {digest} does not match the export manifest's {meta['data']['sha256']}")
+        for name in (self.GROUND_TRUTH, self.EXCLUDED, self.COMMIT):
+            if not (run / name).is_file():
+                raise SourceError(f"{run / name} is missing: an attack-lab run needs its ground truth, its "
+                                  "excluded windows and its lab commit")
+        commit = (run / self.COMMIT).read_text(encoding="utf-8").strip()
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise SourceError(f"{run / self.COMMIT}: not a commit id")
+        wins = load_ground_truth(run / self.GROUND_TRUTH)
         starts = [w[0] for w in wins]
+        excl = _windows(run / self.EXCLUDED, ("reason",))
+        excl_starts = [w[0] for w in excl]
         exports[run.name] = {"sha256": meta["data"]["sha256"], "event_count": meta["event_count"],
-                             "instance": meta.get("instance"), "windows": len(wins)}
+                             "instance": meta.get("instance"), "windows": len(wins),
+                             "excluded_windows": len(excl), "lab_commit": commit}
         placeholder = meta["redaction"]["placeholder"]
-        rep.update(events=0, read=0, unlabelled=0, other_kind=0, other_split=0)
-        with gzip.open(export / meta["data"]["file"], "rt", encoding="utf-8", newline="\n") as f:
+        rep.update(events=0, read=0, unlabelled=0, excluded=0, host_mismatch=0, other_kind=0,
+                   other_split=0, held_out_tool=0, pending_tool=0, user_agent_replaced=0)
+        with gzip.open(data, "rt", encoding="utf-8", newline="\n") as f:
             for n, line in enumerate(f, 1):
                 rep["events"] += 1
                 try:
@@ -309,12 +406,19 @@ class AttackLabExport:
                     target_b = records.get_bytes(ev, "target")
                     headers = [(records.get_bytes(h, "name"), _header_value(h, placeholder)) for h in ev["headers"]]
                     body, state = _body(ev)
+                    host = host_of(target_b, headers)
                 except (json.JSONDecodeError, KeyError, TypeError, ValueError, records.RecordError) as e:
                     raise SourceError(f"{run}: event on line {n} is malformed: {e}") from None
-                i = bisect.bisect_right(starts, t) - 1
-                w = wins[i][2] if 0 <= i < len(wins) and wins[i][0] <= t <= wins[i][1] else None
-                if w is None:
+                if _in_any(excl, excl_starts, t) is not None:
+                    rep["excluded"] += 1
+                    continue
+                i = _in_any(wins, starts, t)
+                if i is None:
                     rep["unlabelled"] += 1
+                    continue
+                w = wins[i][2]
+                if host != w["host"]:
+                    rep["host_mismatch"] += 1
                     continue
                 if w["kind"] != self.want_kind:
                     rep["other_kind"] += 1
@@ -322,22 +426,34 @@ class AttackLabExport:
                 if w["split_target"] != self.want_split:
                     rep["other_split"] += 1
                     continue
+                if self.want_split == "train" and w["tool"] in HELD_OUT_TOOLS:
+                    rep["held_out_tool"] += 1
+                    continue
+                if self.want_split == "train" and w["tool"] in PENDING_TOOLS:
+                    rep["pending_tool"] += 1
+                    continue
+                ua = lab_user_agent(ev["id"])
+                kept = [(k, ua if k.lower() == b"user-agent" else v) for k, v in headers]
+                rep["user_agent_replaced"] += sum(k.lower() == b"user-agent" for k, _ in headers)
                 label = "benign" if self.want_kind == "benign" else w["intended_class"]
                 rep["read"] += 1
                 yield records.request_record(
-                    id=f"{source['name']}/{run.name}/{ev['id']}",
+                    id=f"{source['name']}/{run.name}/{w['tool']}/{ev['id']}",
                     source=source["name"],
                     licence=source["licence"],
                     label=label,
                     group=f"{run.name}/{w['target']}",
                     method=method,
                     target=target_b,
-                    headers=headers,
+                    headers=kept,
                     body=body,
                     body_state=state,
                 )
         if rep["events"] != meta["event_count"]:
             raise SourceError(f"{run}: {rep['events']} events, the export manifest says {meta['event_count']}")
+        if rep["events"] and rep["unlabelled"] > MAX_UNLABELLED_SHARE * rep["events"]:
+            raise SourceError(f"{run}: {rep['unlabelled']} of {rep['events']} events are in no window "
+                              f"(more than {MAX_UNLABELLED_SHARE:.0%}): check the sidecar and the clocks")
 
 
 def _check_unredacted_export(export):

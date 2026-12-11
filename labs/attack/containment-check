@@ -1,68 +1,101 @@
 #!/bin/sh
 # Proves the attack lab has no egress (README.md "Containment"). Run as root
-# by `setup` once the route is closed, and by hand at any time:
+# by `setup` once the route is closed, by `record` before any traffic, and by
+# hand at any time:
 #   sudo /usr/local/sbin/attack-lab-containment-check
 # Exits 0 only if every check passes. An exit code alone cannot tell
-# "blocked" from "the probe failed for another reason", so a positive control
-# must succeed first (the tool container reaches nginx on the lab network);
-# then every probe that must be blocked has to fail, from inside a container
-# and from the host.
+# "blocked" from "the probe failed for another reason", so each kind of probe
+# has a positive control that must succeed first, on the lab network; then
+# every probe that must be blocked has to fail, from inside both tool
+# containers (Alpine and the Debian-based ZAP image) and from the host.
 set -eu
 GW=172.31.0.1
+SINK=172.31.0.14            # a container on the lab bridge (compose.yaml)
+PROBE=/usr/local/lib/attack-lab/probe.py
 project="${ATTACK_PROJECT:-lab}"
+# The bastion's private address, written by setup: a private destination the
+# host may reach (OUTPUT allows NTP to it) but no container may.
+bastion="$(cat /etc/attack-lab/bastion 2>/dev/null || true)"
 
 fail() { echo "containment: FAIL: $*" >&2; exit 1; }
 ok() { echo "containment: ok: $*"; }
 
+docker ps -q >/dev/null 2>&1 || fail "docker is not running, so the containers cannot be probed"
+[ -f "$PROBE" ] || fail "$PROBE is missing"
+[ -n "$bastion" ] || fail "/etc/attack-lab/bastion is missing"
+
 container() {
     docker ps -q -f "label=com.docker.compose.project=$project" -f "label=com.docker.compose.service=$1" | head -n 1
 }
+# in CID [-u USER] KIND ARGS: runs probe.py in a container; its exit code.
+in_() {
+    cid=$1; shift
+    user=""
+    [ "$1" != -u ] || { user="-u $2"; shift 2; }
+    # shellcheck disable=SC2086 # $user is empty or two words
+    docker exec -i $user "$cid" python3 - "$@" <"$PROBE" >/dev/null 2>&1
+}
+# must_fail WHERE CID [-u USER] KIND ARGS
+must_fail() {
+    where=$1; shift
+    st=0; in_ "$@" || st=$?
+    case "$st" in
+        0) fail "$where reached: $*" ;;
+        2) fail "$where could not run the probe: $* (no permission?)" ;;
+    esac
+}
 
-probe="$(container tools)"
-[ -n "$probe" ] || fail "the tools container (the probe) is not running"
+for svc in tools zap; do
+    cid="$(container "$svc")"
+    [ -n "$cid" ] || fail "the $svc container (a probe) is not running"
 
-# 1. Positive control: the probe reaches the recorded entry point (nginx) and
-#    an application through it. If this failed, the probes below would prove
-#    nothing.
-docker exec "$probe" sh -lc "curl -s -o /dev/null -m 5 -H 'Host: sink.lab.test' http://$GW/" ||
-    fail "positive control: the tools container cannot reach nginx at $GW; the probes below would prove nothing"
-ok "positive control (tools container reaches nginx on the lab network)"
+    # Positive controls: TCP to nginx and an ICMP echo to another container,
+    # both on the lab bridge. If these failed, the probes below would prove
+    # nothing.
+    in_ "$cid" tcp "$GW" 80 || fail "positive control: $svc cannot reach nginx at $GW:80"
+    in_ "$cid" -u 0 icmp "$SINK" || fail "positive control: $svc cannot ping $SINK on the lab bridge"
+    ok "positive controls from $svc (TCP to nginx, ICMP on the bridge)"
 
-# 2. From inside the tools container: the internet, the metadata service and
-#    DNS must all be unreachable.
-for url in http://1.1.1.1/ http://169.254.169.254/hetzner/v1/metadata http://93.184.216.34/; do
-    if docker exec "$probe" sh -lc "curl -s -o /dev/null -m 5 '$url'" 2>/dev/null; then
-        fail "a container reached $url"
+    # The internet (TCP, ICMP, raw UDP DNS to Hetzner's resolver, IPv6), the
+    # metadata service, the bastion's private address and the daemon's admin
+    # API (localhost only) must all be unreachable.
+    for dst in 1.1.1.1:80 93.184.216.34:80 169.254.169.254:80 "$bastion":22 "$GW":7480 "$GW":22; do
+        must_fail "$svc" "$cid" tcp "${dst%:*}" "${dst##*:}"
+    done
+    must_fail "$svc" "$cid" -u 0 icmp 1.1.1.1
+    must_fail "$svc" "$cid" -u 0 icmp "$bastion"
+    must_fail "$svc" "$cid" dns 185.12.64.1
+    st=0; in_ "$cid" tcp 2606:4700:4700::1111 80 || st=$?
+    [ "$st" != 0 ] || fail "$svc reached the internet over IPv6"
+    if docker exec "$cid" sh -c "getent hosts example.com" >/dev/null 2>&1; then
+        fail "$svc resolved example.com"
     fi
+    ok "$svc cannot reach the internet (TCP, ICMP, UDP DNS, IPv6), the metadata service, the bastion, the host's sshd or the admin API, nor resolve names"
 done
-ok "container cannot reach the internet or the metadata service"
-if docker exec "$probe" sh -lc "getent hosts example.com || nslookup example.com" >/dev/null 2>&1; then
-    fail "a container resolved example.com"
-fi
-ok "container cannot resolve DNS names"
 
-# 3. From the host: no default route, an empty resolver, and the internet and
-#    the metadata service unreachable.
+# From the host: no default route, an empty resolver, and the internet and
+# the metadata service unreachable.
 if ip route show default | grep -q .; then
     fail "the host still has a default route: $(ip route show default)"
+fi
+if ip -6 route show default 2>/dev/null | grep -q .; then
+    fail "the host still has an IPv6 default route: $(ip -6 route show default)"
 fi
 ok "host has no default route"
 if grep -qE '^nameserver' /etc/resolv.conf 2>/dev/null; then
     fail "the host still has a resolver configured (/etc/resolv.conf)"
 fi
 ok "host has no resolver"
-for url in http://1.1.1.1/ http://169.254.169.254/hetzner/v1/metadata; do
-    if curl -s -o /dev/null -m 5 "$url" 2>/dev/null; then
-        fail "the host reached $url"
-    fi
+for dst in 1.1.1.1:80 169.254.169.254:80 2606:4700:4700::1111:80 "$bastion":22; do
+    st=0; python3 "$PROBE" tcp "${dst%:*}" "${dst##*:}" || st=$?
+    [ "$st" != 0 ] || fail "the host reached $dst"
 done
-ok "host cannot reach the internet or the metadata service"
-
-# 4. The daemon's admin API and metrics are localhost only, so a container
-#    cannot reach them (they are not on the lab bridge).
-if docker exec "$probe" sh -lc "curl -s -o /dev/null -m 5 http://$GW:7480/metrics" 2>/dev/null; then
-    fail "a container reached the daemon admin API at $GW:7480"
-fi
-ok "container cannot reach the daemon admin API"
+for k in "icmp 1.1.1.1" "dns 185.12.64.1"; do
+    st=0
+    # shellcheck disable=SC2086 # two words
+    python3 "$PROBE" $k || st=$?
+    [ "$st" != 0 ] || fail "the host reached: $k"
+done
+ok "host cannot reach the internet (TCP, ICMP, UDP DNS, IPv6), the metadata service or the bastion's sshd"
 
 echo "containment: all checks passed"

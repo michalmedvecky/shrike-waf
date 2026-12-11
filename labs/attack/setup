@@ -23,7 +23,6 @@ here="$(cd "$(dirname "$0")" && pwd -P)"
 debs="$(cd "${1:?usage: setup DEB_DIR BASTION_IP}" && pwd -P)"
 bastion="${2:?usage: setup DEB_DIR BASTION_IP}"
 LAB=/srv/lab
-PRIVATE=10.68.0.0/16            # the run's private network (infra/hetzner)
 APP_HOSTS="dvwa juice webgoat mutillidae sink sink-test"
 export DEBIAN_FRONTEND=noninteractive
 
@@ -69,37 +68,62 @@ open_egress() {
     ip route replace default via "$gw"
     printf 'nameserver 185.12.64.1\nnameserver 185.12.64.2\n' >/etc/resolv.conf
 }
-close_egress() {
-    while ip route del default 2>/dev/null; do :; done
-    # Hetzner also routes the metadata service through the private gateway.
-    while ip route del 169.254.169.254 2>/dev/null; do :; done
-    printf '# No resolver after setup (README.md "Containment").\n' >/etc/resolv.conf
+# Seals the containers before the first one starts: nothing they start may be
+# forwarded anywhere but their own bridge, and of the host they may reach
+# only nginx (tcp/80 on the bridge gateway). Docker's own FORWARD rules
+# accept container traffic before anything appended to FORWARD, so this goes
+# into DOCKER-USER, which Docker evaluates first and never rewrites. Image
+# pulls and builds are done by dockerd on the host (OUTPUT), so they are not
+# affected; builds are finished before this runs.
+seal_containers() {
     for ipt in iptables ip6tables; do
         command -v "$ipt" >/dev/null || continue
-        # Host: allow loopback, established replies and the private subnet;
-        # drop everything else it tries to start (internet, 169.254.0.0/16).
-        $ipt -C OUTPUT -o lo -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -o lo -j ACCEPT
-        $ipt -C OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null ||
-            $ipt -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-        if [ "$ipt" = iptables ]; then
-            $ipt -C OUTPUT -d "$PRIVATE" -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -d "$PRIVATE" -j ACCEPT
-            $ipt -C OUTPUT -d 172.31.0.0/23 -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -d 172.31.0.0/23 -j ACCEPT
-        fi
-        # Containers may talk to each other on their own bridge and to the
-        # host's nginx (INPUT, not forwarded), but nothing they start may be
-        # forwarded anywhere else. Docker's own FORWARD rules accept container
-        # traffic before anything appended to FORWARD, so this goes into
-        # DOCKER-USER, which Docker evaluates first and never rewrites.
         $ipt -N DOCKER-USER 2>/dev/null || true
         $ipt -F DOCKER-USER
         $ipt -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
         $ipt -A DOCKER-USER -i br-attack -o br-attack -j RETURN
         $ipt -A DOCKER-USER -i br-attack-db -o br-attack-db -j RETURN
-        for br in br-attack br-attack-db docker0; do
-            $ipt -A DOCKER-USER -i "$br" -j DROP
-        done
+        # Every Docker bridge, including one a future service would get
+        # without an explicit network (br-<hash>), and the default bridge.
+        $ipt -A DOCKER-USER -i br+ -j DROP
+        $ipt -A DOCKER-USER -i docker0 -j DROP
         $ipt -A DOCKER-USER -j RETURN
         $ipt -C FORWARD -j DOCKER-USER 2>/dev/null || $ipt -I FORWARD 1 -j DOCKER-USER
+        # The host from a container: replies, and nginx on the gateway.
+        $ipt -N LAB-IN 2>/dev/null || true
+        $ipt -F LAB-IN
+        $ipt -A LAB-IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        [ "$ipt" != iptables ] || $ipt -A LAB-IN -i br-attack -d 172.31.0.1 -p tcp --dport 80 -j ACCEPT
+        $ipt -A LAB-IN -j DROP
+        for br in br+ docker0; do
+            $ipt -C INPUT -i "$br" -j LAB-IN 2>/dev/null || $ipt -I INPUT 1 -i "$br" -j LAB-IN
+        done
+    done
+}
+# Closing is defence in depth around removing the default route: it also
+# drops anything the host itself would start towards the internet, the
+# link-local metadata service or the private network (NTP to the bastion
+# excepted), and seals the containers again.
+close_egress() {
+    while ip route del default 2>/dev/null; do :; done
+    while ip -6 route del default 2>/dev/null; do :; done
+    # Hetzner also routes the metadata service through the private gateway.
+    while ip route del 169.254.169.254 2>/dev/null; do :; done
+    printf '# No resolver after setup (README.md "Containment").\n' >/etc/resolv.conf
+    seal_containers
+    for ipt in iptables ip6tables; do
+        command -v "$ipt" >/dev/null || continue
+        # Host: allow loopback, established replies (the operator's SSH via
+        # the bastion is inbound), NTP to the bastion and the lab bridges;
+        # drop everything else it tries to start.
+        $ipt -C OUTPUT -o lo -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -o lo -j ACCEPT
+        $ipt -C OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null ||
+            $ipt -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        if [ "$ipt" = iptables ]; then
+            $ipt -C OUTPUT -d "$bastion" -p udp --dport 123 -j ACCEPT 2>/dev/null ||
+                $ipt -A OUTPUT -d "$bastion" -p udp --dport 123 -j ACCEPT
+            $ipt -C OUTPUT -d 172.31.0.0/23 -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -d 172.31.0.0/23 -j ACCEPT
+        fi
         $ipt -C OUTPUT -j DROP 2>/dev/null || $ipt -A OUTPUT -j DROP
     done
 }
@@ -157,7 +181,10 @@ until dc pull -q dvwa dvwa-db juice webgoat mutillidae mutillidae-db mutillidae-
     sleep 10
 done
 dc --profile tools pull -q zap
-docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort >"$LAB/images.txt"
+docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}} {{.ID}}' | sort >"$LAB/images.txt"
+
+log "seal the containers (DOCKER-USER) before the first one starts"
+seal_containers
 
 log "start the applications and the tools"
 dc up -d dvwa dvwa-db juice webgoat mutillidae mutillidae-db mutillidae-ldap sink sink-test
@@ -248,6 +275,9 @@ log "close the route to the internet (nothing from here on reaches it)"
 close_egress
 
 log "containment-check (positive control, then probes that must all fail)"
+mkdir -p /etc/attack-lab /usr/local/lib/attack-lab
+echo "$bastion" >/etc/attack-lab/bastion
+install -m 644 "$here/probe.py" /usr/local/lib/attack-lab/probe.py
 install -m 755 "$here/containment-check" /usr/local/sbin/attack-lab-containment-check
 /usr/local/sbin/attack-lab-containment-check
 

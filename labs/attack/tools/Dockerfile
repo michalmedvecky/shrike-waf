@@ -4,20 +4,25 @@
 # baked in here: the tools themselves, nuclei's templates and the payload
 # lists, all pinned, so the lab runs fully offline.
 #
-# Every source is pinned: Go tools by release version and sha256, the Python
-# and Perl tools by the exact commit the data manifest records
-# (training/data/manifest.yaml, the lab-* sources), the templates and payload
-# lists by commit. The build verifies each checkout against its pin, so a
+# Every source is pinned except the Alpine packages: Go tools by release
+# version and sha256, the Python packages by version and sha256
+# (requirements.txt), the Python and Perl tools by the exact commit the data
+# manifest records (training/data/manifest.yaml, attack-lab and
+# attack-lab-test), the templates and payload lists by commit. The build verifies each checkout against its pin, so a
 # moved tag cannot change what is installed. amd64 only (the lab is a Hetzner
 # x86 server).
 FROM docker.io/library/python:3.12-alpine3.21@sha256:d4f9227f21409479c7fe92288f2e40b1a56ae591c8ad3b5446dfeaef90f67857
 
 SHELL ["/bin/sh", "-euc"]
 
-RUN apk add --no-cache git perl perl-net-ssleay curl unzip ca-certificates \
+# Alpine packages come from its signed repository, unpinned. coreutils for
+# GNU timeout, which kills the tool's whole process group (BusyBox's kills
+# only its direct child).
+COPY requirements.txt /tmp/requirements.txt
+RUN apk add --no-cache git perl perl-net-ssleay curl unzip ca-certificates coreutils \
     && python3 -m pip install --no-cache-dir --break-system-packages \
-        requests==2.32.3 tld==0.13 fuzzywuzzy==0.18.0 colorama==0.4.6 \
-        chardet==5.2.0 tldextract==5.1.3 ua_generator==2.0.5
+        --require-hashes --only-binary=:all: -r /tmp/requirements.txt \
+    && rm /tmp/requirements.txt
 
 # --- Go tools: release binaries pinned by sha256 (amd64). -------------------
 # Archives are unpacked into a scratch directory and the binary is found by

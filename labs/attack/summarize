@@ -4,14 +4,17 @@
 Usage: summarize RECORDING_DIR > summary.md
 
 RECORDING_DIR is what `record` wrote (export/, ground-truth.jsonl,
-driver-stats.json, failopen.txt, containment.txt, metrics-end.txt,
-images.txt). The summary holds counts and distributions only: no target,
+excluded-windows.jsonl, driver-stats.json, failopen.txt, containment.txt,
+metrics-end.txt, images.txt). The summary holds counts and distributions only: no target,
 header value or body content, so it is safe to commit (dev-docs/attack-lab/).
 
-The ground truth is matched to the export exactly as the W10 ingest adapter
-does: an event belongs to the driver run (window) whose [start, end] covers
-its `time` (C7). Events in no window (the fail-open probes, setup noise) are
-counted as unlabelled and are not read by the pipeline.
+The ground truth is matched to the export as the W10 ingest adapter
+(AttackLabExport) does: an event in an excluded window (the fail-open check)
+is dropped; otherwise it belongs to the driver run (window) whose [start,
+end] covers its `time` (C7) and whose host is the event's Host. Events in no
+window, or for another host, are counted and not read by the pipeline. (The
+adapter also keeps held-out and pending tools out of the train sources;
+the "per split and tool" table shows what that leaves.)
 """
 
 import collections
@@ -62,6 +65,12 @@ def match(wins, t):
     return None
 
 
+def host(ev):
+    h = header(ev, "host").strip().lower()
+    h = h[: h.find("]") + 1] if h.startswith("[") else h.rsplit(":", 1)[0] if ":" in h else h
+    return h.rstrip(".") or "(none)"
+
+
 def main():
     root = sys.argv[1]
     exp = os.path.join(root, "export")
@@ -69,8 +78,11 @@ def main():
         manifest = json.load(f)
     data = os.path.join(exp, manifest["data"]["file"])
     wins = load_windows(os.path.join(root, "ground-truth.jsonl"))
+    xpath = os.path.join(root, "excluded-windows.jsonl")
+    excl = load_windows(xpath) if os.path.exists(xpath) else []
 
-    total = labelled = 0
+    total = labelled = excluded = mismatch = 0
+    split_tool = collections.Counter()
     per_class = collections.Counter()
     per_tool = collections.Counter()
     per_target = collections.Counter()
@@ -84,12 +96,21 @@ def main():
         ev = json.loads(line)
         total += 1
         methods[ev.get("method", "(binary)")] += 1
-        per_host[header(ev, "host").split(":")[0] or "(none)"] += 1
-        w = match(wins, epoch(ev["time"])) if wins else None
+        h = host(ev)
+        per_host[h] += 1
+        t = epoch(ev["time"])
+        if excl and match(excl, t) is not None:
+            excluded += 1
+            continue
+        w = match(wins, t) if wins else None
         if w is None:
-            unlabelled_hosts[header(ev, "host").split(":")[0] or "(none)"] += 1
+            unlabelled_hosts[h] += 1
+            continue
+        if w.get("host") != h:
+            mismatch += 1
             continue
         labelled += 1
+        split_tool[(w["split_target"], w["tool"])] += 1
         per_kind[w["kind"]] += 1
         per_split[w["split_target"]] += 1
         per_target[w["target"]] += 1
@@ -100,9 +121,10 @@ def main():
     size = manifest["data"]["size_bytes"]
     out = [f"# Attack lab capture, {manifest['created_at'][:10]}", "",
            f"{manifest['event_count']} events, `{manifest['data']['file']}` {size / 1e6:.1f} MB "
-           f"(gzip). {labelled} events fell in a ground-truth window "
-           f"({100 * labelled / max(total, 1):.1f}%); {total - labelled} did not "
-           f"(fail-open probes and setup noise, not read by the pipeline).", "",
+           f"(gzip). {labelled} events fell in a ground-truth window with their own host "
+           f"({100 * labelled / max(total, 1):.1f}%); {excluded} in the excluded fail-open window, "
+           f"{mismatch} in a window of another host, {total - labelled - excluded - mismatch} in no window "
+           f"(none of these is read by the pipeline).", "",
            "Manifest (no data):", "", "```json", json.dumps(manifest, indent=2), "```", ""]
 
     out += ["## Requests per class (ground truth)", "",
@@ -113,6 +135,9 @@ def main():
 
     out += ["## Requests per tool", "",
             table([[k, v] for k, v in per_tool.most_common()], ["tool", "requests"]), ""]
+
+    out += ["## Requests per split and tool", "",
+            table([[sp, t, n] for (sp, t), n in sorted(split_tool.items())], ["split_target", "tool", "requests"]), ""]
 
     out += ["## Requests per target application", "",
             table([[k, v] for k, v in per_target.most_common()], ["target", "requests"]), ""]
@@ -132,8 +157,9 @@ def main():
         ds = json.load(open(stats_path))
         runs = ds.get("runs", [])
         out += ["## Driver runs", "",
-                f"{len(runs)} runs in a {ds.get('budget_s')} s budget; ZAP "
-                f"{'ran' if ds.get('zap') else 'was not available'}.",
+                f"{len(runs)} runs in a {ds.get('budget_s')} s budget; "
+                f"{sum(1 for r in runs if r.get('leftover_processes'))} left processes running after the kill.",
+                "Images: " + "; ".join(f"{k} `{v}`" for k, v in (ds.get("images") or {}).items()) + ".",
                 "Exit codes: " + ", ".join(f"{k}={v}" for k, v in
                                            sorted(collections.Counter(str(r.get('exit')) for r in runs).items())) + ".", ""]
 
