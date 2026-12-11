@@ -905,6 +905,44 @@ class AttackLabSplit(Base):
         self.assertTrue(any("no prefilter-flagged field" in e for e in errors), errors)
 
 
+class HardNegatives(Base):
+    """The generated hard-negatives source (shrike_training/hardneg.py)."""
+
+    def test_generated_ingested_and_extracted(self):
+        import yaml
+
+        from shrike_training import hardneg
+
+        with open(fixtures.REAL_MANIFEST, encoding="utf-8") as f:
+            real = {s["name"]: s for s in yaml.safe_load(f)["sources"]}
+        with open(self.manifest_path, encoding="utf-8") as f:
+            doc = yaml.safe_load(f)
+        doc["sources"] += [real[n] for n in ("hard-negatives", "postgres-docs", "tldr-pages")]
+        with open(self.manifest_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(doc, f, sort_keys=False)
+        m = Manifest(self.manifest_path)
+        rep = ingest.run(m, self.raw, self.work, ["hard-negatives"])["report"]["sources"]["hard-negatives"]
+        self.assertEqual(rep["records"], sum(hardneg.COUNTS.values()))
+        self.assertEqual(rep["generator"]["version"], hardneg.GENERATOR_VERSION)
+        first = (self.work / "ingest" / "hard-negatives.jsonl.gz").read_bytes()
+        ingest.run(m, self.raw, self.work, ["hard-negatives"])
+        self.assertEqual((self.work / "ingest" / "hard-negatives.jsonl.gz").read_bytes(), first, "deterministic")
+        recs = read(self.work / "ingest" / "hard-negatives.jsonl.gz")
+        self.assertEqual({r["label"] for r in recs}, {"benign"})
+        for r in recs:
+            method, target, headers, body, _state = records.request_parts(r)
+            blob = b" ".join([target, body or b""] + [v for _k, v in headers]).lower()
+            # Nothing an XXE payload carries, and nothing of the held-out application.
+            for marker in (b"<!doctype", b"<!entity", b"system \"", b"file:", b"remote.php", b"nc_token",
+                           b"requesttoken", b"nextcloud", b"../"):
+                self.assertNotIn(marker, blob, r["id"])
+        rep = extract.run(m, self.work)["report"]["sources"]["hard-negatives"]
+        self.assertGreater(rep["written"], 1000)
+        kinds = {f["kind"] for r in read(self.work / "extract" / "hard-negatives.jsonl.gz") for f in r["fields"]
+                 if f["windows"][1]}
+        self.assertTrue({"body_raw", "cookie", "header", "query"} <= kinds, kinds)
+
+
 class Units(unittest.TestCase):
     def test_select_paths(self):
         files = ["a/Intruder/x.txt", "a/Intruder/FUZZDB_y.txt", "b/c/Intruders/z.txt", "a/README.md", "top.txt"]

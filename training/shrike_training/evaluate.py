@@ -342,9 +342,10 @@ def _weaknesses(rep):
     for g, v in sorted(rep["validation_proxy"]["per_group"].items()):
         if v["rate"] is not None and v["rate"] < 0.8:
             out.append(f"Placement `{g}`: {_fmt(v['rate'])} detection on {v['samples']} validation proxy requests.")
-    out.append("Trained without hard negatives (prose about SQL or shell, code in forum posts) and on benign "
-               "traffic from seven lab applications only: false positives on other sites are likely higher than "
-               "measured here.")
+    out.append("Hard negatives cover only WebDAV and other XML bodies and opaque tokens (4,500 generated requests "
+               "of the 500,000 the manifest expects; no prose about SQL or shell, no code in forum posts), and the "
+               "benign traffic comes from a few lab applications: false positives on other sites are likely higher "
+               "than measured here.")
     return out
 
 

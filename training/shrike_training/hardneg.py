@@ -1,0 +1,362 @@
+"""Generator of the `hard-negatives` source: benign requests that look dangerous to a naive model.
+
+The first families come from the false positives of model general 0.1.0
+(dev-docs/models/2026-12-10-general-0.1.0.md, "Why the false positive rate
+is 29.8%"): the training applications never send XML bodies, so the only
+XML the model had seen was XXE payloads, and they send few opaque tokens,
+so base64 with `/` and `+` looked like traversal. Each family is built from
+templates and a seeded generator, never from captured traffic:
+
+- `webdav`: WebDAV, CalDAV and CardDAV requests (RFC 4918, 4791, 6352,
+  6578): PROPFIND, PROPPATCH, REPORT, LOCK, MKCOL, COPY and MOVE with their
+  XML bodies and headers, on generic collection paths;
+- `xml`: XML request bodies of other APIs: SOAP 1.1 and 1.2 envelopes,
+  XML-RPC calls, Atom entries and plain data documents;
+- `tokens`: opaque values where applications put them: session cookies,
+  bearer tokens (JWT), CSRF headers and form fields, OAuth query parameters;
+  standard and URL-safe base64, hexadecimal, UUIDs, `a:b` pairs, dotted
+  tokens, percent-encoded base64. POST bodies also carry content types the
+  training applications never send (`text/plain`, `application/octet-stream`).
+
+No XML document here has a DOCTYPE, an entity declaration or an external
+reference: those are what XXE payloads carry, and the model has to learn
+that they, not angle brackets, are the attack.
+
+These families were shaped by Nextcloud's traffic: the WebDAV property
+names (`VENDOR_PROPS`) and paths (`/dav/files/<user>`) follow common WebDAV
+servers, ownCloud and Nextcloud among them. Nothing is copied from the
+captures, but Nextcloud (`benign-lab-test`) no longer measures
+generalisation: it is a development set. Literal Nextcloud names
+(`remote.php`, `nc_token`, `requesttoken`) are left out, and a test checks
+that, but that does not make the Nextcloud test set independent. Held-out
+families for `hard-negatives-test` are #118.
+
+Deterministic: one seed (SEED), a generator per family and request, so the
+same code gives byte-identical records. The generator's version is in the
+ingest report; raise GENERATOR_VERSION on any change to the output.
+"""
+
+import base64
+import hashlib
+import json
+import random
+import urllib.parse
+
+from . import records
+
+GENERATOR_VERSION = 1
+SEED = 20261211
+COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000}
+GROUP_SIZE = 25
+
+WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
+         "archive", "music", "backup", "minutes", "plan", "roadmap", "design", "contract", "receipt", "travel",
+         "garden", "recipe", "family", "team", "shared", "public", "personal", "work", "school", "scan")
+USERS = ("alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi", "ivan", "judy", "mallory", "oscar",
+         "peggy", "trent", "victor", "walter", "anna.novak", "j.smith", "m-garcia", "li_wei")
+EXTENSIONS = ("pdf", "docx", "odt", "txt", "md", "jpg", "png", "xlsx", "ods", "csv", "mp3", "zip")
+DAV_CLIENTS = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36",
+               "Microsoft-WebDAV-MiniRedir/10.0.19045", "davfs2/1.7.0 neon/0.33.0", "DAVx5/4.3.12-ose (Android 14)",
+               "gvfs/1.52.2", "Cyberduck/8.7.1 (Mac OS X/14.2)", "WebDAVFS/3.0.0 (03008000) Darwin/23.2.0",
+               "rclone/v1.65.0", "Thunderbird/115.6.0", "iOS/17.2 (21C62) dataaccessd/1.0")
+API_CLIENTS = ("Mozilla/5.0 (X11; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0",
+               "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_2) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.2 Safari/605.1.15",
+               "python-requests/2.31.0", "okhttp/4.12.0", "Go-http-client/1.1", "curl/8.5.0", "axios/1.6.2")
+DAV_ROOTS = ("/dav/files", "/webdav", "/dav", "/files", "/storage/dav", "/sync/dav")
+XML_DECL = ('<?xml version="1.0" encoding="utf-8"?>\n', '<?xml version="1.0" encoding="UTF-8"?>', "", "")
+
+
+def _rng(family, i):
+    return random.Random(int.from_bytes(hashlib.sha256(f"{SEED}/{family}/{i}".encode()).digest()[:8], "big"))
+
+
+def _b64(rng, n, urlsafe=False, pad=True):
+    raw = bytes(rng.getrandbits(8) for _ in range(n))
+    s = (base64.urlsafe_b64encode(raw) if urlsafe else base64.b64encode(raw)).decode()
+    return s if pad else s.rstrip("=")
+
+
+def _hex(rng, n):
+    return "".join(rng.choice("0123456789abcdef") for _ in range(n))
+
+
+def _uuid(rng):
+    h = _hex(rng, 32)
+    return f"{h[:8]}-{h[8:12]}-4{h[13:16]}-{rng.choice('89ab')}{h[17:20]}-{h[20:]}"
+
+
+def _jwt(rng):
+    def part(obj):
+        return base64.urlsafe_b64encode(json.dumps(obj, separators=(",", ":")).encode()).decode().rstrip("=")
+
+    header = {"alg": rng.choice(("HS256", "RS256", "ES256")), "typ": "JWT"}
+    claims = {"sub": rng.choice(USERS), "iat": 1765400000 + rng.randrange(10 ** 6), "scope": rng.choice(
+        ("read", "read write", "files:read files:write", "openid profile email"))}
+    if rng.random() < 0.5:
+        claims["exp"] = claims["iat"] + 3600
+    return f"{part(header)}.{part(claims)}.{_b64(rng, rng.choice((32, 64, 256)), urlsafe=True, pad=False)}"
+
+
+def token(rng):
+    """One opaque value in one of the formats applications use."""
+    kind = rng.randrange(9)
+    if kind == 0:
+        return _b64(rng, rng.choice((16, 24, 32, 48, 64, 96)))
+    if kind == 1:
+        return _b64(rng, rng.choice((16, 32, 48)), urlsafe=True, pad=rng.random() < 0.3)
+    if kind == 2:
+        return _jwt(rng)
+    if kind == 3:
+        return _hex(rng, rng.choice((32, 40, 64)))
+    if kind == 4:
+        return _uuid(rng)
+    if kind == 5:
+        return f"{_b64(rng, rng.choice((24, 48)))}:{_b64(rng, rng.choice((24, 48)))}"
+    if kind == 6:
+        return f"{_b64(rng, 12, urlsafe=True, pad=False)}.{_b64(rng, 24, urlsafe=True, pad=False)}.{_hex(rng, 16)}"
+    if kind == 7:
+        return f"s%3A{urllib.parse.quote(_b64(rng, 24), safe='')}.{urllib.parse.quote(_b64(rng, 32), safe='')}"
+    return f"v2.local.{_b64(rng, rng.choice((48, 96)), urlsafe=True, pad=False)}"
+
+
+def _file(rng):
+    return f"{rng.choice(WORDS)}{rng.choice(('', '-' + str(rng.randrange(2010, 2027)), ' (copy)', '_v2', ' final'))}" \
+           f".{rng.choice(EXTENSIONS)}"
+
+
+def _quote_path(*parts):
+    return "/".join(urllib.parse.quote(p, safe="") for p in parts)
+
+
+# ------------------------------------------------------------------ webdav
+
+DAV_PROPS = ("displayname", "getlastmodified", "getcontentlength", "getcontenttype", "getetag", "resourcetype",
+             "creationdate", "quota-available-bytes", "quota-used-bytes", "supportedlock", "lockdiscovery",
+             "current-user-principal", "sync-token", "owner")
+VENDOR_NS = (("o", "http://example.org/ns"), ("a", "http://apache.org/dav/props/"),
+             ("cs", "http://calendarserver.org/ns/"), ("x", "urn:example:files"))
+VENDOR_PROPS = ("fileid", "permissions", "size", "favorite", "tags", "comments-unread", "share-types",
+                "executable", "checksum", "owner-display-name", "getctag", "has-preview")
+
+
+def _propfind(rng):
+    ns = rng.sample(VENDOR_NS, rng.randrange(0, 3))
+    decl = "".join(f' xmlns:{p}="{u}"' for p, u in ns)
+    style = rng.randrange(4)
+    if style == 0:
+        inner = "<d:allprop/>"
+    elif style == 1:
+        inner = "<d:propname/>"
+    else:
+        props = [f"<d:{p}/>" for p in rng.sample(DAV_PROPS, rng.randrange(2, 8))]
+        props += [f"<{p}:{rng.choice(VENDOR_PROPS)}/>" for p, _u in ns for _ in range(rng.randrange(1, 4))]
+        rng.shuffle(props)
+        sep = rng.choice(("", "\n    ", " "))
+        inner = f"<d:prop>{sep}{sep.join(props)}{sep}</d:prop>"
+    return f'{rng.choice(XML_DECL)}<d:propfind xmlns:d="DAV:"{decl}>{inner}</d:propfind>'
+
+
+def _proppatch(rng):
+    p, u = rng.choice(VENDOR_NS)
+    names = rng.sample(VENDOR_PROPS, rng.randrange(1, 3))
+    sets = "".join(f"<{p}:{n}>{rng.choice(('1', '0', rng.choice(WORDS)))}</{p}:{n}>" for n in names)
+    body = f"<d:set><d:prop>{sets}</d:prop></d:set>"
+    if rng.random() < 0.3:
+        body += f"<d:remove><d:prop><{p}:{rng.choice(VENDOR_PROPS)}/></d:prop></d:remove>"
+    return f'{rng.choice(XML_DECL)}<d:propertyupdate xmlns:d="DAV:" xmlns:{p}="{u}">{body}</d:propertyupdate>'
+
+
+def _lock(rng):
+    owner = rng.choice((f"<d:href>mailto:{rng.choice(USERS)}@example.org</d:href>", rng.choice(USERS),
+                        f"<d:href>https://example.org/users/{rng.choice(USERS)}</d:href>"))
+    return (f'{rng.choice(XML_DECL)}<d:lockinfo xmlns:d="DAV:"><d:lockscope><d:{rng.choice(("exclusive", "shared"))}/>'
+            f"</d:lockscope><d:locktype><d:write/></d:locktype><d:owner>{owner}</d:owner></d:lockinfo>")
+
+
+def _report(rng):
+    kind = rng.randrange(3)
+    if kind == 0:
+        tok = rng.choice(("", f"http://example.org/ns/sync/{rng.randrange(10 ** 6)}", f"urn:sync:{_hex(rng, 16)}"))
+        return (f'{rng.choice(XML_DECL)}<d:sync-collection xmlns:d="DAV:"><d:sync-token>{tok}</d:sync-token>'
+                f"<d:sync-level>1</d:sync-level><d:prop><d:getetag/></d:prop></d:sync-collection>")
+    if kind == 1:
+        start = f"2026{rng.randrange(1, 13):02d}{rng.randrange(1, 29):02d}T000000Z"
+        return (f'{rng.choice(XML_DECL)}<c:calendar-query xmlns:d="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav">'
+                f'<d:prop><d:getetag/><c:calendar-data/></d:prop><c:filter><c:comp-filter name="VCALENDAR">'
+                f'<c:comp-filter name="{rng.choice(("VEVENT", "VTODO"))}"><c:time-range start="{start}"/>'
+                f"</c:comp-filter></c:comp-filter></c:filter></c:calendar-query>")
+    return (f'{rng.choice(XML_DECL)}<card:addressbook-query xmlns:d="DAV:" xmlns:card="urn:ietf:params:xml:ns:carddav">'
+            f'<d:prop><d:getetag/><card:address-data/></d:prop><card:filter><card:prop-filter name="FN">'
+            f'<card:text-match collation="i;unicode-casemap" match-type="contains">{rng.choice(USERS)}'
+            f"</card:text-match></card:prop-filter></card:filter></card:addressbook-query>")
+
+
+def _dav_path(rng, user):
+    root = rng.choice(DAV_ROOTS)
+    kind = rng.randrange(4)
+    if kind == 0:
+        return f"/caldav/{user}/{rng.choice(('calendar', 'personal', 'work', 'tasks'))}/"
+    if kind == 1:
+        return f"/carddav/{user}/{rng.choice(('contacts', 'addressbook'))}/"
+    parts = [user] + [rng.choice(WORDS) for _ in range(rng.randrange(0, 3))]
+    if rng.random() < 0.5:
+        parts.append(_file(rng))
+    return f"{root}/{_quote_path(*parts)}" + ("/" if rng.random() < 0.3 else "")
+
+
+def webdav(i):
+    rng = _rng("webdav", i)
+    user = rng.choice(USERS)
+    path = _dav_path(rng, user)
+    method = rng.choice(("PROPFIND", "PROPFIND", "PROPFIND", "PROPPATCH", "REPORT", "LOCK", "MKCOL", "COPY", "MOVE"))
+    headers = [("Host", "files.example.org"), ("User-Agent", rng.choice(DAV_CLIENTS))]
+    if rng.random() < 0.6:
+        headers.append(("Authorization", "Basic " + base64.b64encode(
+            f"{user}:{_b64(rng, rng.choice((12, 18, 24)))}".encode()).decode()))
+    else:
+        headers.append(("Cookie", f"{rng.choice(('session', 'sid', 'auth', 'dav_session'))}={token(rng)}"))
+    body = {"PROPFIND": _propfind, "PROPPATCH": _proppatch, "REPORT": _report, "LOCK": _lock}.get(method)
+    if method in ("PROPFIND", "REPORT"):
+        headers.append(("Depth", rng.choice(("0", "1", "infinity"))))
+    if method in ("COPY", "MOVE"):
+        headers.append(("Destination", f"https://files.example.org{_dav_path(rng, user)}"))
+        headers.append(("Overwrite", rng.choice(("T", "F"))))
+    if method == "LOCK":
+        headers.append(("Timeout", rng.choice(("Second-3600", "Infinite, Second-4100000000"))))
+    if body is None:
+        return method, path, headers, b"", "none"
+    text = body(rng).encode()
+    headers.append(("Content-Type", rng.choice(("application/xml; charset=utf-8", "text/xml; charset=\"utf-8\"",
+                                                "application/xml", "text/xml"))))
+    headers.append(("Content-Length", str(len(text))))
+    return method, path, headers, text, "complete"
+
+
+# ------------------------------------------------------------------ xml
+
+
+def _soap(rng):
+    op = rng.choice(("GetOrder", "UpdateCustomer", "ListInvoices", "CheckStock", "SubmitTimesheet"))
+    ns = f"http://example.org/{rng.choice(WORDS)}/v{rng.randrange(1, 4)}"
+    fields = "".join(f"<m:{k}>{v}</m:{k}>" for k, v in rng.sample(
+        [("Id", rng.randrange(10 ** 6)), ("Name", rng.choice(USERS)), ("Quantity", rng.randrange(1, 50)),
+         ("Date", f"2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}"), ("Note", rng.choice(WORDS)),
+         ("Currency", rng.choice(("EUR", "USD", "CZK")))], rng.randrange(1, 5)))
+    if rng.random() < 0.5:
+        env, ctype = "http://schemas.xmlsoap.org/soap/envelope/", "text/xml; charset=utf-8"
+    else:
+        env, ctype = "http://www.w3.org/2003/05/soap-envelope", f'application/soap+xml; charset=utf-8; action="{ns}/{op}"'
+    header = ""
+    if rng.random() < 0.4:
+        header = (f"<soap:Header><m:Auth><m:Token>{token(rng)}</m:Token></m:Auth></soap:Header>")
+    doc = (f'{rng.choice(XML_DECL)}<soap:Envelope xmlns:soap="{env}" xmlns:m="{ns}">{header}<soap:Body>'
+           f"<m:{op}>{fields}</m:{op}></soap:Body></soap:Envelope>")
+    extra = [("SOAPAction", f'"{ns}/{op}"')] if "xmlsoap" in env else []
+    return f"/services/{rng.choice(WORDS)}", doc, ctype, extra
+
+
+def _xmlrpc(rng):
+    method = rng.choice(("system.listMethods", "blogger.getUsersBlogs", "metaWeblog.getRecentPosts", "pingback.ping",
+                         "demo.sayHello", "wp.getOptions"))
+    params = "".join(rng.choice((f"<param><value><string>{rng.choice(USERS)}</string></value></param>",
+                                 f"<param><value><int>{rng.randrange(100)}</int></value></param>",
+                                 f"<param><value><boolean>{rng.randrange(2)}</boolean></value></param>",
+                                 f"<param><value><base64>{_b64(rng, 18)}</base64></value></param>"))
+                     for _ in range(rng.randrange(0, 4)))
+    doc = f"{rng.choice(XML_DECL)}<methodCall><methodName>{method}</methodName><params>{params}</params></methodCall>"
+    return rng.choice(("/xmlrpc", "/RPC2", "/api/xmlrpc")), doc, "text/xml", []
+
+
+def _atom(rng):
+    title = " ".join(rng.choice(WORDS) for _ in range(rng.randrange(2, 6)))
+    doc = (f'{rng.choice(XML_DECL)}<entry xmlns="http://www.w3.org/2005/Atom"><title type="text">{title}</title>'
+           f"<id>urn:uuid:{_uuid(rng)}</id><updated>2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}T10:00:00Z"
+           f"</updated><author><name>{rng.choice(USERS)}</name></author><content type=\"html\">&lt;p&gt;{title}"
+           f"&lt;/p&gt;</content></entry>")
+    return f"/feeds/{rng.choice(WORDS)}/entries", doc, "application/atom+xml;type=entry", []
+
+
+def _data(rng):
+    items = "".join(f'<item sku="{_hex(rng, 8)}" qty="{rng.randrange(1, 9)}"><name>{rng.choice(WORDS)}</name>'
+                    f"<price currency=\"EUR\">{rng.randrange(1, 500)}.{rng.randrange(100):02d}</price></item>"
+                    for _ in range(rng.randrange(1, 5)))
+    root = rng.choice(("order", "invoice", "shipment", "basket"))
+    doc = (f'{rng.choice(XML_DECL)}<{root} id="{rng.randrange(10 ** 6)}" created="2026-{rng.randrange(1, 13):02d}-01">'
+           f"<customer>{rng.choice(USERS)}</customer>{items}<!-- {rng.choice(WORDS)} --></{root}>")
+    return f"/api/{root}s", doc, rng.choice(("application/xml", "text/xml", "application/xml; charset=UTF-8")), []
+
+
+def xml(i):
+    rng = _rng("xml", i)
+    path, doc, ctype, extra = rng.choice((_soap, _xmlrpc, _atom, _data))(rng)
+    text = doc.encode()
+    headers = [("Host", "api.example.org"), ("User-Agent", rng.choice(API_CLIENTS)), ("Content-Type", ctype),
+               ("Content-Length", str(len(text)))] + extra
+    if rng.random() < 0.5:
+        headers.append(("Authorization", f"Bearer {_jwt(rng)}"))
+    return "POST", path, headers, text, "complete"
+
+
+# ------------------------------------------------------------------ tokens
+
+COOKIE_NAMES = ("session", "sid", "SESSIONID", "auth_token", "remember_me", "__Host-session", "csrftoken", "_xsrf",
+                "connect.sid", "access_token", "refresh", "state", "_gid", "prefs")
+CSRF_HEADERS = ("X-CSRF-Token", "X-XSRF-TOKEN", "X-Request-Token", "X-Auth-Token", "X-Api-Key")
+QUERY_NAMES = ("token", "state", "code", "access_token", "signature", "sig", "nonce", "key", "id_token", "ticket")
+
+
+def tokens(i):
+    rng = _rng("tokens", i)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS + DAV_CLIENTS[:1]))]
+    cookies = [f"{n}={token(rng)}" for n in rng.sample(COOKIE_NAMES, rng.randrange(0, 4))]
+    if cookies:
+        headers.append(("Cookie", "; ".join(cookies)))
+    if rng.random() < 0.4:
+        headers.append(("Authorization", f"Bearer {rng.choice((_jwt(rng), token(rng)))}"))
+    if rng.random() < 0.5:
+        headers.append((rng.choice(CSRF_HEADERS), token(rng)))
+    base = rng.choice(("/api/v1/", "/app/", "/auth/", "/oauth/", "/s/", "/download/"))
+    path = base + "/".join(rng.choice(WORDS) for _ in range(rng.randrange(1, 3)))
+    if rng.random() < 0.3:
+        path += "/" + rng.choice((token(rng), _uuid(rng), _hex(rng, 40)))
+    query = []
+    for name in rng.sample(QUERY_NAMES, rng.randrange(0, 3)):
+        v = token(rng)
+        query.append(f"{name}={urllib.parse.quote(v, safe='') if rng.random() < 0.6 else v}")
+    target = path + ("?" + "&".join(query) if query else "")
+    if rng.random() < 0.6:
+        return "GET", target, headers, b"", "none"
+    style = rng.randrange(3)
+    if style == 0:
+        form = {"csrf_token": token(rng), rng.choice(("name", "title", "q")): rng.choice(WORDS)}
+        body = urllib.parse.urlencode(form).encode()
+        ctype = "application/x-www-form-urlencoded"
+    elif style == 1:
+        body = " ".join(rng.choice(WORDS) for _ in range(rng.randrange(3, 30))).encode()
+        ctype = rng.choice(("text/plain", "text/plain;charset=UTF-8", "text/plain; charset=utf-8"))
+    else:
+        body = json.dumps({"token": token(rng), "device": _uuid(rng), "ts": rng.randrange(10 ** 9)}).encode()
+        ctype = rng.choice(("application/json", "application/octet-stream", "text/plain;charset=UTF-8"))
+    headers += [("Content-Type", ctype), ("Content-Length", str(len(body)))]
+    return "POST", target, headers, body, "complete"
+
+
+FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens}
+
+
+class HardNegatives:
+    """The `hard-negatives` source, generated (no raw data)."""
+
+    def read(self, source, raw, manifest, report):
+        if source["kind"] != "benign":
+            raise ValueError(f"{source['name']}: hard negatives are benign, not {source['kind']}")
+        report["generator"] = {"version": GENERATOR_VERSION, "seed": SEED, "families": dict(COUNTS)}
+        for family, n in COUNTS.items():
+            make = FAMILIES[family]
+            for i in range(n):
+                method, target, headers, body, state = make(i)
+                yield records.request_record(
+                    id=f"{source['name']}/{family}/{i}", source=source["name"], licence=source["licence"],
+                    label="benign", group=f"{family}/{i // GROUP_SIZE}", method=method.encode(),
+                    target=target.encode(), headers=[(k.encode(), v.encode()) for k, v in headers],
+                    body=body, body_state=state)
