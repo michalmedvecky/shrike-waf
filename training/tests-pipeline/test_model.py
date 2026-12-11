@@ -94,7 +94,12 @@ class Tiny(unittest.TestCase):
         rep = self.stage("evaluate")["report"]
         self.assertFalse(rep["evaluation"]["gates_passed"])  # the benign test set is far below 1M
         self.assertTrue(any("1,000,000" in g for g in rep["gaps"]))
-        self.assertGreater(rep["sets"]["benign"]["requests"], 0)
+        b = rep["sets"]["benign"]
+        self.assertGreater(b["requests"], 0)
+        self.assertEqual(set(b["per_source"]), set(b["sources"]))
+        self.assertEqual(sum(v["requests"] for v in b["per_source"].values()), b["requests"])
+        self.assertEqual(sum(v["false_positives_at_block"] for v in b["per_source"].values()),
+                         b["false_positives_at_block"])
         self.assertGreater(rep["sets"]["validation_proxy"]["requests"], 0)
         self.assertGreater(rep["sets"]["validation_proxy_evasion"]["requests"], 0)
         self.assertIn("# Evaluation report", (self.work / "evaluate" / "report.md").read_text())

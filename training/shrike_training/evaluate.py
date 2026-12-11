@@ -27,6 +27,12 @@ What is measured, all at `medium` sensitivity:
   (a divergence from spec 11.3, training/README.md). Only fields known to
   hold the attack count: a recorded attack request (attack lab) does not
   say which field that is, so it is left out of the prefilter gate;
+- **attack requests with no prefilter-flagged field** (issue #110): a
+  recorded attack request whose every field the prefilter cleared (a
+  crawl, a plain first request, a neutral probe inside a tool's window)
+  is neither benign nor attack. It is left out of detection and reported
+  as a count of its own, per source and per tool
+  (`unflagged_requests`);
 - **gates** of spec 11.3, each `pass`, `fail`, `not measured` or `not
   applicable`. A gate without test data does not pass. The false positive
   gate on fewer benign requests than the one million of spec 10.3 is `not
@@ -49,7 +55,7 @@ The Core Rule Set comparison of spec 11.3 needs the ModSecurity engine
 
 import numpy as np
 
-from . import data, records, replay
+from . import data, records, replay, split
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 from .transforms import EVASION
 
@@ -66,24 +72,34 @@ class Set:
     """Requests of one evaluation set and what each one is."""
 
     def __init__(self, name):
-        self.name, self.requests, self.label, self.group = name, [], [], []
+        self.name, self.requests, self.label, self.group, self.tool = name, [], [], [], []
 
-    def add(self, req, label, group=None):
+    def add(self, req, label, group=None, tool=None):
         self.requests.append(req)
         self.label.append(label)
         self.group.append(group)
+        self.tool.append(tool)
 
 
 def _attack_sets(raw, path, name, report):
     """(requests set, cleared count, attack fields) of the attack records of a split file."""
     s = Set(name)
     cleared = fields = 0
+    unflagged = {"requests": 0, "per_source": {}, "per_tool": {}}
+    report["unflagged_requests"] = unflagged
     for rec in records.read_jsonl_gz(path):
         if rec["label"] == "benign":
             continue
+        if split.unflagged(rec):
+            # Neither benign nor attack (issue #110): counted, not scored.
+            tool = split.tool_of(rec) or "(none)"
+            unflagged["requests"] += 1
+            unflagged["per_source"][rec["source"]] = unflagged["per_source"].get(rec["source"], 0) + 1
+            unflagged["per_tool"][tool] = unflagged["per_tool"].get(tool, 0) + 1
+            continue
         if rec.get("payload_fields") is None:
             # Which field holds the attack is unknown: not part of the prefilter count.
-            s.add(raw.request(rec), rec["label"], "recorded")
+            s.add(raw.request(rec), rec["label"], "recorded", split.tool_of(rec))
             continue
         fields += 1
         if rec["fields"][0]["windows"][1] == 0:
@@ -121,14 +137,33 @@ def _score(cand, s, workers, log, t):
     return blocked, detected
 
 
+def _per_source(s, block, detect):
+    """False positives at block and at detect, per benign test source."""
+    src = np.array(s.group, dtype=object)
+    out = {}
+    for name in sorted(set(s.group)):
+        m = src == name
+        n = int(m.sum())
+        out[name] = {"requests": n, "false_positives_at_block": int(block[m].sum()),
+                     "false_positive_rate": _rate(block[m].sum(), n),
+                     "false_positives_at_detect": int(detect[m].sum()),
+                     "false_positive_rate_at_detect": _rate(detect[m].sum(), n)}
+    return out
+
+
 def _detection(s, hit, det):
     labels, groups = np.array(s.label, dtype=object), np.array(s.group, dtype=object)
     per_class = {c: {"samples": int((labels == c).sum()), "rate": _rate(hit[labels == c].sum(), (labels == c).sum())}
                  for c in data.CLASSES[1:] if (labels == c).any()}
     per_group = {g: {"samples": int((groups == g).sum()), "rate": _rate(hit[groups == g].sum(), (groups == g).sum())}
                  for g in sorted(set(s.group)) if g is not None}
+    # Recorded attack-lab requests, per (tool, class): which tools a class's rate rests on.
+    tools = np.array([f"{t}/{c}" if t else None for t, c in zip(s.tool, s.label)], dtype=object)
+    per_tool = {k: {"samples": int((tools == k).sum()), "rate": _rate(hit[tools == k].sum(), (tools == k).sum())}
+                for k in sorted({t for t in tools if t is not None})}
     return {"requests": len(s.requests), "detection_at_block": _rate(hit.sum(), len(hit)),
-            "detection_at_detect": _rate(det.sum(), len(det)), "per_class": per_class, "per_group": per_group}
+            "detection_at_detect": _rate(det.sum(), len(det)), "per_class": per_class, "per_group": per_group,
+            "per_tool_and_class": per_tool}
 
 
 def run(manifest, work, workers=None, log=print):
@@ -155,11 +190,14 @@ def run(manifest, work, workers=None, log=print):
                      "false_positive_rate": _rate(fp_block, n_benign),
                      "false_positives_at_detect": fp_detect, "false_positive_rate_at_detect": _rate(fp_detect, n_benign),
                      "sources": sorted(set(benign.group)),
+                     "per_source": _per_source(benign, b_block, b_detect),
                      "resolution": 1.0 / n_benign if n_benign else None}
 
     # Attack test requests, and the prefilter count.
-    attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", rep)
+    side = {}
+    attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", side)
     rep["attack"] = _detection(attacks, *_score(cand, attacks, workers, log, t))
+    rep["attack"].update(side)
     rep["attack"]["fields"] = attack_fields
     rep["attack"]["fields_cleared_by_prefilter"] = cleared
 
@@ -176,8 +214,10 @@ def run(manifest, work, workers=None, log=print):
 
     # Validation proxy (information only).
     vpath = work / "split" / "validation.jsonl.gz"
-    vattacks, vcleared, vfields = _attack_sets(raw, vpath, "validation-proxy", {})
+    vside = {}
+    vattacks, vcleared, vfields = _attack_sets(raw, vpath, "validation-proxy", vside)
     rep["validation_proxy"] = _detection(vattacks, *_score(cand, vattacks, workers, log, t))
+    rep["validation_proxy"].update(vside)
     rep["validation_proxy"]["fields"], rep["validation_proxy"]["fields_cleared_by_prefilter"] = vfields, vcleared
     vev = _proxy_evasion(raw, vpath)
     rep["validation_proxy_evasion"] = _detection(vev, *_score(cand, vev, workers, log, t))
@@ -195,6 +235,7 @@ def run(manifest, work, workers=None, log=print):
         "evasion_detection_rate": rep["evasion"]["detection_at_block"] or 0.0,
         "evasion_requests": rep["evasion"]["requests"],
         "prefilter_cleared_attack_fields": _rate(cleared, attack_fields) or 0.0,
+        "unflagged_attack_requests": a["unflagged_requests"]["requests"],
         "quantisation_detection_loss": quant,
         "previous": None,
         "gates_passed": passed,
@@ -318,18 +359,31 @@ def markdown(r):
     lines += ["", "## Benign test set", "",
               f"{b['requests']:,} requests ({', '.join(b['sources'])}): {b['false_positives_at_block']} at or above "
               f"block ({_fmt(b['false_positive_rate'])}), {b['false_positives_at_detect']} at or above detect "
-              f"({_fmt(b['false_positive_rate_at_detect'])})."]
+              f"({_fmt(b['false_positive_rate_at_detect'])}).", "",
+              "| Source | Requests | At or above block | At or above detect |", "| --- | --- | --- | --- |"]
+    lines += [f"| {k} | {v['requests']:,} | {v['false_positives_at_block']} ({_fmt(v['false_positive_rate'])}) | "
+              f"{v['false_positives_at_detect']} ({_fmt(v['false_positive_rate_at_detect'])}) |"
+              for k, v in b["per_source"].items()]
     for name, title in (("attack", "Attack test set"), ("evasion", "Evasion subset"),
                         ("validation_proxy", "Validation proxy (information only)"),
                         ("validation_proxy_evasion", "Validation proxy evasion (information only)")):
         d = s[name]
         lines += ["", f"## {title}", "", f"{d['requests']:,} requests: {_fmt(d['detection_at_block'])} at block, "
                   f"{_fmt(d['detection_at_detect'])} at detect."]
+        u = d.get("unflagged_requests")
+        if u and u["requests"]:
+            per = ", ".join(f"{k} {v}" for k, v in sorted(u["per_tool"].items()))
+            src = ", ".join(f"{k} {v}" for k, v in sorted(u["per_source"].items()))
+            lines += ["", f"Left out: {u['requests']:,} attack requests with no prefilter-flagged field "
+                      f"(issue #110), per source: {src}; per tool: {per}."]
         if d["per_class"]:
             lines += ["", "| Class | Requests | Detection at block |", "| --- | --- | --- |"]
             lines += [f"| {c} | {v['samples']} | {_fmt(v['rate'])} |" for c, v in d["per_class"].items()]
         if d["per_group"]:
             lines += ["", "| Placement or transform | Requests | Detection at block |", "| --- | --- | --- |"]
             lines += [f"| {g} | {v['samples']} | {_fmt(v['rate'])} |" for g, v in d["per_group"].items()]
+        if d.get("per_tool_and_class"):
+            lines += ["", "| Tool / class (recorded) | Requests | Detection at block |", "| --- | --- | --- |"]
+            lines += [f"| {g} | {v['samples']} | {_fmt(v['rate'])} |" for g, v in d["per_tool_and_class"].items()]
     lines += ["", "## Known weaknesses", ""] + [f"- {w}" for w in r["weaknesses"]] + [""]
     return "\n".join(lines)

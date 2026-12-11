@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use engine_ml::MlFactory;
+use engine_ml::{MlEngine, MlFactory};
 use serde_json::{Value, json};
 use shrike_core::{
     Action, Artifact, ArtifactRef, ArtifactStore, BodyState, Bytes, Client, ConfigError, Counter,
@@ -443,6 +443,35 @@ async fn cache_scores_repeated_values_once() {
     let e2 = build(&env, json!({}));
     inspect(&e2, &t).await;
     assert_eq!(fields(&env.metrics, "scored"), 5);
+}
+
+#[tokio::test]
+async fn without_cache_scores_every_request_again() {
+    // The replay instance (ml-replay, W11): no score carries over between
+    // requests, so a request's score does not depend on what came before.
+    let env = env();
+    let e: Arc<dyn Engine> = Arc::new(
+        MlEngine::build(&spec(json!({})), &env.deps)
+            .unwrap()
+            .without_cache(),
+    );
+    let t = tx(&[("a", b"same value here"), ("b", b"same value here")], &[]);
+    let first = inspect(&e, &t).await;
+    assert_eq!(fields(&env.metrics, "scored"), 2, "path and a");
+    // Within one request the second copy is still scored once (SameAs).
+    assert_eq!(fields(&env.metrics, "cached"), 1);
+    let second = inspect(&e, &t).await;
+    assert_eq!(
+        fields(&env.metrics, "scored"),
+        4,
+        "scored again: no cache across requests"
+    );
+    assert_eq!(
+        fields(&env.metrics, "cached"),
+        2,
+        "only the copy within the request"
+    );
+    assert_eq!(first, second, "the same request gets the same decision");
 }
 
 #[tokio::test]

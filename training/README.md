@@ -84,8 +84,12 @@ WORK are required and must be outside the repository) builds
 the tools and runs every stage in order: `run`, then train, export,
 calibrate, evaluate and bundle. Note the order: `calibrate` comes after
 `export`, because it replays the exported, quantised model through the
-engine. Run `make verify-vectors WORK=...` on a machine of the other
-architecture before `bundle` (see [The model stages](#the-model-stages)).
+engine. Every stage must run from one commit of a clean checkout:
+`bundle` refuses a chain whose stages ran from different commits or from
+a tree with changes, so rerun the whole chain after changing the code
+(each stage records its commit in `stage.json`). Run
+`make verify-vectors WORK=...` on a machine of the other architecture
+before `bundle` (see [The model stages](#the-model-stages)).
 
 On the DGX Spark the pipeline runs in a virtual environment of the CPython
 3.14 that `uv` installs (`uv python install 3.14`, then `uv venv` and the
@@ -159,6 +163,30 @@ same `pip install` of the lock file), with `shrike_core` built there from
     validation, and one whose key occurs in train or validation is dropped
     from test; a key repeated across sources of one split is kept once,
     and counted under `label_conflicts` when its labels differ.
+  - an attack request in which the prefilter flags no field (`payload_fields`
+    null, no windows: a crawl, a plain first request or a neutral probe
+    inside a tool's window) is neither benign nor attack: it is left out of
+    train and validation and counted per source and tool
+    (`unflagged_attack_requests`); test keeps it, and `evaluate` reports it
+    on its own (issue #110). On real data this rule drops nothing: prefilter
+    version 1 flags every path (it holds `/`), so every recorded request has
+    a flagged field (0 of 48,942 attack-lab records in run
+    `20261211T115127Z`). It is not the defence against label noise inside a
+    tool's window; see `train`'s bags (#113) and the path question for team
+    1 (#114);
+  - train keeps at most `TOOL_CLASS_CAP` (1,000) records per (tool, class),
+    the ones with the lowest SHA-256 of their id, so one tool's volume
+    cannot dominate a class (issue #110). The tool comes from the id of the
+    attack-lab records (`<source>/<run>/<tool>/<event>`); other sources have
+    no tool and are not capped. `tool_class_cap` in the report holds the cap
+    and, per pair, the records kept and dropped; validation and test are
+    never capped;
+  - the dedup keys of train records that the cap or the unflagged rule
+    drops still count as train keys: their duplicates are dropped from
+    validation and test, although the records themselves are not trained
+    on. This is the safe direction for leakage, and it means
+    `dropped_overlap` of validation and test also counts records that only
+    overlap with records capped or dropped from train;
 
   - every split gets its own token table, written again with
     `shrike_core.tokens`; `split` refuses to start when the module's
@@ -498,7 +526,13 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   all and per transform (issue #102 point 3); attack values the prefilter
   clears are counted on their own and left out of detection (#102 point
   2; only fields known to hold the attack count, so a recorded attack
-  request is left out of that gate). Each spec 11.3 gate is `pass`,
+  request is left out of that gate); recorded attack requests in which the
+  prefilter flags no field are neither benign nor attack, so they are left
+  out of detection and reported as a count per source and per tool
+  (`unflagged_requests`, issue #110). The false positive rate is also
+  given per benign test source, and detection of recorded attack-lab
+  requests per (tool, class) (`per_tool_and_class`), so a class's rate
+  shows which tools it rests on. Each spec 11.3 gate is `pass`,
   `fail`, `not measured` or `not applicable`: a gate without test data does
   not pass; the false positive gate on fewer than 1,000,000 benign requests
   (spec 10.3) is `not measured`, or `fail` once its false blocks exceed
