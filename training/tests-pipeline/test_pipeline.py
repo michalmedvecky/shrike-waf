@@ -917,7 +917,7 @@ class HardNegatives(Base):
             real = {s["name"]: s for s in yaml.safe_load(f)["sources"]}
         with open(self.manifest_path, encoding="utf-8") as f:
             doc = yaml.safe_load(f)
-        doc["sources"].append(real["hard-negatives"])
+        doc["sources"] += [real[n] for n in ("hard-negatives", "postgres-docs", "tldr-pages")]
         with open(self.manifest_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(doc, f, sort_keys=False)
         m = Manifest(self.manifest_path)
