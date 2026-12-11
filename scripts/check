@@ -130,12 +130,17 @@ python_() {
     PYTHONPATH="$PYTMP" python3 -B -m unittest discover -s bindings/python/tests -t bindings/python/tests
 }
 pipeline() {
-    # Training pipeline (W10, training/shrike_training): every stage end to
-    # end on synthetic fixtures built in a temporary directory, CPU only, in
-    # seconds (spec 10.1). Needs Python 3.10 or later and the packages of
-    # training/requirements.lock.
+    # Training pipeline (W10, W11, training/shrike_training): every stage
+    # end to end on synthetic fixtures built in a temporary directory, CPU
+    # only, fixed seeds, under a minute (spec 10.1): the tiny model run,
+    # train to bundle, included. Needs Python 3.10 or later and the packages
+    # of training/requirements.lock. calibrate and evaluate replay requests
+    # through the ML engine: ml-replay, which loads ONNX Runtime.
     build_shrike_core
-    PYTHONPATH="$PYTMP" python3 -B -m unittest discover -s training/tests-pipeline -t training/tests-pipeline
+    scripts/fetch-onnxruntime >/dev/null
+    cargo build --release --locked -p ml-replay
+    PYTHONPATH="$PYTMP" SHRIKE_ML_REPLAY="$PWD/target/release/ml-replay" \
+        python3 -B -m unittest discover -s training/tests-pipeline -t training/tests-pipeline
 }
 events_full_disk() {
     # Spec 11.2 case 8 (C7 "Write errors"): the event store's filesystem

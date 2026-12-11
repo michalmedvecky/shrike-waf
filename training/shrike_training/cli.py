@@ -12,6 +12,10 @@ Usage (from training/, or with training/ on PYTHONPATH):
     python3 -m shrike_training train   --work WORK [--epochs N] [--batch-size N] [--lr X] [--device auto|cpu|cuda]
     python3 -m shrike_training export  --work WORK
     python3 -m shrike_training verify-vectors --work WORK  (golden check on this machine's architecture)
+    python3 -m shrike_training calibrate --work WORK [--workers N]
+    python3 -m shrike_training evaluate  --work WORK [--workers N]
+    python3 -m shrike_training bundle    --work WORK [--name general] [--version 0.1.0]
+    python3 -m shrike_training model     --work WORK   (train, export, calibrate, evaluate, bundle)
 
 Every command takes --manifest (default training/data/manifest.yaml).
 Exit codes: 0 success, 1 failure, 2 usage error.
@@ -59,6 +63,19 @@ def _parser():
     c.add_argument("--device", default="auto", help="auto (CUDA if available, else CPU), cpu or cuda")
     cmd("export", "ONNX export, int8 quantisation and its check, golden vectors")
     cmd("verify-vectors", "run the golden check of the exported model on this machine (C6, both architectures)")
+    for name, help in (("calibrate", "fit the six thresholds on benign validation requests through the engine"),
+                       ("evaluate", "evaluation report on the test set through the engine (spec 11.3)")):
+        c = cmd(name, help)
+        c.add_argument("--workers", type=int, help="engine inference workers (default: half the CPUs, at most 8)")
+    for name, help in (("bundle", "build the .swm bundle and its model card (C6)"),
+                       ("model", "train, export, calibrate, evaluate and bundle, after run")):
+        c = cmd(name, help)
+        c.add_argument("--name", default="general")
+        c.add_argument("--version", default="0.1.0")
+        if name == "model":
+            c.add_argument("--epochs", type=int)
+            c.add_argument("--device", default="auto")
+            c.add_argument("--workers", type=int)
     return p
 
 
@@ -81,13 +98,14 @@ def main(argv=None):
             rep = augment.run(manifest, work)
             _summary("augment", {"train": rep["train"]["records"], "train_variants": rep["train"]["variants"],
                                  "test-evasion": rep["test_evasion"]["records"]})
-        if args.command == "train":
+        if args.command in ("train", "model"):
             from . import train
 
-            rep = train.run(manifest, work, args.epochs, args.batch_size, args.lr, args.device)
+            rep = train.run(manifest, work, args.epochs, getattr(args, "batch_size", None), getattr(args, "lr", None),
+                            args.device)
             _summary("train", {"parameters": rep["parameters"], "device": rep["device"],
                                "seconds": rep["seconds"]["train"], "final": rep["final"]})
-        if args.command == "export":
+        if args.command in ("export", "model"):
             from . import export
 
             rep = export.run(manifest, work)
@@ -101,6 +119,23 @@ def main(argv=None):
             if not rep["passed"]:
                 print(rep["error"], file=sys.stderr)
                 return 1
+        if args.command in ("calibrate", "model"):
+            from . import calibrate
+
+            rep = calibrate.run(manifest, work, args.workers)
+            _summary("calibrate", {"benign_requests": rep["benign_requests"], "thresholds": rep["thresholds"]})
+        if args.command in ("evaluate", "model"):
+            from . import evaluate
+
+            rep = evaluate.run(manifest, work, args.workers)
+            e = rep["evaluation"]
+            _summary("evaluate", {k: e[k] for k in ("benign_requests", "false_positive_rate", "attack_requests",
+                                                    "detection_rate", "evasion_requests", "gates_passed")})
+        if args.command in ("bundle", "model"):
+            from . import bundle
+
+            rep = bundle.run(manifest, work, args.name, args.version)
+            _summary("bundle", rep)
         if args.command in ("check-split", "check-augment"):
             name = args.command.split("-")[1]
             errors = (split if name == "split" else augment).check(manifest, work)

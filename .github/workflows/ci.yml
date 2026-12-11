@@ -268,9 +268,10 @@ jobs:
       - run: scripts/check manifest
 
   pipeline:
-    # W10: the training pipeline's ingest, extract, split and augment stages end to
-    # end on synthetic fixtures, CPU only (spec 10.1), with the shrike_core
-    # module built from bindings/python.
+    # W10 and W11: every stage of the training pipeline end to end on
+    # synthetic fixtures, CPU only, fixed seeds (spec 10.1), from ingest to
+    # the tiny model's bundle, with the shrike_core module built from
+    # bindings/python and the ML engine's ml-replay binary.
     name: training pipeline
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -286,7 +287,15 @@ jobs:
           cache-dependency-path: training/requirements.lock
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: bindings/python
+          workspaces: |
+            bindings/python
+            .
+      # ONNX Runtime for ml-replay (calibrate and evaluate replay requests
+      # through the ML engine), as in the test job.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .cache/onnxruntime
+          key: onnxruntime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-onnxruntime') }}
       - run: python3 -m pip install --require-hashes --only-binary ':all:' -r training/requirements.lock
       - run: scripts/check pipeline
       # The model bundle fixture's golden vectors match ONNX Runtime

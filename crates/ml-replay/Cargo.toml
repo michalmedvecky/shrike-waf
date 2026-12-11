@@ -1,0 +1,27 @@
+[package]
+name = "ml-replay"
+description = "Scores requests with the ML engine and a model bundle, for the training pipeline's calibrate and evaluate stages. Never shipped in release packages."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
+# - engine-ml: the real engine (spec 10.2 calibrate: "by replaying requests
+#   through the real Rust engine").
+# - shrike-core: transactions, the normaliser and the engine interface.
+# - serde_json: the JSON Lines input and output.
+# - tokio: the engine's inspect is async; requests run concurrently on the
+#   multi-threaded runtime the daemon uses.
+# - tracing: the span of EngineDeps.
+[dependencies]
+engine-ml = { path = "../engine-ml" }
+serde_json = "1.0.157"
+shrike-core = { path = "../shrike-core" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+
+[lints]
+workspace = true

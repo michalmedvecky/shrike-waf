@@ -11,7 +11,7 @@ The training pipeline and its data (spec section 10). Owned by team 2 (ML).
 | `data/README.md` | What each manifest field means, the rules, how to add a source. |
 | `scripts/check_manifest.py` | Checks the manifest's shape and rules. CI runs it. |
 | `tests/` | Tests of the checker, with one broken manifest per rule, and `make_fixtures.py`, which regenerates them. |
-| `shrike_training/` | The pipeline: stages `ingest`, `extract`, `split` and `augment` (W10), `train` and `export` (W11) of spec 10.2; `calibrate`, `evaluate` and `bundle` follow. |
+| `shrike_training/` | The pipeline: stages `ingest`, `extract`, `split` and `augment` (W10), `train`, `export`, `calibrate`, `evaluate` and `bundle` (W11) of spec 10.2. |
 | `tests-pipeline/` | Tests of the pipeline, end to end on a synthetic dataset that `fixtures.py` builds in a temporary directory. |
 | `requirements.lock` | The pipeline's Python dependencies, pinned by version and hash (spec 10.1): PyTorch's CPU build on Linux, ONNX, ONNX Runtime 1.31.0 (the engine's), NumPy, PyYAML. |
 | `requirements-gpu.lock` | The same with PyTorch's CUDA build, for training on the DGX Spark (Linux aarch64). |
@@ -24,13 +24,14 @@ Run the checks:
 
 ```sh
 scripts/check manifest    # the manifest and its checker
-scripts/check pipeline    # every stage end to end on fixtures, train and export of a tiny model included; CPU only
+scripts/check pipeline    # every stage end to end on fixtures, the tiny model included; CPU only, under a minute
 ```
 
 Both need Python 3 and the packages of the lock file:
 `python3 -m pip install --require-hashes --only-binary :all: -r training/requirements.lock`.
-`pipeline` also builds the `shrike_core` module from `bindings/python`,
-which needs the Rust toolchain.
+`pipeline` also builds the `shrike_core` module from `bindings/python` and
+the `ml-replay` binary (`crates/ml-replay`), which needs the Rust
+toolchain, and fetches ONNX Runtime (`scripts/fetch-onnxruntime`).
 
 ## The pipeline
 
@@ -44,6 +45,9 @@ Each stage is a command with declared inputs and outputs (spec 10.2):
 | `augment` | `WORK/split/`, `WORK/ingest/` | `WORK/augment/{train,test-evasion}.jsonl.gz` and `.tokens.gz` | Places training attack payloads into every location kind and applies the training obfuscations to them; builds the test evasion subset with held-out obfuscations; checks that nothing leaks. |
 | `train` | `WORK/augment/train`, `WORK/split/validation` | `WORK/train/` (`model.pt`, `weights.npz`, `log.jsonl`) | Trains the spec 9.2 model with fixed seeds; logs each epoch to `log.jsonl`. |
 | `export` | `WORK/train/`, `WORK/split/validation` | `WORK/export/` (`model.onnx`, `model-float.onnx`, `vectors.jsonl`) | Writes the ONNX graph, quantises the weights to int8, checks the quantisation cost, generates and checks the golden vectors. |
+| `calibrate` | `WORK/export/`, `WORK/split/validation`, `WORK/ingest/` | `WORK/calibrate/` (`thresholds` in the report, `candidate.swm`, `scores.jsonl`) | Replays the benign validation requests through the ML engine and fits the six thresholds of spec 9.4. |
+| `evaluate` | `WORK/calibrate/`, `WORK/split/test`, `WORK/augment/test-evasion`, `WORK/ingest/` | `WORK/evaluate/` (`report.json`, `report.md`) | Replays the test set through the ML engine at `medium` and reports the gates of spec 11.3. |
+| `bundle` | every stage above | `WORK/bundle/<name>-<version>.swm` | Builds the `.swm` bundle and its model card exactly as contract C6 says, and checks it as the engine does. |
 
 Every stage also writes `WORK/<stage>/stage.json`: the manifest's hash, the
 hashes of its inputs and of every file it wrote, and a report (counts per
@@ -70,7 +74,23 @@ python3 -m shrike_training check-augment --work WORK
 python3 -m shrike_training train --work WORK [--epochs N] [--device auto|cpu|cuda]
 python3 -m shrike_training export --work WORK
 python3 -m shrike_training verify-vectors --work WORK   # on the other architecture (C6)
+python3 -m shrike_training calibrate --work WORK         # needs ml-replay (SHRIKE_ML_REPLAY)
+python3 -m shrike_training evaluate --work WORK
+python3 -m shrike_training bundle --work WORK [--name general] [--version 0.1.0]
 ```
+
+`make model RAW=... WORK=... PYTHON=...` (the `Makefile` at the root; RAW and
+WORK are required and must be outside the repository) builds
+the tools and runs every stage in order: `run`, then train, export,
+calibrate, evaluate and bundle. Note the order: `calibrate` comes after
+`export`, because it replays the exported, quantised model through the
+engine. Run `make verify-vectors WORK=...` on a machine of the other
+architecture before `bundle` (see [The model stages](#the-model-stages)).
+
+On the DGX Spark the pipeline runs in a virtual environment of the CPython
+3.14 that `uv` installs (`uv python install 3.14`, then `uv venv` and the
+same `pip install` of the lock file), with `shrike_core` built there from
+`bindings/python` (`scripts/check build_shrike_core` shows the steps).
 
 `RAW` is a local copy of the data, laid out like object storage:
 
@@ -449,11 +469,87 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   everywhere it is pinned (the locks, `export.ORT_VERSION`,
   `crates/engine-ml/build.rs`, `scripts/fetch-onnxruntime`, the bundle
   fixtures' lock).
+- **`calibrate`** (`calibrate.py`, `replay.py`). Builds a candidate bundle
+  (C6-valid, placeholder thresholds, never shipped), replays every benign
+  validation request through the ML engine with it (`ml-replay`,
+  [crates/ml-replay](../crates/ml-replay/README.md)) and fits each
+  threshold to its spec 9.4 rate: the lowest threshold that at most
+  floor(rate x n) of the n benign requests reach. With fewer requests than
+  1 / rate, that count is 0 and the threshold sits just above the highest
+  benign score; the report gives the resolution (1 / n) and, for each
+  threshold, the 95% upper bound of its rate (Clopper-Pearson): on 11,900
+  requests a threshold that admits none is only known to be below about
+  0.03%. The engine's `max_windows` budget applies, as in production
+  (issue #102 point 4): a request over it is a false positive at every
+  detect threshold and none at a block threshold, and the stage fails when
+  a threshold cannot reach its rate. It also checks that the engine's
+  request scores equal the pipeline's own (ONNX Runtime on the token
+  tables, within 1e-4) and that the engine scored exactly as many windows
+  per request as the pipeline counts, so the training data and the engine
+  see the same inputs. The replay runs the engine without its score cache
+  (`MlEngine::without_cache`), so results do not depend on request order.
+- **`evaluate`** (`evaluate.py`). Replays the test set through the engine
+  with the `medium` thresholds: a request is blocked when the engine's
+  verdict is `block`, detected when its score reaches detect or it is over
+  the window budget. False positive rate on the benign test requests; detection
+  on the attack test requests and on test payload values placed into a
+  request (in all, per class and per placement); the evasion subset,
+  rebuilt byte for byte from augment and checked against its records, in
+  all and per transform (issue #102 point 3); attack values the prefilter
+  clears are counted on their own and left out of detection (#102 point
+  2; only fields known to hold the attack count, so a recorded attack
+  request is left out of that gate). Each spec 11.3 gate is `pass`,
+  `fail`, `not measured` or `not applicable`: a gate without test data does
+  not pass; the false positive gate on fewer than 1,000,000 benign requests
+  (spec 10.3) is `not measured`, or `fail` once its false blocks exceed
+  the 200 that 0.02% of a million allows; the regression gate is `not
+  applicable` without a previous release. `gates_passed` is true only on
+  test data of the size the spec requires. For information, never
+  a gate: the same numbers on validation attacks and on validation attacks
+  under the evasion transforms (the "validation proxy"; optimistic, because
+  validation shares payload families with training). The report states
+  every gap in plain words; the model card repeats them.
+- **`bundle`** (`bundle.py`, `bundlecheck.py`). Writes `manifest.json`
+  (C6 JSON form), `model.onnx`, `vectors.jsonl` and `MODEL_CARD.md` into a
+  canonical ustar archive, then runs every C6 load check on the bytes
+  (`bundlecheck.check_bundle`, golden vectors included). Every stage
+  records the commit it ran from and whether the tree had changes
+  (`stage.json` `code`); `source_commit` is that commit, and the stage
+  refuses a working tree with changes (untracked files included), a chain
+  whose stages ran from different commits, from a tree with changes or
+  from another commit than HEAD. It also refuses a public-line model with
+  a training source that is not `public_model: true`, a model card without
+  the required headings or with a timestamp, host name or local path, and
+  an export whose golden check has not passed on both architectures (the
+  tests alone may skip that and the commit rule; the CLI cannot). The same
+  inputs give the same bytes (a test builds the bundle twice).
 - **`bundlecheck.py`** is the Python twin of the engine's loader
   (`crates/engine-ml/src/bundle/`): the same checks in the same order with
   the same error codes. `tests-pipeline/test_bundlecheck.py` runs it on
   every fixture of `testdata/model-bundle` and on the example manifest
   (C6 CI checks a and b).
+
+### Divergences from the spec
+
+Recorded here and on the pending spec update list (issue #102):
+
+- **Stage order.** Spec 10.2 lists `calibrate` before `export`, but
+  calibrate replays the exported, quantised model through the engine, so
+  it must come after. Consequence: the quantisation check of `export` uses
+  a threshold fitted on the pipeline's ONNX Runtime scores, not the
+  engine-calibrated one (they agree within 1e-4, `calibrate` checks it).
+- **Two batches per request.** Spec 9.1 step 5 says all windows of a
+  request go through the model in one batch; the engine (W12) scores the
+  headers phase, then the body phase, in one batch each. `ml-replay`
+  replays both phases, so calibrate and evaluate measure what the engine
+  does. Scores are the same; only batching differs.
+- **Prefilter-cleared attack values.** They have no windows and are left
+  out of the detection rates, counted by their own gate (at most 0.1% of
+  attack fields, issue #102 point 2); spec 11.3 reads as if they counted as
+  misses. The model card says so.
+- **The window budget and the cache.** In the daemon a cached field does
+  not use the request's window budget; the replay runs without the cache,
+  so it is the stricter case.
 
 ### Training on the DGX Spark
 
@@ -463,13 +559,13 @@ as user `shrike` in its home directory:
 ```sh
 uv venv -p 3.14 ~/venv-w11
 uv pip install -p ~/venv-w11/bin/python --require-hashes --only-binary :all: -r training/requirements-gpu.lock
-cd training && PYTHONPATH=<shrike_core dir> ~/venv-w11/bin/python -m shrike_training train --work ~/data/work-w11
+make model RAW=~/data/raw WORK=~/data/work-w11 PYTHON=~/venv-w11/bin/python
 ```
 
 `requirements-gpu.lock` holds PyTorch 2.15.0 from PyPI (CUDA 13.2, kernels
 up to sm_120), which runs on the GB10 with the Spark's driver (CUDA 13.0);
 no container is needed. Only `train` uses the GPU; every other stage runs
-on the CPU. After `export`, run `verify-vectors` on an x86-64 Linux
+on the CPU. Before `bundle`, run `make verify-vectors` on an x86-64 Linux
 machine with the same `WORK/export/` (copy `WORK` there; it holds no live
 traffic on the public line), then copy `WORK/verify/x86_64.json` back.
 
