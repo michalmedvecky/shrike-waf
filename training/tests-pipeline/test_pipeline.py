@@ -7,6 +7,7 @@ directory (fixtures.py).
 
 import contextlib
 import gzip
+import hashlib
 import io
 import json
 import pathlib
@@ -22,7 +23,7 @@ sys.path.insert(0, str(HERE))
 import fixtures  # noqa: E402
 import shrike_core  # noqa: E402
 from shrike_training import (  # noqa: E402
-    adapters, augment, cli, extract, ingest, placement, records, split, stage, transforms, windows,
+    adapters, augment, cli, evaluate, extract, ingest, placement, records, replay, split, stage, transforms, windows,
 )
 from shrike_training.manifest import Manifest, ManifestError  # noqa: E402
 
@@ -777,6 +778,111 @@ class SplitRules(Base):
         self.assertEqual(len(first), 6)  # three records files, three token tables
         self.run_all(m)
         self.assertEqual(first, {p.name: p.read_bytes() for p in (self.work / "split").glob("*.gz")})
+
+
+class AttackLabSplit(Base):
+    """Issue #110: the per-(tool, class) cap and unflagged attack requests, on attack-lab records."""
+
+    RUN = "20261211T115127Z"
+
+    def setUp(self):
+        super().setUp()
+        import yaml
+
+        with open(fixtures.REAL_MANIFEST, encoding="utf-8") as f:
+            real = {s["name"]: s for s in yaml.safe_load(f)["sources"]}
+        with open(self.manifest_path, encoding="utf-8") as f:
+            doc = yaml.safe_load(f)
+        doc["sources"] += [real["attack-lab"], real["attack-lab-test"]]
+        with open(self.manifest_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(doc, f, sort_keys=False)
+        self.m = Manifest(self.manifest_path)
+        ingest.run(self.m, self.raw, self.work, ["benign-lab", "benign-lab-test", "payloadsallthethings"])
+        # The sqli group of the payload list moves to validation only if its
+        # hash is the lower one: pick a target whose group hashes higher, so
+        # the attack-lab records stay in train with validation_percent 0.
+        pat = next(r["group"] for r in read(self.work / "ingest" / "payloadsallthethings.jsonl.gz")
+                   if r["label"] == "sqli")
+        target = next(t for t in ("dvwa", "juice", "webgoat", "sink")
+                      if split._hash(f"{self.RUN}/{t}") > split._hash(pat))
+        lab = [self.request("attack-lab", "ghauri", f"g{i}", "sqli", target, f"/vulnerable?id=1%27+OR+{i}%3D{i}--+")
+               for i in range(5)]
+        # A crawl inside ghauri's window: no field the prefilter flags.
+        lab.append(self.request("attack-lab", "ghauri", "crawl", "sqli", target, "/about"))
+        test = [self.request("attack-lab-test", "sqlmap", "s0", "sqli", "mutillidae", "/index.php?page=1%27+AND+SLEEP(5)--+"),
+                self.request("attack-lab-test", "sqlmap", "s1", "sqli", "mutillidae", "/home")]
+        self.add_ingest({"attack-lab": lab, "attack-lab-test": test})
+        extract.run(self.m, self.work)
+
+    def request(self, source, tool, ident, label, target, path):
+        return records.request_record(
+            id=f"{source}/{self.RUN}/{tool}/{ident}", source=source, licence="own", label=label,
+            group=f"{self.RUN}/{target}", method=b"GET", target=path.encode(),
+            headers=[(b"Host", f"{target}.lab.test".encode())], body=b"", body_state="none")
+
+    def add_ingest(self, by_source):
+        doc = json.loads((self.work / "ingest" / "stage.json").read_text())
+        for name, recs in by_source.items():
+            records.write_jsonl_gz(self.work / "ingest" / f"{name}.jsonl.gz", recs)
+            doc["report"]["sources"][name] = {"records": len(recs)}
+        stage.write_stage(self.work, "ingest", self.m, doc["inputs"], doc["report"])
+
+    def test_tool_of_reads_the_attack_lab_id(self):
+        self.assertEqual(split.tool_of({"source": "attack-lab", "id": f"attack-lab/{self.RUN}/commix/01J"}), "commix")
+        self.assertIsNone(split.tool_of({"source": "payloadsallthethings", "id": "payloadsallthethings/a.txt:1"}))
+        with self.assertRaisesRegex(stage.StageError, "<source>/<run>/<tool>/<event>"):
+            split.tool_of({"source": "attack-lab", "id": "attack-lab/no-tool"})
+
+    def test_cap_and_unflagged_requests(self):
+        rep = split.run(self.m, self.work, "public", 0, tool_class_cap=2)
+        cap = rep["tool_class_cap"]
+        self.assertEqual(cap["cap"], 2)
+        self.assertEqual(cap["pairs"], {"ghauri/sqli": {"records": 5, "kept": 2, "dropped": 3}})
+        self.assertIn("not capped", cap["uncapped"])
+        train = read(self.work / "split" / "train.jsonl.gz")
+        lab = [r for r in train if r["source"] == "attack-lab"]
+        self.assertEqual(len(lab), 2)
+        self.assertEqual(rep["splits"]["train"]["dropped_by_cap"], 3)
+        # The kept records are the ones with the lowest SHA-256 of their id.
+        ids = sorted((f"attack-lab/{self.RUN}/ghauri/g{i}" for i in range(5)),
+                     key=lambda i: hashlib.sha256(i.encode()).hexdigest())
+        self.assertEqual(sorted(r["id"] for r in lab), sorted(ids[:2]))
+        # The crawl is neither benign nor attack: not in train, counted per source and tool.
+        self.assertNotIn(f"attack-lab/{self.RUN}/ghauri/crawl", {r["id"] for r in train})
+        self.assertEqual(rep["splits"]["train"]["unflagged_attack_requests"], {"attack-lab": {"ghauri": 1}})
+        # Other sources are never capped.
+        self.assertEqual(rep["splits"]["train"]["sources"]["payloadsallthethings"],
+                         split.run(self.m, self.work, "public", 0, tool_class_cap=1)["splits"]["train"]["sources"]
+                         ["payloadsallthethings"])
+        # Test keeps its unflagged request; evaluate counts it on its own and scores the other.
+        split.run(self.m, self.work, "public", 0, tool_class_cap=2)
+        test = read(self.work / "split" / "test.jsonl.gz")
+        self.assertEqual({r["id"] for r in test if r["source"] == "attack-lab-test"},
+                         {f"attack-lab-test/{self.RUN}/sqlmap/s0", f"attack-lab-test/{self.RUN}/sqlmap/s1"})
+        side = {}
+        attacks, _cleared, fields = evaluate._attack_sets(replay.Raw(self.work), self.work / "split" / "test.jsonl.gz",
+                                                          "attack-test", side)
+        self.assertEqual(side["unflagged_requests"],
+                         {"requests": 1, "per_source": {"attack-lab-test": 1}, "per_tool": {"sqlmap": 1}})
+        self.assertEqual(attacks.label, ["sqli"])
+        self.assertEqual(attacks.group, ["recorded"])
+
+    def test_check_catches_cap_and_unflagged_violations(self):
+        split.run(self.m, self.work, "public", 0, tool_class_cap=2)
+        self.assertEqual(split.check(self.m, self.work), [])
+        doc = json.loads((self.work / "split" / "stage.json").read_text())
+        doc["report"]["tool_class_cap"]["cap"] = 1
+        stage.write_stage(self.work, "split", self.m, doc["inputs"], doc["report"])
+        errors = split.check(self.m, self.work)
+        self.assertTrue(any("tool ghauri, class sqli; the cap is 1" in e for e in errors), errors)
+        crawl = next(r for r in read(self.work / "extract" / "attack-lab.jsonl.gz") if r["windows"] == 0)
+        crawl["fields"] = [dict(f, windows=[0, 0]) for f in crawl["fields"]]
+        train = read(self.work / "split" / "train.jsonl.gz")
+        records.write_jsonl_gz(self.work / "split" / "train.jsonl.gz", train + [crawl])
+        doc["report"]["tool_class_cap"]["cap"] = 2
+        stage.write_stage(self.work, "split", self.m, doc["inputs"], doc["report"])
+        errors = split.check(self.m, self.work)
+        self.assertTrue(any("no prefilter-flagged field" in e for e in errors), errors)
 
 
 class Units(unittest.TestCase):

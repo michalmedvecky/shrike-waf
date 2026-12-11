@@ -27,6 +27,12 @@ What is measured, all at `medium` sensitivity:
   (a divergence from spec 11.3, training/README.md). Only fields known to
   hold the attack count: a recorded attack request (attack lab) does not
   say which field that is, so it is left out of the prefilter gate;
+- **attack requests with no prefilter-flagged field** (issue #110): a
+  recorded attack request whose every field the prefilter cleared (a
+  crawl, a plain first request, a neutral probe inside a tool's window)
+  is neither benign nor attack. It is left out of detection and reported
+  as a count of its own, per source and per tool
+  (`unflagged_requests`);
 - **gates** of spec 11.3, each `pass`, `fail`, `not measured` or `not
   applicable`. A gate without test data does not pass. The false positive
   gate on fewer benign requests than the one million of spec 10.3 is `not
@@ -49,7 +55,7 @@ The Core Rule Set comparison of spec 11.3 needs the ModSecurity engine
 
 import numpy as np
 
-from . import data, records, replay
+from . import data, records, replay, split
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 from .transforms import EVASION
 
@@ -78,8 +84,17 @@ def _attack_sets(raw, path, name, report):
     """(requests set, cleared count, attack fields) of the attack records of a split file."""
     s = Set(name)
     cleared = fields = 0
+    unflagged = {"requests": 0, "per_source": {}, "per_tool": {}}
+    report["unflagged_requests"] = unflagged
     for rec in records.read_jsonl_gz(path):
         if rec["label"] == "benign":
+            continue
+        if split.unflagged(rec):
+            # Neither benign nor attack (issue #110): counted, not scored.
+            tool = split.tool_of(rec) or "(none)"
+            unflagged["requests"] += 1
+            unflagged["per_source"][rec["source"]] = unflagged["per_source"].get(rec["source"], 0) + 1
+            unflagged["per_tool"][tool] = unflagged["per_tool"].get(tool, 0) + 1
             continue
         if rec.get("payload_fields") is None:
             # Which field holds the attack is unknown: not part of the prefilter count.
@@ -158,8 +173,10 @@ def run(manifest, work, workers=None, log=print):
                      "resolution": 1.0 / n_benign if n_benign else None}
 
     # Attack test requests, and the prefilter count.
-    attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", rep)
+    side = {}
+    attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", side)
     rep["attack"] = _detection(attacks, *_score(cand, attacks, workers, log, t))
+    rep["attack"].update(side)
     rep["attack"]["fields"] = attack_fields
     rep["attack"]["fields_cleared_by_prefilter"] = cleared
 
@@ -176,8 +193,10 @@ def run(manifest, work, workers=None, log=print):
 
     # Validation proxy (information only).
     vpath = work / "split" / "validation.jsonl.gz"
-    vattacks, vcleared, vfields = _attack_sets(raw, vpath, "validation-proxy", {})
+    vside = {}
+    vattacks, vcleared, vfields = _attack_sets(raw, vpath, "validation-proxy", vside)
     rep["validation_proxy"] = _detection(vattacks, *_score(cand, vattacks, workers, log, t))
+    rep["validation_proxy"].update(vside)
     rep["validation_proxy"]["fields"], rep["validation_proxy"]["fields_cleared_by_prefilter"] = vfields, vcleared
     vev = _proxy_evasion(raw, vpath)
     rep["validation_proxy_evasion"] = _detection(vev, *_score(cand, vev, workers, log, t))
@@ -195,6 +214,7 @@ def run(manifest, work, workers=None, log=print):
         "evasion_detection_rate": rep["evasion"]["detection_at_block"] or 0.0,
         "evasion_requests": rep["evasion"]["requests"],
         "prefilter_cleared_attack_fields": _rate(cleared, attack_fields) or 0.0,
+        "unflagged_attack_requests": a["unflagged_requests"]["requests"],
         "quantisation_detection_loss": quant,
         "previous": None,
         "gates_passed": passed,
@@ -325,6 +345,12 @@ def markdown(r):
         d = s[name]
         lines += ["", f"## {title}", "", f"{d['requests']:,} requests: {_fmt(d['detection_at_block'])} at block, "
                   f"{_fmt(d['detection_at_detect'])} at detect."]
+        u = d.get("unflagged_requests")
+        if u and u["requests"]:
+            per = ", ".join(f"{k} {v}" for k, v in sorted(u["per_tool"].items()))
+            src = ", ".join(f"{k} {v}" for k, v in sorted(u["per_source"].items()))
+            lines += ["", f"Left out: {u['requests']:,} attack requests with no prefilter-flagged field "
+                      f"(issue #110), per source: {src}; per tool: {per}."]
         if d["per_class"]:
             lines += ["", "| Class | Requests | Detection at block |", "| --- | --- | --- |"]
             lines += [f"| {c} | {v['samples']} | {_fmt(v['rate'])} |" for c, v in d["per_class"].items()]
