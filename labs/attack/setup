@@ -151,7 +151,7 @@ done
 
 log "pull the application images (pinned by digest in compose.yaml)"
 n=0
-until dc pull -q dvwa juice webgoat mutillidae mutillidae-db mutillidae-ldap; do
+until dc pull -q dvwa dvwa-db juice webgoat mutillidae mutillidae-db mutillidae-ldap; do
     n=$((n + 1))
     [ "$n" -lt 3 ] || die "docker-compose pull failed 3 times"
     sleep 10
@@ -160,7 +160,7 @@ dc --profile tools pull -q zap
 docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort >"$LAB/images.txt"
 
 log "start the applications and the tools"
-dc up -d dvwa juice webgoat mutillidae mutillidae-db mutillidae-ldap sink sink-test
+dc up -d dvwa dvwa-db juice webgoat mutillidae mutillidae-db mutillidae-ldap sink sink-test
 dc --profile tools up -d tools zap
 sleep 5
 for svc in tools zap; do
@@ -182,6 +182,28 @@ nginx -t
 systemctl restart nginx
 wait_http sink 120
 for h in $APP_HOSTS; do wait_http "$h" 300; done
+# DVWA creates its schema from its setup page (a form with a CSRF token).
+# Straight to the container, not through nginx, so it is not recorded.
+log "initialise the DVWA database"
+dvwa_token() {  # $1: page; prints the CSRF token of the form on it
+    curl -s -c "$jar" -b "$jar" "http://172.31.0.10/$1" | sed -n "s/.*name='user_token' value='\([0-9a-f]*\)'.*/\1/p" | head -n 1
+}
+jar="$(mktemp)"
+i=0
+# Done when its public default user can log in (the login page sends it on
+# to index.php only once the database exists).
+until tok="$(dvwa_token setup.php)" && [ -n "$tok" ] &&
+    curl -s -o /dev/null -c "$jar" -b "$jar" --data "create_db=Create+%2F+Reset+Database&user_token=$tok" \
+        http://172.31.0.10/setup.php &&
+    tok="$(dvwa_token login.php)" &&
+    [ "$(curl -s -o /dev/null -w '%{redirect_url}' -c "$jar" -b "$jar" \
+        --data "username=admin&password=password&Login=Login&user_token=$tok" http://172.31.0.10/login.php)" = \
+        http://172.31.0.10/index.php ]; do
+    i=$((i + 5))
+    [ "$i" -le 180 ] || die "DVWA database setup failed"
+    sleep 5
+done
+rm -f "$jar"
 # Mutillidae creates its schema on first use of this page. Straight to the
 # container, not through nginx, so setup traffic is not recorded.
 log "initialise the Mutillidae database"

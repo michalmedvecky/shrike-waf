@@ -32,8 +32,27 @@ services:
     <<: *limits
     image: ghcr.io/digininja/dvwa:a96943d@sha256:d8e960e0e3ca2aa487532b404a6af2669f46854a74b5182f2f8e0e31895e0e29
     mem_limit: 512m
+    environment:
+      DB_SERVER: db
+    depends_on: [dvwa-db]
     networks:
       apps: {ipv4_address: 172.31.0.10}
+      backend: {}
+
+  # DVWA's database, as in DVWA's own compose file (its public default
+  # credentials, which the DVWA image expects; reachable on the internal
+  # backend bridge only).
+  dvwa-db:
+    <<: *limits
+    image: docker.io/library/mariadb:10.11.10@sha256:41d89394db8e777d96058d4cf5cf4daf1ed87f76192154f3d89572676f1e2327
+    mem_limit: 512m
+    environment:
+      MYSQL_ROOT_PASSWORD: dvwa
+      MYSQL_DATABASE: dvwa
+      MYSQL_USER: dvwa
+      MYSQL_PASSWORD: p@ssw0rd
+    networks:
+      backend: {aliases: [db]}
 
   # --- juice.lab.test: OWASP Juice Shop (training target). A modern SPA with
   # a REST and GraphQL API; SQLi, XSS, SSTI and more.
@@ -129,9 +148,16 @@ services:
     cap_drop: [ALL]
     mem_limit: 1g
     sysctls: *no-ipv6
-    # The host's nginx (the recorded entry point) is the bridge gateway.
-    extra_hosts:
+    # Every lab host name resolves to the host's nginx (the recorded entry
+    # point) at the bridge gateway, so the tools address the apps by name.
+    extra_hosts: &lab_hosts
       - "gw:172.31.0.1"
+      - "dvwa.lab.test:172.31.0.1"
+      - "juice.lab.test:172.31.0.1"
+      - "webgoat.lab.test:172.31.0.1"
+      - "mutillidae.lab.test:172.31.0.1"
+      - "sink.lab.test:172.31.0.1"
+      - "sink-test.lab.test:172.31.0.1"
     networks:
       apps: {ipv4_address: 172.31.0.20}
     # The image's entrypoint is a shell; the container only idles and the
@@ -146,8 +172,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     mem_limit: 2g
     sysctls: *no-ipv6
-    extra_hosts:
-      - "gw:172.31.0.1"
+    extra_hosts: *lab_hosts
     networks:
       apps: {ipv4_address: 172.31.0.21}
     command: ["sleep", "infinity"]

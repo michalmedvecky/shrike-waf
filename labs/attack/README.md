@@ -47,6 +47,7 @@ result lands in `target/infra/attack-<time>/` and in
 | `export/` | `shriked events export`: `events.jsonl.gz` and `manifest.json` (C7) |
 | `ground-truth.jsonl` | One line per driver run (window): tool, intended class, target, host, split, kind, start, end (RFC 3339). The labels, recorded outside the request. |
 | `driver-stats.json` | Each run's window and exit code |
+| `tool-logs/` | The tail of each run's own output (diagnosis only) |
 | `summary.md` | Counts per class, tool and target (`summarize`), no data, safe to commit |
 | `failopen.txt` | Result of the fail-open check |
 | `containment.txt` | The containment check run just before recording |
@@ -81,7 +82,7 @@ Applications, pinned by digest in [`compose.yaml`](compose.yaml):
 
 | Host | Application | Role | Licence |
 | --- | --- | --- | --- |
-| `dvwa.lab.test` | DVWA | training target | GPL-3.0-only |
+| `dvwa.lab.test` | DVWA (with MariaDB, as in its own compose file) | training target | GPL-3.0-only |
 | `juice.lab.test` | OWASP Juice Shop | training target | MIT |
 | `webgoat.lab.test` | OWASP WebGoat | training target | GPL-2.0-or-later |
 | `sink.lab.test` | generated sink (one route per class) | training target | own |
@@ -92,7 +93,19 @@ Tools, pinned in [`tools/Dockerfile`](tools/Dockerfile) (nuclei templates and
 payload lists vendored so the lab runs offline): sqlmap, ghauri, commix,
 XSStrike, dalfox, nuclei, nikto, ffuf, and ZAP (its own image). The driver
 ([`driver/drive.py`](driver/drive.py)) runs them in bounded, sequential
-windows.
+windows, in rounds until the duration is spent (each run gets about 1/50 of
+it, at least 15 s). Inside the tool containers every `*.lab.test` name
+resolves to nginx, so the tools address the apps by name, as any client
+would. `setup` creates the DVWA and Mutillidae databases, and the driver logs
+in to DVWA (its public default user, at the container directly so the login
+is not recorded) and sends that session with the DVWA runs, so the tools
+reach DVWA's vulnerable pages instead of its login page. Each run's own
+output is kept in `tool-logs/` beside the recording, to see why a run sent
+little.
+
+The benign baseline sends ordinary values (names, phrases, words with
+quotes, ampersands or `<`) to the same endpoints the attacks hit, as hard
+negatives.
 
 The sink is a small generated app ([`sink/app.py`](sink/app.py)) with one
 route per class (`/sqli`, `/xss`, `/cmd`, `/path`, `/tpl`, `/xml`, `/dir`,

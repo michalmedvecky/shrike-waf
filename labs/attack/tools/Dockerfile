@@ -57,7 +57,8 @@ RUN ln -s /opt/tools/sqlmap/sqlmap.py /usr/local/bin/sqlmap \
     && ln -s /opt/tools/ghauri/ghauri.py /usr/local/bin/ghauri \
     && ln -s /opt/tools/xsstrike/xsstrike.py /usr/local/bin/xsstrike \
     && printf '#!/bin/sh\nexec perl /opt/tools/nikto/program/nikto.pl "$@"\n' >/usr/local/bin/nikto \
-    && chmod 755 /usr/local/bin/nikto
+    && chmod 755 /usr/local/bin/nikto \
+    && sed -i 's/^#*FAILURES=.*/FAILURES=500/' /opt/tools/nikto/program/nikto.conf.default
 
 # --- nuclei templates (offline), pinned. ------------------------------------
 RUN git clone --quiet --branch v10.5.3 --depth 1 \
