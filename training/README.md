@@ -11,9 +11,10 @@ The training pipeline and its data (spec section 10). Owned by team 2 (ML).
 | `data/README.md` | What each manifest field means, the rules, how to add a source. |
 | `scripts/check_manifest.py` | Checks the manifest's shape and rules. CI runs it. |
 | `tests/` | Tests of the checker, with one broken manifest per rule, and `make_fixtures.py`, which regenerates them. |
-| `shrike_training/` | The pipeline (W10): stages `ingest`, `extract`, `split` and `augment` of spec 10.2. |
+| `shrike_training/` | The pipeline: stages `ingest`, `extract`, `split` and `augment` (W10), `train` and `export` (W11) of spec 10.2; `calibrate`, `evaluate` and `bundle` follow. |
 | `tests-pipeline/` | Tests of the pipeline, end to end on a synthetic dataset that `fixtures.py` builds in a temporary directory. |
-| `requirements.lock` | The pipeline's Python dependencies, pinned by version and hash (spec 10.1). |
+| `requirements.lock` | The pipeline's Python dependencies, pinned by version and hash (spec 10.1): PyTorch's CPU build on Linux, ONNX, ONNX Runtime 1.31.0 (the engine's), NumPy, PyYAML. |
+| `requirements-gpu.lock` | The same with PyTorch's CUDA build, for training on the DGX Spark (Linux aarch64). |
 
 No data lives in this repository, and none ever will: the manifest only
 says where data comes from and how it may be used, and the tests build
@@ -23,7 +24,7 @@ Run the checks:
 
 ```sh
 scripts/check manifest    # the manifest and its checker
-scripts/check pipeline    # every stage end to end on fixtures, CPU only, seconds
+scripts/check pipeline    # every stage end to end on fixtures, train and export of a tiny model included; CPU only
 ```
 
 Both need Python 3 and the packages of the lock file:
@@ -41,6 +42,8 @@ Each stage is a command with declared inputs and outputs (spec 10.2):
 | `extract` | `WORK/ingest/` | `WORK/extract/<source>.jsonl.gz` and `.tokens.gz` | Normalises each record with the Rust normaliser, runs every field through the Rust prefilter and windowing (`shrike_core`), deduplicates within each source. |
 | `split` | `WORK/extract/` | `WORK/split/{train,validation,test}.jsonl.gz` and `.tokens.gz` | Assigns train, validation and test by source name, never by row, and checks the result. |
 | `augment` | `WORK/split/`, `WORK/ingest/` | `WORK/augment/{train,test-evasion}.jsonl.gz` and `.tokens.gz` | Places training attack payloads into every location kind and applies the training obfuscations to them; builds the test evasion subset with held-out obfuscations; checks that nothing leaks. |
+| `train` | `WORK/augment/train`, `WORK/split/validation` | `WORK/train/` (`model.pt`, `weights.npz`, `log.jsonl`) | Trains the spec 9.2 model with fixed seeds; logs each epoch to `log.jsonl`. |
+| `export` | `WORK/train/`, `WORK/split/validation` | `WORK/export/` (`model.onnx`, `model-float.onnx`, `vectors.jsonl`) | Writes the ONNX graph, quantises the weights to int8, checks the quantisation cost, generates and checks the golden vectors. |
 
 Every stage also writes `WORK/<stage>/stage.json`: the manifest's hash, the
 hashes of its inputs and of every file it wrote, and a report (counts per
@@ -64,12 +67,10 @@ python3 -m shrike_training split --work WORK [--line public|private]
 python3 -m shrike_training check-split --work WORK        # re-check a finished split, e.g. after copying WORK
 python3 -m shrike_training augment --work WORK
 python3 -m shrike_training check-augment --work WORK
+python3 -m shrike_training train --work WORK [--epochs N] [--device auto|cpu|cuda]
+python3 -m shrike_training export --work WORK
+python3 -m shrike_training verify-vectors --work WORK   # on the other architecture (C6)
 ```
-
-On the DGX Spark the pipeline runs in a virtual environment of the CPython
-3.14 that `uv` installs (`uv python install 3.14`, then `uv venv` and the
-same `pip install` of the lock file), with `shrike_core` built there from
-`bindings/python` (`scripts/check build_shrike_core` shows the steps).
 
 `RAW` is a local copy of the data, laid out like object storage:
 
@@ -362,6 +363,116 @@ and slow to parse, and Parquet or NPZ would add a dependency for no gain
 at this size. The records keep their decoded values in JSON Lines, because
 deduplication, the checks and people reading the data need them.
 
+## The model stages
+
+W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
+([model-bundle.md](../dev-docs/contracts/model-bundle.md)) are the source.
+
+- **`train`** (`train.py`, `model.py`, `data.py`). The spec 9.2 baseline: a
+  byte embedding of 64, a 1x1 convolution to 128 channels, four residual
+  depthwise-separable blocks (kernel 7, dilations 1, 2, 4, 8, batch
+  normalisation), max and mean pooling over the positions that are not
+  padding, a hidden layer of 128 and 8 outputs; 131,912 parameters.
+  - **Window labels** (issue #102 point 1): every window of a benign record
+    is benign; a record with `payload_fields` (a payload value, or a variant
+    augment placed into a request) labels the windows of those fields with
+    its class and every other field benign; an attack request without
+    `payload_fields` (the attack lab) is left out of window-level training
+    and counted (`attack_requests_skipped`), because which field holds the
+    attack is not known. The request-level stages still score attack
+    requests whole.
+  - **Shared rows:** a row is one window of one (kind, byte-identical
+    value), so a payload field and a benign field share rows only when
+    their values are identical (never for a substring). Such a row is
+    benign when the value occurs in benign records of curated benign
+    sources (manifest `kind: benign`) in at least two groups (as
+    `Accept: */*` does); otherwise it is not trained on. Benign occurrences
+    from other sources (live `presumed_benign` traffic, honeypots) never
+    turn a curated attack label into benign, which closes a poisoning path.
+    Every such row is listed in the train report (`conflicts`: kind, class,
+    the value or, for a source that is not public, its SHA-256), and `train`
+    fails when they exceed 1% of the attack rows (a mislabelled source).
+  - **Leakage guard** (spec 10.4): `data.load`, which every stage uses to
+    read records, refuses a record whose source has `split: test` unless
+    the caller is `evaluate`.
+  - **Sampling:** each epoch draws as many windows as there are labelled
+    rows: half benign, half attacks, the attack half shared between the
+    classes by the square root of their sizes.
+  - **Reproducibility:** one seed (`train.SEED`); on CPU
+    `torch.use_deterministic_algorithms(True)` makes two runs give the same
+    weights (a test checks it). On a GPU some kernels are not
+    bit-reproducible, which is why C6 promises identical bytes only from
+    the `bundle` stage on.
+  - **Experiment tracker:** `WORK/train/log.jsonl`, one line per epoch
+    (loss, validation loss, window-level rates at 0.5). A local file, so
+    nothing about the data leaves the machine. Validation is logged, not
+    used to pick an epoch: the last epoch's model is the one exported,
+    which keeps a first model free of selection bias. Early stopping on
+    validation loss is allowed by spec 10.4 and planned, best with a
+    validation split more independent of training; never on test.
+  - `WORK/train/check.npz`: PyTorch's probabilities for 32 validation
+    windows, for `export` to check.
+- **`export`** (`export.py`, `model.py`). The ONNX graph is written node by
+  node (`onnx.helper`), not by `torch.onnx.export`: opset 17, IR version 8,
+  default domain only, no control flow. Batch normalisation is folded into
+  the convolutions. **The graph against PyTorch:** a test compares it with
+  the PyTorch model on random weights and batch statistics (float within
+  1e-5, int8 within 5e-3), and `export` checks that the float graph
+  reproduces the probabilities `train` saved for the trained weights
+  (`check.npz`, within 1e-4).
+  **Quantisation:** the weights of every `Conv` and `MatMul` and the
+  embedding table are int8, symmetric, per output channel, dequantised in
+  the graph by `DequantizeLinear` (the QDQ form, C6); activations stay
+  float, which C6 allows, so the outputs agree closely between x86-64 and
+  ARM64. **Quantisation check** (spec 10.2): float and quantised models
+  score the validation split at request level; the medium block threshold
+  is fitted on the float model (0.01% of benign validation requests), both
+  models are measured at it, and the stage fails if quantisation costs
+  more than 0.5 percentage points of detection there. (Thresholds fitted
+  on each model's own scores are reported too, not gated: on about 12,000
+  benign requests they sit just above the top one or two.) A request over
+  the window budget counts as a detection, never as a block, as in the
+  engine. **Golden vectors:** synthetic values
+  from a fixed seed that cover every C6 requirement, plus up to 20 real
+  decoded values per class from the train and validation splits (only
+  sources allowed for the line, never live traffic, C6 B9); expected
+  probabilities from ONNX Runtime 1.31.0, one window per call. The stage
+  runs the golden check (`bundlecheck.golden`) on its own machine and
+  records the architecture.
+- **`verify-vectors`**: the golden check of the exported files on another
+  machine; writes `WORK/verify/<arch>.json` with the CPU flags. A pass is
+  needed on x86-64 and on aarch64 (C6, "Both architectures": any x86-64
+  CPU, since ONNX Runtime cannot switch its VNNI kernels off and a
+  weight-only quantised model runs no integer kernel).
+- **Lock files:** `tests-pipeline/test_locks.py` checks that both lock
+  files pin the same versions and that ONNX Runtime 1.31.0 is the same
+  everywhere it is pinned (the locks, `export.ORT_VERSION`,
+  `crates/engine-ml/build.rs`, `scripts/fetch-onnxruntime`, the bundle
+  fixtures' lock).
+- **`bundlecheck.py`** is the Python twin of the engine's loader
+  (`crates/engine-ml/src/bundle/`): the same checks in the same order with
+  the same error codes. `tests-pipeline/test_bundlecheck.py` runs it on
+  every fixture of `testdata/model-bundle` and on the example manifest
+  (C6 CI checks a and b).
+
+### Training on the DGX Spark
+
+The real run uses the Spark's GPU (NVIDIA GB10, Ubuntu 24.04 aarch64),
+as user `shrike` in its home directory:
+
+```sh
+uv venv -p 3.14 ~/venv-w11
+uv pip install -p ~/venv-w11/bin/python --require-hashes --only-binary :all: -r training/requirements-gpu.lock
+cd training && PYTHONPATH=<shrike_core dir> ~/venv-w11/bin/python -m shrike_training train --work ~/data/work-w11
+```
+
+`requirements-gpu.lock` holds PyTorch 2.15.0 from PyPI (CUDA 13.2, kernels
+up to sm_120), which runs on the GB10 with the Spark's driver (CUDA 13.0);
+no container is needed. Only `train` uses the GPU; every other stage runs
+on the CPU. After `export`, run `verify-vectors` on an x86-64 Linux
+machine with the same `WORK/export/` (copy `WORK` there; it holds no live
+traffic on the public line), then copy `WORK/verify/x86_64.json` back.
+
 ## What comes next
 
 - **W10, rest of the data pipeline:** adapters for the remaining manifest
@@ -373,10 +484,11 @@ deduplication, the checks and people reading the data need them.
   requests (not only payload-list values); more evasion transforms; and
   the benign test set of at least one million requests, or a written
   statement of what is missing to reach it.
-- **W11, model training:** stages `train`, `calibrate`, `export`,
-  `evaluate` and `bundle`, and `make model`. The model card takes its
-  attributions from the manifest, and the bundle records the manifest's
-  hash (spec 9.3). Issue #102 lists what W10 leaves to it: labels of attack requests (`payload_fields: null`), attacks the prefilter clears, evasion recall per transform, the request budget in calibration.
+- **W11, after the first model:** a test attack source (the attack lab,
+  #22, or a payload collection moved to split `test`), without which
+  detection on the test set cannot be measured; hard negatives; a
+  multiple-instance loss for attack requests once the attack lab records
+  them; the Core Rule Set comparison (M3).
 - **X12, private model line:** the same pipeline with `live-capture`
   included in training, on the DGX Spark only. Both models are evaluated on
   `live-capture-eval`.

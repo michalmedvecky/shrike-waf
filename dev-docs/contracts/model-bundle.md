@@ -429,12 +429,24 @@ provider, one window per call, with windows made by the `shrike-core`
 bindings, written as JSON numbers in their shortest round-trip form.
 
 **Both architectures.** Before bundling, `export` runs the golden check
-with the same ONNX Runtime version the engine links on **x86-64 with AVX2
-and without VNNI** (the reference machine class, spec 11.4) and on
-**ARM64**, and fails if either is outside the tolerance. Integer kernels
-differ between the two (on x86-64 without VNNI, u8s8 kernels can saturate;
-use `reduce_range` or s8s8 weights there), and vectors generated on one
-architecture must hold on the other.
+with the same ONNX Runtime version the engine links on **x86-64** (any
+x86-64 CPU; the reference machine class of spec 11.4 has AVX2) and on
+**ARM64**, and fails if either is outside the tolerance. Kernels differ
+between the two, and vectors generated on one architecture must hold on
+the other.
+
+Clarification (2026-12-10, team 2): this paragraph first asked for x86-64
+"with AVX2 and without VNNI", because integer kernels differ there (on
+x86-64 without VNNI, u8s8 kernels can saturate; use `reduce_range` or s8s8
+weights there). ONNX Runtime 1.31.0 has no session option or environment
+variable that turns its VNNI kernels off (`session.x64quantprecision` only
+selects the AVX2 integer path's precision), so the check cannot be pinned
+to a non-VNNI path on a VNNI machine. The models so far quantise weights
+only (QDQ weights, float activations): their `DequantizeLinear` nodes fold
+into float weights and no integer kernel runs, so the CPU's VNNI support
+does not change their outputs. The machine's CPU flags are recorded with
+each check (`WORK/verify/<arch>.json`). A model with quantised activations
+must run the x86-64 check on a CPU without VNNI as well.
 
 The set must contain:
 
@@ -638,7 +650,8 @@ changes; the team 2 lead decided:
    of `shrike_ml_model_info` (C8), with no API field and no knob.
 8. **Reproducibility** is promised for the `bundle` stage only; the tar
    writer and the JSON form are pinned; `export` checks the vectors on
-   x86-64 (AVX2 without VNNI) and ARM64.
+   x86-64 and ARM64 (the x86-64 wording was clarified on 2026-12-10, see
+   "Both architectures").
 9. Smaller points: tar checksum, name and length wording; non-finite
    probabilities fail; checks equivalent to the schema with shared
    fixtures and explicit duplicate-key detection; the instance drops the
