@@ -175,8 +175,9 @@ class Driver:
 
     def dalfox(self, target, url):
         host = host_of(target)
-        argv = (f"dalfox url '{url}' -H 'Host: {host}' --no-color --silence "
-                f"--skip-bav --worker 10 --timeout 5 || true")
+        # dalfox v3 CLI (Rust rewrite): `scan` subcommand.
+        argv = (f"dalfox scan '{url}' -H 'Host: {host}' --no-color --silence "
+                f"--workers 10 --timeout 5 || true")
         self.run("dalfox", "xss", target, "attack", argv)
 
     def xsstrike(self, target, url):

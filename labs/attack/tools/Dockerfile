@@ -1,15 +1,15 @@
-# The attack lab's tool image (labs/attack/README.md). Built on the bastion,
-# which has internet during the build (scripts/infra run attack), then saved
-# and loaded onto the lab, which has none. Everything the tools need at run
-# time is baked in here: the tools themselves, nuclei's templates and the
-# payload lists, all pinned, so the lab runs fully offline.
+# The attack lab's tool image (labs/attack/README.md). Built by
+# labs/attack/setup on the lab while its temporary route to the internet is
+# open; after that the lab has none. Everything the tools need at run time is
+# baked in here: the tools themselves, nuclei's templates and the payload
+# lists, all pinned, so the lab runs fully offline.
 #
 # Every source is pinned: Go tools by release version and sha256, the Python
 # and Perl tools by the exact commit the data manifest records
 # (training/data/manifest.yaml, the lab-* sources), the templates and payload
 # lists by commit. The build verifies each checkout against its pin, so a
 # moved tag cannot change what is installed. amd64 only (the lab is a Hetzner
-# CX server).
+# x86 server).
 FROM docker.io/library/python:3.12-alpine3.21@sha256:d4f9227f21409479c7fe92288f2e40b1a56ae591c8ad3b5446dfeaef90f67857
 
 SHELL ["/bin/sh", "-euc"]
@@ -20,17 +20,20 @@ RUN apk add --no-cache git perl perl-net-ssleay curl unzip ca-certificates \
         chardet==5.2.0 tldextract==5.1.3 ua_generator==2.0.5
 
 # --- Go tools: release binaries pinned by sha256 (amd64). -------------------
-RUN cd /tmp \
+# Archives are unpacked into a scratch directory and the binary is found by
+# name, so the archive's internal layout does not matter.
+RUN cd /tmp && mkdir x \
     && curl -fsSL -o nuclei.zip https://github.com/projectdiscovery/nuclei/releases/download/v3.11.1/nuclei_3.11.1_linux_amd64.zip \
     && echo "ea63d4ae232808cd7c6bc00d0142428e231fab59dae01042246097d195835ab6  nuclei.zip" | sha256sum -c - \
     && unzip -q nuclei.zip nuclei -d /usr/local/bin && chmod 755 /usr/local/bin/nuclei \
     && curl -fsSL -o ffuf.tgz https://github.com/ffuf/ffuf/releases/download/v2.3.0/ffuf_2.3.0_linux_amd64.tar.gz \
     && echo "b2a3c725fcb9da175159682f54d6e9149f2905b00d84d155e7efc5d599975ceb  ffuf.tgz" | sha256sum -c - \
-    && tar -xzf ffuf.tgz -C /usr/local/bin ffuf && chmod 755 /usr/local/bin/ffuf \
+    && tar -xzf ffuf.tgz -C x && install -m 755 "$(find x -type f -name ffuf | head -n 1)" /usr/local/bin/ffuf \
     && curl -fsSL -o dalfox.tgz https://github.com/hahwul/dalfox/releases/download/v3.3.0/dalfox-v3.3.0-linux-x86_64-musl.tar.gz \
     && echo "26e979d0f681d280fcf5121b7e59396c5c495c161ffddf411e4baec9fae8bcb4  dalfox.tgz" | sha256sum -c - \
-    && tar -xzf dalfox.tgz -C /usr/local/bin dalfox && chmod 755 /usr/local/bin/dalfox \
-    && rm -f /tmp/*.zip /tmp/*.tgz
+    && tar -xzf dalfox.tgz -C x && install -m 755 "$(find x -type f -name dalfox | head -n 1)" /usr/local/bin/dalfox \
+    && rm -rf /tmp/x /tmp/*.zip /tmp/*.tgz \
+    && ffuf -V >/dev/null
 
 # --- Python and Perl tools, pinned to the manifest's commits. ---------------
 # clone_at URL DIR COMMIT: clone, check out the commit, verify, drop .git.
@@ -78,7 +81,8 @@ RUN set -eu; \
 # The driver mounts itself read-only and runs the runs; no tool runs on its
 # own. nuclei reads only the vendored templates, never the internet.
 ENV NUCLEI_TEMPLATES=/opt/nuclei-templates PATH=/usr/local/bin:/usr/bin:/bin
-RUN addgroup -S lab && adduser -S -G lab lab
+# commix and sqlmap write their session files next to themselves or in $HOME.
+RUN addgroup -S lab && adduser -S -G lab lab && chown -R lab:lab /opt/tools
 USER lab
 WORKDIR /work
 ENTRYPOINT ["/bin/sh"]
