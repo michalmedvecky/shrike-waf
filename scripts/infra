@@ -433,6 +433,8 @@ run_attack() {
     COPYFILE_DISABLE=1 tar -C "$debdir" -c $debs | rssh "$host" 'tar -C ~/lab/debs -x'
     echo "== setup (pull images, build tools, close egress, prove containment; about 15 minutes)"
     rssh "$host" "sudo ~/lab/labs/attack/setup ~/lab/debs $bastion_ip"
+    echo "== turn off the bastion's NAT: the lab's route out is closed on both ends"
+    rssh shrike-bastion 'sudo iptables -t nat -F POSTROUTING && sudo sysctl -qw net.ipv4.ip_forward=0'
     # After setup the lab must have no egress: prove it from the laptop too.
     isolation_check "$local_dir/isolation.txt"
     echo "== record for $duration"

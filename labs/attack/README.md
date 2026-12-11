@@ -62,8 +62,9 @@ Two ephemeral Hetzner servers on a private network (infra/hetzner):
   and, **during setup only**, its single route to the internet (NAT), and is
   the SSH jump host. It runs none of the lab.
 - `shrike-lab`: Debian 12, **no public interface**. At boot it has no default
-  route, so no egress. `setup` adds a temporary default route through the
-  bastion to pull the images, then removes it and proves the lab is sealed.
+  route, so no egress. `setup` adds a temporary default route (via the
+  private network's gateway, whose route to the internet points at the
+  bastion) to pull the images, then removes it and proves the lab is sealed.
 
 Inside the lab, one Docker bridge (`br-attack`, 172.31.0.0/24) carries the
 applications, the generated sink, the tool container and ZAP; a second,
@@ -144,7 +145,9 @@ control and the run fails if any probe gets out:
   during `setup` (through the bastion's NAT) and is removed before any attack
   traffic is sent. `setup` then empties the resolver and loads an
   iptables DROP for everything the host or a container tries to start except
-  the private subnet, loopback and established replies.
+  the private subnet, loopback and established replies, and `run attack`
+  turns the bastion's NAT and forwarding off: the way out is closed at both
+  ends.
 - [`containment-check`](containment-check) runs from inside the tool
   container and from the host: a **positive control** (the tool container
   reaches nginx on the lab network) must succeed first, so a failing probe

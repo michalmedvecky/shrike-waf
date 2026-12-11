@@ -59,6 +59,20 @@ resource "hcloud_network_subnet" "run" {
   ip_range     = local.subnet
 }
 
+# Attack run only: the private network's route to the internet goes through
+# the bastion's NAT. Hetzner delivers every private packet through the
+# network gateway, so this route is how the lab reaches the bastion at all.
+# The lab uses it only while labs/attack/setup holds a default route, and
+# `run attack` turns the bastion's NAT off once setup has finished.
+resource "hcloud_network_route" "via_bastion" {
+  count       = var.run == "attack" ? 1 : 0
+  network_id  = hcloud_network.run.id
+  destination = "0.0.0.0/0"
+  gateway     = local.bastion_ip
+
+  depends_on = [hcloud_network_subnet.run]
+}
+
 # Hetzner rejects a second key with the same fingerprint, so only one run
 # can exist at a time (scripts/infra checks this before `up`).
 resource "hcloud_ssh_key" "agents" {

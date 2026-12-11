@@ -57,12 +57,20 @@ trap 'exit 129' HUP
 # Opens / closes the lab's only route to the internet (through the bastion).
 # Closing is defence in depth around removing the default route: it also drops
 # anything a container might send and the link-local metadata service.
+# Hetzner delivers private traffic through the network gateway (the private
+# network's route to the internet points at the bastion), so the default route
+# goes via that gateway, which is the next hop towards the bastion.
+gateway_for() {
+    ip -4 route get "$1" | sed -n 's/.* via \([0-9.]*\).*/\1/p'
+}
 open_egress() {
-    ip route replace default via "$bastion"
+    gw="$(gateway_for "$bastion")"
+    [ -n "$gw" ] || gw="$bastion"
+    ip route replace default via "$gw"
     printf 'nameserver 185.12.64.1\nnameserver 185.12.64.2\n' >/etc/resolv.conf
 }
 close_egress() {
-    ip route del default via "$bastion" 2>/dev/null || true
+    while ip route del default 2>/dev/null; do :; done
     printf '# No resolver after setup (README.md "Containment").\n' >/etc/resolv.conf
     for ipt in iptables ip6tables; do
         command -v "$ipt" >/dev/null || continue

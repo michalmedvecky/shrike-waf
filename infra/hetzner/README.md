@@ -159,13 +159,17 @@ The lab is deliberately vulnerable, so its isolation is proven, not assumed
 sealed, as the honeypot pulls its images before its egress filter closes.
 
 - `shrike-lab` has **no public IPv4 or IPv6**, only the run's private
-  network, and at boot no default route, so no egress. During `setup` it
-  adds a temporary default route through the bastion, which runs NAT
-  (`iptables MASQUERADE`) for the private subnet; this is the only time the
-  lab can reach the internet, to pull the application images and build the
-  pinned tool image. `setup` then removes the route, empties the resolver,
-  and loads an iptables DROP for everything the host or a container tries to
-  start except the private subnet, loopback and established replies.
+  network, and at boot no default route, so no egress. The run's private
+  network has a route `0.0.0.0/0` to the bastion, which runs NAT
+  (`iptables MASQUERADE`) for the private subnet. During `setup` the lab
+  adds a temporary default route via the network gateway (Hetzner delivers
+  all private traffic through it); this is the only time the lab can reach
+  the internet, to pull the application images and build the pinned tool
+  image. `setup` then removes the route, empties the resolver, and loads an
+  iptables DROP for everything the host or a container tries to start except
+  the private subnet, loopback and established replies; `run attack` then
+  turns the bastion's NAT and forwarding off, so the way out is closed at
+  both ends.
 - Time from the bastion only: the bastion runs chrony for the private
   network; the lab's `systemd-timesyncd` points at it (private, so it keeps
   working after the route is removed).
