@@ -82,7 +82,7 @@ RUN set -eu; \
 
 # The driver mounts itself read-only and runs the runs; no tool runs on its
 # own. nuclei reads only the vendored templates, never the internet.
-ENV NUCLEI_TEMPLATES=/opt/nuclei-templates PATH=/usr/local/bin:/usr/bin:/bin
+ENV NUCLEI_TEMPLATES=/opt/nuclei-templates
 # commix and sqlmap write their session files next to themselves or in $HOME.
 RUN addgroup -S lab && adduser -S -G lab lab && chown -R lab:lab /opt/tools
 USER lab
