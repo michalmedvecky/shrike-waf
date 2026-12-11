@@ -352,11 +352,14 @@ run_gate() {
 
 # Attack lab only: fails unless the lab can neither resolve names nor
 # reach the internet. Writes the result to $1.
+# Public addresses: anything global that is not private (the run network and
+# the lab's Docker bridges are private).
 isolation_check() {
     # shellcheck disable=SC2016 # expands on the remote host
     rssh shrike-lab 'if getent hosts github.com >/dev/null 2>&1; then echo "dns: RESOLVES"; else echo "dns: no resolver (ok)"; fi
         if curl -sS -m 5 -o /dev/null https://1.1.1.1 2>/dev/null; then echo "internet: REACHABLE"; else echo "internet: unreachable (ok)"; fi
-        echo "public addresses: $(ip -o addr show scope global | grep -v " 10\." | wc -l)"
+        echo "public addresses: $(ip -o addr show scope global | awk "{sub(/\/.*/, \"\", \$4); print \$4}" |
+            grep -cvE "^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|f[cd])")"
         echo "ntp synchronised: $(timedatectl show -p NTPSynchronized --value)"' >"$1"
     cat "$1"
     if grep -q -e RESOLVES -e REACHABLE "$1" || ! grep -q '^public addresses: 0$' "$1"; then
