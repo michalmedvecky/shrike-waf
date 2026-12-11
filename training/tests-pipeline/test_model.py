@@ -337,6 +337,30 @@ class TinyBags(unittest.TestCase):
         self.assertEqual(rep["bag_class_shares"]["sqli"], 1.0)
         log = json.loads((self.work / "train" / "log.jsonl").read_text().splitlines()[-1])
         self.assertIn("bag_loss", log)
+        # Which field each training bag's pick comes from: the injected query value or an ordinary one.
+        picks = rep["bag_picks"]["train"]
+        self.assertEqual(sum(picks.values()), 5)
+        kinds = set(json.loads((self.work / "split" / "stage.json").read_text())["report"]["shrike_core"]["tokens"]
+                    ["location_kinds"])
+        self.assertTrue(all(k.split(":")[0] in kinds for k in picks), picks)
+        self.assertTrue(all(":" in k for k in picks if k.startswith(("header", "cookie"))), picks)
+
+    def test_bags_are_reproducible_on_cpu(self):
+        import numpy as np
+
+        other = self.tmp / "again"
+        shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify"))
+        code = cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs", "1",
+                         "--device", "cpu"])
+        self.assertEqual(code, 0)
+        a = dict(np.load(self.work / "train" / "weights.npz"))
+        b = dict(np.load(other / "train" / "weights.npz"))
+        self.assertEqual(sorted(a), sorted(b))
+        for k in a:
+            self.assertTrue((a[k] == b[k]).all(), k)
+        ra = json.loads((self.work / "train" / "stage.json").read_text())["report"]
+        rb = json.loads((other / "train" / "stage.json").read_text())["report"]
+        self.assertEqual(ra["bag_picks"], rb["bag_picks"])
 
 
 class _Manifest:
@@ -401,7 +425,8 @@ class Units(unittest.TestCase):
                  "fields": [_field(0, 1, "v0")]}
         _table, labels, report, bags = _load([lab, live, req, crawl], 3, bags=True)
         self.assertEqual(labels.tolist(), [data.BENIGN, -1, data.BENIGN])  # no window label from requests
-        self.assertEqual([(r.tolist(), c) for r, c in bags], [([1, 2], data.CLASS_ID["sqli"])])
+        self.assertEqual([(r.tolist(), c, k) for r, c, k in bags],
+                         [([1, 2], data.CLASS_ID["sqli"], ["header:accept", "header:accept"])])
         self.assertEqual(report["attack_requests_skipped"], 2)
         self.assertEqual(report["attack_requests_bagged"], 1)
         self.assertEqual(report["attack_requests_no_candidates"], 1)

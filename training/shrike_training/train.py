@@ -30,19 +30,28 @@ being repeated as often as the largest one.
 **Attack requests** (the attack lab, issue #102 point 1) say which request
 is an attack, not which field. They train through a multiple-instance loss
 (`bag_loss`): each step also draws `bag_batch` requests (classes shared by
-the square root of their counts, like the windows) and, for each, takes
-the candidate window (`data.load`, `bags=True`: the windows the engine
-scores, minus every value curated benign traffic also has) that the model
-currently finds most attack-like, and trains that one window towards the
-request's class. One window is enough for the engine to flag a request (it
-takes the highest window score), so this is the label the request gives;
-the other candidates are left alone, neither attack nor benign. The bag
-rows go through the network in the same forward pass as the window batch,
-so batch normalisation sees one batch.
+the square root of their counts, like the windows; from their own
+generator, so the window draws do not depend on the bags) and, for each,
+takes the candidate window (`data.load`, `bags=True`: the windows the
+engine scores, minus every byte-identical value curated benign traffic
+also has) that the model currently finds most attack-like, and trains that
+one window towards the request's class. One window is enough for the
+engine to flag a request (it takes the highest window score), so this is
+the label the request gives; the other candidates are left alone, neither
+attack nor benign. A request with no attack in it (a crawl inside a tool's
+window) still trains one window as attack: the filter does not detect such
+requests, and the label noise is not measured. After the last epoch the
+report counts the field each bag's pick comes from (`bag_picks`, kind and
+header or cookie name, for train and validation), so a loss that locks onto
+a tool fingerprint (a cookie, a path, a header) instead of the payload
+shows up. The bag rows go through the network in the same forward pass as
+the window batch, so batch normalisation sees one batch.
 
-Fixed seeds make a CPU run repeat exactly (`torch.use_deterministic_algorithms`);
-on a GPU some kernels are not bit-reproducible, which is why the bundle is
-reproducible only from the `bundle` stage on (C6, "Digest").
+`bag_batch` (64) and `bag_weight` (1.0) are first values, not tuned: 64
+bags of at most 32 candidates keep the extra forward pass within a few
+times the 512-window batch, and weight 1 gives one bag loss the same scale
+as the window loss it is added to. Tuning them needs a validation set
+independent of the training targets (#117).
 """
 
 import json
@@ -79,14 +88,14 @@ def bag_loss(logits, mask, y, torch):
 
 def _bag_tensors(bags, table, max_len, torch, dev):
     """(bag tokens [U, width], index matrix [B, max_len] into them, mask, labels) on dev."""
-    rows = np.unique(np.concatenate([r for r, _c in bags]))
+    rows = np.unique(np.concatenate([r for r, _c, _k in bags]))
     where = {int(r): i for i, r in enumerate(rows)}
     idx = np.zeros((len(bags), max_len), dtype=np.int64)
     mask = np.zeros((len(bags), max_len), dtype=bool)
-    for b, (r, _c) in enumerate(bags):
+    for b, (r, _c, _k) in enumerate(bags):
         idx[b, :len(r)] = [where[int(x)] for x in r]
         mask[b, :len(r)] = True
-    y = np.array([c for _r, c in bags], dtype=np.int64)
+    y = np.array([c for _r, c, _k in bags], dtype=np.int64)
     return (torch.from_numpy(table[rows].astype(np.int64)).to(dev), torch.from_numpy(idx).to(dev),
             torch.from_numpy(mask).to(dev), torch.from_numpy(y).to(dev))
 
@@ -135,6 +144,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     dev = torch.device(device)
     torch.manual_seed(SEED)
     np_rng = np.random.default_rng(SEED)
+    bag_rng = np.random.default_rng([SEED, 1])  # bags draw apart, so the window draws never depend on them
     if dev.type == "cpu":
         torch.use_deterministic_algorithms(True)
         torch.set_num_threads(min(8, os.cpu_count() or 1))
@@ -151,10 +161,10 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     y_all = torch.from_numpy(rlabels).to(dev)
     vx = torch.from_numpy(vtable[vrows].astype(np.int64)).to(dev)
     vy = torch.from_numpy(vlabels[vrows].astype(np.int64)).to(dev)
-    max_len = max([len(r) for r, _c in bags + vbags], default=1)
+    max_len = max([len(r) for r, _c, _k in bags + vbags], default=1)
     if bags:
         bx_all, b_idx, b_mask, b_y = _bag_tensors(bags, table, max_len, torch, dev)
-        bag_probs, bag_shares = _class_probabilities(np.array([c for _r, c in bags]), 0.0)
+        bag_probs, bag_shares = _class_probabilities(np.array([c for _r, c, _k in bags]), 0.0)
     else:
         bag_shares = {}
     vbag = _bag_tensors(vbags, vtable, max_len, torch, dev) if vbags else None
@@ -173,7 +183,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         draw = np_rng.choice(len(rows), size=steps * hp["batch_size"], replace=True, p=probs)
         draw_t = torch.from_numpy(draw).to(dev)
         if bags:
-            bdraw_t = torch.from_numpy(np_rng.choice(len(bags), size=steps * hp["bag_batch"], replace=True,
+            bdraw_t = torch.from_numpy(bag_rng.choice(len(bags), size=steps * hp["bag_batch"], replace=True,
                                                      p=bag_probs)).to(dev)
         total = total_bag = 0.0
         for s in range(steps):
@@ -212,6 +222,8 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     train_seconds = time.monotonic() - t1
 
     net.eval()
+    picks = {"train": _bag_picks(net, bags, bx_all, b_idx, b_mask, torch) if bags else {},
+             "validation": _bag_picks(net, vbags, *vbag[:3], torch) if vbag is not None else {}}
     state = {k: v.detach().cpu() for k, v in net.state_dict().items()}
     torch.save({"config": M.config(), "state_dict": state}, out / "model.pt")
     # Batch normalisation folded in, as NumPy arrays: what export reads, so
@@ -233,6 +245,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         "parameters": n_params,
         "class_shares": shares,
         "bag_class_shares": bag_shares,
+        "bag_picks": picks,
         "steps_per_epoch": steps,
         "train_data": train_rep,
         "validation_data": val_rep,
@@ -268,6 +281,19 @@ def _validate(net, vx, vy, loss_fn, torch):
     if (~benign).any():
         out["val_attack_windows_at_0.5"] = float((score[~benign] >= 0.5).float().mean())
     return out
+
+
+def _bag_picks(net, bags, bx, bi, bm, torch):
+    """How many bags pick a candidate of each field key (`data.field_key`) with the final model."""
+    net.eval()
+    with torch.no_grad():
+        score = torch.cat([1.0 - torch.softmax(net.logits(bx[s:s + 4096]), dim=1)[:, data.BENIGN]
+                           for s in range(0, len(bx), 4096)])
+        pick = score[bi].masked_fill(~bm, -1.0).argmax(dim=1).cpu().numpy()
+    counts = {}
+    for (_r, _c, keys), j in zip(bags, pick):
+        counts[keys[j]] = counts.get(keys[j], 0) + 1
+    return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
 def _validate_bags(net, vbag, torch):
