@@ -121,8 +121,8 @@ services:
       apps: {ipv4_address: 172.31.0.15}
 
   # --- The attack tools, pinned (labs/attack/tools/Dockerfile), run from the
-  # driver only (profile `tools`): sqlmap, commix, nuclei (templates vendored
-  # offline), dalfox, XSStrike, ffuf and wfuzz (wordlists vendored), nikto.
+  # driver only (profile `tools`): sqlmap, ghauri, commix, nuclei (templates
+  # vendored offline), dalfox, XSStrike, ffuf (payload lists vendored), nikto.
   # No published port, no backend access; it reaches the applications through
   # the host's nginx at the bridge gateway, exactly as any client would.
   tools:
@@ -137,7 +137,9 @@ services:
       - "gw:172.31.0.1"
     networks:
       apps: {ipv4_address: 172.31.0.20}
-    command: ["sleep", "infinity"]
+    # The image's entrypoint is a shell; the container only idles and the
+    # driver runs each tool in it with `docker exec`.
+    entrypoint: ["sleep", "infinity"]
 
   # --- ZAP active scanner (HELD-OUT tool for several classes). Its own image,
   # pinned by digest; driven by the driver through `docker exec`.

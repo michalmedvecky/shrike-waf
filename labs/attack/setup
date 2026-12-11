@@ -154,6 +154,13 @@ docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort
 log "start the applications and the tools"
 dc up -d dvwa juice webgoat mutillidae mutillidae-db mutillidae-ldap sink sink-test
 dc --profile tools up -d tools zap
+sleep 5
+for svc in tools zap; do
+    [ -n "$(docker ps -q -f label=com.docker.compose.project=lab -f "label=com.docker.compose.service=$svc")" ] || {
+        dc --profile tools logs --tail 20 "$svc" >&2 || true
+        die "the $svc container is not running"
+    }
+done
 
 log "nginx on the bridge gateway and 127.0.0.1, with the Shrike capture packages"
 cp "$here/nginx/lab.conf" /etc/nginx/sites-available/lab.conf
