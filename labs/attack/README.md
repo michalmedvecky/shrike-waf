@@ -143,9 +143,11 @@ control and the run fails if any probe gets out:
 
 - The lab has no public interface. Its only route to the internet exists
   during `setup` (through the bastion's NAT) and is removed before any attack
-  traffic is sent. `setup` then empties the resolver and loads an
-  iptables DROP for everything the host or a container tries to start except
-  the private subnet, loopback and established replies, and `run attack`
+  traffic is sent. `setup` then removes the metadata route, empties the
+  resolver and loads an iptables DROP for everything the host tries to start
+  except the private subnet, loopback and established replies, and for
+  everything a container tries to send off its own bridge (in `DOCKER-USER`,
+  which Docker evaluates before its own accept rules), and `run attack`
   turns the bastion's NAT and forwarding off: the way out is closed at both
   ends.
 - [`containment-check`](containment-check) runs from inside the tool

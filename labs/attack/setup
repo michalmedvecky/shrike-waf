@@ -71,6 +71,8 @@ open_egress() {
 }
 close_egress() {
     while ip route del default 2>/dev/null; do :; done
+    # Hetzner also routes the metadata service through the private gateway.
+    while ip route del 169.254.169.254 2>/dev/null; do :; done
     printf '# No resolver after setup (README.md "Containment").\n' >/etc/resolv.conf
     for ipt in iptables ip6tables; do
         command -v "$ipt" >/dev/null || continue
@@ -83,15 +85,21 @@ close_egress() {
             $ipt -C OUTPUT -d "$PRIVATE" -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -d "$PRIVATE" -j ACCEPT
             $ipt -C OUTPUT -d 172.31.0.0/23 -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -d 172.31.0.0/23 -j ACCEPT
         fi
-        # Containers (Docker's bridges) may talk to each other and to the
-        # host's nginx, but nothing they start may be forwarded onwards.
-        $ipt -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null ||
-            $ipt -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-        $ipt -C FORWARD -i br-attack -o br-attack -j ACCEPT 2>/dev/null ||
-            $ipt -A FORWARD -i br-attack -o br-attack -j ACCEPT
-        $ipt -C FORWARD -i br-attack-db -o br-attack-db -j ACCEPT 2>/dev/null ||
-            $ipt -A FORWARD -i br-attack-db -o br-attack-db -j ACCEPT
-        $ipt -C FORWARD -j DROP 2>/dev/null || $ipt -A FORWARD -j DROP
+        # Containers may talk to each other on their own bridge and to the
+        # host's nginx (INPUT, not forwarded), but nothing they start may be
+        # forwarded anywhere else. Docker's own FORWARD rules accept container
+        # traffic before anything appended to FORWARD, so this goes into
+        # DOCKER-USER, which Docker evaluates first and never rewrites.
+        $ipt -N DOCKER-USER 2>/dev/null || true
+        $ipt -F DOCKER-USER
+        $ipt -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+        $ipt -A DOCKER-USER -i br-attack -o br-attack -j RETURN
+        $ipt -A DOCKER-USER -i br-attack-db -o br-attack-db -j RETURN
+        for br in br-attack br-attack-db docker0; do
+            $ipt -A DOCKER-USER -i "$br" -j DROP
+        done
+        $ipt -A DOCKER-USER -j RETURN
+        $ipt -C FORWARD -j DOCKER-USER 2>/dev/null || $ipt -I FORWARD 1 -j DOCKER-USER
         $ipt -C OUTPUT -j DROP 2>/dev/null || $ipt -A OUTPUT -j DROP
     done
 }
