@@ -425,10 +425,26 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
     is benign; a record with `payload_fields` (a payload value, or a variant
     augment placed into a request) labels the windows of those fields with
     its class and every other field benign; an attack request without
-    `payload_fields` (the attack lab) is left out of window-level training
-    and counted (`attack_requests_skipped`), because which field holds the
-    attack is not known. The request-level stages still score attack
-    requests whole.
+    `payload_fields` (the attack lab) gets no window label
+    (`attack_requests_skipped`), because which field holds the attack is
+    not known. The request-level stages still score attack requests whole.
+  - **Attack requests** train through a multiple-instance loss instead
+    (`train.bag_loss`, issue #102 point 1). A request's candidates are the
+    windows the engine would score (the first 32 in field order, a shared
+    field once) minus every row a benign field of a curated benign source
+    also uses, so the request's session headers, the application's paths
+    and other ordinary values are never candidates. Each step draws
+    `bag_batch` (64) requests, classes shared by the square root of their
+    counts, takes in each the candidate the model finds most attack-like
+    and trains that one window towards the request's class (weight
+    `bag_weight`, 1.0), in the same forward pass as the window batch. The
+    other candidates get no label. A request with no candidate is not
+    trained (`attack_requests_no_candidates`): this is what catches crawls
+    and neutral probes inside a tool's window, which the split's rule for
+    unflagged requests cannot, because prefilter version 1 flags every
+    path. The train report counts the bags per class; the log has
+    `bag_loss` and, for validation attack requests,
+    `val_attack_requests_at_0.5`.
   - **Shared rows:** a row is one window of one (kind, byte-identical
     value), so a payload field and a benign field share rows only when
     their values are identical (never for a substring). Such a row is
