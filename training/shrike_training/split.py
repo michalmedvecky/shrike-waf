@@ -32,6 +32,9 @@
   by their curation, the benign captures by their personas). The cap and
   the records kept and dropped per pair are in the report
   (`tool_class_cap`). Validation and test are never capped.
+- The dedup keys of train records dropped by the cap or the unflagged rule
+  stay train keys, so their duplicates are dropped from validation and
+  test too (the safe direction; `dropped_overlap` counts them).
 
 `check` verifies spec 10.4 on the written files before `stage.json` is
 written, so a split that fails it is never marked finished. `check-split`
@@ -53,7 +56,8 @@ VALIDATION_PERCENT = 10
 # (issue #110). In run 20261211T115127Z ghauri sent most of attack-lab's
 # distinct records (about 4,000 SQL injection requests), against 764 sqli
 # values of the payload lists; 1,000 keeps it the largest sqli source
-# without drowning the others. Recorded in split/stage.json.
+# without drowning the others. Recorded in split/stage.json. Set from one
+# run: revisit once the driver is rebalanced (#108).
 TOOL_CLASS_CAP = 1000
 
 
