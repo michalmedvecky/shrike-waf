@@ -13,9 +13,24 @@ field it belongs to:
   record's class, and every other field benign: the rest of a variant is the
   benign request augment built around the payload;
 - an attack *request* without `payload_fields` (the attack lab, #22) does
-  not say which field holds the attack, so its windows are left out of
-  window-level training and counted (`attack_requests_skipped`). The
-  request-level stages (calibrate, evaluate) still score such requests
+  not say which field holds the attack, so its windows get no window label
+  (counted as `attack_requests_skipped`: skipped by the window labels).
+  With `bags=True` each such request becomes a *bag* for the
+  multiple-instance loss of `train`: the windows the engine would score
+  (the first `max_windows` in field order, a shared field once) minus every
+  row that a benign field of a curated benign source also uses. Only a
+  byte-identical (kind, value) is removed: a session header or path that
+  the benign lab sends too. The training targets get little curated benign
+  traffic (the attack-lab baseline), so most of a request's ordinary
+  values (the tool's own session cookie, its header shape, #111, the
+  application's paths, #114) stay candidates. A crawl or a neutral probe
+  inside a tool's window is therefore still trained, as one attack window:
+  this filter does not detect requests without an attack, and the label
+  noise this leaves is not measured. A request with no candidate left is
+  not trained and counted (`attack_requests_no_candidates`). Each
+  candidate carries its field's kind (and, for headers and cookies, its
+  name) so `train` can report which fields the loss picks. The
+  request-level stages (calibrate, evaluate) still score attack requests
   whole.
 
 A row is one window of one (kind, decoded value): fields of the same kind
@@ -115,15 +130,46 @@ def _value_label(f):
     return raw, hashlib.sha256(raw).hexdigest()
 
 
-def load(records_path, width, manifest, requests=False, allow_test=False):
-    """(table, row labels, report[, Requests]) of a records file and its token table.
+def engine_rows(fields, max_windows=32, with_fields=False):
+    """The rows the engine scores for a record's fields: first max_windows, field order, a shared field once.
+
+    With with_fields, a list of (row, field) instead.
+    """
+    out, seen, left = [], set(), max_windows
+    for f in fields:
+        start, count = f["windows"]
+        if count == 0 or (start, count) in seen:
+            continue
+        seen.add((start, count))
+        take = min(count, left)
+        out.extend((r, f) if with_fields else r for r in range(start, start + take))
+        left -= take
+        if left == 0:
+            break
+    return out
+
+
+def field_key(f):
+    """How a picked field is counted: its kind, and for a header or cookie its lowercased name."""
+    if f["kind"] in ("header", "cookie"):
+        return f"{f['kind']}:{records.get_bytes(f, 'name').decode('utf-8', 'replace').lower()}"
+    return f["kind"]
+
+
+def load(records_path, width, manifest, requests=False, allow_test=False, bags=False, max_windows=32):
+    """(table, row labels, report[, Requests][, bags]) of a records file and its token table.
 
     Row labels: -1 for a row no labelled field uses, or whose labels
     conflict without enough benign evidence (never trained on).
+    With bags=True, also the bags of attack requests without
+    `payload_fields`: a list of (candidate rows as an int64 array, class id,
+    field key of each candidate (`field_key`)), see the module docstring.
     """
     table = read_table(records_path_table(records_path), width)
     report = {"records": 0, "attack_requests_skipped": 0, "rows_benign_and_attack": 0,
               "rows_two_attack_classes": 0, "conflicts": []}
+    pending_bags = []                                  # (engine rows, class) of attack requests
+    curated_benign = np.zeros(len(table), dtype=bool)  # rows a benign field of a curated benign source uses
     reqs = Requests() if requests else None
     attack = np.full(len(table), -1, dtype=np.int8)   # first attack class seen per row
     benign = np.zeros(len(table), dtype=bool)          # any benign field uses the row
@@ -147,6 +193,8 @@ def load(records_path, width, manifest, requests=False, allow_test=False):
         payload = rec.get("payload_fields")
         if cls != BENIGN and payload is None:
             report["attack_requests_skipped"] += 1
+            if bags:
+                pending_bags.append((engine_rows(rec["fields"], max_windows, with_fields=True), cls))
             continue
         attack_fields = set(payload or ()) if cls != BENIGN else set()
         trusted = cls == BENIGN and curated[src]
@@ -162,6 +210,7 @@ def load(records_path, width, manifest, requests=False, allow_test=False):
             else:
                 benign[start:start + count] = True
                 if trusted and count:
+                    curated_benign[start:start + count] = True
                     pending.append((start, count, rec.get("group", rec["id"])))
     for start, count, group in pending:
         for r in range(start, start + count):
@@ -185,7 +234,20 @@ def load(records_path, width, manifest, requests=False, allow_test=False):
     report["rows_attack"] = int((attack >= 0).sum())
     report["rows_per_class"] = {c: int((labels == i).sum()) for i, c in enumerate(CLASSES)}
     out = (table, labels, report)
-    return out + (reqs,) if requests else out
+    if requests:
+        out += (reqs,)
+    if bags:
+        made = []
+        for rows_, cls in pending_bags:
+            kept = [(r, f) for r, f in rows_ if not curated_benign[r]]
+            if kept:
+                made.append((np.array([r for r, _f in kept], dtype=np.int64), cls, [field_key(f) for _r, f in kept]))
+        report["attack_requests_bagged"] = len(made)
+        report["attack_requests_no_candidates"] = len(pending_bags) - len(made)
+        report["bags_per_class"] = {c: sum(1 for _r, k, _f in made if k == i) for i, c in enumerate(CLASSES) if i}
+        report["bag_rows"] = int(len(set().union(*(set(r.tolist()) for r, _k, _f in made)))) if made else 0
+        out += (made,)
+    return out
 
 
 def check_conflicts(report, name):

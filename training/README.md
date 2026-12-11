@@ -425,10 +425,44 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
     is benign; a record with `payload_fields` (a payload value, or a variant
     augment placed into a request) labels the windows of those fields with
     its class and every other field benign; an attack request without
-    `payload_fields` (the attack lab) is left out of window-level training
-    and counted (`attack_requests_skipped`), because which field holds the
-    attack is not known. The request-level stages still score attack
-    requests whole.
+    `payload_fields` (the attack lab) is skipped by the window labels
+    (`attack_requests_skipped`), because which field holds the attack is
+    not known, and trained as a bag (next item). The request-level stages
+    still score attack requests whole.
+  - **Attack requests** train through a multiple-instance loss
+    (`train.bag_loss`, issue #102 point 1). A request's candidates are the
+    windows the engine would score (the first 32 in field order, a shared
+    field once) minus every row a benign field of a curated benign source
+    also uses. Only a byte-identical (kind, value) is removed, such as a
+    header value the benign lab sends too. The training targets get little
+    curated benign traffic (the attack-lab baseline only), so the tool's
+    own session cookie, its header shape (#111) and the application's
+    paths (#114) mostly stay candidates. Each step draws `bag_batch` (64)
+    requests from a generator of their own (classes shared by the square
+    root of their counts), takes in each the candidate the model finds
+    most attack-like and trains that one window towards the request's
+    class (weight `bag_weight`, 1.0), in the same forward pass as the
+    window batch. The other candidates get no label.
+    - **What this does not do:** it does not detect requests without an
+      attack in them. A crawl or a neutral probe inside a tool's window
+      still trains one window as attack, and that label noise is not
+      measured. The split's rule for unflagged requests does not catch
+      such requests either, because prefilter version 1 flags every path.
+      A request with no candidate left is not trained
+      (`attack_requests_no_candidates`; 2 of 1,068 in the 0.2.0 run).
+    - **Watching the picks:** after the last epoch, `bag_picks` in the train
+      report counts, for train and validation bags, the field each pick
+      comes from: its kind, and for headers and cookies the lowercased
+      name. If most picks are paths, cookies or a tool's headers, the
+      attack-lab contribution is learning a fingerprint, not the payload.
+    - **Why 64 and 1.0:** first values, not tuned. 64 bags of at most 32
+      candidates keep the extra forward pass within a few times the
+      512-window batch, and weight 1 gives the bag loss the same scale as
+      the window loss. Tuning them needs a validation set independent of
+      the training targets (#117).
+
+    The train report counts the bags per class; the log has `bag_loss`
+    and, for validation attack requests, `val_attack_requests_at_0.5`.
   - **Shared rows:** a row is one window of one (kind, byte-identical
     value), so a payload field and a benign field share rows only when
     their values are identical (never for a substring). Such a row is
