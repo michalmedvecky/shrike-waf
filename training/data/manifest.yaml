@@ -527,6 +527,200 @@ sources:
     live_traffic: false
     public_model: false
 
+  # Aggregate attack-lab recording (team 5, #22; labs/attack/). One run of
+  # `scripts/infra run attack` drives the pinned tools against the
+  # deliberately vulnerable apps behind nginx with the capture build, in a
+  # network with no egress, and records every request through shriked, on the
+  # same path as the benign lab. The ground truth (tool, class, target) is
+  # recorded OUTSIDE the request, in ground-truth.jsonl beside the export, so
+  # it cannot leak into a feature; the W10 ingest adapter
+  # (shrike_training/adapters.py, AttackLabExport) matches each event to its
+  # driver window by capture time and labels it.
+  #
+  # Held out by target application, so a test target is never trained on
+  # (the brief, spec 10.4): the training targets (DVWA, Juice Shop, WebGoat
+  # and the generated sink) feed attack-lab / attack-lab-benign; the held-out
+  # targets (Mutillidae II and the second sink instance) feed
+  # attack-lab-test / attack-lab-benign-test. No training tool is special:
+  # the hold-out is by target, and the ground truth keeps the tool so a
+  # per-tool hold-out (the lab-* sources above) can be built later. The
+  # lab-* entries above describe the same tools at per-tool grain for that
+  # future adapter; today only these four aggregate sources have one. Which
+  # of the two schemes the public model uses, and whether training on tool
+  # recordings is allowed at all, is the product owner's decision (decision
+  # 0006 rule 4): PROPOSAL.
+  #
+  # These are `kind: attack` (and benign for the baseline), recorded with
+  # redaction off (lab instance, C7), licence `own` (our own recording of the
+  # requests the tools send at runtime, decision 0006 rule 4). The tools and
+  # payload lists are pinned here (generators) and in
+  # labs/attack/tools/Dockerfile; the vulnerable apps are pinned by digest in
+  # labs/attack/compose.yaml and named here (targets).
+  - name: attack-lab
+    description: >-
+      Attack requests the pinned tools send against the training targets
+      (DVWA, Juice Shop, WebGoat and the generated sink), recorded through
+      shriked. Labelled per request by the ground truth (tool, class,
+      target). PROPOSAL for the product owner (decision 0006 rule 4).
+    kind: attack
+    origin: local
+    pin: null
+    licence: own
+    licence_url: null
+    attribution: null
+    generators: &attack_tools
+      - name: sqlmap
+        origin: https://github.com/sqlmapproject/sqlmap
+        pin: ea8c6bdb63a3b2da1584f328836eb0d28116f7c4
+        licence: GPL-2.0-or-later
+        licence_url: https://github.com/sqlmapproject/sqlmap/blob/ea8c6bdb63a3b2da1584f328836eb0d28116f7c4/LICENSE
+      - name: ghauri
+        origin: https://github.com/r0oth3x49/ghauri
+        pin: 18e367781caca5f9783a242f34aa90164edc902a
+        licence: MIT
+        licence_url: https://github.com/r0oth3x49/ghauri/blob/18e367781caca5f9783a242f34aa90164edc902a/LICENSE
+      - name: commix
+        origin: https://github.com/commixproject/commix
+        pin: 06beb622db6f9b8ffe4e51f7dea4414303c750ce
+        licence: GPL-3.0-or-later
+        licence_url: https://github.com/commixproject/commix/blob/06beb622db6f9b8ffe4e51f7dea4414303c750ce/LICENSE.txt
+      - name: xsstrike
+        origin: https://github.com/s0md3v/XSStrike
+        pin: 65dd68ae9051ce7cecf3be23fbda6e329d8580af
+        licence: GPL-3.0-only
+        licence_url: https://github.com/s0md3v/XSStrike/blob/65dd68ae9051ce7cecf3be23fbda6e329d8580af/LICENSE
+      - name: dalfox
+        origin: https://github.com/hahwul/dalfox
+        pin: 7b0b1a89320c80aa0382866fa70fb16c4b9d3e9c
+        licence: MIT
+        licence_url: https://github.com/hahwul/dalfox/blob/7b0b1a89320c80aa0382866fa70fb16c4b9d3e9c/LICENSE.txt
+      - name: nuclei
+        origin: https://github.com/projectdiscovery/nuclei
+        pin: a8c88feb4a1c8e961b7902534ce3af97e9d524a4
+        licence: MIT
+        licence_url: https://github.com/projectdiscovery/nuclei/blob/a8c88feb4a1c8e961b7902534ce3af97e9d524a4/LICENSE.md
+      - name: nuclei-templates
+        origin: https://github.com/projectdiscovery/nuclei-templates
+        pin: 06e2a782a9a17331248f1d5b970e155b825213df
+        licence: MIT
+        licence_url: https://github.com/projectdiscovery/nuclei-templates/blob/06e2a782a9a17331248f1d5b970e155b825213df/LICENSE.md
+      - name: nikto
+        origin: https://github.com/sullo/nikto
+        pin: 150cb9ef535eda24964253728374beddeed42607
+        licence: GPL-2.0-only
+        licence_url: https://github.com/sullo/nikto/blob/150cb9ef535eda24964253728374beddeed42607/COPYING
+      - name: ffuf
+        origin: https://github.com/ffuf/ffuf
+        pin: 256c1b02499f5f8672af965d4ad7a321d606bc65
+        licence: MIT
+        licence_url: https://github.com/ffuf/ffuf/blob/256c1b02499f5f8672af965d4ad7a321d606bc65/LICENSE
+      - name: zap
+        origin: https://github.com/zaproxy/zaproxy
+        pin: 4e3ddc14f423d433dccc6ebd81c474beb3f8078c
+        licence: Apache-2.0
+        licence_url: https://github.com/zaproxy/zaproxy/blob/4e3ddc14f423d433dccc6ebd81c474beb3f8078c/LICENSE
+      - name: payloadsallthethings
+        origin: https://github.com/swisskyrepo/PayloadsAllTheThings
+        pin: 08ea40e77db3f42ef8f20c65196f3936a19b6c86
+        licence: MIT
+        licence_url: https://github.com/swisskyrepo/PayloadsAllTheThings/blob/08ea40e77db3f42ef8f20c65196f3936a19b6c86/LICENSE
+      - name: fuzzdb
+        origin: https://github.com/fuzzdb-project/fuzzdb
+        pin: 5656ab25dc6bb43bae32236fab775658a90d7380
+        licence: BSD-3-Clause AND CC-BY-3.0
+        licence_url: https://github.com/fuzzdb-project/fuzzdb/blob/5656ab25dc6bb43bae32236fab775658a90d7380/_copyright.txt
+    targets: *train_targets
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Our own recording of the requests the tools send at runtime
+        (decision 0006 rule 4); responses are discarded and never
+        distributed. PROPOSAL for the product owner, as for the lab-* tool
+        sources above. sqlmap is excluded from training by its own authors'
+        reading of its licence, so sqlmap is run only against the held-out
+        targets (split test, attack-lab-test), never here.
+      reviewed_at: "2026-12-11"
+    split: auto
+    live_traffic: false
+    public_model: true
+
+  - name: attack-lab-test
+    description: >-
+      Attack requests the pinned tools send against the HELD-OUT targets
+      (Mutillidae II and the second sink instance), absent from training
+      (spec 10.4). Same recording as attack-lab, divided by target.
+    kind: attack
+    origin: local
+    pin: null
+    licence: own
+    licence_url: null
+    attribution: null
+    generators: *attack_tools
+    targets:
+      - name: mutillidae
+        origin: https://github.com/webpwnized/mutillidae
+        pin: 126a1fdb4ff977f87e980d018f0def477afc3d5d
+        licence: GPL-3.0-only
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Same as attack-lab; test only, so the held-out targets stay absent
+        from training. Holds out the target application, not the tool: the
+        ground truth keeps the tool, so detection can be reported per tool
+        and per target.
+      reviewed_at: "2026-12-11"
+    split: test
+    live_traffic: false
+    public_model: false
+
+  - name: attack-lab-benign
+    description: >-
+      Benign baseline (hard negatives) against the attack lab's training
+      targets, recorded in the same run as the attacks: ordinary, harmless
+      requests to the same applications, so the model sees the same shapes
+      labelled benign.
+    kind: benign
+    origin: local
+    pin: null
+    licence: own
+    licence_url: null
+    attribution: null
+    targets: *train_targets
+    licence_review:
+      outcome: cleared
+      notes: Our own generated requests; no third-party text.
+      reviewed_at: "2026-12-11"
+    split: auto
+    live_traffic: false
+    public_model: true
+    # Thin same-application negatives; most benign volume is benign-lab and
+    # benign-apps. Estimate until W10 measures it.
+    expected_requests: 2000
+
+  - name: attack-lab-benign-test
+    description: >-
+      Benign baseline against the attack lab's held-out targets (Mutillidae
+      II and the second sink instance), held out as attack-lab-test.
+    kind: benign
+    origin: local
+    pin: null
+    licence: own
+    licence_url: null
+    attribution: null
+    targets:
+      - name: mutillidae
+        origin: https://github.com/webpwnized/mutillidae
+        pin: 126a1fdb4ff977f87e980d018f0def477afc3d5d
+        licence: GPL-3.0-only
+    licence_review:
+      outcome: cleared
+      notes: Our own generated requests; no third-party text. Test only.
+      reviewed_at: "2026-12-11"
+    split: test
+    live_traffic: false
+    public_model: false
+    expected_requests: 800
+
   # ------------------------------------------------- research datasets
   - name: csic-2010
     description: >-

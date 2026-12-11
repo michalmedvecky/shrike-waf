@@ -25,9 +25,14 @@ locals {
     benign = {
       "shrike-benign" = { type = var.benign_server_type, role = "benign", public = true, ip = cidrhost(local.subnet, 21), image = var.benign_image }
     }
+    # Both Debian 12: the lab runs the capture packages (built for Debian 12
+    # and its nginx 1.22.1), and the bastion serves the lab its time and its
+    # only route to the internet during setup (README.md "Attack lab
+    # isolation"). The lab has no public interface; it reaches the internet
+    # only through the bastion's NAT, and only until setup closes that route.
     attack = {
-      "shrike-bastion" = { type = var.bastion_server_type, role = "bastion", public = true, ip = local.bastion_ip, image = var.image }
-      "shrike-lab"     = { type = var.attack_server_type, role = "attack", public = false, ip = cidrhost(local.subnet, 31), image = var.image }
+      "shrike-bastion" = { type = var.bastion_server_type, role = "bastion", public = true, ip = local.bastion_ip, image = var.benign_image }
+      "shrike-lab"     = { type = var.attack_server_type, role = "attack", public = false, ip = cidrhost(local.subnet, 31), image = var.benign_image }
     }
   }[var.run]
 

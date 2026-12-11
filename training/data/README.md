@@ -227,6 +227,31 @@ into every lab application, so it measures generalisation to an unseen
 application only. Unseen benign text is measured by `stackexchange` and
 `hard-negatives-test`.
 
+## Attack lab sources (#22)
+
+The attack lab ([labs/attack/](../../labs/attack/README.md)) records the
+pinned tools attacking the deliberately vulnerable apps through the capture
+build, in a network with no egress. Each request is labelled by a
+ground-truth sidecar (tool, class, target) recorded outside the request, and
+the `AttackLabExport` adapter routes each event into one of four aggregate
+sources, **held out by target application** so a test application is never
+trained on:
+
+| Source | kind | split | targets |
+| --- | --- | --- | --- |
+| `attack-lab` | attack | auto | DVWA, Juice Shop, WebGoat, sink |
+| `attack-lab-test` | attack | test | Mutillidae II, sink-test |
+| `attack-lab-benign` | benign | auto | the training targets (baseline) |
+| `attack-lab-benign-test` | benign | test | the held-out targets (baseline) |
+
+This differs from the per-tool `lab-*` entries, which hold out by tool and
+have no adapter yet. Both are expressible from the same recording, because
+the ground truth keeps the tool as well as the target; which scheme the
+public model uses is the team-2 lead's decision (dev-docs/attack-lab/,
+issue #22). Training on the tool recordings is a product-owner decision
+(decision 0006 rule 4), so the attack sources are a PROPOSAL; sqlmap is run
+only against the held-out targets, never into training.
+
 ## Volume
 
 `expected_requests` is an estimate until W10 measures it. Measured so far:

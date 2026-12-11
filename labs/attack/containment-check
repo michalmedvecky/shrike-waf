@@ -1,0 +1,68 @@
+#!/bin/sh
+# Proves the attack lab has no egress (README.md "Containment"). Run as root
+# by `setup` once the route is closed, and by hand at any time:
+#   sudo /usr/local/sbin/attack-lab-containment-check
+# Exits 0 only if every check passes. An exit code alone cannot tell
+# "blocked" from "the probe failed for another reason", so a positive control
+# must succeed first (the tool container reaches nginx on the lab network);
+# then every probe that must be blocked has to fail, from inside a container
+# and from the host.
+set -eu
+GW=172.31.0.1
+project="${ATTACK_PROJECT:-lab}"
+
+fail() { echo "containment: FAIL: $*" >&2; exit 1; }
+ok() { echo "containment: ok: $*"; }
+
+container() {
+    docker ps -q -f "label=com.docker.compose.project=$project" -f "label=com.docker.compose.service=$1" | head -n 1
+}
+
+probe="$(container tools)"
+[ -n "$probe" ] || fail "the tools container (the probe) is not running"
+
+# 1. Positive control: the probe reaches the recorded entry point (nginx) and
+#    an application through it. If this failed, the probes below would prove
+#    nothing.
+docker exec "$probe" sh -lc "curl -s -o /dev/null -m 5 -H 'Host: sink.lab.test' http://$GW/" ||
+    fail "positive control: the tools container cannot reach nginx at $GW; the probes below would prove nothing"
+ok "positive control (tools container reaches nginx on the lab network)"
+
+# 2. From inside the tools container: the internet, the metadata service and
+#    DNS must all be unreachable.
+for url in http://1.1.1.1/ http://169.254.169.254/hetzner/v1/metadata http://93.184.216.34/; do
+    if docker exec "$probe" sh -lc "curl -s -o /dev/null -m 5 '$url'" 2>/dev/null; then
+        fail "a container reached $url"
+    fi
+done
+ok "container cannot reach the internet or the metadata service"
+if docker exec "$probe" sh -lc "getent hosts example.com || nslookup example.com" >/dev/null 2>&1; then
+    fail "a container resolved example.com"
+fi
+ok "container cannot resolve DNS names"
+
+# 3. From the host: no default route, an empty resolver, and the internet and
+#    the metadata service unreachable.
+if ip route show default | grep -q .; then
+    fail "the host still has a default route: $(ip route show default)"
+fi
+ok "host has no default route"
+if grep -qE '^nameserver' /etc/resolv.conf 2>/dev/null; then
+    fail "the host still has a resolver configured (/etc/resolv.conf)"
+fi
+ok "host has no resolver"
+for url in http://1.1.1.1/ http://169.254.169.254/hetzner/v1/metadata; do
+    if curl -s -o /dev/null -m 5 "$url" 2>/dev/null; then
+        fail "the host reached $url"
+    fi
+done
+ok "host cannot reach the internet or the metadata service"
+
+# 4. The daemon's admin API and metrics are localhost only, so a container
+#    cannot reach them (they are not on the lab bridge).
+if docker exec "$probe" sh -lc "curl -s -o /dev/null -m 5 http://$GW:7480/metrics" 2>/dev/null; then
+    fail "a container reached the daemon admin API at $GW:7480"
+fi
+ok "container cannot reach the daemon admin API"
+
+echo "containment: all checks passed"

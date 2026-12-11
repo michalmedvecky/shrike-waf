@@ -25,7 +25,7 @@ internal capture packages are built for it; location `nbg1` (variable
 | --- | --- | --- | --- |
 | `gate` | `shrike-ref-a`, `shrike-ref-b`: CCX33 (8 dedicated vCPU, AVX2, 32 GB) | IPv4, SSH only | W9 gate run (spec 11.4): nginx and `shriked` on ref-a, load generator and stub upstream on ref-b; benchmark traffic over the private network |
 | `benign` | `shrike-benign`: CCX33 (`benign_server_type`), Debian 12 | IPv4, SSH only; outbound internet | Benign traffic lab and capture build (X13 #53, X9 #27; [labs/benign](../../labs/benign/README.md)) |
-| `attack` | `shrike-lab`: CX33 (shared 4 vCPU, 8 GB); `shrike-bastion`: CX23 (cheapest) | lab: **none**; bastion: IPv4, SSH only | Attack lab (#22), reached through the bastion |
+| `attack` | `shrike-lab`: CX43 (shared 8 vCPU, 16 GB), Debian 12; `shrike-bastion`: CX23 (cheapest) | lab: **none**; bastion: IPv4, SSH only | Attack lab (#22, [labs/attack](../../labs/attack/README.md)), reached through the bastion |
 
 No IPv6 anywhere. Inbound SSH is allowed only from `ssh_allowed_cidrs`,
 which has no default and refuses anything wider than a /8; every other
@@ -51,7 +51,7 @@ billed by the hour.
 | --- | --- | --- |
 | `gate` | ~$0.44 (2 × CCX33 at ~$0.22) | ~10 h: ~$5 |
 | `benign` | ~$0.22 (CCX33; ~$0.13 with a shared 8 vCPU type) | ~40 h: ~$5–9 |
-| `attack` | ~$0.05–0.08, plus the bastion (cheapest type, about a cent an hour) | ~40 h: ~$3 |
+| `attack` | ~$0.05 (CX43, 16 GB) plus the bastion (cheapest type, about a cent an hour) | a few 2 h runs: ~$1 |
 | Object Storage | base price, covers about 1 TB | ~$6 |
 
 About **$20 a month** at that usage. Each public IPv4 adds a small hourly
@@ -130,10 +130,16 @@ scripts/infra run attack --yes
   uploads it with `rclone` to `s3://$S3_BUCKET/recordings/benign/<time>/`.
   It fails (after the upload and the destroy) if the fail-open check
   failed. About 15 minutes plus the duration.
-- **`run attack`** records on the lab server (a placeholder that only
-  describes the host, until the recorder of #22 exists), copies the
-  recordings to `target/infra/attack-<time>/` and uploads them to
-  `s3://$S3_BUCKET/recordings/attack/<time>/`.
+- **`run attack`** sets up the isolated attack lab
+  ([labs/attack](../../labs/attack/README.md)) with the capture packages from
+  `SHRIKE_DEB_DIR`, pulls the deliberately vulnerable images through the
+  bastion, closes the lab's route to the internet and proves it is sealed,
+  runs the pinned tools for `--duration` (default `30m`, at least `10m`) with
+  a fail-open check halfway, exports the events, copies everything to
+  `target/infra/attack-<time>/` with a `summary.md` and the ground-truth
+  labels, and uploads it to `s3://$S3_BUCKET/recordings/attack/<time>/`. It
+  fails (after the upload and the destroy) if the fail-open check failed.
+  About 15 minutes plus the duration.
 - Credentials stay on the laptop; the lab servers never hold them.
 - Every `run` destroys what it created through an exit trap, also when a
   step fails or on Ctrl-C. If the destroy itself fails it says so loudly;
@@ -148,26 +154,38 @@ while another run still has resources.
 
 ## Attack lab isolation
 
+The lab is deliberately vulnerable, so its isolation is proven, not assumed
+(labs/attack/README.md "Containment"). Images are pulled before the lab is
+sealed, as the honeypot pulls its images before its egress filter closes.
+
 - `shrike-lab` has **no public IPv4 or IPv6**, only the run's private
-  network. The network has no route to the internet (no NAT server, no
-  network route), so the lab cannot reach it.
-- No DNS resolver: cloud-init stops `systemd-resolved` and leaves an empty
-  `/etc/resolv.conf` (DNS is an exfiltration path).
+  network, and at boot no default route, so no egress. During `setup` it
+  adds a temporary default route through the bastion, which runs NAT
+  (`iptables MASQUERADE`) for the private subnet; this is the only time the
+  lab can reach the internet, to pull the application images and build the
+  pinned tool image. `setup` then removes the route, empties the resolver,
+  and loads an iptables DROP for everything the host or a container tries to
+  start except the private subnet, loopback and established replies.
 - Time from the bastion only: the bastion runs chrony for the private
-  network; the lab's `systemd-timesyncd` points at it.
+  network; the lab's `systemd-timesyncd` points at it (private, so it keeps
+  working after the route is removed).
 - A Hetzner Cloud Firewall that denies all inbound and outbound traffic is
   applied to the lab by label, as a second layer should a public address
-  ever be attached.
-- The bastion exists only during the run and is used only as an SSH jump
-  host (`ProxyJump`, key-only). Container images and tools reach the lab by copying
-  through it (`docker save | ssh … docker load`).
-- `run attack` checks before recording that the lab resolves no name,
-  cannot reach `https://1.1.1.1` and has no public address, writes the
-  result to `isolation.txt`, and stops (and destroys) if any check fails.
+  ever be attached (it has none). Cloud firewalls do not filter the private
+  network, so the bastion NAT and the lab's own iptables are what seal it.
+- The bastion is used only as an SSH jump host (`ProxyJump`, key-only) and
+  as the lab's NAT and time source during setup. It runs none of the lab.
+- `labs/attack/setup` proves the lab is sealed with a positive-control
+  containment check before the lab is marked ready, and `run attack` checks
+  from the laptop after setup that the lab resolves no name, cannot reach
+  `https://1.1.1.1` and has no public address (`isolation.txt`); `record`
+  runs the containment check once more before any traffic. Any failure stops
+  and destroys the run.
 
-To check on first apply: that Hetzner accepts the label-selector firewall
-for a server without a public interface, and that cloud-init finishes on
-the lab (it reaches the metadata service over the private network).
+To check on first apply: that the bastion's NAT lets the lab pull images,
+that `setup` closes the route and the containment check passes, and that
+cloud-init finishes on the lab (it reaches the metadata service over the
+private network at boot, before the route is added).
 
 ## Honeypot (long-lived)
 

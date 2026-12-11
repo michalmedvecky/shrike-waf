@@ -199,6 +199,174 @@ def _body(ev):
     return prefix, "truncated" if truncated else "complete"
 
 
+# ------------------------------------------------------- Attack lab exports
+
+
+def _epoch(ts):
+    import datetime
+    return datetime.datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
+
+
+def load_ground_truth(path):
+    """The driver's windows (labs/attack/driver/drive.py), sorted by start,
+    as (start, end, record). Raises if any two windows overlap: the driver
+    runs strictly sequentially, so overlap means a corrupt sidecar and the
+    label of an event in the overlap would be ambiguous."""
+    import json as _json
+    wins = []
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                w = _json.loads(line)
+                start, end = _epoch(w["start"]), _epoch(w["end"])
+                _ = (w["tool"], w["intended_class"], w["target"], w["split_target"], w["kind"])
+            except (ValueError, KeyError, TypeError) as e:
+                raise SourceError(f"{path}: window on line {n} is malformed: {e}") from None
+            wins.append((start, end, w))
+    wins.sort()
+    for (_, e0, _w0), (s1, _, _w1) in zip(wins, wins[1:]):
+        if s1 < e0:
+            raise SourceError(f"{path}: ground-truth windows overlap; the driver must run sequentially")
+    return wins
+
+
+class AttackLabExport:
+    """Exports of `scripts/infra run attack` (contract C7) with their
+    ground-truth sidecar, one run each.
+
+    Layout under the raw directory, as object storage holds it:
+    `recordings/attack/<run>/export/` is the C7 export; `ground-truth.jsonl`
+    beside it maps the driver runs to labels (labs/attack/README.md). An
+    event belongs to the run (window) whose [start, end] covers its `time`;
+    its label is that run's `intended_class` (attack) or `benign` (the
+    baseline hard negatives). Events in no window (fail-open probes, setup
+    noise) are counted, not read.
+
+    One recording feeds four sources, held out by target application so a
+    test target is never trained on:
+
+        attack-lab             attack traffic, training targets   (auto)
+        attack-lab-test        attack traffic, held-out targets   (test)
+        attack-lab-benign      benign baseline, training targets  (auto)
+        attack-lab-benign-test benign baseline, held-out targets  (test)
+
+    Each instance reads only the (kind, split_target) pair it is registered
+    for. The label is recorded entirely outside the request (the sidecar), so
+    it never reaches a model feature. Client and peer addresses are never
+    copied into records (the lab is synthetic and they are not a feature);
+    the record's group is `<run>/<target>`, so the split keeps one target's
+    requests together.
+    """
+
+    location = ("recordings", "attack")
+    FORMAT = "shrike-events"
+    FORMAT_VERSIONS = (1,)
+    EXPORT_DIR = "export"
+    GROUND_TRUTH = "ground-truth.jsonl"
+
+    def __init__(self, kind, split_target):
+        self.want_kind = kind              # "attack" or "benign"
+        self.want_split = split_target     # "train" or "test"
+
+    def read(self, source, raw, manifest, report):
+        want = "benign" if self.want_kind == "benign" else "attack"
+        if source["kind"] != want:
+            raise SourceError(f"{source['name']}: expected a {want} source, not {source['kind']}")
+        base = raw.joinpath(*self.location)
+        if not base.is_dir():
+            raise SourceError(f"{base} is missing: copy the attack-lab captures from object storage there")
+        runs = sorted(p for p in base.iterdir() if p.is_dir())
+        if not runs:
+            raise SourceError(f"{base} holds no runs")
+        report["runs"] = {}
+        report["exports"] = {}
+        for run in runs:
+            yield from self._read_run(source, run, report["runs"].setdefault(run.name, {}), report["exports"])
+
+    def _read_run(self, source, run, rep, exports):
+        import bisect
+        export = run / self.EXPORT_DIR
+        meta = _check_unredacted_export(export)
+        gt_path = run / self.GROUND_TRUTH
+        if not gt_path.is_file():
+            raise SourceError(f"{gt_path} is missing: an attack-lab run without its ground truth cannot be labelled")
+        wins = load_ground_truth(gt_path)
+        starts = [w[0] for w in wins]
+        exports[run.name] = {"sha256": meta["data"]["sha256"], "event_count": meta["event_count"],
+                             "instance": meta.get("instance"), "windows": len(wins)}
+        placeholder = meta["redaction"]["placeholder"]
+        rep.update(events=0, read=0, unlabelled=0, other_kind=0, other_split=0)
+        with gzip.open(export / meta["data"]["file"], "rt", encoding="utf-8", newline="\n") as f:
+            for n, line in enumerate(f, 1):
+                rep["events"] += 1
+                try:
+                    ev = json.loads(line)
+                    t = _epoch(ev["time"])
+                    method = records.get_bytes(ev, "method")
+                    target_b = records.get_bytes(ev, "target")
+                    headers = [(records.get_bytes(h, "name"), _header_value(h, placeholder)) for h in ev["headers"]]
+                    body, state = _body(ev)
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError, records.RecordError) as e:
+                    raise SourceError(f"{run}: event on line {n} is malformed: {e}") from None
+                i = bisect.bisect_right(starts, t) - 1
+                w = wins[i][2] if 0 <= i < len(wins) and wins[i][0] <= t <= wins[i][1] else None
+                if w is None:
+                    rep["unlabelled"] += 1
+                    continue
+                if w["kind"] != self.want_kind:
+                    rep["other_kind"] += 1
+                    continue
+                if w["split_target"] != self.want_split:
+                    rep["other_split"] += 1
+                    continue
+                label = "benign" if self.want_kind == "benign" else w["intended_class"]
+                rep["read"] += 1
+                yield records.request_record(
+                    id=f"{source['name']}/{run.name}/{ev['id']}",
+                    source=source["name"],
+                    licence=source["licence"],
+                    label=label,
+                    group=f"{run.name}/{w['target']}",
+                    method=method,
+                    target=target_b,
+                    headers=headers,
+                    body=body,
+                    body_state=state,
+                )
+        if rep["events"] != meta["event_count"]:
+            raise SourceError(f"{run}: {rep['events']} events, the export manifest says {meta['event_count']}")
+
+
+def _check_unredacted_export(export):
+    """A C7 export recorded with redaction off (lab and honeypot only), as
+    `adapters.EventsExport._check_export` requires, shared by the lab adapters."""
+    path = export / "manifest.json"
+    if not path.is_file():
+        raise SourceError(f"{path} is missing; an export without it is incomplete (C7)")
+    try:
+        meta = json.loads(path.read_text(encoding="utf-8"))
+        _ = (meta["data"]["file"], meta["data"]["sha256"], meta["event_count"],
+             meta["redaction"]["placeholder"], meta["redaction"]["unredacted_count"])
+    except (json.JSONDecodeError, KeyError, TypeError) as e:
+        raise SourceError(f"{path} is not a C7 export manifest: {e!r}") from None
+    if meta.get("format") != "shrike-events" or meta.get("format_version") not in (1,):
+        raise SourceError(f"{path}: format {meta.get('format')!r} version {meta.get('format_version')!r} is not one this pipeline reads")
+    if meta["redaction"]["unredacted_count"] != meta["event_count"]:
+        raise SourceError(
+            f"{path}: {meta['redaction']['unredacted_count']} of {meta['event_count']} events unredacted; "
+            "a lab capture is recorded with redaction off, so this is not one")
+    data = export / meta["data"]["file"]
+    if data.parent != export or not data.is_file():
+        raise SourceError(f"{export}: data file {meta['data']['file']!r} is missing")
+    digest = sha256_file(data)
+    if digest != meta["data"]["sha256"]:
+        raise SourceError(f"{data}: sha256 {digest} does not match the export manifest's {meta['data']['sha256']}")
+    return meta
+
+
 # ------------------------------------------------------- Git payload lists
 
 
@@ -314,5 +482,9 @@ PAYLOADSALLTHETHINGS_CLASSES = {
 ADAPTERS = {
     "benign-lab": EventsExport(),
     "benign-lab-test": EventsExport(),
+    "attack-lab": AttackLabExport("attack", "train"),
+    "attack-lab-test": AttackLabExport("attack", "test"),
+    "attack-lab-benign": AttackLabExport("benign", "train"),
+    "attack-lab-benign-test": AttackLabExport("benign", "test"),
     "payloadsallthethings": GitPayloadList(PAYLOADSALLTHETHINGS_CLASSES),
 }

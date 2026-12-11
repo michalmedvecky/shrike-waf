@@ -13,8 +13,12 @@
 #                                         the capture packages, personas for
 #                                         the duration, fail-open check,
 #                                         export, upload to S3, down
-#   scripts/infra run attack [--yes]      up, record (placeholder), upload
-#                                         the recordings to S3, down
+#   scripts/infra run attack [--yes] [--duration ...]
+#                                         up (bastion + no-egress lab), set up
+#                                         the attack lab (labs/attack) with the
+#                                         capture packages, run the tools for
+#                                         the duration with a fail-open check
+#                                         halfway, export, upload to S3, down
 #   scripts/infra reap [--dry-run|--yes]  delete shrike resources older than
 #                                         12 hours (dry run by default)
 #   scripts/infra ssh-config RUN          ssh config entries of a live RUN
@@ -385,32 +389,61 @@ run_lab() {
     need_s3
     if [ "$r" = benign ]; then
         run_benign "$2"
-        return
+    else
+        run_attack "$2"
     fi
-    if [ "$2" != 1 ]; then
-        echo "run $r --yes will: create the $r run below, record (placeholder), copy the recordings"
-        echo "to target/infra/, upload them to s3://$S3_BUCKET/recordings/$r/<time>/, then destroy everything."
-        cmd_up "$r" 0
+}
+
+# The isolated attack lab (labs/attack/README.md): one bastion (public, NAT
+# and NTP for the lab during setup) and one lab server with no public
+# interface. setup pulls the images through the bastion, then closes the
+# route and proves the lab has no egress; the driver runs the tools; the
+# events are exported and uploaded. Always destroyed (start_run's trap).
+run_attack() {
+    debdir="${SHRIKE_DEB_DIR:-$root/target/deb}"
+    secs="$(duration_s "$duration")" ||
+        die "--duration '$duration' is not a duration: use for example 45m, 1h30m, 10m30s or 900 (seconds)"
+    [ "$secs" -ge 600 ] || die "--duration must be at least 10m: the fail-open check starts halfway and takes about 5 minutes"
+    if [ -n "$(git -C "$root" status --porcelain -- labs/attack)" ]; then
+        echo "infra: labs/attack has uncommitted changes; the run uses the committed version (HEAD)" >&2
+    fi
+    find_debs
+    if [ "$1" != 1 ]; then
+        echo "run attack --yes will: create the attack run below (bastion + no-egress lab), install the lab"
+        echo "(labs/attack) and the capture packages:"
+        echo "$debs" | sed "s|^|  $debdir/|"
+        echo "pull the deliberately vulnerable images through the bastion, CLOSE the lab's route to the internet,"
+        echo "run the pinned tools for $duration ($secs s) with a fail-open check halfway, export the events,"
+        echo "copy them to target/infra/, upload them to s3://$S3_BUCKET/recordings/attack/<time>/, then destroy everything."
+        cmd_up attack 0
         exit 0
     fi
-    start_run "$r"
+    start_run attack
     host=shrike-lab
     wait_ready shrike-bastion
     wait_ready "$host"
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-    local_dir="$root/target/infra/$r-$stamp"
+    local_dir="$root/target/infra/attack-$stamp"
     mkdir -p "$local_dir"
+    bastion_ip="$(server_field shrike-bastion private_ip)"
+    echo "== copy the lab (committed files only, $(git -C "$root" rev-parse --short HEAD)) and the packages to $host"
+    git -C "$root" archive --format=tar HEAD labs/attack |
+        rssh "$host" 'rm -rf ~/lab && mkdir -p ~/lab/debs && tar -C ~/lab -x'
+    # shellcheck disable=SC2086 # file names without spaces
+    COPYFILE_DISABLE=1 tar -C "$debdir" -c $debs | rssh "$host" 'tar -C ~/lab/debs -x'
+    echo "== setup (pull images, build tools, close egress, prove containment; about 15 minutes)"
+    rssh "$host" "sudo ~/lab/labs/attack/setup ~/lab/debs $bastion_ip"
+    # After setup the lab must have no egress: prove it from the laptop too.
     isolation_check "$local_dir/isolation.txt"
-    # Placeholder until the attack lab's recorder exists (#22): it only
-    # describes the host.
-    echo "== record on $host (placeholder)"
-    # shellcheck disable=SC2016 # expands on the remote host
-    rssh "$host" 'mkdir -p ~/recordings && {
-        echo "placeholder: no recorder yet"; date -u; uname -a; echo "vcpus: $(nproc)"; free -g | sed -n 2p
-        } >~/recordings/PLACEHOLDER.txt'
-    rssh "$host" 'tar -C ~/recordings -c .' | tar -x -C "$local_dir"
-    upload "$local_dir" "recordings/$r/$stamp"
-    echo "== local copy: $local_dir"
+    echo "== record for $duration"
+    st=0
+    rssh "$host" "sudo ~/lab/labs/attack/record $secs /home/ops/recordings/attack-$stamp" || st=$?
+    rssh "$host" "sudo chown -R ops: /home/ops/recordings && tar -C /home/ops/recordings/attack-$stamp -c ." | tar -x -C "$local_dir"
+    python3 -I "$root/labs/attack/summarize" "$local_dir" >"$local_dir/summary.md" ||
+        echo "infra: could not summarise (see $local_dir)" >&2
+    upload "$local_dir" "recordings/attack/$stamp"
+    echo "== local copy: $local_dir (summary: $local_dir/summary.md)"
+    [ "$st" = 0 ] || die "record exited with $st: the fail-open check failed ($local_dir/failopen.txt)"
 }
 
 # Seconds of a duration such as 45m, 1h30m, 10m30s or 900 (seconds);
@@ -887,7 +920,12 @@ done
 # shellcheck disable=SC2086 # plain words
 set -- $args
 [ "$yes" = 0 ] || [ "$dry" = 0 ] || die "--yes and --dry-run exclude each other"
-[ "$duration_given" = 0 ] || [ "${1:-} ${2:-}" = "run benign" ] || die "--duration applies to 'run benign' only"
+if [ "$duration_given" = 1 ]; then
+    case "${1:-} ${2:-}" in
+        "run benign" | "run attack") ;;
+        *) die "--duration applies to 'run benign' and 'run attack' only" ;;
+    esac
+fi
 
 case "${1:-}" in
     plan) [ $# -eq 2 ] || usage; cmd_plan "$2" ;;
