@@ -25,7 +25,7 @@ internal capture packages are built for it; location `nbg1` (variable
 | --- | --- | --- | --- |
 | `gate` | `shrike-ref-a`, `shrike-ref-b`: CCX33 (8 dedicated vCPU, AVX2, 32 GB) | IPv4, SSH only | W9 gate run (spec 11.4): nginx and `shriked` on ref-a, load generator and stub upstream on ref-b; benchmark traffic over the private network |
 | `benign` | `shrike-benign`: CCX33 (`benign_server_type`), Debian 12 | IPv4, SSH only; outbound internet | Benign traffic lab and capture build (X13 #53, X9 #27; [labs/benign](../../labs/benign/README.md)) |
-| `attack` | `shrike-lab`: CX43 (shared 8 vCPU, 16 GB), Debian 12; `shrike-bastion`: CX23 (cheapest) | lab: **none**; bastion: IPv4, SSH only | Attack lab (#22, [labs/attack](../../labs/attack/README.md)), reached through the bastion |
+| `attack` | `shrike-lab`: CCX33 (dedicated 8 vCPU, 32 GB; shared types were often unavailable in nbg1), Debian 12; `shrike-bastion`: CX23 (cheapest) | lab: **none**; bastion: IPv4, SSH only | Attack lab (#22, [labs/attack](../../labs/attack/README.md)), reached through the bastion |
 
 No IPv6 anywhere. Inbound SSH is allowed only from `ssh_allowed_cidrs`,
 which has no default and refuses anything wider than a /8; every other
@@ -51,7 +51,7 @@ billed by the hour.
 | --- | --- | --- |
 | `gate` | ~$0.44 (2 × CCX33 at ~$0.22) | ~10 h: ~$5 |
 | `benign` | ~$0.22 (CCX33; ~$0.13 with a shared 8 vCPU type) | ~40 h: ~$5–9 |
-| `attack` | ~$0.05 (CX43, 16 GB) plus the bastion (cheapest type, about a cent an hour) | a few 2 h runs: ~$1 |
+| `attack` | ~$0.22 (CCX33) plus the bastion (cheapest type, about a cent an hour) | a few 2 h runs: ~$2 |
 | Object Storage | base price, covers about 1 TB | ~$6 |
 
 About **$20 a month** at that usage. Each public IPv4 adds a small hourly

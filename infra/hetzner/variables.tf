@@ -63,9 +63,9 @@ variable "benign_server_type" {
 }
 
 variable "attack_server_type" {
-  description = "Type of the attack lab server. Needs about 16 GB: it runs several deliberately vulnerable applications (two of them Java) plus the pinned tools and ZAP at once (labs/attack/README.md)."
+  description = "Type of the attack lab server. Needs at least 16 GB: it runs several deliberately vulnerable applications (two of them Java) plus the pinned tools and ZAP at once (labs/attack/README.md)."
   type        = string
-  default     = "cx43"
+  default     = "ccx33"
 }
 
 variable "bastion_server_type" {
