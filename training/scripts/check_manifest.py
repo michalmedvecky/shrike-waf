@@ -35,6 +35,7 @@ SOURCE_OPTIONAL = {
 GENERATOR_FIELDS = {"name", "origin", "pin", "licence", "licence_url"}
 TARGET_FIELDS = {"name", "origin", "pin", "licence"}
 REVIEW_FIELDS = {"outcome", "notes", "reviewed_at"}
+RUN_FIELDS = {"run", "lab_commit"}
 KINDS = ("attack", "benign", "mixed")
 OUTCOMES = ("cleared", "eval_only", "excluded", "proposed")
 # Ordered from least to most restrictive; a derived source is at least as
@@ -166,12 +167,21 @@ def _shape_source(s, where, errors):
         and len(set(s["hosts"])) == len(s["hosts"])
     ):
         bad("hosts", "must be a non-empty list of distinct lowercase host names, such as wp.lab.test")
-    if "runs" in s and not (
-        isinstance(s["runs"], list) and s["runs"]
-        and all(isinstance(r, str) and RUN_RE.match(r) for r in s["runs"])
-        and len(set(s["runs"])) == len(s["runs"])
-    ):
-        bad("runs", "must be a non-empty list of distinct run stamps, such as 20261211T090513Z")
+    if "runs" in s:
+        runs = s["runs"]
+        if not (isinstance(runs, list) and runs and all(isinstance(r, dict) for r in runs)):
+            bad("runs", "must be a non-empty list of {run, lab_commit} mappings")
+        else:
+            for i, r in enumerate(runs):
+                w = f"{where}: runs[{i}]"
+                _keys(r, RUN_FIELDS, RUN_FIELDS, w, errors)
+                if "run" in r and not (isinstance(r["run"], str) and RUN_RE.match(r["run"])):
+                    errors.append(f"{w}: run must be a run stamp, such as 20261211T115127Z")
+                if "lab_commit" in r and not (isinstance(r["lab_commit"], str) and COMMIT_RE.match(r["lab_commit"])):
+                    errors.append(f"{w}: lab_commit must be a full 40-digit commit SHA")
+            ids = [r.get("run") for r in runs]
+            if len(set(ids)) != len(ids):
+                bad("runs", "lists a run twice")
     if "expected_requests" in s and not (_is_int(s["expected_requests"]) and s["expected_requests"] >= 0):
         bad("expected_requests", "must be a whole number, at least 0")
     r = s.get("licence_review")
@@ -332,11 +342,27 @@ def check(doc, file="manifest"):
     for s, where in valid:
         _rules_source(s, by_name, where, errors)
         for h in s.get("hosts", []):
-            if h in host_owner:
-                errors.append(f"{where}: host {h} is also in source {host_owner[h]}; "
-                              "each host belongs to exactly one source")
-            host_owner.setdefault(h, s["name"])
+            others = host_owner.setdefault(h, [])
+            if not _may_share_host(s, [by_name[o] for o in others]):
+                errors.append(f"{where}: host {h} is also in source {others[0]}; "
+                              "each host belongs to one source, or to one attack and one benign source "
+                              "on the same side of the split")
+            others.append(s["name"])
     return errors
+
+
+def _may_share_host(s, others):
+    """Whether source s may list a host the sources `others` already list:
+    one attack and one benign source recorded together (the attack lab's
+    attacks and baseline), both in split test or both not, so a held-out
+    application never reaches a training source through a shared host."""
+    if not others:
+        return True
+    if len(others) > 1:
+        return False
+    o = others[0]
+    return ({s["kind"], o["kind"]} == {"attack", "benign"}
+            and (s["split"] == "test") == (o["split"] == "test"))
 
 
 def main(argv):

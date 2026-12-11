@@ -40,18 +40,23 @@ questions for team 2.
   labelled by the wrong window. GNU `timeout -s KILL` and a kill of every
   leftover process end each run before its window closes; the fail-open
   check's probes are excluded by their own window. A header stripped before
-  recording was considered and rejected: a stripping bug would leak it into
-  training, and a time window cannot. The tools' own User-Agent strings are
-  a label proxy of a different kind; the adapter replaces every User-Agent
-  value with an ordinary browser string.
+  recording was considered and rejected: a stripping bug would put it in
+  training data, and a time window cannot. The tools' own headers are a
+  label proxy of a different kind. The adapter replaces every User-Agent
+  value with one of the benign lab's browser strings, chosen by request
+  content so duplicates stay duplicates. The rest of the header shape (the
+  set and order of names, `Accept`, `Accept-Encoding`, `Connection`) still
+  differs by tool: a known limitation, to be measured and removed in #111.
 
 - **Held out by target application, and by tool where decision 0006 says
   so.** Spec 10.4 wants attack tools, families and applications absent from
   training in the test set. The lead decision on #107 holds out by target
   application (DVWA, Juice Shop, WebGoat and the sink train; Mutillidae II
   and a second sink instance test), which replaced the per-tool `lab-*`
-  placeholders. The held-out tools (sqlmap, evaluation only; ZAP; dalfox;
-  nuclei's unreviewed tag runs) run only against Mutillidae II, and the
+  placeholders. The held-out tools (sqlmap, evaluation only, for sqli;
+  dalfox for xss; ZAP, one scan labelled `other_attack`, so attack versus
+  benign only until it runs per class, #108; nuclei's unreviewed tag runs)
+  run only against Mutillidae II, and the
   adapter drops them from the train sources whatever their target, so the
   rule does not depend on the driver. The ground truth keeps the tool, so
   detection can be reported per tool and per target.
@@ -96,11 +101,11 @@ Decided by the team-2 and team-5 leads on #107:
    held out where decision 0006 requires it.
 2. **Label noise:** an attack-labelled request in which the prefilter flags
    no field is not trained, neither as benign nor as attack; `evaluate`
-   reports these as a separate count (team 2, `extract`/`evaluate`).
+   reports these as a separate count: #110 (team 2).
 3. **Volume skew:** `split` caps training rows per (tool, class) with a
-   deterministic sample and records the cap in `stage.json` (team 2; the
-   record ids carry the tool, `<source>/<run>/<tool>/<event>`). Rebalancing
-   the driver for SSTI and XXE: #108.
+   deterministic sample and records the cap in `stage.json`: #110 (team 2;
+   the record ids carry the tool, `<source>/<run>/<tool>/<event>`).
+   Rebalancing the driver for SSTI and XXE: #108.
 4. **Rule 4:** decided by the product owner on 2026-12-11 (decision 0006),
    except nikto, which is pending.
 5. **Response status:** events carry none, so a 5xx burst cannot be
@@ -147,36 +152,41 @@ DAST 1,607, the XXE posts 840, dalfox 312. Per target: Mutillidae II
 153,084, WebGoat 73,174, Juice Shop 55,120, sink 3,167, sink-test 3,167,
 DVWA 2,637. The held-out tools appear only with split `test`.
 
-W10 on the DGX Spark (`ingest`, then `extract`, this branch):
+W10 on the DGX Spark (`ingest`, then `extract`, this branch's adapter after
+the second review: User-Agent chosen by request content, hosts enforced):
 
 | Source | ingested | written after dedup | windows | label conflicts |
 | --- | --- | --- | --- | --- |
-| `attack-lab` | 23,886 | 7,689 | 33,113 | 0 |
-| `attack-lab-test` | 155,531 | 83,776 | 344,345 | 2,972 |
-| `attack-lab-benign` | 1,440 | 495 | 1,985 | 0 |
-| `attack-lab-benign-test` | 720 | 303 | 1,188 | 0 |
+| `attack-lab` | 23,886 | 4,548 | 21,355 | 0 |
+| `attack-lab-test` | 155,531 | 44,394 | 211,729 | 3,497 |
+| `attack-lab-benign` | 1,440 | 211 | 862 | 0 |
+| `attack-lab-benign-test` | 720 | 130 | 509 | 0 |
 
 `attack-lab` read 23,886 events and left out 108,772 nikto events (pending
 the product owner) and no held-out-tool event (the driver no longer sends
-any to a training target). Written records per class, train / test: sqli
-5,578 / 27,989, cmdi 566 / 8,125, ssti 537 / 805, xss 519 / 6,534,
-other_attack 266 / 36,063, traversal 217 / 4,143, xxe 6 / 117, benign 495 /
-303.
+any to a training target); no window broke the hosts rule and no event was
+for another host. Written records per class, train / test: sqli 4,006 /
+24,541, xss 158 / 2,195, cmdi 141 / 4,280, ssti 125 / 203, other_attack 66 /
+11,795, traversal 51 / 1,346, xxe 1 / 34, benign 211 / 130. With the
+User-Agent chosen by request content, equal requests stay duplicates: an
+earlier adapter that chose it by event id wrote 7,689 / 83,776 attack and
+495 / 303 benign records from the same run, most of them copies that differed
+only in that header.
 
 What this run shows, for the next ones:
 
 - **The training side is thin** now that the held-out tools, nuclei's tag
-  runs and nikto stay out of it: 7,689 distinct attack records, mostly
-  ghauri's SQL injection, and almost no XXE. The test side is ten times
+  runs and nikto stay out of it: 4,548 distinct attack records, almost all
+  ghauri's SQL injection, and one XXE record. The test side is ten times
   larger. Rebalancing the driver (more training-tool runs and injection
-  points, the sink's lists, SSTI and XXE) is #108; the product owner's
-  answer on nikto changes `other_attack` by itself.
+  points, the sink's lists, SSTI and XXE, per-class ZAP runs) is #108; the
+  product owner's answer on nikto changes `other_attack` by itself.
 - **Label conflicts are gone on the training side** (0, from 5,477 in the
   first run, where nikto and nuclei's tag runs sent the same probes under
-  several classes); 2,972 remain on the test side for the same reason.
-- **The benign baseline** gives 495 and 303 distinct records (the
-  User-Agent replacement makes more of them distinct than before); the
-  benign lab remains the main benign source.
+  several classes); 3,497 remain on the test side for the same reason.
+- **The benign baseline** gives 211 and 130 distinct records; the benign
+  lab remains the main benign source.
+- **Header fingerprints** other than User-Agent remain (#111).
 - **Responses:** the summary still cannot attribute 5xx answers under load
   (#109).
 

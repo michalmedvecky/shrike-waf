@@ -2,12 +2,14 @@
 
 Builds a tiny C7 export with its sidecars (ground truth, excluded windows,
 lab commit) in a temporary directory and checks the four aggregate sources,
-held out by target and by tool. Stdlib only (no shrike_core), so it runs
-anywhere `scripts/check pipeline` does.
+held out by target and by tool. Stdlib only, so it runs anywhere; with
+shrike_core present (`scripts/check pipeline` builds it), one test also
+compares dedup keys.
 """
 
 import gzip
 import hashlib
+import importlib.util
 import json
 import pathlib
 import shutil
@@ -20,7 +22,16 @@ sys.path.insert(0, str(HERE.parent))
 
 from shrike_training import adapters, records  # noqa: E402
 
+try:  # the dedup-key test needs the normaliser (scripts/check pipeline builds it)
+    from shrike_training import dedup, extract  # noqa: E402
+except ImportError:
+    extract = None
+
 RUN = "20261211T120000Z"
+COMMIT = "0" * 40
+HOSTS = {"train": ["dvwa.lab.test", "juice.lab.test", "webgoat.lab.test", "sink.lab.test"],
+         "test": ["mutillidae.lab.test", "sink-test.lab.test"]}
+REPO = HERE.parent.parent
 T = "2026-12-11T12:{:02d}:{:02d}.{:03d}Z"
 
 
@@ -57,7 +68,7 @@ class AttackLab(unittest.TestCase):
         self.run_dir = self.tmp / "recordings" / "attack" / RUN
         (self.run_dir / "export").mkdir(parents=True)
 
-    def write(self, evs, windows, excluded=(), event_count=None, commit="0" * 40):
+    def write(self, evs, windows, excluded=(), event_count=None, commit=COMMIT, failopen=False):
         data = self.run_dir / "export" / "events.jsonl.gz"
         with gzip.open(data, "wt", encoding="utf-8", newline="\n") as f:
             for e in evs:
@@ -82,10 +93,16 @@ class AttackLab(unittest.TestCase):
                 f.write(json.dumps({"reason": "failopen-check", "start": at(a), "end": at(b, 999)}) + "\n")
         if commit is not None:
             (self.run_dir / "lab-commit.txt").write_text(commit + "\n")
+        fo = self.run_dir / "failopen.txt"
+        if failopen:
+            fo.write_text("result: PASS\n")
+        elif fo.exists():
+            fo.unlink()
 
-    def read(self, kind, split, runs=(RUN,)):
+    def read(self, kind, split, runs=(RUN,), hosts=None):
         src = {"name": "attack-lab", "kind": "benign" if kind == "benign" else "attack",
-               "licence": "own", "runs": list(runs)}
+               "licence": "own", "runs": [{"run": r, "lab_commit": COMMIT} for r in runs],
+               "hosts": HOSTS[split] if hosts is None else hosts}
         rep = {}
         recs = list(adapters.AttackLabExport(kind, split).read(src, self.tmp, None, rep))
         return recs, rep
@@ -110,7 +127,7 @@ class AttackLab(unittest.TestCase):
         self.assertEqual(recs[0]["group"], f"{RUN}/dvwa")
         self.assertEqual(recs[0]["id"], f"attack-lab/{RUN}/nuclei/a1")
         self.assertEqual(rep["runs"][RUN]["read"], 1)
-        self.assertEqual(rep["exports"][RUN]["lab_commit"], "0" * 40)
+        self.assertEqual(rep["exports"][RUN]["lab_commit"], COMMIT)
 
         recs, _ = self.read("attack", "test")
         self.assertEqual([(r["label"], r["group"]) for r in recs], [("sqli", f"{RUN}/mutillidae")])
@@ -147,13 +164,46 @@ class AttackLab(unittest.TestCase):
     def test_host_must_match_window(self):
         # A dvwa request inside a mutillidae window (a tool that outlived its
         # window, or a vhost probe) is not labelled by that window.
-        self.write([ev(1, "dvwa.lab.test", "a1"), ev(1, "mutillidae.lab.test", "a2", ms=500)],
+        good = [ev(1, "mutillidae.lab.test", f"m{i}", ms=i) for i in range(100)]
+        self.write(good + [ev(1, "dvwa.lab.test", "a1", ms=500)],
                    [window(1, 1, "ghauri", "sqli", "mutillidae", "test", "attack")])
         recs, rep = self.read("attack", "test")
-        self.assertEqual([r["id"].rsplit("/", 1)[1] for r in recs], ["a2"])
+        self.assertEqual(len(recs), 100)
+        self.assertNotIn("a1", [r["id"].rsplit("/", 1)[1] for r in recs])
         self.assertEqual(rep["runs"][RUN]["host_mismatch"], 1)
         recs, _ = self.read("attack", "train")
         self.assertEqual(recs, [])
+
+    def test_host_mismatch_share(self):
+        # Many events for another host mean a wrong host in the sidecar.
+        self.write([ev(1, "mutillidae.lab.test", "m1"), ev(1, "dvwa.lab.test", "a1", ms=500)],
+                   [window(1, 1, "ghauri", "sqli", "mutillidae", "test", "attack")])
+        with self.assertRaises(adapters.SourceError):
+            self.read("attack", "test")
+
+    def test_window_host_outside_source_hosts(self):
+        # A driver that files a held-out application under train breaks the
+        # run, whatever the sidecar says.
+        w = window(1, 1, "ghauri", "sqli", "mutillidae", "train", "attack")
+        self.write([ev(1, "mutillidae.lab.test", "m1")], [w])
+        with self.assertRaises(adapters.SourceError):
+            self.read("attack", "train")
+
+    def test_lab_commit_must_match_manifest(self):
+        self.write([ev(1, "dvwa.lab.test", "a1")], [window(1, 1, "nuclei", "sqli", "dvwa", "train", "attack")],
+                   commit="1" * 40)
+        with self.assertRaises(adapters.SourceError):
+            self.read("attack", "train")
+
+    def test_failopen_needs_excluded_window(self):
+        win = [window(1, 9, "nuclei", "sqli", "dvwa", "train", "attack")]
+        self.write([ev(1, "dvwa.lab.test", "a1")], win, failopen=True)
+        with self.assertRaises(adapters.SourceError):
+            self.read("attack", "train")
+        self.write([ev(1, "dvwa.lab.test", "a1")], win, excluded=[(4, 6)], failopen=True)
+        self.assertEqual(len(self.read("attack", "train")[0]), 1)
+        self.write([ev(1, "dvwa.lab.test", "a1")], win)  # no fail-open check: empty is fine
+        self.assertEqual(len(self.read("attack", "train")[0]), 1)
 
     def test_excluded_window_dropped(self):
         # Fail-open probes inside a driver window are dropped, not labelled.
@@ -162,6 +212,14 @@ class AttackLab(unittest.TestCase):
         recs, rep = self.read("attack", "train")
         self.assertEqual([r["id"].rsplit("/", 1)[1] for r in recs], ["a1", "a3"])
         self.assertEqual(rep["runs"][RUN]["excluded"], 1)
+
+    def test_user_agent_pool_is_the_benign_labs(self):
+        # Every replacement value is one the benign lab's personas send, so
+        # no User-Agent value occurs only in attack data.
+        spec = importlib.util.spec_from_file_location("labdata", REPO / "labs" / "benign" / "personas" / "labdata.py")
+        labdata = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(labdata)
+        self.assertEqual(adapters.LAB_USER_AGENTS, tuple(u.encode() for u in labdata.BROWSERS + labdata.MOBILE))
 
     def test_user_agent_replaced(self):
         self.write([ev(1, "dvwa.lab.test", "a1", ua="Fuzz Faster U Fool v2.3.0"),
@@ -172,7 +230,21 @@ class AttackLab(unittest.TestCase):
         self.assertIn(hdrs[0][b"User-Agent"], adapters.LAB_USER_AGENTS)
         self.assertNotIn(b"User-Agent", hdrs[1])  # none added where there was none
         self.assertEqual(rep["runs"][RUN]["user_agent_replaced"], 1)
-        self.assertEqual(adapters.lab_user_agent("a1"), adapters.lab_user_agent("a1"))
+
+    def test_identical_requests_stay_identical(self):
+        # Same method, target and body with different ids, times and tool
+        # User-Agents: the records' requests are byte-identical, so dedup
+        # (which keys on the request's fields) sees one request.
+        a = ev(1, "dvwa.lab.test", "a1", ua="sqlmap/1.10")
+        b = ev(2, "dvwa.lab.test", "a2", ua="Fuzz Faster U Fool v2.3.0")
+        b["target"] = a["target"]
+        self.write([a, b], [window(1, 2, "ffuf", "sqli", "dvwa", "train", "attack")])
+        recs, _ = self.read("attack", "train")
+        self.assertEqual(recs[0]["request"], recs[1]["request"])
+        if extract is not None:
+            keys = {dedup.key(extract.fields_of(r)[0]) for r in recs}
+            self.assertEqual(len(keys), 1)
+        self.assertEqual(adapters.lab_user_agent(b"GET", b"/x", b""), adapters.lab_user_agent(b"GET", b"/x", b""))
 
     def test_unlabelled_share(self):
         # 1 % in no window is tolerated; more fails the run.

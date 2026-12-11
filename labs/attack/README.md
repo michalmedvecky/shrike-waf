@@ -112,8 +112,10 @@ window.
 | ghauri, commix, XSStrike, nuclei DAST, nikto | DVWA, Juice Shop, WebGoat | Mutillidae II |
 | sqlmap, dalfox, ZAP, nuclei tag runs (`nuclei-tags`) | never | Mutillidae II |
 
-The held-out tools follow decision 0006 (sqlmap is evaluation only; ZAP and
-dalfox are the held-out tools of their classes) and nuclei's tag runs over
+The held-out tools follow decision 0006 (sqlmap is evaluation only and the
+held-out sqli tool; dalfox is the held-out xss tool; ZAP's active scan is
+one window labelled `other_attack`, a held-out attack-versus-benign tool,
+until it runs per class, #108) and nuclei's tag runs over
 `http/` use templates nobody has reviewed. nuclei never runs the two DAST
 templates derived from held-out tools (`-et` for
 `sqli/time-based-sqli.yaml` and `ssti/reflection-ssti.yaml`).
@@ -136,8 +138,10 @@ The benign baseline sends ordinary values (names, phrases, words with
 quotes, ampersands or `<`) to the same endpoints the attacks hit, as hard
 negatives. It uses one browser User-Agent while the tools send their own
 (ffuf, nikto, sqlmap...), a proxy for the label, so the adapter replaces
-every User-Agent value with an ordinary browser string chosen by a hash of
-the event id; the driver does not try to disguise the tools.
+every User-Agent value with one of the benign lab's browser strings
+(`labs/benign/personas/labdata.py`), chosen by a hash of the request's
+method, target and body, so identical requests stay identical for dedup;
+the driver does not try to disguise the tools.
 
 The sink is a small generated app ([`sink/app.py`](sink/app.py)) with one
 route per class (`/sqli`, `/xss`, `/cmd`, `/path`, `/tpl`, `/xml`, `/dir`,
@@ -150,8 +154,8 @@ class of the 8-class model is covered even where an interactive tool is thin
 ## Ground truth and labelling
 
 Each recorded request must carry a ground-truth label (tool, intended class,
-target), and it must be recorded **outside the request** so it cannot leak
-into a training feature. The driver does this with time windows: it runs the
+target), and it is recorded **outside the request**, so no label marker is
+in what the model sees. The driver does this with time windows: it runs the
 tools strictly one at a time, and for each run writes one line to
 `ground-truth.jsonl` with the run's start and end (RFC 3339 UTC), tool,
 intended class, target, host, `split_target` and `kind`. An event belongs to
@@ -159,8 +163,19 @@ the run whose `[start, end]` covers its `time` (C7) **and whose host is the
 event's Host**; the runs never overlap (a one-second guard gap). Requests to
 another host inside a window (a scanner probing virtual hosts, which nginx
 answers with 444) are dropped, and so are the fail-open check's probes,
-whose span `record` writes to `excluded-windows.jsonl`. Nothing about the
-label is ever sent to nginx or the applications.
+whose span `record` writes to `excluded-windows.jsonl`. No label marker is
+ever sent to nginx or the applications.
+
+### Known limitation: header fingerprints
+
+The tools still differ from each other and from the benign baseline in
+their headers, apart from User-Agent (which the adapter replaces): the set
+and order of header names, `Accept`, `Accept-Encoding`, `Connection` and
+tool-specific headers. The curl baseline sends only Host, User-Agent and
+`Accept: */*`. Header values are model inputs, so a model can learn a
+tool's header shape instead of its attack. How much it does is to be
+measured and removed in #111 (team 2); making the tools send one
+browser-like header set would be a driver change (#108).
 
 W10 reads this with the `AttackLabExport` adapter
 ([training/shrike_training/adapters.py](../../training/shrike_training/adapters.py)):
@@ -214,10 +229,13 @@ control and the run fails if any probe gets out:
   the lab host's NTP queries to the bastion, which holds no secrets and
   forwards nothing.
 - [`containment-check`](containment-check) runs from inside both tool
-  containers (Alpine, and ZAP's Debian base) and from the host. **Positive
-  controls** (TCP to nginx, an ICMP echo to another container on the
-  bridge) must succeed first, so a failing probe cannot be mistaken for a
-  broken probe; then every probe must fail: TCP to the internet, the
+  containers (Alpine, and ZAP's Debian base; both run with `cap_drop: ALL`)
+  and from the host. **Positive controls** (TCP to nginx, an ICMP echo to
+  another container on the bridge, a UDP DNS query to Docker's embedded
+  resolver, a name lookup of another container) must succeed first, so a
+  failing probe cannot be mistaken for a broken probe. IPv6 has no positive
+  control: it is disabled in the containers and the lab has no IPv6
+  address, so those probes only confirm that; then every probe must fail: TCP to the internet, the
   metadata service (169.254.169.254), the bastion's private address and the
   host's sshd and admin API; ICMP to the internet and the bastion; a raw
   UDP DNS query to Hetzner's resolver; IPv6; name resolution. The host must

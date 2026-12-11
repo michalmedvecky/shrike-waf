@@ -9,8 +9,9 @@ export unchanged. The label of each request is recorded OUTSIDE the request,
 in `OUT_DIR/ground-truth.jsonl`: one line per run (one tool against one
 target for one class), with the run's start and end as RFC 3339 UTC. The
 events of a run are those the daemon received in that window (the event's
-`time`, C7). Nothing about the label is ever sent to nginx or the apps, so it
-cannot leak into a training feature. The runs are strictly sequential with a
+`time`, C7). No label marker is ever sent to nginx or the apps; the tools'
+own headers still differ from the baseline's (README.md, "Known limitation:
+header fingerprints"). The runs are strictly sequential with a
 one-second guard gap, so the windows never overlap. Each run is bounded by
 GNU `timeout -s KILL`, which kills the tool's whole process group, and every
 process left in the container is killed before the run's end is written, so

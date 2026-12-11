@@ -4,10 +4,14 @@
 # hand at any time:
 #   sudo /usr/local/sbin/attack-lab-containment-check
 # Exits 0 only if every check passes. An exit code alone cannot tell
-# "blocked" from "the probe failed for another reason", so each kind of probe
-# has a positive control that must succeed first, on the lab network; then
-# every probe that must be blocked has to fail, from inside both tool
-# containers (Alpine and the Debian-based ZAP image) and from the host.
+# "blocked" from "the probe failed for another reason", so positive controls
+# must succeed first, on the lab network: TCP to nginx, an ICMP echo to
+# another container, a UDP DNS query to Docker's embedded resolver and a
+# name lookup of another container. Then every probe that must be blocked
+# has to fail, from inside both tool containers (Alpine and the Debian-based
+# ZAP image) and from the host. IPv6 has no positive control: it is disabled
+# in the containers (sysctl) and the lab has no IPv6 address, so the IPv6
+# probes only confirm that.
 set -eu
 GW=172.31.0.1
 SINK=172.31.0.14            # a container on the lab bridge (compose.yaml)
@@ -49,12 +53,16 @@ for svc in tools zap; do
     cid="$(container "$svc")"
     [ -n "$cid" ] || fail "the $svc container (a probe) is not running"
 
-    # Positive controls: TCP to nginx and an ICMP echo to another container,
-    # both on the lab bridge. If these failed, the probes below would prove
-    # nothing.
+    # Positive controls on the lab bridge: TCP to nginx, an ICMP echo to
+    # another container, UDP to Docker's embedded resolver (127.0.0.11) and a
+    # name lookup of another container. If these failed, the probes below
+    # would prove nothing.
     in_ "$cid" tcp "$GW" 80 || fail "positive control: $svc cannot reach nginx at $GW:80"
     in_ "$cid" -u 0 icmp "$SINK" || fail "positive control: $svc cannot ping $SINK on the lab bridge"
-    ok "positive controls from $svc (TCP to nginx, ICMP on the bridge)"
+    in_ "$cid" dns 127.0.0.11 sink || fail "positive control: $svc gets no UDP DNS answer from Docker's resolver"
+    docker exec "$cid" sh -c "getent hosts sink" >/dev/null 2>&1 ||
+        fail "positive control: $svc cannot resolve the container name sink"
+    ok "positive controls from $svc (TCP to nginx, ICMP on the bridge, UDP DNS and names from Docker's resolver)"
 
     # The internet (TCP, ICMP, raw UDP DNS to Hetzner's resolver, IPv6), the
     # metadata service, the bastion's private address and the daemon's admin

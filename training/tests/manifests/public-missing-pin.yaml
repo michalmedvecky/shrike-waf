@@ -80,6 +80,26 @@ sources:
   live_traffic: false
   public_model: true
   expected_requests: 1000
+- name: example-lab-attack
+  description: Attacks recorded with example-derived's baseline.
+  kind: attack
+  origin: local
+  pin: null
+  licence: own
+  licence_url: null
+  attribution: null
+  hosts:
+  - app.lab.test
+  runs:
+  - run: 20261211T115127Z
+    lab_commit: 0123456789abcdef0123456789abcdef01234567
+  licence_review:
+    outcome: cleared
+    notes: Example review.
+    reviewed_at: '2026-12-03'
+  split: auto
+  live_traffic: false
+  public_model: true
 - name: example-live
   description: Live capture from the operator's own sites.
   kind: mixed

@@ -4,7 +4,8 @@ Run inside a container with `docker exec -i CID python3 - KIND ARGS < probe.py`
 (both the tools and the ZAP image have python3), or on the host.
 
     tcp HOST PORT    a TCP connection (IPv4 or IPv6 literal)
-    dns SERVER       a raw UDP DNS query for example.com to SERVER:53
+    dns SERVER [NAME]  a raw UDP DNS query for NAME (example.com) to SERVER:53;
+                     any answer counts, an error answer included
     icmp HOST        an ICMP echo (raw socket, else an unprivileged ping socket)
 
 Exit 0: the destination answered. 1: no answer (blocked). 2: the probe could
@@ -27,8 +28,9 @@ def tcp(host, port):
         return 1
 
 
-def dns(server):
-    q = b"\x53\x48\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
+def dns(server, name="example.com"):
+    qname = b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\x00"
+    q = b"\x53\x48\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + qname + b"\x00\x01\x00\x01"
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.settimeout(TIMEOUT)
     try:

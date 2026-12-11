@@ -1,8 +1,11 @@
 # 0006 Licence policy for training data
 
-Status: proposed (2026-12-03, X6). Licensing and data handling are the
-product owner's decisions; this record states what the data manifest assumes
-until the product owner accepts or changes it.
+Status: partly decided (proposed 2026-12-03, X6). Licensing and data
+handling are the product owner's decisions. The product owner decided on
+2026-12-07 that live traffic may calibrate the public model's thresholds
+(rule 6) and on 2026-12-11 on tool recordings under rule 4 (Consequences);
+the rest of this record states what the data manifest assumes until the
+product owner accepts or changes it.
 
 ## Context
 
@@ -35,7 +38,8 @@ review procedure in `training/data/README.md` spells them out.
    list in SecLists (`command-injection-commix.txt`), sqlmap's payload files
    (directly or via SecLists' `sqlmap-risk-classified/`) and the dotdotpwn
    list in PayloadsAllTheThings are excluded, while lab recordings of
-   commix, XSStrike and tplmap are ours. The exception is a tool whose
+   commix, XSStrike, SSTImap and ghauri are ours (the product owner's
+   decision of 2026-12-11). The exception is a tool whose
    authors claim that their output is covered (sqlmap): its recordings are
    evaluation only.
 5. Derived sources inherit the restrictions of their inputs: a source that
@@ -69,7 +73,8 @@ review procedure in `training/data/README.md` spells them out.
   nuclei (MIT) without its sqlmap-derived template; sqlmap becomes a
   held-out SQL injection tool of the test set, which spec 10.4 needs
   anyway. ghauri's templates follow sqlmap's structure (not verbatim), so
-  ZAP is the cleaner held-out SQL injection tool.
+  a second held-out SQL injection tool would be cleaner: ZAP, once it runs
+  per class (#108; today its scan is labelled `other_attack` as a whole).
 - CSIC 2010, ECML/PKDD 2007 and the Stack Exchange dump are used for
   evaluation only, until their terms are confirmed or this policy changes.
 - Rule 4 for tool recordings: the product owner decided on 2026-12-11 that

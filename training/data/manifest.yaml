@@ -342,8 +342,16 @@ sources:
         origin: https://github.com/WebGoat/WebGoat
         pin: 7e198f39189f33e1912f7cbb60e24e42635ca06a # tag v2026.5
         licence: GPL-2.0-or-later
+    # Held out by target: the adapter refuses a window of a train-side host
+    # outside this list (and of a test-side host outside attack-lab-test's).
+    hosts: &train_hosts
+      - dvwa.lab.test
+      - juice.lab.test
+      - webgoat.lab.test
+      - sink.lab.test
     runs: &attack_runs
-      - 20261211T115127Z
+      - run: 20261211T115127Z
+        lab_commit: 6bac2cf2bd123567451d4de212fcf61e47dea9dc
     licence_review:
       outcome: cleared
       notes: >-
@@ -453,6 +461,9 @@ sources:
         origin: https://github.com/webpwnized/mutillidae
         pin: 3df16679355f393f0488ad5ca1b7020141f52580 # tag 2.12.7, the source of image www-2.12.7
         licence: GPL-3.0-only
+    hosts: &test_hosts
+      - mutillidae.lab.test
+      - sink-test.lab.test
     runs: *attack_runs
     licence_review:
       outcome: eval_only
@@ -460,11 +471,13 @@ sources:
         Test only, so the held-out targets and tools stay absent from
         training. sqlmap's licence calls software that reads its data files
         or parses its results a derived work, and its recorded requests
-        reproduce its payload templates verbatim: evaluation only. ZAP
-        (Apache-2.0, scan rules in zap-extensions Apache-2.0 too) is the
-        held-out tool for cmdi, traversal and xxe and the cleaner held-out
-        sqli tool, since ghauri's templates follow sqlmap's; dalfox (MIT) is
-        the held-out xss tool. nuclei's tag runs over http/ are here too,
+        reproduce its payload templates verbatim: evaluation only; it is the
+        held-out sqli tool. dalfox (MIT) is the held-out xss tool. ZAP
+        (Apache-2.0, scan rules in zap-extensions Apache-2.0 too) runs one
+        active scan labelled other_attack as a whole, so it is a held-out
+        attack-versus-benign tool, not a per-class one; cmdi, traversal,
+        ssti and xxe have no per-class held-out tool until per-class ZAP runs
+        (#108). nuclei's tag runs over http/ are here too,
         unreviewed. The ground truth keeps the tool, so detection can be
         reported per tool and per target.
       reviewed_at: "2026-12-11"
@@ -485,6 +498,7 @@ sources:
     licence_url: null
     attribution: null
     targets: *train_targets
+    hosts: *train_hosts
     runs: *attack_runs
     licence_review:
       outcome: cleared
@@ -508,6 +522,7 @@ sources:
     licence_url: null
     attribution: null
     targets: *heldout_targets
+    hosts: *test_hosts
     runs: *attack_runs
     licence_review:
       outcome: cleared

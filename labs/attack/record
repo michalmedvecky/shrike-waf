@@ -3,9 +3,10 @@
 # (README.md): runs the driver (labs/attack/driver/drive.py) for a fixed
 # time, checks fail-open halfway through (failopen-check, its span excluded
 # from the labels), then exports the recorded events with `shriked events
-# export`. The driver writes the
-# ground-truth labels to OUT_DIR/ground-truth.jsonl; nothing about a label is
-# ever sent to nginx, so it cannot leak into a training feature.
+# export`. The driver writes the ground-truth labels to
+# OUT_DIR/ground-truth.jsonl; no label marker is ever sent to nginx. The
+# tools' own headers still differ from the baseline's (README.md, "Known
+# limitation: header fingerprints").
 #
 # Usage (as root, after ./setup): ./record SECONDS OUT_DIR
 #
