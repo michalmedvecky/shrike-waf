@@ -72,12 +72,13 @@ class Set:
     """Requests of one evaluation set and what each one is."""
 
     def __init__(self, name):
-        self.name, self.requests, self.label, self.group = name, [], [], []
+        self.name, self.requests, self.label, self.group, self.tool = name, [], [], [], []
 
-    def add(self, req, label, group=None):
+    def add(self, req, label, group=None, tool=None):
         self.requests.append(req)
         self.label.append(label)
         self.group.append(group)
+        self.tool.append(tool)
 
 
 def _attack_sets(raw, path, name, report):
@@ -98,7 +99,7 @@ def _attack_sets(raw, path, name, report):
             continue
         if rec.get("payload_fields") is None:
             # Which field holds the attack is unknown: not part of the prefilter count.
-            s.add(raw.request(rec), rec["label"], "recorded")
+            s.add(raw.request(rec), rec["label"], "recorded", split.tool_of(rec))
             continue
         fields += 1
         if rec["fields"][0]["windows"][1] == 0:
@@ -136,14 +137,33 @@ def _score(cand, s, workers, log, t):
     return blocked, detected
 
 
+def _per_source(s, block, detect):
+    """False positives at block and at detect, per benign test source."""
+    src = np.array(s.group, dtype=object)
+    out = {}
+    for name in sorted(set(s.group)):
+        m = src == name
+        n = int(m.sum())
+        out[name] = {"requests": n, "false_positives_at_block": int(block[m].sum()),
+                     "false_positive_rate": _rate(block[m].sum(), n),
+                     "false_positives_at_detect": int(detect[m].sum()),
+                     "false_positive_rate_at_detect": _rate(detect[m].sum(), n)}
+    return out
+
+
 def _detection(s, hit, det):
     labels, groups = np.array(s.label, dtype=object), np.array(s.group, dtype=object)
     per_class = {c: {"samples": int((labels == c).sum()), "rate": _rate(hit[labels == c].sum(), (labels == c).sum())}
                  for c in data.CLASSES[1:] if (labels == c).any()}
     per_group = {g: {"samples": int((groups == g).sum()), "rate": _rate(hit[groups == g].sum(), (groups == g).sum())}
                  for g in sorted(set(s.group)) if g is not None}
+    # Recorded attack-lab requests, per (tool, class): which tools a class's rate rests on.
+    tools = np.array([f"{t}/{c}" if t else None for t, c in zip(s.tool, s.label)], dtype=object)
+    per_tool = {k: {"samples": int((tools == k).sum()), "rate": _rate(hit[tools == k].sum(), (tools == k).sum())}
+                for k in sorted({t for t in tools if t is not None})}
     return {"requests": len(s.requests), "detection_at_block": _rate(hit.sum(), len(hit)),
-            "detection_at_detect": _rate(det.sum(), len(det)), "per_class": per_class, "per_group": per_group}
+            "detection_at_detect": _rate(det.sum(), len(det)), "per_class": per_class, "per_group": per_group,
+            "per_tool_and_class": per_tool}
 
 
 def run(manifest, work, workers=None, log=print):
@@ -170,6 +190,7 @@ def run(manifest, work, workers=None, log=print):
                      "false_positive_rate": _rate(fp_block, n_benign),
                      "false_positives_at_detect": fp_detect, "false_positive_rate_at_detect": _rate(fp_detect, n_benign),
                      "sources": sorted(set(benign.group)),
+                     "per_source": _per_source(benign, b_block, b_detect),
                      "resolution": 1.0 / n_benign if n_benign else None}
 
     # Attack test requests, and the prefilter count.
@@ -338,7 +359,11 @@ def markdown(r):
     lines += ["", "## Benign test set", "",
               f"{b['requests']:,} requests ({', '.join(b['sources'])}): {b['false_positives_at_block']} at or above "
               f"block ({_fmt(b['false_positive_rate'])}), {b['false_positives_at_detect']} at or above detect "
-              f"({_fmt(b['false_positive_rate_at_detect'])})."]
+              f"({_fmt(b['false_positive_rate_at_detect'])}).", "",
+              "| Source | Requests | At or above block | At or above detect |", "| --- | --- | --- | --- |"]
+    lines += [f"| {k} | {v['requests']:,} | {v['false_positives_at_block']} ({_fmt(v['false_positive_rate'])}) | "
+              f"{v['false_positives_at_detect']} ({_fmt(v['false_positive_rate_at_detect'])}) |"
+              for k, v in b["per_source"].items()]
     for name, title in (("attack", "Attack test set"), ("evasion", "Evasion subset"),
                         ("validation_proxy", "Validation proxy (information only)"),
                         ("validation_proxy_evasion", "Validation proxy evasion (information only)")):
@@ -357,5 +382,8 @@ def markdown(r):
         if d["per_group"]:
             lines += ["", "| Placement or transform | Requests | Detection at block |", "| --- | --- | --- |"]
             lines += [f"| {g} | {v['samples']} | {_fmt(v['rate'])} |" for g, v in d["per_group"].items()]
+        if d.get("per_tool_and_class"):
+            lines += ["", "| Tool / class (recorded) | Requests | Detection at block |", "| --- | --- | --- |"]
+            lines += [f"| {g} | {v['samples']} | {_fmt(v['rate'])} |" for g, v in d["per_tool_and_class"].items()]
     lines += ["", "## Known weaknesses", ""] + [f"- {w}" for w in r["weaknesses"]] + [""]
     return "\n".join(lines)

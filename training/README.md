@@ -517,7 +517,10 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   request is left out of that gate); recorded attack requests in which the
   prefilter flags no field are neither benign nor attack, so they are left
   out of detection and reported as a count per source and per tool
-  (`unflagged_requests`, issue #110). Each spec 11.3 gate is `pass`,
+  (`unflagged_requests`, issue #110). The false positive rate is also
+  given per benign test source, and detection of recorded attack-lab
+  requests per (tool, class) (`per_tool_and_class`), so a class's rate
+  shows which tools it rests on. Each spec 11.3 gate is `pass`,
   `fail`, `not measured` or `not applicable`: a gate without test data does
   not pass; the false positive gate on fewer than 1,000,000 benign requests
   (spec 10.3) is `not measured`, or `fail` once its false blocks exceed

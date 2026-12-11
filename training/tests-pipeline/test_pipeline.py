@@ -886,6 +886,7 @@ class AttackLabSplit(Base):
                          {"requests": 1, "per_source": {"attack-lab-test": 1}, "per_tool": {"sqlmap": 1}})
         self.assertEqual(attacks.label, ["sqli"])
         self.assertEqual(attacks.group, ["recorded"])
+        self.assertEqual(attacks.tool, ["sqlmap"])
 
     def test_check_catches_cap_and_unflagged_violations(self):
         split.run(self.m, self.work, "public", 0, tool_class_cap=2)
