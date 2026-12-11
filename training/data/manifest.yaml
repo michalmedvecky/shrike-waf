@@ -936,10 +936,15 @@ sources:
 
   - name: hard-negatives
     description: >-
-      Generated locally by the W10 generator: ordinary values that look
-      dangerous to a naive model (names with apostrophes, prose about SQL
-      or shell, code in forum posts, Markdown, maths, long URLs, Base64 and
-      JSON blobs), spec 10.3. Text comes from templates and the inputs.
+      Generated locally by the W10 generator (training/shrike_training/
+      hardneg.py): ordinary requests that look dangerous to a naive model,
+      spec 10.3. Generator version 1 builds WebDAV, CalDAV and CardDAV
+      requests with their XML bodies, other XML API bodies (SOAP, XML-RPC,
+      Atom, data documents) and opaque tokens (base64, JWT, hex, UUID) in
+      cookies, headers, query and form fields: 4,500 requests, from
+      templates only. Still to build: names with apostrophes, prose about
+      SQL or shell, code in forum posts, Markdown, maths, long URLs, and
+      text from the inputs.
     kind: benign
     origin: local
     pin: null

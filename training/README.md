@@ -310,6 +310,20 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
   skips `Host`, so the same request sent to two applications is one
   record; when one of them is Nextcloud, the copy is dropped from test.
 
+### The hard negatives
+
+`hard-negatives` (split `auto`) is generated, not read from RAW
+(`shrike_training/hardneg.py`, generator version 1, one fixed seed): 4,500
+benign requests in three families, `webdav` (WebDAV, CalDAV and CardDAV
+methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
+documents) and `tokens` (opaque values in cookies, bearer and CSRF
+headers, query and form fields; `text/plain` and octet-stream bodies).
+Groups are 25 consecutive requests of one family. No document has a
+DOCTYPE, an entity or an external reference. The families came from the
+false positives of model 0.1.0 on Nextcloud, so Nextcloud is a development
+set from then on. The held-out `hard-negatives-test` is not built yet
+(#118).
+
 ### Deduplication
 
 Two records are duplicates when their normalised fields are equal after
@@ -641,7 +655,8 @@ traffic on the public line), then copy `WORK/verify/x86_64.json` back.
 
 - **W10, rest of the data pipeline:** adapters for the remaining manifest
   sources (SecLists, FuzzDB, CRS regression tests, the research datasets,
-  the text corpora, hard negatives); the isolated attack lab that records
+  the text corpora, the remaining hard-negative families and the held-out
+  `hard-negatives-test` generator, #118); the isolated attack lab that records
   attack traffic through `shriked` (#22), which also gives the evasion
   subset its first test attacks (no test attack source has an adapter yet,
   so `test-evasion` is empty on real data today); variants of attack

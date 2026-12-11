@@ -22,11 +22,14 @@ No XML document here has a DOCTYPE, an entity declaration or an external
 reference: those are what XXE payloads carry, and the model has to learn
 that they, not angle brackets, are the attack.
 
-Names of the held-out applications and their own paths, cookies and
-headers (Nextcloud's `remote.php`, `nc_token`, `requesttoken`) are not
-used, so the Nextcloud test set is not copied into training; the report of
-the model that first trains on this source says how far it still measures
-generalisation.
+These families were shaped by Nextcloud's traffic: the WebDAV property
+names (`VENDOR_PROPS`) and paths (`/dav/files/<user>`) follow common WebDAV
+servers, ownCloud and Nextcloud among them. Nothing is copied from the
+captures, but Nextcloud (`benign-lab-test`) no longer measures
+generalisation: it is a development set. Literal Nextcloud names
+(`remote.php`, `nc_token`, `requesttoken`) are left out, and a test checks
+that, but that does not make the Nextcloud test set independent. Held-out
+families for `hard-negatives-test` are #118.
 
 Deterministic: one seed (SEED), a generator per family and request, so the
 same code gives byte-identical records. The generator's version is in the
