@@ -21,6 +21,7 @@ import subprocess
 import urllib.parse
 
 from . import records
+from .hardneg import HardNegatives
 from .stage import sha256_file
 
 
@@ -643,4 +644,5 @@ ADAPTERS = {
     "attack-lab-benign": AttackLabExport("benign", "train"),
     "attack-lab-benign-test": AttackLabExport("benign", "test"),
     "payloadsallthethings": GitPayloadList(PAYLOADSALLTHETHINGS_CLASSES),
+    "hard-negatives": HardNegatives(),
 }
