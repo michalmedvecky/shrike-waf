@@ -100,8 +100,61 @@ The adapter is `AttackLabExport` in
    planning estimate; W10 measures the real figures on the first ingest.
    Record them here, as `dev-docs/benign-lab/` does.
 
-## First run
+## First run (2026-12-11, 2 h, PR #107 head)
 
-Record the first full run's figures here after it lands (request counts per
-class, tool and target; the containment and fail-open results), as
-`dev-docs/benign-lab/` does for the benign lab.
+`scripts/infra run attack --yes --duration 2h`: a CCX33 lab and a CX23
+bastion in nbg1, about 2 h 45 min in all (setup about 15 minutes, export,
+upload and destroy). Containment passed in `setup`, from the laptop after
+the bastion's NAT was turned off (no resolver, no route, no public address)
+and again before any traffic; the fail-open check passed halfway, under full
+tool load (p99 at most 56 ms during the stop, kill and hang outages). The
+upload went to `recordings/attack/20261211T090513Z/`; everything was
+destroyed and `scripts/infra reap --dry-run` showed nothing left.
+
+360,751 events (24 MB gzip), all but 32 inside a ground-truth window
+(7 rounds, 465 runs). Requests per intended class: other_attack 168,735,
+sqli 102,202, xss 30,960, cmdi 29,641, traversal 22,981, ssti 2,497,
+benign 2,160, xxe 1,543. Per tool: nikto 155,452, nuclei 99,463, sqlmap
+56,867 (held-out target only), ghauri 28,777, commix 5,892, ffuf 4,774,
+XSStrike 3,996, baseline 2,160, ZAP 1,437, dalfox 1,061, the XXE POSTs 840.
+Per target: Mutillidae II 173,091, Juice Shop 89,258, WebGoat 89,115, sink
+3,167, sink-test 3,167, DVWA 2,921. Train 184,461, test 176,258.
+
+W10 on the DGX Spark (`ingest`, then `extract`, this branch's adapter):
+
+| Source | ingested | written after dedup | windows | label conflicts |
+| --- | --- | --- | --- | --- |
+| `attack-lab` | 183,021 | 60,249 | 218,033 | 5,477 |
+| `attack-lab-test` | 175,538 | 70,695 | 333,820 | 2,042 |
+| `attack-lab-benign` | 1,440 | 211 | 862 | 0 |
+| `attack-lab-benign-test` | 720 | 130 | 509 | 0 |
+
+Written records per class, train / test: cmdi 11,414 / 7,979, other_attack
+16,175 / 11,398, sqli 8,336 / 36,819, ssti 413 / 754, traversal 11,514 /
+5,959, xss 12,060 / 7,605, xxe 337 / 181, benign 211 / 130.
+
+What this run shows, for the next ones:
+
+- **Window labels are noisy at the request level.** A tool also sends
+  requests that carry no attack inside its window (a crawl, a plain first
+  request, the same scanner probe in runs labelled with different classes);
+  extract counts the identical ones as label conflicts (above). The
+  non-identical neutral requests stay labelled with their window's class.
+  Team 2 should decide whether `train` drops attack-labelled requests with
+  no field flagged by the prefilter or the CRS, or uses a per-request
+  weak label (issue #102); the ground truth keeps the tool, so a per-tool
+  filter is possible too.
+- **Volume is skewed** towards nikto (`other_attack`) and sqlmap/nuclei on
+  Mutillidae; SSTI and XXE are thin. `split`/`train` should cap per tool and
+  class; the next runs can lower nikto's share in the driver.
+- **DVWA is thin** because the tools succeed quickly there (ghauri confirms
+  the injection and stops). Asking the tools to enumerate after a finding
+  would add volume.
+- **The benign baseline is small** (211 and 130 distinct requests after
+  dedup); the benign lab remains the main benign source, and several runs
+  are needed to reach the manifest's estimates.
+- Under the heaviest load an application answered 5xx for a while (nginx
+  counted about 6,000 5xx in one minute); the recording is unaffected, but
+  the summary cannot attribute it (events carry no response status).
+
+Cost: about $1.50 for all runs of this PR (the debugging runs included).
