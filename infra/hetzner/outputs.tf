@@ -20,6 +20,10 @@ output "ssh_config" {
       IdentityFile ${trimsuffix(var.ssh_public_key_path, ".pub")}
       IdentitiesOnly yes
       ProxyJump ${local.servers[name].public ? "none" : "shrike-bastion"}
+      ForwardAgent no
+      ForwardX11 no
+      ClearAllForwardings yes
+      PermitLocalCommand no
     EOT
   ])
 }

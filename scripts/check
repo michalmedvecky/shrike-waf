@@ -291,14 +291,28 @@ infra() {
     lab="labs/benign/setup labs/benign/record labs/benign/failopen-check labs/benign/shopdb-init.sh"
     hp=labs/honeypot
     lab="$lab $hp/setup $hp/egress $hp/containment-check $hp/boot-check $hp/tls $hp/export-daily $hp/status $hp/nginx-conf"
+    at=labs/attack
+    lab="$lab $at/setup $at/record $at/failopen-check $at/containment-check"
     for f in scripts/infra $lab; do sh -n "$f"; done
     # shellcheck disable=SC2086 # a word list
     if command -v shellcheck >/dev/null; then shellcheck scripts/infra $lab; fi
-    python3 -I - labs/benign/summarize labs/benign/personas/*.py <<'PY'
+    python3 -I - labs/benign/summarize labs/benign/personas/*.py \
+        labs/attack/summarize labs/attack/driver/drive.py labs/attack/sink/app.py <<'PY'
 import sys
 for f in sys.argv[1:]:
     compile(open(f, encoding="utf-8").read(), f, "exec")
 PY
+    # Compose files: validate with docker compose when it is present (CI has
+    # it on Linux), else parse the YAML so a broken file still fails here.
+    for c in labs/benign/compose.yaml labs/attack/compose.yaml; do
+        if docker compose version >/dev/null 2>&1; then
+            SINK_IMAGE=x TOOLS_IMAGE=x docker compose -f "$c" config -q
+        elif command -v docker-compose >/dev/null 2>&1; then
+            SINK_IMAGE=x TOOLS_IMAGE=x docker-compose -f "$c" config -q
+        else
+            python3 -I -c 'import sys, yaml; yaml.safe_load(open(sys.argv[1], encoding="utf-8"))' "$c"
+        fi
+    done
 }
 
 FUZZ_TARGETS="decode roundtrip normalise_request normalise_json normalise_multipart bundle_precheck"

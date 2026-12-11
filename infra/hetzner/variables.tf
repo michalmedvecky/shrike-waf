@@ -63,9 +63,9 @@ variable "benign_server_type" {
 }
 
 variable "attack_server_type" {
-  description = "Type of the attack lab server (shared 4 vCPU, 8 GB)."
+  description = "Type of the attack lab server. Needs at least 16 GB: it runs several deliberately vulnerable applications (two of them Java) plus the pinned tools and ZAP at once (labs/attack/README.md)."
   type        = string
-  default     = "cx33"
+  default     = "ccx33"
 }
 
 variable "bastion_server_type" {

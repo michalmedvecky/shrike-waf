@@ -25,9 +25,14 @@ locals {
     benign = {
       "shrike-benign" = { type = var.benign_server_type, role = "benign", public = true, ip = cidrhost(local.subnet, 21), image = var.benign_image }
     }
+    # Both Debian 12: the lab runs the capture packages (built for Debian 12
+    # and its nginx 1.22.1), and the bastion serves the lab its time and its
+    # only route to the internet during setup (README.md "Attack lab
+    # isolation"). The lab has no public interface; it reaches the internet
+    # only through the bastion's NAT, and only until setup closes that route.
     attack = {
-      "shrike-bastion" = { type = var.bastion_server_type, role = "bastion", public = true, ip = local.bastion_ip, image = var.image }
-      "shrike-lab"     = { type = var.attack_server_type, role = "attack", public = false, ip = cidrhost(local.subnet, 31), image = var.image }
+      "shrike-bastion" = { type = var.bastion_server_type, role = "bastion", public = true, ip = local.bastion_ip, image = var.benign_image }
+      "shrike-lab"     = { type = var.attack_server_type, role = "attack", public = false, ip = cidrhost(local.subnet, 31), image = var.benign_image }
     }
   }[var.run]
 
@@ -52,6 +57,20 @@ resource "hcloud_network_subnet" "run" {
   type         = "cloud"
   network_zone = "eu-central"
   ip_range     = local.subnet
+}
+
+# Attack run only: the private network's route to the internet goes through
+# the bastion's NAT. Hetzner delivers every private packet through the
+# network gateway, so this route is how the lab reaches the bastion at all.
+# The lab uses it only while labs/attack/setup holds a default route, and
+# `run attack` turns the bastion's NAT off once setup has finished.
+resource "hcloud_network_route" "via_bastion" {
+  count       = var.run == "attack" ? 1 : 0
+  network_id  = hcloud_network.run.id
+  destination = "0.0.0.0/0"
+  gateway     = local.bastion_ip
+
+  depends_on = [hcloud_network_subnet.run]
 }
 
 # Hetzner rejects a second key with the same fingerprint, so only one run

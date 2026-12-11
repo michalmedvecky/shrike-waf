@@ -53,7 +53,8 @@ them.
 | `generators` | list, optional | The third-party tools that produced a local source (attack lab): `name`, `origin`, `pin`, `licence`, `licence_url` each. |
 | `targets` | list, optional | The applications a local source was recorded against: `name`, `origin`, `pin`, `licence` each. Target licences are informational: only requests are recorded, responses are discarded. |
 | `inputs` | list, optional | For local sources built from other sources (hard negatives, typed text in scripted traffic): the names of the sources whose content they contain. Restrictions flow from inputs to the derived source (rules 15 to 19). |
-| `hosts` | list, optional | For local sources recorded from several applications at once (the benign lab): the `Host` values whose requests belong to this source, lowercase, without port. One recording can feed several sources this way, for example a held-out application in split `test` beside the training applications. A request's host is the host of an absolute-form target when there is one (as nginx does), else the value of its one `Host` header, lowercased, with the port and a trailing dot removed. Requests with no host, with more than one `Host` header, or whose host is in no source are not read. The pipeline implements this in one place (`adapters.host_of`, training/README.md). |
+| `hosts` | list, optional | For local sources recorded from several applications at once (the benign lab): the `Host` values whose requests belong to this source, lowercase, without port. One recording can feed several sources this way, for example a held-out application in split `test` beside the training applications. In the attack lab the adapter also refuses a ground-truth window whose host is not in the hosts of the source its split belongs to, so the target hold-out does not rest on the driver alone. A request's host is the host of an absolute-form target when there is one (as nginx does), else the value of its one `Host` header, lowercased, with the port and a trailing dot removed. Requests with no host, with more than one `Host` header, or whose host is in no source are not read. The pipeline implements this in one place (`adapters.host_of`, training/README.md). |
+| `runs` | list, optional | For local sources recorded in runs (the attack lab): `{run, lab_commit}` per run the adapter reads, the run stamp (`20261211T115127Z`) and the full commit of the lab that made it. A run that is not listed is never read, so a debugging run or one made with another driver cannot reach a dataset by being in the raw directory, and the run's own `lab-commit.txt` must equal `lab_commit`, so a re-uploaded run cannot change the code behind it unnoticed. |
 | `licence_review.outcome` | `cleared`, `eval_only`, `excluded`, `proposed` | The licence verdict. `cleared`: may be used for training. `eval_only`: may only be evaluated on. `excluded`: not used at all. `proposed`: not decided yet (waiting for team 2 or the product owner); treated at most like `eval_only`. |
 | `licence_review.notes` | text | Why: what the licence says, what was checked, what is uncertain. |
 | `licence_review.reviewed_at` | date | Day of the review, `YYYY-MM-DD`, quoted in YAML. |
@@ -120,9 +121,11 @@ Besides the schema (types, enums, required and unknown keys):
     model) carry over to anything derived from live traffic.
 20. `benign` and `mixed` sources that are read have `expected_requests`;
     `attack` sources do not.
-21. `hosts` only on local sources.
+21. `hosts` and `runs` only on local sources.
 22. A host belongs to at most one source, so a request of a held-out
-    application cannot also be filed under a training source.
+    application cannot also be filed under a training source. The one
+    exception is an attack and a benign source recorded together (the
+    attack lab's attacks and baseline), both in split `test` or both not.
 23. Review outcome `proposed` requires split `test` or `none`: an
     undecided source is never trained on.
 
@@ -184,32 +187,42 @@ And from spec 10.5 for every `live_traffic` source:
 ## Held-out tools and families
 
 Spec 10.4 requires the test set to contain attack tools, payload families
-and applications absent from training. Each class of spec 9.2 that has a
-tool has one on each side:
+and applications absent from training. Today only `sqli` and `xss` have a
+per-class held-out tool:
 
 | Class | Training tools | Held-out tools (split `test`) |
 | --- | --- | --- |
-| `sqli` | ghauri, nuclei | sqlmap, ZAP |
-| `xss` | XSStrike, nuclei | dalfox, ZAP |
-| `cmdi` | commix, nuclei | ZAP |
-| `traversal` | nuclei | ZAP |
-| `ssti` | nuclei | tplmap, ZAP |
-| `xxe` | nuclei | ZAP |
-| `other_attack` | payload lists only (LDAP, SSI, NoSQL, format string, open redirect) | none |
+| `sqli` | ghauri, nuclei | sqlmap |
+| `xss` | XSStrike, nuclei | dalfox |
+| `cmdi` | commix, nuclei | none yet |
+| `traversal` | nuclei, ffuf lists | none yet |
+| `ssti` | nuclei | none yet (tplmap or SSTImap if added) |
+| `xxe` | nuclei, scripted XXE posts | none yet |
+| `other_attack` | payload lists (LDAP, SSI, NoSQL, format string, open redirect); nikto once the product owner decides on it | ZAP |
 
-Held-out tools also run against Mutillidae II, which no training tool
-attacks, so a model cannot score well by recognising the target's paths. The
-training targets (DVWA, Juice Shop, WebGoat) also get scripted benign use in
-`benign-apps-train`, so their paths occur in both classes. W10 should still
-report detection on Mutillidae separately: the gap between that number and
-the number on the training targets measures how much the model leans on
-target context.
+ZAP's active scan runs in one window and is labelled `other_attack` as a
+whole, so it measures attack-versus-benign detection by an unseen tool,
+not per-class detection: its SQL injection, command injection, traversal,
+SSTI and XXE requests are all scored as `other_attack`. Per-class ZAP runs
+(one scan policy per class, one window each) would give `cmdi`,
+`traversal`, `ssti` and `xxe` their held-out tool; that is part of #108.
+
+In the attack lab ([Attack lab sources](#attack-lab-sources-22)) the
+held-out tools run only against the held-out target (Mutillidae II), and
+the adapter drops any window of a held-out tool from the train sources
+whatever its target (`adapters.HELD_OUT_TOOLS`), so the rule does not depend
+on the driver. nuclei's tag runs over `http/` use templates nobody has
+reviewed, so they count as a held-out tool (`nuclei-tags`) until they are.
+W10 should report detection on Mutillidae separately: the gap between that
+number and the number on the training targets measures how much the model
+leans on target context.
 
 Two caveats on the table. ghauri's templates follow sqlmap's (see the
-`lab-ghauri` notes), so the sqlmap hold-out measures a different tool with
-similar templates; ZAP is the cleaner held-out sqli tool. The nuclei
+`attack-lab` notes), so the sqlmap hold-out measures a different tool with
+similar templates; per-class ZAP runs (#108) would give a cleaner held-out
+sqli tool. The nuclei
 templates derived from ZAP (SSTI) and sqlmap (time-based SQL injection) are
-left out of `lab-nuclei` for the same reason.
+excluded from the lab's nuclei runs (`-et`) for the same reason.
 
 Held-out evaluation rests on four things: the held-out tools and their own
 payload generators, the held-out target (Mutillidae II), the evasion subset
@@ -226,6 +239,55 @@ personas type text from the same generator (`labs/benign/personas/labdata.py`)
 into every lab application, so it measures generalisation to an unseen
 application only. Unseen benign text is measured by `stackexchange` and
 `hard-negatives-test`.
+
+## Attack lab sources (#22)
+
+The attack lab ([labs/attack/](../../labs/attack/README.md)) records the
+pinned tools attacking the deliberately vulnerable apps through the capture
+build, in a network with no egress. Each request is labelled by a
+ground-truth sidecar (tool, class, target) recorded outside the request, and
+the `AttackLabExport` adapter routes each event into one of four aggregate
+sources, **held out by target application** so a test application is never
+trained on:
+
+| Source | kind | split | targets |
+| --- | --- | --- | --- |
+| `attack-lab` | attack | auto | DVWA, Juice Shop, WebGoat, sink |
+| `attack-lab-test` | attack | test | Mutillidae II, sink-test |
+| `attack-lab-benign` | benign | auto | the training targets (baseline) |
+| `attack-lab-benign-test` | benign | test | the held-out targets (baseline) |
+
+The hold-out by application is the lead decision on #107; it replaced the
+per-tool `lab-*` placeholders, and the held-out tools stay held out inside
+it (see above). The ground truth keeps the tool, so detection can be
+reported per tool and per target. The product owner allowed training on
+the recordings of commix, XSStrike, SSTImap and ghauri on 2026-12-11
+(decision 0006 rule 4; sqlmap evaluation only). nikto was not part of that
+decision: its windows are kept out of the train sources
+(`adapters.PENDING_TOOLS`) until the product owner answers, a PROPOSAL.
+
+The adapter reads only the runs a source lists in `runs`. Each run must
+carry its `lab-commit.txt`, equal to the `lab_commit` the manifest lists for
+it, and its `excluded-windows.jsonl`, which must hold the fail-open check's
+window when the run has a `failopen.txt`. The commit is compared with the
+manifest rather than looked up in git: the reviewed manifest is the
+authority, the Spark's copy of the pipeline is not a git checkout, and a
+squash merge would remove a branch commit from the repository's history. It labels an event by the window that covers its
+capture time and has its Host; events in an excluded window (the fail-open
+check), in no window, or for another host (a scanner probing virtual hosts)
+are counted and dropped; more than 1 % of events in no window, or more than
+1 % for another host, fails the run. A window whose host is not in the
+`hosts` of its side's source fails the run too, so the target hold-out does
+not rest on the driver alone. The adapter replaces every `User-Agent` value
+with one of the benign lab's browser strings
+(`labs/benign/personas/labdata.py`), chosen by a hash of the request's
+method, target and body, so identical requests stay identical for dedup: in
+the lab the header names the tool or the baseline's one browser, a proxy
+for the label (the remaining header fingerprints are #111). Record ids carry the tool
+(`<source>/<run>/<tool>/<event>`) so `split` can cap rows per tool and class
+(lead decision on #107). Attack-labelled requests in which the prefilter
+flags no field are not trained, and the per-(tool, class) cap is recorded
+in `split/stage.json` (lead decisions on #107; #110, team 2).
 
 ## Volume
 
@@ -247,8 +309,9 @@ Benign test set (split `test`):
 | `ecml-pkdd-2007` | 35,000 | Valid requests |
 | `benign-apps-test` | 20,000 | Scripted use collapses under deduplication |
 | `benign-lab-test` | 16,817 | Nextcloud in the benign lab captures; measured |
-| **Total** | **1,743,817** | |
-| **Without live traffic** | **743,817** | Gap of about 0.26M, and most of it is field values, not whole requests |
+| `attack-lab-benign-test` | 720 | One 2 h attack-lab run (20261211T115127Z); measured, 130 distinct after extract |
+| **Total** | **1,744,537** | |
+| **Without live traffic** | **744,537** | Gap of about 0.26M, and most of it is field values, not whole requests |
 
 The one-million target is reached only with live traffic. Without it, the
 model card states the measured confidence interval of the false positive

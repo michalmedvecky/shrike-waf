@@ -13,8 +13,12 @@
 #                                         the capture packages, personas for
 #                                         the duration, fail-open check,
 #                                         export, upload to S3, down
-#   scripts/infra run attack [--yes]      up, record (placeholder), upload
-#                                         the recordings to S3, down
+#   scripts/infra run attack [--yes] [--duration ...]
+#                                         up (bastion + no-egress lab), set up
+#                                         the attack lab (labs/attack) with the
+#                                         capture packages, run the tools for
+#                                         the duration with a fail-open check
+#                                         halfway, export, upload to S3, down
 #   scripts/infra reap [--dry-run|--yes]  delete shrike resources older than
 #                                         12 hours (dry run by default)
 #   scripts/infra ssh-config RUN          ssh config entries of a live RUN
@@ -245,6 +249,13 @@ write_ssh_config() {
         echo "  BatchMode yes"
         echo "  ConnectTimeout 10"
         echo "  ServerAliveInterval 30"
+        # Before any Include: ssh takes the first value, so a user's
+        # "ForwardAgent yes" can never hand the laptop's agent to the
+        # deliberately vulnerable lab or the bastion.
+        echo "  ForwardAgent no"
+        echo "  ForwardX11 no"
+        echo "  ClearAllForwardings yes"
+        echo "  PermitLocalCommand no"
         tf output -raw ssh_config
         echo "Match all"
         if [ -n "${SHRIKE_SSH_EXTRA_CONFIG:-}" ]; then
@@ -348,11 +359,14 @@ run_gate() {
 
 # Attack lab only: fails unless the lab can neither resolve names nor
 # reach the internet. Writes the result to $1.
+# Public addresses: anything global that is not private (the run network and
+# the lab's Docker bridges are private).
 isolation_check() {
     # shellcheck disable=SC2016 # expands on the remote host
     rssh shrike-lab 'if getent hosts github.com >/dev/null 2>&1; then echo "dns: RESOLVES"; else echo "dns: no resolver (ok)"; fi
         if curl -sS -m 5 -o /dev/null https://1.1.1.1 2>/dev/null; then echo "internet: REACHABLE"; else echo "internet: unreachable (ok)"; fi
-        echo "public addresses: $(ip -o addr show scope global | grep -v " 10\." | wc -l)"
+        echo "public addresses: $(ip -o addr show scope global | awk "{sub(/\/.*/, \"\", \$4); print \$4}" |
+            grep -cvE "^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.|f[cd])")"
         echo "ntp synchronised: $(timedatectl show -p NTPSynchronized --value)"' >"$1"
     cat "$1"
     if grep -q -e RESOLVES -e REACHABLE "$1" || ! grep -q '^public addresses: 0$' "$1"; then
@@ -385,32 +399,87 @@ run_lab() {
     need_s3
     if [ "$r" = benign ]; then
         run_benign "$2"
-        return
+    else
+        run_attack "$2"
     fi
-    if [ "$2" != 1 ]; then
-        echo "run $r --yes will: create the $r run below, record (placeholder), copy the recordings"
-        echo "to target/infra/, upload them to s3://$S3_BUCKET/recordings/$r/<time>/, then destroy everything."
-        cmd_up "$r" 0
+}
+
+# The isolated attack lab (labs/attack/README.md): one bastion (public, NAT
+# and NTP for the lab during setup) and one lab server with no public
+# interface. setup pulls the images through the bastion, then closes the
+# route and proves the lab has no egress; the driver runs the tools; the
+# events are exported and uploaded. Always destroyed (start_run's trap).
+# Turns the bastion's forwarding off for good (run as root on the bastion).
+nat_off='iptables -P FORWARD DROP; iptables -F FORWARD; iptables -t nat -F POSTROUTING; sysctl -qw net.ipv4.ip_forward=0; rm -f /etc/sysctl.d/90-shrike-nat.conf'
+
+run_attack() {
+    debdir="${SHRIKE_DEB_DIR:-$root/target/deb}"
+    secs="$(duration_s "$duration")" ||
+        die "--duration '$duration' is not a duration: use for example 45m, 1h30m, 10m30s or 900 (seconds)"
+    [ "$secs" -ge 600 ] || die "--duration must be at least 10m: the fail-open check starts halfway and takes about 5 minutes"
+    if [ -n "$(git -C "$root" status --porcelain -- labs/attack)" ]; then
+        echo "infra: labs/attack has uncommitted changes; the run uses the committed version (HEAD)" >&2
+    fi
+    find_debs
+    if [ "$1" != 1 ]; then
+        echo "run attack --yes will: create the attack run below (bastion + no-egress lab), install the lab"
+        echo "(labs/attack) and the capture packages:"
+        echo "$debs" | sed "s|^|  $debdir/|"
+        echo "pull the deliberately vulnerable images through the bastion, CLOSE the lab's route to the internet,"
+        echo "run the pinned tools for $duration ($secs s) with a fail-open check halfway, export the events,"
+        echo "copy them to target/infra/, upload them to s3://$S3_BUCKET/recordings/attack/<time>/, then destroy everything."
+        cmd_up attack 0
         exit 0
     fi
-    start_run "$r"
+    start_run attack
     host=shrike-lab
     wait_ready shrike-bastion
     wait_ready "$host"
+    # Dead-man: if the laptop sleeps or dies mid-run, both servers turn the
+    # bastion's NAT off and power off by themselves after the run's duration
+    # plus two hours. Powered-off servers still cost money until deleted:
+    # run `scripts/infra reap` after any interrupted run.
+    dead=$((secs + 7200))
+    rssh shrike-bastion "sudo systemd-run --quiet --unit=shrike-deadman --on-active=${dead}s /bin/sh -c '$nat_off; systemctl poweroff'"
+    rssh "$host" "sudo systemd-run --quiet --unit=shrike-deadman --on-active=${dead}s systemctl poweroff"
+    echo "== dead-man timers set: both servers power off in $((dead / 60)) minutes"
     stamp="$(date -u +%Y%m%dT%H%M%SZ)"
-    local_dir="$root/target/infra/$r-$stamp"
+    local_dir="$root/target/infra/attack-$stamp"
     mkdir -p "$local_dir"
+    # Which lab made this run: the W10 adapter reads only runs listed in the
+    # manifest, and this records the code behind each.
+    git -C "$root" rev-parse HEAD >"$local_dir/lab-commit.txt"
+    bastion_ip="$(server_field shrike-bastion private_ip)"
+    echo "== copy the lab (committed files only, $(git -C "$root" rev-parse --short HEAD)) and the packages to $host"
+    git -C "$root" archive --format=tar HEAD labs/attack |
+        rssh "$host" 'rm -rf ~/lab && mkdir -p ~/lab/debs && tar -C ~/lab -x'
+    # shellcheck disable=SC2086 # file names without spaces
+    COPYFILE_DISABLE=1 tar -C "$debdir" -c $debs | rssh "$host" 'tar -C ~/lab/debs -x'
+    echo "== setup (pull images, build tools, close egress, prove containment; about 15 minutes)"
+    rssh "$host" "sudo ~/lab/labs/attack/setup ~/lab/debs $bastion_ip"
+    echo "== turn off the bastion's NAT: the lab's route out is closed on both ends"
+    rssh shrike-bastion "sudo sh -c '$nat_off'"
+    # After setup the lab must have no egress: prove it from the laptop too,
+    # and that the bastion no longer forwards.
     isolation_check "$local_dir/isolation.txt"
-    # Placeholder until the attack lab's recorder exists (#22): it only
-    # describes the host.
-    echo "== record on $host (placeholder)"
-    # shellcheck disable=SC2016 # expands on the remote host
-    rssh "$host" 'mkdir -p ~/recordings && {
-        echo "placeholder: no recorder yet"; date -u; uname -a; echo "vcpus: $(nproc)"; free -g | sed -n 2p
-        } >~/recordings/PLACEHOLDER.txt'
-    rssh "$host" 'tar -C ~/recordings -c .' | tar -x -C "$local_dir"
-    upload "$local_dir" "recordings/$r/$stamp"
-    echo "== local copy: $local_dir"
+    # shellcheck disable=SC2016 # expands on the bastion
+    rssh shrike-bastion 'echo "bastion ip_forward: $(cat /proc/sys/net/ipv4/ip_forward)"
+        echo "bastion masquerade rules: $(sudo iptables -t nat -S POSTROUTING | grep -c MASQUERADE)"
+        echo "bastion forward policy: $(sudo iptables -S FORWARD | sed -n "s/^-P FORWARD //p")"
+        echo "bastion sysctl.d nat file: $(ls /etc/sysctl.d/90-shrike-nat.conf 2>/dev/null | wc -l)"' >>"$local_dir/isolation.txt"
+    tail -n 4 "$local_dir/isolation.txt"
+    for want in "ip_forward: 0" "masquerade rules: 0" "forward policy: DROP" "sysctl.d nat file: 0"; do
+        grep -q "^bastion $want\$" "$local_dir/isolation.txt" || die "the bastion still forwards (bastion $want expected); stopping"
+    done
+    echo "== record for $duration"
+    st=0
+    rssh "$host" "sudo ~/lab/labs/attack/record $secs /home/ops/recordings/attack-$stamp" || st=$?
+    rssh "$host" "sudo chown -R ops: /home/ops/recordings && tar -C /home/ops/recordings/attack-$stamp -c ." | tar -x -C "$local_dir"
+    python3 -I "$root/labs/attack/summarize" "$local_dir" >"$local_dir/summary.md" ||
+        echo "infra: could not summarise (see $local_dir)" >&2
+    upload "$local_dir" "recordings/attack/$stamp"
+    echo "== local copy: $local_dir (summary: $local_dir/summary.md)"
+    [ "$st" = 0 ] || die "record exited with $st: the fail-open check failed ($local_dir/failopen.txt)"
 }
 
 # Seconds of a duration such as 45m, 1h30m, 10m30s or 900 (seconds);
@@ -887,7 +956,12 @@ done
 # shellcheck disable=SC2086 # plain words
 set -- $args
 [ "$yes" = 0 ] || [ "$dry" = 0 ] || die "--yes and --dry-run exclude each other"
-[ "$duration_given" = 0 ] || [ "${1:-} ${2:-}" = "run benign" ] || die "--duration applies to 'run benign' only"
+if [ "$duration_given" = 1 ]; then
+    case "${1:-} ${2:-}" in
+        "run benign" | "run attack") ;;
+        *) die "--duration applies to 'run benign' and 'run attack' only" ;;
+    esac
+fi
 
 case "${1:-}" in
     plan) [ $# -eq 2 ] || usage; cmd_plan "$2" ;;

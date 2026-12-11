@@ -206,6 +206,29 @@
             "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$"
           }
         },
+        "runs": {
+          "description": "Attack lab: the runs the adapter reads, with the commit of the lab that made each; any other run is never read.",
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "run",
+              "lab_commit"
+            ],
+            "properties": {
+              "run": {
+                "type": "string",
+                "pattern": "^[0-9]{8}T[0-9]{6}Z$"
+              },
+              "lab_commit": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{40}$"
+              }
+            }
+          }
+        },
         "licence_review": {
           "type": "object",
           "additionalProperties": false,

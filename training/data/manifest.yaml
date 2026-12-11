@@ -242,36 +242,93 @@ sources:
     live_traffic: false
     public_model: false
 
-  # Attack lab recordings (plan: isolated attack lab, team 5 with team 2).
-  # The tools run in a network with no egress and are recorded through
-  # shriked. Decision 0006 rule 4 states the test: copying a program's data
-  # file into the dataset is excluded; recording the individual requests a
-  # program sends at runtime is our own data (licence "own"), unless the
-  # program's authors claim that output is covered (sqlmap). Responses from
-  # the target apps are discarded and the recordings are never distributed.
-  # Training on these recordings is a PROPOSAL for the product owner.
+  # Attack lab recordings (team 5, #22; labs/attack/). One run of
+  # `scripts/infra run attack` drives the pinned tools against deliberately
+  # vulnerable apps behind nginx with the capture build, in a network with no
+  # egress, and records every request through shriked, on the same path as
+  # the benign lab. The ground truth (tool, class, target, host) is recorded
+  # OUTSIDE the request, in ground-truth.jsonl beside the export; the W10
+  # adapter (shrike_training/adapters.py, AttackLabExport) labels each event
+  # by the window that covers its capture time and has its Host, and reads
+  # only the runs listed under `runs`.
   #
-  # Every class of spec 9.2 that has a tool has a training tool and a
-  # held-out tool (split test), see the data README. Training tools run
-  # against train_targets; held-out tools also run against Mutillidae II,
-  # which no training tool sees, so a model cannot score by recognising
-  # target paths.
-  - name: lab-commix
-    description: Requests commix sends against the training targets (cmdi).
+  # Decision 0006 rule 4 states the test: copying a program's data file into
+  # the dataset is excluded; recording the individual requests a program
+  # sends at runtime is our own data (licence "own"), unless the program's
+  # authors claim that output is covered (sqlmap). Responses are discarded
+  # and the recordings are never distributed. The product owner allowed
+  # training on the recordings of commix, XSStrike, SSTImap and ghauri on
+  # 2026-12-11 (sqlmap evaluation only); nikto is still a PROPOSAL and is kept
+  # out of training until decided (adapters.PENDING_TOOLS).
+  #
+  # Held out by target application (lead decision on #107), so a test target
+  # is never trained on: DVWA, Juice Shop, WebGoat and the generated sink feed
+  # attack-lab / attack-lab-benign; Mutillidae II and a second sink instance
+  # feed attack-lab-test / attack-lab-benign-test. Tools are held out as well
+  # where decision 0006 requires it: the held-out tools (sqlmap, ZAP, dalfox;
+  # tplmap/SSTImap if ever run; nuclei's tag runs over http/) are driven only
+  # against the held-out targets, and the adapter drops them from the train
+  # sources whatever their target (adapters.HELD_OUT_TOOLS). The data README
+  # ("Held-out tools and families") has the per-class table.
+  - name: attack-lab
+    description: >-
+      Attack requests the pinned training tools send against the training
+      targets (DVWA, Juice Shop, WebGoat and the generated sink), recorded
+      through shriked. Labelled per request by the ground truth (tool,
+      class, target, host). nikto's requests are recorded but not read here
+      until the product owner decides on them (decision 0006 rule 4).
     kind: attack
     origin: local
     pin: null
     licence: own
     licence_url: null
     attribution: null
-    generators:
+    generators: &train_tools
+      - name: ghauri
+        origin: https://github.com/r0oth3x49/ghauri
+        pin: 18e367781caca5f9783a242f34aa90164edc902a # tag 1.4.3
+        licence: MIT
+        licence_url: https://github.com/r0oth3x49/ghauri/blob/18e367781caca5f9783a242f34aa90164edc902a/LICENSE
       - name: commix
         origin: https://github.com/commixproject/commix
         pin: 06beb622db6f9b8ffe4e51f7dea4414303c750ce # tag v4.1
         licence: GPL-3.0-or-later
         licence_url: https://github.com/commixproject/commix/blob/06beb622db6f9b8ffe4e51f7dea4414303c750ce/LICENSE.txt
-    # The deliberately vulnerable applications the training tools run
-    # against; the other training tools refer to this list.
+      - name: xsstrike
+        origin: https://github.com/s0md3v/XSStrike
+        pin: 65dd68ae9051ce7cecf3be23fbda6e329d8580af # tag 3.1.6
+        licence: GPL-3.0-only
+        licence_url: https://github.com/s0md3v/XSStrike/blob/65dd68ae9051ce7cecf3be23fbda6e329d8580af/LICENSE
+      - name: nuclei
+        origin: https://github.com/projectdiscovery/nuclei
+        pin: a8c88feb4a1c8e961b7902534ce3af97e9d524a4 # tag v3.11.1
+        licence: MIT
+        licence_url: https://github.com/projectdiscovery/nuclei/blob/a8c88feb4a1c8e961b7902534ce3af97e9d524a4/LICENSE.md
+      - name: nuclei-templates
+        origin: https://github.com/projectdiscovery/nuclei-templates
+        pin: 06e2a782a9a17331248f1d5b970e155b825213df # tag v10.5.3
+        licence: MIT
+        licence_url: https://github.com/projectdiscovery/nuclei-templates/blob/06e2a782a9a17331248f1d5b970e155b825213df/LICENSE.md
+      - name: nikto
+        origin: https://github.com/sullo/nikto
+        pin: 150cb9ef535eda24964253728374beddeed42607
+        licence: GPL-2.0-only
+        licence_url: https://github.com/sullo/nikto/blob/150cb9ef535eda24964253728374beddeed42607/COPYING
+      - name: ffuf
+        origin: https://github.com/ffuf/ffuf
+        pin: 256c1b02499f5f8672af965d4ad7a321d606bc65
+        licence: MIT
+        licence_url: https://github.com/ffuf/ffuf/blob/256c1b02499f5f8672af965d4ad7a321d606bc65/LICENSE
+      - name: payloadsallthethings
+        origin: https://github.com/swisskyrepo/PayloadsAllTheThings
+        pin: 08ea40e77db3f42ef8f20c65196f3936a19b6c86
+        licence: MIT
+        licence_url: https://github.com/swisskyrepo/PayloadsAllTheThings/blob/08ea40e77db3f42ef8f20c65196f3936a19b6c86/LICENSE
+      - name: fuzzdb
+        origin: https://github.com/fuzzdb-project/fuzzdb
+        pin: 5656ab25dc6bb43bae32236fab775658a90d7380
+        licence: BSD-3-Clause AND CC-BY-3.0
+        licence_url: https://github.com/fuzzdb-project/fuzzdb/blob/5656ab25dc6bb43bae32236fab775658a90d7380/_copyright.txt
     targets: &train_targets
       - name: dvwa
         origin: https://github.com/digininja/DVWA
@@ -285,18 +342,53 @@ sources:
         origin: https://github.com/WebGoat/WebGoat
         pin: 7e198f39189f33e1912f7cbb60e24e42635ca06a # tag v2026.5
         licence: GPL-2.0-or-later
+    # Held out by target: the adapter refuses a window of a train-side host
+    # outside this list (and of a test-side host outside attack-lab-test's).
+    hosts: &train_hosts
+      - dvwa.lab.test
+      - juice.lab.test
+      - webgoat.lab.test
+      - sink.lab.test
+    runs: &attack_runs
+      - run: 20261211T115127Z
+        lab_commit: 6bac2cf2bd123567451d4de212fcf61e47dea9dc
     licence_review:
       outcome: cleared
       notes: >-
-        Our own recording of the requests a GPL tool sends at runtime
-        (decision 0006 rule 4). PROPOSAL for the product owner.
-      reviewed_at: "2026-12-03"
+        Our own recording of the requests the tools send at runtime
+        (decision 0006 rule 4); responses are discarded and never
+        distributed. The product owner decided on 2026-12-11 that the model
+        may train on the recordings of commix, XSStrike and ghauri (MIT, but
+        its payload templates in ghauri/common/payloads.py follow sqlmap's
+        placeholders and boolean and time-based templates without being
+        verbatim copies), and of SSTImap, which is not run. nikto (GPL-2.0)
+        was not part of that decision: PROPOSAL, and the adapter keeps its
+        windows out of this source until the product owner answers
+        (adapters.PENDING_TOOLS). nuclei runs only the DAST templates in
+        dast/vulnerabilities/{cmdi,lfi,sqli,ssti,xss,xxe}, traced through
+        their references at the pin, and leaves out
+        ssti/reflection-ssti.yaml (ZAP's SstiScanRule delimiters) and
+        sqli/time-based-sqli.yaml (strings sqlmap generated), because ZAP
+        and sqlmap are held out (decision 0006 rule 7). Kept with origins
+        named: xxe/generic-xxe.yaml cites w3af's xxe.py (GPL-2.0), a short
+        generic probe, not a copy of a data file; the cmdi and lfi
+        templates cite PayloadsAllTheThings (MIT). Not traced: the two XSS
+        templates and the csp-bypass templates under xss/. nuclei's tag runs
+        over http/ (hundreds of CVE templates) are not reviewed, so they
+        run only against the held-out targets and the adapter keeps them
+        out of training (tool nuclei-tags). Held-out tools never reach this
+        source (adapters.HELD_OUT_TOOLS).
+      reviewed_at: "2026-12-11"
     split: auto
     live_traffic: false
     public_model: true
 
-  - name: lab-ghauri
-    description: Requests ghauri sends against the training targets (sqli).
+  - name: attack-lab-test
+    description: >-
+      Attack requests the training and the held-out tools send against the
+      HELD-OUT targets (Mutillidae II and the second sink instance), absent
+      from training (spec 10.4). Same recording as attack-lab, divided by
+      target.
     kind: attack
     origin: local
     pin: null
@@ -309,64 +401,16 @@ sources:
         pin: 18e367781caca5f9783a242f34aa90164edc902a # tag 1.4.3
         licence: MIT
         licence_url: https://github.com/r0oth3x49/ghauri/blob/18e367781caca5f9783a242f34aa90164edc902a/LICENSE
-    targets: *train_targets
-    licence_review:
-      outcome: cleared
-      notes: >-
-        MIT tool, but its payload templates (ghauri/common/payloads.py at
-        the pin) follow sqlmap's: they use sqlmap's placeholders
-        ([RANDNUM], [SLEEPTIME], [ORIGVALUE]) and closely mirror sqlmap's
-        boolean and time-based templates, without being verbatim copies in
-        what was read. Recording its runtime requests is allowed under
-        decision 0006 rule 4, but whether lab-ghauri stays in training is
-        part of the product owner's decision on tool recordings. It also
-        means the sqlmap hold-out measures a different tool with similar
-        templates; ZAP is the cleaner held-out sqli tool.
-      reviewed_at: "2026-12-03"
-    split: auto
-    live_traffic: false
-    public_model: true
-
-  - name: lab-xsstrike
-    description: Requests XSStrike sends against the training targets (xss).
-    kind: attack
-    origin: local
-    pin: null
-    licence: own
-    licence_url: null
-    attribution: null
-    generators:
-      - name: XSStrike
+      - name: commix
+        origin: https://github.com/commixproject/commix
+        pin: 06beb622db6f9b8ffe4e51f7dea4414303c750ce # tag v4.1
+        licence: GPL-3.0-or-later
+        licence_url: https://github.com/commixproject/commix/blob/06beb622db6f9b8ffe4e51f7dea4414303c750ce/LICENSE.txt
+      - name: xsstrike
         origin: https://github.com/s0md3v/XSStrike
         pin: 65dd68ae9051ce7cecf3be23fbda6e329d8580af # tag 3.1.6
         licence: GPL-3.0-only
         licence_url: https://github.com/s0md3v/XSStrike/blob/65dd68ae9051ce7cecf3be23fbda6e329d8580af/LICENSE
-    targets: *train_targets
-    licence_review:
-      outcome: cleared
-      notes: >-
-        Our own recording of the requests a GPL tool sends at runtime
-        (decision 0006 rule 4). PROPOSAL for the product owner.
-      reviewed_at: "2026-12-03"
-    split: auto
-    live_traffic: false
-    public_model: true
-
-  - name: lab-nuclei
-    description: >-
-      Requests nuclei sends with the DAST templates in
-      dast/vulnerabilities/{cmdi,lfi,sqli,ssti,xss,xxe} against the
-      training targets, except ssti/reflection-ssti.yaml and
-      sqli/time-based-sqli.yaml (see notes; the W10 lab configuration
-      must leave them out). The training tool for ssti, traversal and xxe,
-      and a second one for cmdi and xss.
-    kind: attack
-    origin: local
-    pin: null
-    licence: own
-    licence_url: null
-    attribution: null
-    generators:
       - name: nuclei
         origin: https://github.com/projectdiscovery/nuclei
         pin: a8c88feb4a1c8e961b7902534ce3af97e9d524a4 # tag v3.11.1
@@ -377,155 +421,117 @@ sources:
         pin: 06e2a782a9a17331248f1d5b970e155b825213df # tag v10.5.3
         licence: MIT
         licence_url: https://github.com/projectdiscovery/nuclei-templates/blob/06e2a782a9a17331248f1d5b970e155b825213df/LICENSE.md
-    targets: *train_targets
-    licence_review:
-      outcome: cleared
-      notes: >-
-        MIT engine and MIT templates. The cmdi, lfi, sqli, ssti and xxe
-        templates were traced through their references and payloads at the
-        pin. Excluded: ssti/reflection-ssti.yaml cites ZAP's SstiScanRule
-        and uses its delimiter list, and sqli/time-based-sqli.yaml contains
-        strings sqlmap generated (its time_blind template with random
-        fill-ins); ZAP and sqlmap are held out, and copying sqlmap's
-        templates is excluded (decision 0006 rule 4). Kept, with origins
-        named for the product owner: xxe/generic-xxe.yaml cites w3af's
-        xxe.py (GPL-2.0) and uses the same three-part entity probe with
-        random names; it is a short, generic probe, not a copy of a data
-        file, so rule 4 keeps it. The cmdi and lfi templates cite
-        PayloadsAllTheThings (MIT); the other ssti templates cite
-        PayloadsAllTheThings and a YesWeHack article; sqli-error-based
-        sends only a quote, a double quote and a semicolon. Not traced: the
-        two XSS templates and the 192 csp-bypass templates under xss/.
-      reviewed_at: "2026-12-03"
-    split: auto
-    live_traffic: false
-    public_model: true
-
-  - name: lab-sqlmap
-    description: >-
-      Requests sqlmap sends against the held-out targets. The held-out
-      sqli tool (spec 10.4).
-    kind: attack
-    origin: local
-    pin: null
-    licence: own
-    licence_url: null
-    attribution: null
-    generators:
+      - name: nikto
+        origin: https://github.com/sullo/nikto
+        pin: 150cb9ef535eda24964253728374beddeed42607
+        licence: GPL-2.0-only
+        licence_url: https://github.com/sullo/nikto/blob/150cb9ef535eda24964253728374beddeed42607/COPYING
+      - name: ffuf
+        origin: https://github.com/ffuf/ffuf
+        pin: 256c1b02499f5f8672af965d4ad7a321d606bc65
+        licence: MIT
+        licence_url: https://github.com/ffuf/ffuf/blob/256c1b02499f5f8672af965d4ad7a321d606bc65/LICENSE
+      - name: payloadsallthethings
+        origin: https://github.com/swisskyrepo/PayloadsAllTheThings
+        pin: 08ea40e77db3f42ef8f20c65196f3936a19b6c86
+        licence: MIT
+        licence_url: https://github.com/swisskyrepo/PayloadsAllTheThings/blob/08ea40e77db3f42ef8f20c65196f3936a19b6c86/LICENSE
+      - name: fuzzdb
+        origin: https://github.com/fuzzdb-project/fuzzdb
+        pin: 5656ab25dc6bb43bae32236fab775658a90d7380
+        licence: BSD-3-Clause AND CC-BY-3.0
+        licence_url: https://github.com/fuzzdb-project/fuzzdb/blob/5656ab25dc6bb43bae32236fab775658a90d7380/_copyright.txt
       - name: sqlmap
         origin: https://github.com/sqlmapproject/sqlmap
         pin: ea8c6bdb63a3b2da1584f328836eb0d28116f7c4 # tag 1.10
         licence: GPL-2.0-or-later
         licence_url: https://github.com/sqlmapproject/sqlmap/blob/ea8c6bdb63a3b2da1584f328836eb0d28116f7c4/LICENSE
-    # The training targets plus Mutillidae II, which no training tool sees;
-    # the other held-out tools refer to this list.
-    targets: &heldout_targets
-      - name: dvwa
-        origin: https://github.com/digininja/DVWA
-        pin: a96943dc1f52f390ee5df72144660636c4b7dd06 # tag 2.5
-        licence: GPL-3.0-only
-      - name: juice-shop
-        origin: https://github.com/juice-shop/juice-shop
-        pin: ab1f9935be5aaaaab0e9f9cfe5daf6f237764f23 # tag v20.5.0
-        licence: MIT
-      - name: webgoat
-        origin: https://github.com/WebGoat/WebGoat
-        pin: 7e198f39189f33e1912f7cbb60e24e42635ca06a # tag v2026.5
-        licence: GPL-2.0-or-later
-      - name: mutillidae
-        origin: https://github.com/webpwnized/mutillidae
-        pin: 126a1fdb4ff977f87e980d018f0def477afc3d5d # main, 2026-09-24
-        licence: GPL-3.0-only
-    licence_review:
-      outcome: eval_only
-      notes: >-
-        sqlmap's licence calls software that reads its data files or parses
-        its results a derived work, and the recorded requests reproduce its
-        payload templates verbatim. Under the authors' broad reading,
-        training on them is doubtful. Eval only.
-      reviewed_at: "2026-12-03"
-    split: test
-    live_traffic: false
-    public_model: false
-
-  - name: lab-dalfox
-    description: Requests dalfox sends against the held-out targets. The held-out xss tool.
-    kind: attack
-    origin: local
-    pin: null
-    licence: own
-    licence_url: null
-    attribution: null
-    generators:
       - name: dalfox
         origin: https://github.com/hahwul/dalfox
         pin: 7b0b1a89320c80aa0382866fa70fb16c4b9d3e9c # tag v3.3.0
         licence: MIT
         licence_url: https://github.com/hahwul/dalfox/blob/7b0b1a89320c80aa0382866fa70fb16c4b9d3e9c/LICENSE.txt
-    targets: *heldout_targets
-    licence_review:
-      outcome: cleared
-      notes: MIT tool; the recording is our own.
-      reviewed_at: "2026-12-03"
-    split: test
-    live_traffic: false
-    public_model: false
-
-  - name: lab-tplmap
-    description: Requests tplmap sends against the held-out targets. The held-out ssti tool.
-    kind: attack
-    origin: local
-    pin: null
-    licence: own
-    licence_url: null
-    attribution: null
-    generators:
-      - name: tplmap
-        origin: https://github.com/epinna/tplmap
-        pin: 616b0e527f62dd0930e6346ede6bef79e9bcf717 # last commit, 2022; last tag v0.5 is older
-        licence: GPL-3.0-only
-        licence_url: https://github.com/epinna/tplmap/blob/616b0e527f62dd0930e6346ede6bef79e9bcf717/LICENSE.md
-    targets: *heldout_targets
-    licence_review:
-      outcome: cleared
-      notes: >-
-        Our own recording of the requests a GPL tool sends at runtime
-        (decision 0006 rule 4). SSTImap, the maintained fork of tplmap, is
-        not used for training, because it would carry tplmap's payloads
-        into training.
-      reviewed_at: "2026-12-03"
-    split: test
-    live_traffic: false
-    public_model: false
-
-  - name: lab-zap
-    description: >-
-      Requests the ZAP active scanner sends against the held-out targets,
-      with its command injection, path traversal, SSTI, XXE, SQL injection
-      and XSS scan rules. The held-out tool for cmdi, traversal and xxe,
-      and a second one for sqli, xss and ssti.
-    kind: attack
-    origin: local
-    pin: null
-    licence: own
-    licence_url: null
-    attribution: null
-    generators:
       - name: zap
         origin: https://github.com/zaproxy/zaproxy
         pin: 4e3ddc14f423d433dccc6ebd81c474beb3f8078c # tag v2.17.1, with its bundled add-ons
         licence: Apache-2.0
         licence_url: https://github.com/zaproxy/zaproxy/blob/4e3ddc14f423d433dccc6ebd81c474beb3f8078c/LICENSE
-    targets: *heldout_targets
+    targets: &heldout_targets
+      - name: mutillidae
+        origin: https://github.com/webpwnized/mutillidae
+        pin: 3df16679355f393f0488ad5ca1b7020141f52580 # tag 2.12.7, the source of image www-2.12.7
+        licence: GPL-3.0-only
+    hosts: &test_hosts
+      - mutillidae.lab.test
+      - sink-test.lab.test
+    runs: *attack_runs
     licence_review:
-      outcome: cleared
+      outcome: eval_only
       notes: >-
-        Apache-2.0 (the scan rules in zaproxy/zap-extensions are Apache-2.0
-        too); the recording is our own.
-      reviewed_at: "2026-12-03"
+        Test only, so the held-out targets and tools stay absent from
+        training. sqlmap's licence calls software that reads its data files
+        or parses its results a derived work, and its recorded requests
+        reproduce its payload templates verbatim: evaluation only; it is the
+        held-out sqli tool. dalfox (MIT) is the held-out xss tool. ZAP
+        (Apache-2.0, scan rules in zap-extensions Apache-2.0 too) runs one
+        active scan labelled other_attack as a whole, so it is a held-out
+        attack-versus-benign tool, not a per-class one; cmdi, traversal,
+        ssti and xxe have no per-class held-out tool until per-class ZAP runs
+        (#108). nuclei's tag runs over http/ are here too,
+        unreviewed. The ground truth keeps the tool, so detection can be
+        reported per tool and per target.
+      reviewed_at: "2026-12-11"
     split: test
     live_traffic: false
     public_model: false
+
+  - name: attack-lab-benign
+    description: >-
+      Benign baseline (hard negatives) against the attack lab's training
+      targets, recorded in the same run as the attacks: ordinary, harmless
+      requests to the same applications, so the model sees the same shapes
+      labelled benign.
+    kind: benign
+    origin: local
+    pin: null
+    licence: own
+    licence_url: null
+    attribution: null
+    targets: *train_targets
+    hosts: *train_hosts
+    runs: *attack_runs
+    licence_review:
+      outcome: cleared
+      notes: Our own generated requests; no third-party text.
+      reviewed_at: "2026-12-11"
+    split: auto
+    live_traffic: false
+    public_model: true
+    # Thin same-application negatives; most benign volume is benign-lab and
+    # benign-apps. Measured per run in the data README.
+    expected_requests: 1440
+
+  - name: attack-lab-benign-test
+    description: >-
+      Benign baseline against the attack lab's held-out targets (Mutillidae
+      II and the second sink instance), held out as attack-lab-test.
+    kind: benign
+    origin: local
+    pin: null
+    licence: own
+    licence_url: null
+    attribution: null
+    targets: *heldout_targets
+    hosts: *test_hosts
+    runs: *attack_runs
+    licence_review:
+      outcome: cleared
+      notes: Our own generated requests; no third-party text. Test only.
+      reviewed_at: "2026-12-11"
+    split: test
+    live_traffic: false
+    public_model: false
+    expected_requests: 720
 
   # ------------------------------------------------- research datasets
   - name: csic-2010

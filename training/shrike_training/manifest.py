@@ -48,5 +48,9 @@ class Manifest:
         return s
 
     def host_owner(self):
-        """Host -> name of the source it belongs to (field hosts)."""
-        return {h: s["name"] for s in self.sources.values() for h in s.get("hosts", [])}
+        """Host -> name of the benign or mixed source it belongs to (field
+        hosts). Attack sources are left out: the manifest lets an attack and
+        a benign source of one recording share a host (the attack lab), and
+        their adapter divides events by its ground truth, not by this map."""
+        return {h: s["name"] for s in self.sources.values() if s["kind"] != "attack"
+                for h in s.get("hosts", [])}

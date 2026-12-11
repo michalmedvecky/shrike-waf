@@ -74,6 +74,11 @@ NEGATIVE = {
     # Rules 21 and 22: hosts.
     "hosts-on-public-source": "hosts applies only to local sources",
     "host-in-two-sources": "host app.lab.test is also in source example-derived",
+    "host-train-and-test": "host app.lab.test is also in source example-derived",
+    # runs (the attack lab).
+    "runs-on-public-source": "runs applies only to local sources",
+    "runs-bad-commit": "lab_commit must be a full 40-digit commit SHA",
+    "runs-bad-stamp": "run must be a run stamp",
     # Rule 20: volume.
     "expected-requests-missing": "need expected_requests",
     "expected-requests-on-attack": "remove it from attack sources",

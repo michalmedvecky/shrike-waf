@@ -1,0 +1,287 @@
+#!/bin/sh
+# Sets up the isolated attack lab on a fresh Debian 12 server (README.md):
+# opens a temporary route to the internet through the bastion, installs
+# Docker and the deliberately vulnerable applications, builds the pinned sink
+# and tool images, puts Debian's nginx with the Shrike capture packages in
+# front (detect mode, redaction off, the same recording path as the benign
+# lab), then CLOSES the route and proves from inside the lab that nothing can
+# reach the internet, the metadata service or DNS (containment-check).
+#
+# Usage (as root, from this folder): ./setup DEB_DIR BASTION_IP
+#
+# DEB_DIR holds shrike_<version>_amd64.deb and
+# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb on Debian 12).
+# BASTION_IP is the bastion's private address: the lab's only route out, used
+# for image pulls during setup and removed at the end. Run once per server;
+# the servers are ephemeral (scripts/infra run attack).
+#
+# Fails closed: the route is removed and the containment-check must pass
+# before the lab is marked ready. If any step fails, the exit trap removes
+# the route and stops nginx and the containers, so a half-built lab is inert.
+set -eu
+here="$(cd "$(dirname "$0")" && pwd -P)"
+debs="$(cd "${1:?usage: setup DEB_DIR BASTION_IP}" && pwd -P)"
+bastion="${2:?usage: setup DEB_DIR BASTION_IP}"
+LAB=/srv/lab
+APP_HOSTS="dvwa juice webgoat mutillidae sink sink-test"
+export DEBIAN_FRONTEND=noninteractive
+
+log() { echo "== setup: $*"; }
+die() { echo "setup: $*" >&2; exit 1; }
+dc() { docker-compose --project-directory "$LAB" -p lab -f "$LAB/compose.yaml" "$@"; }
+
+[ "$(id -u)" = 0 ] || die "run as root"
+# shellcheck disable=SC1091 # present on every Debian
+. /etc/os-release
+[ "${VERSION_CODENAME:-}" = bookworm ] || die "needs Debian 12 (the internal .deb is built for it), not ${PRETTY_NAME:-?}"
+case "$bastion" in *[!0-9.]* | "") die "BASTION_IP must be an IPv4 address" ;; esac
+ls "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null ||
+    die "no shrike packages in $debs"
+[ ! -f /etc/attack-lab/installed ] || die "already set up; the servers are ephemeral, use a fresh one"
+
+on_exit() {
+    st=$?
+    [ ! -f /etc/attack-lab/installed ] || exit "$st"
+    close_egress || true
+    systemctl stop nginx 2>/dev/null || true
+    [ ! -f "$LAB/compose.yaml" ] || dc --profile tools stop >/dev/null 2>&1 || true
+    echo "setup: FAILED (exit $st): the route is removed, nginx and the containers are stopped." >&2
+    exit "$st"
+}
+trap on_exit EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# Opens / closes the lab's only route to the internet (through the bastion).
+# Closing is defence in depth around removing the default route: it also drops
+# anything a container might send and the link-local metadata service.
+# Hetzner delivers private traffic through the network gateway (the private
+# network's route to the internet points at the bastion), so the default route
+# goes via that gateway, which is the next hop towards the bastion.
+gateway_for() {
+    ip -4 route get "$1" | sed -n 's/.* via \([0-9.]*\).*/\1/p'
+}
+open_egress() {
+    gw="$(gateway_for "$bastion")"
+    [ -n "$gw" ] || gw="$bastion"
+    ip route replace default via "$gw"
+    printf 'nameserver 185.12.64.1\nnameserver 185.12.64.2\n' >/etc/resolv.conf
+}
+# Seals the containers before the first one starts: nothing they start may be
+# forwarded anywhere but their own bridge, and of the host they may reach
+# only nginx (tcp/80 on the bridge gateway). Docker's own FORWARD rules
+# accept container traffic before anything appended to FORWARD, so this goes
+# into DOCKER-USER, which Docker evaluates first and never rewrites. Image
+# pulls and builds are done by dockerd on the host (OUTPUT), so they are not
+# affected; builds are finished before this runs.
+seal_containers() {
+    for ipt in iptables ip6tables; do
+        command -v "$ipt" >/dev/null || continue
+        $ipt -N DOCKER-USER 2>/dev/null || true
+        $ipt -F DOCKER-USER
+        $ipt -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+        $ipt -A DOCKER-USER -i br-attack -o br-attack -j RETURN
+        $ipt -A DOCKER-USER -i br-attack-db -o br-attack-db -j RETURN
+        # Every Docker bridge, including one a future service would get
+        # without an explicit network (br-<hash>), and the default bridge.
+        $ipt -A DOCKER-USER -i br+ -j DROP
+        $ipt -A DOCKER-USER -i docker0 -j DROP
+        $ipt -A DOCKER-USER -j RETURN
+        $ipt -C FORWARD -j DOCKER-USER 2>/dev/null || $ipt -I FORWARD 1 -j DOCKER-USER
+        # The host from a container: replies, and nginx on the gateway.
+        $ipt -N LAB-IN 2>/dev/null || true
+        $ipt -F LAB-IN
+        $ipt -A LAB-IN -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        [ "$ipt" != iptables ] || $ipt -A LAB-IN -i br-attack -d 172.31.0.1 -p tcp --dport 80 -j ACCEPT
+        $ipt -A LAB-IN -j DROP
+        for br in br+ docker0; do
+            $ipt -C INPUT -i "$br" -j LAB-IN 2>/dev/null || $ipt -I INPUT 1 -i "$br" -j LAB-IN
+        done
+    done
+}
+# Closing is defence in depth around removing the default route: it also
+# drops anything the host itself would start towards the internet, the
+# link-local metadata service or the private network (NTP to the bastion
+# excepted), and seals the containers again.
+close_egress() {
+    while ip route del default 2>/dev/null; do :; done
+    while ip -6 route del default 2>/dev/null; do :; done
+    # Hetzner also routes the metadata service through the private gateway.
+    while ip route del 169.254.169.254 2>/dev/null; do :; done
+    printf '# No resolver after setup (README.md "Containment").\n' >/etc/resolv.conf
+    seal_containers
+    for ipt in iptables ip6tables; do
+        command -v "$ipt" >/dev/null || continue
+        # Host: allow loopback, established replies (the operator's SSH via
+        # the bastion is inbound), NTP to the bastion and the lab bridges;
+        # drop everything else it tries to start.
+        $ipt -C OUTPUT -o lo -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -o lo -j ACCEPT
+        $ipt -C OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null ||
+            $ipt -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+        if [ "$ipt" = iptables ]; then
+            $ipt -C OUTPUT -d "$bastion" -p udp --dport 123 -j ACCEPT 2>/dev/null ||
+                $ipt -A OUTPUT -d "$bastion" -p udp --dport 123 -j ACCEPT
+            $ipt -C OUTPUT -d 172.31.0.0/23 -j ACCEPT 2>/dev/null || $ipt -A OUTPUT -d 172.31.0.0/23 -j ACCEPT
+        fi
+        $ipt -C OUTPUT -j DROP 2>/dev/null || $ipt -A OUTPUT -j DROP
+    done
+}
+
+# Waits up to $2 seconds until the Host $1 answers through nginx (status < 500).
+wait_http() {
+    i=0
+    until c="$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H "Host: $1.lab.test" http://127.0.0.1/)" &&
+        [ "$c" -ge 200 ] && [ "$c" -lt 500 ]; do
+        i=$((i + 5))
+        [ "$i" -le "$2" ] || die "$1 not ready after $2 s (last status ${c:-none})"
+        sleep 5
+    done
+}
+
+log "open the route to the internet through the bastion ($bastion)"
+open_egress
+getent hosts registry-1.docker.io >/dev/null || die "the lab cannot resolve or reach the internet through the bastion"
+
+log "packages"
+apt-get update -q
+apt-get install -y -q --no-install-recommends nginx docker.io docker-compose apparmor iptables \
+    curl jq ca-certificates python3 python3-requests >/dev/null
+mkdir -p /etc/docker
+cat >/etc/docker/daemon.json <<'JSON'
+{"ipv6": false, "mtu": 1400, "no-new-privileges": true, "log-driver": "json-file", "log-opts": {"max-size": "10m", "max-file": "3"}}
+JSON
+systemctl enable --now docker >/dev/null
+systemctl restart docker
+for h in $APP_HOSTS; do
+    grep -q " $h.lab.test\$" /etc/hosts || echo "172.31.0.1 $h.lab.test" >>/etc/hosts
+done
+
+log "lab files"
+rm -rf "$LAB"
+mkdir -p "$LAB"
+cp "$here/compose.yaml" "$LAB/"
+cp -R "$here/sink" "$here/tools" "$here/driver" "$here/nginx" "$LAB/"
+
+log "build the pinned sink and tool images (the only internet step besides pulls)"
+docker build -q -t shrike-attack-sink:local "$LAB/sink" >/dev/null
+# Retried: a dropped connection mid-build resumes from the layer cache.
+n=0
+until docker build -q -t shrike-attack-tools:local "$LAB/tools" >/dev/null; do
+    n=$((n + 1))
+    [ "$n" -lt 3 ] || die "building the tool image failed 3 times"
+    sleep 20
+done
+
+log "pull the application images (pinned by digest in compose.yaml)"
+n=0
+until dc pull -q dvwa dvwa-db juice webgoat mutillidae mutillidae-db mutillidae-ldap; do
+    n=$((n + 1))
+    [ "$n" -lt 3 ] || die "docker-compose pull failed 3 times"
+    sleep 10
+done
+dc --profile tools pull -q zap
+docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}} {{.ID}}' | sort >"$LAB/images.txt"
+
+log "seal the containers (DOCKER-USER) before the first one starts"
+seal_containers
+
+log "start the applications and the tools"
+dc up -d dvwa dvwa-db juice webgoat mutillidae mutillidae-db mutillidae-ldap sink sink-test
+dc --profile tools up -d tools zap
+sleep 5
+for svc in tools zap; do
+    [ -n "$(docker ps -q -f label=com.docker.compose.project=lab -f "label=com.docker.compose.service=$svc")" ] || {
+        dc --profile tools logs --tail 20 "$svc" >&2 || true
+        die "the $svc container is not running"
+    }
+done
+
+log "nginx on the bridge gateway and 127.0.0.1, with the Shrike capture packages"
+cp "$here/nginx/lab.conf" /etc/nginx/sites-available/lab.conf
+# Until the module is loaded, the two Shrike log fields are not known: write
+# the log format with them blanked (nginx rejects unknown variables).
+# shellcheck disable=SC2016 # nginx variables, not shell ones
+sed 's/\$shrike_action \$shrike_reason/- -/' "$here/nginx/log.conf" >/etc/nginx/conf.d/lab-log.conf
+ln -sf /etc/nginx/sites-available/lab.conf /etc/nginx/sites-enabled/lab.conf
+rm -f /etc/nginx/sites-enabled/default
+nginx -t
+systemctl restart nginx
+wait_http sink 120
+for h in $APP_HOSTS; do wait_http "$h" 300; done
+# DVWA creates its schema from its setup page (a form with a CSRF token).
+# Straight to the container, not through nginx, so it is not recorded.
+log "initialise the DVWA database"
+dvwa_token() {  # $1: page; prints the CSRF token of the form on it
+    curl -s -c "$jar" -b "$jar" "http://172.31.0.10/$1" | sed -n "s/.*name='user_token' value='\([0-9a-f]*\)'.*/\1/p" | head -n 1
+}
+jar="$(mktemp)"
+i=0
+# Done when its public default user can log in (the login page sends it on
+# to index.php only once the database exists).
+until tok="$(dvwa_token setup.php)" && [ -n "$tok" ] &&
+    curl -s -o /dev/null -c "$jar" -b "$jar" --data "create_db=Create+%2F+Reset+Database&user_token=$tok" \
+        http://172.31.0.10/setup.php &&
+    tok="$(dvwa_token login.php)" &&
+    [ "$(curl -s -o /dev/null -w '%{redirect_url}' -c "$jar" -b "$jar" \
+        --data "username=admin&password=password&Login=Login&user_token=$tok" http://172.31.0.10/login.php)" = \
+        http://172.31.0.10/index.php ]; do
+    i=$((i + 5))
+    [ "$i" -le 180 ] || die "DVWA database setup failed"
+    sleep 5
+done
+rm -f "$jar"
+# Mutillidae creates its schema on first use of this page. Straight to the
+# container, not through nginx, so setup traffic is not recorded.
+log "initialise the Mutillidae database"
+curl -s -o /dev/null -m 120 http://172.31.0.13/set-up-database.php || die "Mutillidae database setup failed"
+t="$(curl -s -o /dev/null -m 20 -w '%{time_total}' http://172.31.0.13/index.php)" || die "Mutillidae does not answer after its database setup"
+echo "  mutillidae index.php in ${t}s"
+
+log "Shrike capture packages (installed while the route is still open, for their dependencies)"
+apt-get install -y -q "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null
+# Lab only (product owner decision 2026-12-09, contract C7): no redaction,
+# every request recorded. Synthetic, deliberately vulnerable apps only; never
+# on real traffic.
+cat >/etc/shrike/shriked.yaml <<'YAML'
+# Isolated attack lab (labs/attack/README.md). Synthetic data only.
+instance:
+  name: shrike-attack
+  labels: {source: attack_lab}
+events:
+  redaction: none
+  clean_sample_ratio: 1.0
+  capture_body_bytes: 65536
+  max_bytes: 17179869184
+  max_age_days: 7
+YAML
+systemctl restart shriked
+ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf /etc/nginx/modules-enabled/50-mod-http-shrike.conf
+echo 'shrike on;' >/etc/nginx/conf.d/shrike.conf
+cp "$here/nginx/log.conf" /etc/nginx/conf.d/lab-log.conf
+nginx -t
+systemctl reload nginx
+i=0; until curl -s -o /dev/null -m 5 http://127.0.0.1:7480/healthz; do i=$((i + 2)); [ "$i" -le 60 ] || die "shriked not healthy"; sleep 2; done
+sleep 6  # nginx workers connect to the daemon within 5 s
+
+log "check that every host is recorded"
+before="$(curl -s http://127.0.0.1:7480/metrics | awk '/^shrike_requests_total\{.*action="allow"/ {s += $2} END {print s + 0}')"
+for h in $APP_HOSTS; do curl -s -o /dev/null -w "  $h.lab.test %{http_code}\n" -H "Host: $h.lab.test" http://127.0.0.1/; done
+sleep 2
+after="$(curl -s http://127.0.0.1:7480/metrics | awk '/^shrike_requests_total\{.*action="allow"/ {s += $2} END {print s + 0}')"
+[ $((after - before)) -ge 6 ] || die "shriked saw $((after - before)) of 6 requests: is the module enabled?"
+
+log "close the route to the internet (nothing from here on reaches it)"
+close_egress
+
+log "containment-check (positive control, then probes that must all fail)"
+mkdir -p /etc/attack-lab /usr/local/lib/attack-lab
+echo "$bastion" >/etc/attack-lab/bastion
+install -m 644 "$here/probe.py" /usr/local/lib/attack-lab/probe.py
+install -m 755 "$here/containment-check" /usr/local/sbin/attack-lab-containment-check
+/usr/local/sbin/attack-lab-containment-check
+
+mkdir -p /etc/attack-lab
+date -u +%Y-%m-%dT%H:%M:%SZ >/etc/attack-lab/installed
+curl -s http://127.0.0.1:7480/metrics | grep -E '^shrike_(events_redaction_disabled|connector_connections)' || true
+log "done"

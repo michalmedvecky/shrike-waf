@@ -21,8 +21,9 @@ package_update: true
 packages: [nginx, curl]
 %{ endif ~}
 %{ if role == "bastion" ~}
-# Serves time to the attack lab, which has no other time source.
-packages: [chrony]
+# Serves the attack lab its time (chrony) and its only route to the internet
+# during setup (iptables NAT). The lab has no public interface.
+packages: [chrony, iptables]
 %{ endif ~}
 %{ else ~}
 # No route to the internet: nothing to update or install.
@@ -76,11 +77,25 @@ runcmd:
 %{ endif ~}
 %{ if role == "bastion" ~}
   - systemctl restart chrony
+  # NAT for the lab's private subnet, out the public interface. The lab only
+  # uses this during its setup; afterwards it removes its own default route
+  # and labs/attack/setup proves the lab has no egress (containment-check).
+  # Forwarding is switched on at runtime only (no sysctl.d file), so a
+  # reboot leaves it off; FORWARD drops all but the private subnet's own
+  # connections. scripts/infra turns all of this off once setup is done.
+  - [sh, -c, "iptables -P FORWARD DROP; iptables -A FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT; iptables -A FORWARD -s ${network_range} ! -d ${network_range} -j ACCEPT"]
+  - [sh, -c, "sysctl -w net.ipv4.ip_forward=1"]
+  # The private network's MTU is smaller than the internet's: clamp the TCP
+  # MSS of forwarded connections so large downloads are not black-holed.
+  - [sh, -c, "iptables -t mangle -C FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu 2>/dev/null || iptables -t mangle -A FORWARD -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --clamp-mss-to-pmtu"]
+  - [sh, -c, "wan=$(ip route show default | awk '{print $5; exit}'); iptables -t nat -C POSTROUTING -s ${network_range} ! -d ${network_range} -o \"$wan\" -j MASQUERADE 2>/dev/null || iptables -t nat -A POSTROUTING -s ${network_range} ! -d ${network_range} -o \"$wan\" -j MASQUERADE"]
 %{ endif ~}
 %{ if role == "attack" ~}
-  # No DNS resolver: DNS is an exfiltration path (infra/hetzner/README.md).
-  - systemctl disable --now systemd-resolved
-  - rm -f /etc/resolv.conf
-  - printf '# No resolver on the attack lab (infra/hetzner/README.md).\n' > /etc/resolv.conf
+  # The lab has no public interface and, at boot, no default route, so no
+  # egress. labs/attack/setup adds a temporary default route through the
+  # bastion to pull images, then removes it and empties the resolver; the
+  # containment-check then proves nothing escapes. No resolver is configured
+  # here (DNS is an exfiltration path, infra/hetzner/README.md).
+  - [sh, -c, "rm -f /etc/resolv.conf; : > /etc/resolv.conf"]
   - systemctl restart systemd-timesyncd
 %{ endif ~}

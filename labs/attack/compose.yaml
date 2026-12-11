@@ -1,0 +1,201 @@
+# Applications and tools of the isolated attack lab (README.md). Every image
+# is pinned by digest. `setup` pulls them and builds the sink and tool images
+# on the lab while its temporary route through the bastion is open, seals the
+# containers (DOCKER-USER) before the first one starts, and records what is
+# present in /srv/lab/images.txt; then it closes the route for good.
+#
+# Topology. One bridge `apps` (br-attack, 172.31.0.0/24) carries the
+# deliberately vulnerable applications, the generated sink, the attack-tool
+# container and the ZAP container. The host's nginx (Debian's package with
+# the Shrike capture module) listens on the bridge gateway (172.31.0.1) and
+# proxies each `*.lab.test` host to one application container, so every
+# request a tool sends is recorded on the same path as the benign lab. A
+# second bridge `backend` (br-attack-db, internal) carries the databases
+# and the LDAP server, which no tool reaches directly.
+#
+# Nothing here is exploitable in a way that matters: only requests are
+# recorded, responses are discarded and never leave the server, and the
+# whole lab is destroyed at the end of the run. The applications are
+# deliberately vulnerable by design; the isolation (no egress, README.md
+# "Containment") is what keeps that safe.
+
+x-limits: &limits
+  restart: unless-stopped
+  security_opt: ["no-new-privileges:true"]
+  sysctls: &no-ipv6
+    net.ipv6.conf.all.disable_ipv6: 1
+
+services:
+  # --- dvwa.lab.test: DVWA (training target). Classic SQLi, XSS, command
+  # injection, file inclusion and path traversal, all behind a login.
+  dvwa:
+    <<: *limits
+    image: ghcr.io/digininja/dvwa:a96943d@sha256:d8e960e0e3ca2aa487532b404a6af2669f46854a74b5182f2f8e0e31895e0e29
+    mem_limit: 512m
+    environment:
+      DB_SERVER: db
+    depends_on: [dvwa-db]
+    networks:
+      apps: {ipv4_address: 172.31.0.10}
+      backend: {}
+
+  # DVWA's database, as in DVWA's own compose file (its public default
+  # credentials, which the DVWA image expects; reachable on the internal
+  # backend bridge only).
+  dvwa-db:
+    <<: *limits
+    image: docker.io/library/mariadb:10.11.10@sha256:41d89394db8e777d96058d4cf5cf4daf1ed87f76192154f3d89572676f1e2327
+    mem_limit: 512m
+    environment:
+      MYSQL_ROOT_PASSWORD: dvwa
+      MYSQL_DATABASE: dvwa
+      MYSQL_USER: dvwa
+      MYSQL_PASSWORD: p@ssw0rd
+    networks:
+      backend: {aliases: [db]}
+
+  # --- juice.lab.test: OWASP Juice Shop (training target). A modern SPA with
+  # a REST and GraphQL API; SQLi, XSS, SSTI and more.
+  juice:
+    <<: *limits
+    image: docker.io/bkimminich/juice-shop:v20.5.0@sha256:c9fee339f833aafdcd7da115c9b99409f2766de5e2882f0267838efafbfedd09
+    mem_limit: 1g
+    environment:
+      NODE_ENV: unsafe
+    networks:
+      apps: {ipv4_address: 172.31.0.11}
+
+  # --- webgoat.lab.test: OWASP WebGoat (training target). A Java teaching
+  # app; XXE, SSTI, SQLi, path traversal lessons.
+  webgoat:
+    <<: *limits
+    image: docker.io/webgoat/webgoat:v2026.5@sha256:95c23e70502d0e0e11a826a73889e2ca93f965171202c17c0c59353ba67be86a
+    mem_limit: 1536m
+    environment:
+      WEBGOAT_HOST: 0.0.0.0
+      WEBGOAT_PORT: "8080"
+      TZ: UTC
+    networks:
+      apps: {ipv4_address: 172.31.0.12}
+
+  # --- mutillidae.lab.test: OWASP Mutillidae II (HELD-OUT target, split
+  # test: no training tool runs against it, so a model cannot score by
+  # recognising a target's paths). PHP app with a database and an LDAP
+  # server on the backend bridge.
+  mutillidae:
+    <<: *limits
+    image: docker.io/webpwnized/mutillidae:www-2.12.7@sha256:71c1e63420311da0d4561a2592afdb1a12ac28c58d2307d3c0aa7844f9b30441
+    mem_limit: 512m
+    depends_on: [mutillidae-db, mutillidae-ldap]
+    # The image finds its database and directory by the host names of the
+    # upstream compose file (`database`, `directory`): aliases below.
+    networks:
+      apps: {ipv4_address: 172.31.0.13}
+      backend: {}
+
+  mutillidae-db:
+    <<: *limits
+    image: docker.io/webpwnized/mutillidae:database-2.12.7@sha256:bd79b51b9a29eb852b2f85bed2629407df6355d7f729b66913e0abe1b7a99ed6
+    mem_limit: 512m
+    networks:
+      backend: {aliases: [database]}
+
+  mutillidae-ldap:
+    <<: *limits
+    image: docker.io/webpwnized/mutillidae:ldap-2.12.7@sha256:51d9e8c39aaa3f7670f52601d14bd6d30c2f83aabb390ad3b00484bbf8ce701e
+    mem_limit: 256m
+    networks:
+      backend: {aliases: [directory]}
+
+  # --- sink.lab.test (training) and sink-test.lab.test (HELD-OUT, split
+  # test): a generated application with one endpoint per attack class, so
+  # payload-list replay (the driver's `ffuf` runs) covers every class of the
+  # 8-class model even where an interactive tool is thin (XXE, SSTI, LDAP,
+  # NoSQL, SSRF, which fold into `other_attack`). It is not a real
+  # vulnerability: it parses the input enough that a request looks like the
+  # attack and answers 200, nothing more. Built from labs/attack/sink by
+  # `setup` (SINK_IMAGE). The two instances are the same image on two host
+  # names; they share every path, so after W10's deduplication the held-out
+  # instance adds little beyond the baseline and the XXE posts (Host is not a
+  # feature).
+  sink:
+    <<: *limits
+    image: ${SINK_IMAGE:-shrike-attack-sink:local}
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 128m
+    tmpfs: [/tmp]
+    networks:
+      apps: {ipv4_address: 172.31.0.14}
+
+  sink-test:
+    <<: *limits
+    image: ${SINK_IMAGE:-shrike-attack-sink:local}
+    read_only: true
+    cap_drop: [ALL]
+    mem_limit: 128m
+    tmpfs: [/tmp]
+    networks:
+      apps: {ipv4_address: 172.31.0.15}
+
+  # --- The attack tools, pinned (labs/attack/tools/Dockerfile), run from the
+  # driver only (profile `tools`): sqlmap, ghauri, commix, nuclei (templates
+  # vendored offline), dalfox, XSStrike, ffuf (payload lists vendored), nikto.
+  # No published port, no backend access; it reaches the applications through
+  # the host's nginx at the bridge gateway, exactly as any client would.
+  tools:
+    image: ${TOOLS_IMAGE:-shrike-attack-tools:local}
+    profiles: [tools]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 1g
+    sysctls: *no-ipv6
+    # Every lab host name resolves to the host's nginx (the recorded entry
+    # point) at the bridge gateway, so the tools address the apps by name.
+    extra_hosts: &lab_hosts
+      - "gw:172.31.0.1"
+      - "dvwa.lab.test:172.31.0.1"
+      - "juice.lab.test:172.31.0.1"
+      - "webgoat.lab.test:172.31.0.1"
+      - "mutillidae.lab.test:172.31.0.1"
+      - "sink.lab.test:172.31.0.1"
+      - "sink-test.lab.test:172.31.0.1"
+    networks:
+      apps: {ipv4_address: 172.31.0.20}
+    # The image's entrypoint is a shell; the container only idles and the
+    # driver runs each tool in it with `docker exec`.
+    entrypoint: ["sleep", "infinity"]
+
+  # --- ZAP active scanner (HELD-OUT tool for several classes). Its own image,
+  # pinned by digest; driven by the driver through `docker exec`.
+  zap:
+    image: ghcr.io/zaproxy/zaproxy:2.17.1@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c
+    profiles: [tools]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    mem_limit: 2g
+    sysctls: *no-ipv6
+    extra_hosts: *lab_hosts
+    networks:
+      apps: {ipv4_address: 172.31.0.21}
+    command: ["sleep", "infinity"]
+
+networks:
+  apps:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.name: br-attack
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.31.0.0/24
+          gateway: 172.31.0.1
+  backend:
+    driver: bridge
+    internal: true
+    driver_opts:
+      com.docker.network.bridge.name: br-attack-db
+    enable_ipv6: false
+    ipam:
+      config:
+        - subnet: 172.31.1.0/24
