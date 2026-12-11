@@ -803,7 +803,7 @@ class AttackLabSplit(Base):
         # the attack-lab records stay in train with validation_percent 0.
         pat = next(r["group"] for r in read(self.work / "ingest" / "payloadsallthethings.jsonl.gz")
                    if r["label"] == "sqli")
-        target = next(t for t in ("dvwa", "juice", "webgoat", "sink")
+        target = next(t for t in (f"target{i}" for i in range(1000))
                       if split._hash(f"{self.RUN}/{t}") > split._hash(pat))
         lab = [self.request("attack-lab", "ghauri", f"g{i}", "sqli", target, f"/vulnerable?id=1%27+OR+{i}%3D{i}--+")
                for i in range(5)]
@@ -813,6 +813,18 @@ class AttackLabSplit(Base):
                 self.request("attack-lab-test", "sqlmap", "s1", "sqli", "mutillidae", "/home")]
         self.add_ingest({"attack-lab": lab, "attack-lab-test": test})
         extract.run(self.m, self.work)
+        # Prefilter version 1 flags every path (it holds `/`), so no real
+        # request is unflagged today; clear the crawl's fields by hand.
+        for name, ident in (("attack-lab", "ghauri/crawl"), ("attack-lab-test", "sqlmap/s1")):
+            path = self.work / "extract" / f"{name}.jsonl.gz"
+            recs = read(path)
+            for r in recs:
+                if r["id"].endswith(ident):
+                    r["fields"] = [dict(f, windows=[0, 0]) for f in r["fields"]]
+                    r["windows"] = 0
+            records.write_jsonl_gz(path, recs)
+        doc = json.loads((self.work / "extract" / "stage.json").read_text())
+        stage.write_stage(self.work, "extract", self.m, doc["inputs"], doc["report"])
 
     def request(self, source, tool, ident, label, target, path):
         return records.request_record(
@@ -876,7 +888,6 @@ class AttackLabSplit(Base):
         errors = split.check(self.m, self.work)
         self.assertTrue(any("tool ghauri, class sqli; the cap is 1" in e for e in errors), errors)
         crawl = next(r for r in read(self.work / "extract" / "attack-lab.jsonl.gz") if r["windows"] == 0)
-        crawl["fields"] = [dict(f, windows=[0, 0]) for f in crawl["fields"]]
         train = read(self.work / "split" / "train.jsonl.gz")
         records.write_jsonl_gz(self.work / "split" / "train.jsonl.gz", train + [crawl])
         doc["report"]["tool_class_cap"]["cap"] = 2
