@@ -139,7 +139,11 @@ scripts/infra run attack --yes
   `target/infra/attack-<time>/` with a `summary.md` and the ground-truth
   labels, and uploads it to `s3://$S3_BUCKET/recordings/attack/<time>/`. It
   fails (after the upload and the destroy) if the fail-open check failed.
-  About 15 minutes plus the duration.
+  About 15 minutes plus the duration. Both servers get a dead-man timer that
+  turns the bastion's NAT off and powers them off after the duration plus
+  two hours, should the laptop sleep or die mid-run; powered-off servers
+  still cost money, so **run `scripts/infra reap` after any interrupted
+  run**.
 - Credentials stay on the laptop; the lab servers never hold them.
 - Every `run` destroys what it created through an exit trap, also when a
   step fails or on Ctrl-C. If the destroy itself fails it says so loudly;
@@ -165,11 +169,14 @@ sealed, as the honeypot pulls its images before its egress filter closes.
   adds a temporary default route via the network gateway (Hetzner delivers
   all private traffic through it); this is the only time the lab can reach
   the internet, to pull the application images and build the pinned tool
-  image. `setup` then removes the route, empties the resolver, and loads an
-  iptables DROP for everything the host or a container tries to start except
-  the private subnet, loopback and established replies; `run attack` then
-  turns the bastion's NAT and forwarding off, so the way out is closed at
-  both ends.
+  image. The containers are sealed (`DOCKER-USER`, host `INPUT`) before the
+  first one starts. `setup` then removes the route, empties the resolver,
+  and loads an iptables DROP for everything the host tries to start except
+  loopback, established replies, NTP to the bastion and the lab bridges.
+  `run attack` then sets the bastion's FORWARD policy to DROP, flushes its
+  NAT rules and sets `ip_forward` to 0 (it was only ever set at runtime, no
+  `sysctl.d` file, so a reboot does not bring it back), and asserts each in
+  `isolation.txt`: the way out is closed at both ends.
 - Time from the bastion only: the bastion runs chrony for the private
   network; the lab's `systemd-timesyncd` points at it (private, so it keeps
   working after the route is removed).
@@ -179,6 +186,9 @@ sealed, as the honeypot pulls its images before its egress filter closes.
   network, so the bastion NAT and the lab's own iptables are what seal it.
 - The bastion is used only as an SSH jump host (`ProxyJump`, key-only) and
   as the lab's NAT and time source during setup. It runs none of the lab.
+  The run's SSH configuration sets `ForwardAgent no`, `ClearAllForwardings
+  yes` and `PermitLocalCommand no` for every run host, before any included
+  user configuration.
 - `labs/attack/setup` proves the lab is sealed with a positive-control
   containment check before the lab is marked ready, and `run attack` checks
   from the laptop after setup that the lab resolves no name, cannot reach

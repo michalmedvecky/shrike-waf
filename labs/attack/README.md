@@ -38,7 +38,12 @@ scripts/infra run attack --yes --duration 2h
 
 It takes about 15 minutes of setup (image pulls and the tool-image build)
 plus the duration (at least `10m`) plus a couple of minutes. The servers get
-the committed `labs/attack/` (`git archive HEAD`), never local edits. The
+the committed `labs/attack/` (`git archive HEAD`), never local edits, and the
+run records that commit in `lab-commit.txt`. Both servers carry a dead-man
+timer: if the laptop sleeps or dies mid-run, they turn the bastion's NAT off
+and power off by themselves after the duration plus two hours. A powered-off
+server still costs money until it is deleted, so **run `scripts/infra reap`
+after any interrupted run**. The
 result lands in `target/infra/attack-<time>/` and in
 `s3://<bucket>/recordings/attack/<time>/`:
 
@@ -46,12 +51,14 @@ result lands in `target/infra/attack-<time>/` and in
 | --- | --- |
 | `export/` | `shriked events export`: `events.jsonl.gz` and `manifest.json` (C7) |
 | `ground-truth.jsonl` | One line per driver run (window): tool, intended class, target, host, split, kind, start, end (RFC 3339). The labels, recorded outside the request. |
-| `driver-stats.json` | Each run's window and exit code |
+| `excluded-windows.jsonl` | The span of the fail-open check, whose probes the adapter drops |
+| `lab-commit.txt` | The commit of the lab that made the run (the adapter needs it) |
+| `driver-stats.json` | Each run's window, exit code and leftover processes, and the images the tools ran from |
 | `tool-logs/` | The tail of each run's own output (diagnosis only) |
 | `summary.md` | Counts per class, tool and target (`summarize`), no data, safe to commit |
 | `failopen.txt` | Result of the fail-open check |
 | `containment.txt` | The containment check run just before recording |
-| `isolation.txt` | The laptop-side isolation check after setup |
+| `isolation.txt` | The laptop-side isolation check after setup, and the bastion's forwarding state (off) |
 | `images.txt` | The application images with their digests |
 | `metrics-start.txt`, `metrics-end.txt` | The daemon's counters |
 
@@ -94,7 +101,29 @@ payload lists vendored so the lab runs offline): sqlmap, ghauri, commix,
 XSStrike, dalfox, nuclei, nikto, ffuf, and ZAP (its own image). The driver
 ([`driver/drive.py`](driver/drive.py)) runs them in bounded, sequential
 windows, in rounds until the duration is spent (each run gets about 1/50 of
-it, at least 15 s). Inside the tool containers every `*.lab.test` name
+it, at least 15 s). GNU `timeout -s KILL` bounds each run and kills the
+tool's whole process group, and every process left in the container is
+killed before the run's end is written, so no tool sends into the next
+window.
+
+| Tool | Training targets | Held-out target |
+| --- | --- | --- |
+| ffuf (payload lists), XXE posts | sink | sink-test |
+| ghauri, commix, XSStrike, nuclei DAST, nikto | DVWA, Juice Shop, WebGoat | Mutillidae II |
+| sqlmap, dalfox, ZAP, nuclei tag runs (`nuclei-tags`) | never | Mutillidae II |
+
+The held-out tools follow decision 0006 (sqlmap is evaluation only; ZAP and
+dalfox are the held-out tools of their classes) and nuclei's tag runs over
+`http/` use templates nobody has reviewed. nuclei never runs the two DAST
+templates derived from held-out tools (`-et` for
+`sqli/time-based-sqli.yaml` and `ssti/reflection-ssti.yaml`).
+
+Pinning: images by digest, Go binaries by sha256, Python packages by
+version and sha256 ([`tools/requirements.txt`](tools/requirements.txt),
+`pip --require-hashes`), the Python and Perl tools, templates and payload
+lists by commit, verified at build time. The Alpine packages of the tool
+image and the Debian packages of the lab host come from the distributions'
+signed repositories and are not pinned. Inside the tool containers every `*.lab.test` name
 resolves to nginx, so the tools address the apps by name, as any client
 would. `setup` creates the DVWA and Mutillidae databases, and the driver logs
 in to DVWA (its public default user, at the container directly so the login
@@ -105,7 +134,10 @@ little.
 
 The benign baseline sends ordinary values (names, phrases, words with
 quotes, ampersands or `<`) to the same endpoints the attacks hit, as hard
-negatives.
+negatives. It uses one browser User-Agent while the tools send their own
+(ffuf, nikto, sqlmap...), a proxy for the label, so the adapter replaces
+every User-Agent value with an ordinary browser string chosen by a hash of
+the event id; the driver does not try to disguise the tools.
 
 The sink is a small generated app ([`sink/app.py`](sink/app.py)) with one
 route per class (`/sqli`, `/xss`, `/cmd`, `/path`, `/tpl`, `/xml`, `/dir`,
@@ -122,16 +154,21 @@ target), and it must be recorded **outside the request** so it cannot leak
 into a training feature. The driver does this with time windows: it runs the
 tools strictly one at a time, and for each run writes one line to
 `ground-truth.jsonl` with the run's start and end (RFC 3339 UTC), tool,
-intended class, target, `split_target` and `kind`. An event belongs to the
-run whose `[start, end]` covers its `time` (C7); the runs never overlap (a
-one-second guard gap). Nothing about the label is ever sent to nginx or the
-applications.
+intended class, target, host, `split_target` and `kind`. An event belongs to
+the run whose `[start, end]` covers its `time` (C7) **and whose host is the
+event's Host**; the runs never overlap (a one-second guard gap). Requests to
+another host inside a window (a scanner probing virtual hosts, which nginx
+answers with 444) are dropped, and so are the fail-open check's probes,
+whose span `record` writes to `excluded-windows.jsonl`. Nothing about the
+label is ever sent to nginx or the applications.
 
 W10 reads this with the `AttackLabExport` adapter
 ([training/shrike_training/adapters.py](../../training/shrike_training/adapters.py)):
 it matches each event to its window and labels it, into four manifest
 sources, **held out by target application** so a test target is never trained
-on (spec 10.4):
+on (spec 10.4). It reads only the runs the sources list under `runs`, each
+with its `lab-commit.txt`, and fails a run with more than 1 % of its events
+in no window (a broken sidecar or clock):
 
 | Source | Targets | Split |
 | --- | --- | --- |
@@ -140,14 +177,17 @@ on (spec 10.4):
 | `attack-lab-benign` | the training targets (baseline) | train |
 | `attack-lab-benign-test` | the held-out targets (baseline) | test |
 
-The ground truth also keeps the tool, so a per-tool hold-out (the `lab-*`
-manifest entries) can be built later; see
-[training/data/README.md](../../training/data/README.md) and the open
-question in [dev-docs/attack-lab/](../../dev-docs/attack-lab/README.md).
-Training on the tool recordings is a product-owner decision (decision 0006
-rule 4); the sources are marked a PROPOSAL. sqlmap is run only against the
-held-out targets, never into training, because its authors read its licence
-as covering its output.
+Held-out tools never reach `attack-lab`, whatever target they ran
+against: the adapter drops them (`HELD_OUT_TOOLS`), so the rule does not
+depend on the driver. The product owner allowed training on the recordings
+of commix, XSStrike, SSTImap and ghauri on 2026-12-11 (decision 0006 rule 4;
+sqlmap evaluation only). nikto was not part of that decision, so the adapter
+keeps its windows out of `attack-lab` (`PENDING_TOOLS`) until it is made.
+See [training/data/README.md](../../training/data/README.md).
+
+The two sink instances share every path, and Host is not a feature, so
+W10's deduplication drops most of sink-test's requests against sink's: the
+held-out sink measures little beyond the baseline and the XXE posts.
 
 ## Containment
 
@@ -156,21 +196,37 @@ control and the run fails if any probe gets out:
 
 - The lab has no public interface. Its only route to the internet exists
   during `setup` (through the bastion's NAT) and is removed before any attack
-  traffic is sent. `setup` then removes the metadata route, empties the
-  resolver and loads an iptables DROP for everything the host tries to start
-  except the private subnet, loopback and established replies, and for
-  everything a container tries to send off its own bridge (in `DOCKER-USER`,
-  which Docker evaluates before its own accept rules), and `run attack`
-  turns the bastion's NAT and forwarding off: the way out is closed at both
-  ends.
-- [`containment-check`](containment-check) runs from inside the tool
-  container and from the host: a **positive control** (the tool container
-  reaches nginx on the lab network) must succeed first, so a failing probe
-  cannot be mistaken for a broken probe; then every probe to the internet,
-  the metadata service (169.254.169.254) and DNS must fail, from the
-  container and from the host, and the host must have no default route and no
-  resolver. `setup` runs it before marking the lab ready, and `record` runs
-  it again before sending any traffic; either failing stops the run.
+  traffic is sent.
+- The containers are sealed **before the first one starts**: in
+  `DOCKER-USER` (which Docker evaluates before its own accept rules) nothing
+  a container sends may leave its own bridge (`-i br+` and `docker0` drop,
+  so a future network is covered too), and of the host a container may reach
+  only nginx (tcp/80 on the bridge gateway), not its sshd. Image pulls are
+  made by dockerd on the host, so they still work until the route closes.
+- When `setup` closes the route it removes the default and metadata routes,
+  empties the resolver and drops everything the host itself tries to start
+  except loopback, established replies (the operator's SSH arrives through
+  the bastion), NTP to the bastion and the lab bridges.
+- `run attack` then turns the bastion's forwarding off (FORWARD policy DROP,
+  NAT rules flushed, `ip_forward` 0; forwarding was only ever set at
+  runtime, so a reboot does not bring it back) and asserts each in
+  `isolation.txt`: the way out is closed at both ends. The residual path is
+  the lab host's NTP queries to the bastion, which holds no secrets and
+  forwards nothing.
+- [`containment-check`](containment-check) runs from inside both tool
+  containers (Alpine, and ZAP's Debian base) and from the host. **Positive
+  controls** (TCP to nginx, an ICMP echo to another container on the
+  bridge) must succeed first, so a failing probe cannot be mistaken for a
+  broken probe; then every probe must fail: TCP to the internet, the
+  metadata service (169.254.169.254), the bastion's private address and the
+  host's sshd and admin API; ICMP to the internet and the bastion; a raw
+  UDP DNS query to Hetzner's resolver; IPv6; name resolution. The host must
+  have no default route and no resolver. `setup` runs it before marking the
+  lab ready, and `record` runs it again before sending any traffic; either
+  failing stops the run.
+- The run's SSH configuration sets `ForwardAgent no`, `ClearAllForwardings
+  yes` and `PermitLocalCommand no` before any included user configuration,
+  so the laptop's agent never reaches the lab or the bastion.
 - The cloud firewall (infra/hetzner) denies all inbound on any public
   interface and is attached to the lab by label as a second layer.
 
