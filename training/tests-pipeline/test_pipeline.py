@@ -793,7 +793,7 @@ class AttackLabBase(Base):
             real = {s["name"]: s for s in yaml.safe_load(f)["sources"]}
         with open(self.manifest_path, encoding="utf-8") as f:
             doc = yaml.safe_load(f)
-        doc["sources"] += [real["attack-lab"], real["attack-lab-test"]]
+        doc["sources"] += [real["attack-lab"], real["attack-lab-test"], real["attack-lab-benign"]]
         with open(self.manifest_path, "w", encoding="utf-8") as f:
             yaml.safe_dump(doc, f, sort_keys=False)
         self.m = Manifest(self.manifest_path)
@@ -838,7 +838,9 @@ class AttackLabSplit(AttackLabBase):
         lab.append(self.request("attack-lab", tool, "crawl", "sqli", target, "/about"))
         test = [self.request("attack-lab-test", "sqlmap", "s0", "sqli", "mutillidae", "/index.php?page=1%27+AND+SLEEP(5)--+"),
                 self.request("attack-lab-test", "sqlmap", "s1", "sqli", "mutillidae", "/home")]
-        self.add_ingest({"attack-lab": lab, "attack-lab-test": test})
+        # The baseline sends the crawl's request too: a benign copy of an unflagged record.
+        benign = [self.request("attack-lab-benign", "baseline", "b0", "benign", target, "/about")]
+        self.add_ingest({"attack-lab": lab, "attack-lab-test": test, "attack-lab-benign": benign})
         extract.run(self.m, self.work)
         # Prefilter version 1 flags every path (it holds `/`), so no real
         # request is unflagged today; clear the crawl's fields by hand.
@@ -900,6 +902,24 @@ class AttackLabSplit(AttackLabBase):
         self.assertEqual(attacks.label, ["sqli"])
         self.assertEqual(attacks.group, ["recorded"])
         self.assertEqual(attacks.tool, ["sqlmap"])
+
+    def test_unflagged_record_claims_no_key(self):
+        # The unflagged crawl (attack-lab) is read before the baseline's
+        # identical benign request (attack-lab-benign); the benign copy is
+        # still written, with no label conflict, and the key blocks test.
+        rep = split.run(self.m, self.work, "public", 0, tool_class_cap=2, group_buckets=1)
+        self.assertEqual(split.check(self.m, self.work), [])
+        written = {r["id"]: r for s in ("train", "validation") for r in read(self.work / "split" / f"{s}.jsonl.gz")}
+        b0 = f"attack-lab-benign/{self.RUN}/baseline/b0"
+        self.assertIn(b0, written)
+        crawl = next(r for r in read(self.work / "extract" / "attack-lab.jsonl.gz") if r["windows"] == 0)
+        self.assertEqual(written[b0]["dedup_key"], crawl["dedup_key"])
+        self.assertNotIn(crawl["id"], written)
+        for s in ("train", "validation"):
+            self.assertEqual(rep["splits"][s]["label_conflicts"], 0, s)
+        self.assertEqual(rep["splits"]["train"]["unflagged_attack_requests"], {"attack-lab": {self.tool: 1}})
+        # The benign baseline keeps its own group.
+        self.assertEqual(split.split_group(written[b0]), f"{self.RUN}/dvwa")
 
     def test_check_catches_cap_and_unflagged_violations(self):
         split.run(self.m, self.work, "public", 0, tool_class_cap=2, group_buckets=1)
@@ -1030,6 +1050,19 @@ class AttackLabGroups(AttackLabBase):
         self.assertTrue(any(e.startswith("validation: ") and "the cap is 1" in e
                             for e in split.check(self.m, self.work)))
 
+    def test_missing_sides_come_from_written_records(self):
+        # A validation cap of 0 (1 x 40 // 60) empties validation of every pair,
+        # although the groups gave each pair a validation group.
+        rep = split.run(self.m, self.work, "public", 40, tool_class_cap=1)
+        self.assertEqual(rep["tool_class_cap"]["validation_cap"], 0)
+        pairs = sorted({f"{t}/{c}" for t, c, _ in self.PAIRS})
+        self.assertEqual(rep["tool_classes_without_validation"], pairs)
+        self.assertEqual(rep["tool_classes_without_train"], [])
+        # Classes still in validation from the payload list are not listed.
+        validation = read(self.work / "split" / "validation.jsonl.gz")
+        self.assertEqual(rep["classes_without_validation"],
+                         sorted({c for _, c, _ in self.PAIRS} - {r["label"] for r in validation}))
+
     def test_check_catches_a_bucket_on_both_sides(self):
         split.run(self.m, self.work, "public")
         train = read(self.work / "split" / "train.jsonl.gz")
@@ -1140,6 +1173,10 @@ class Units(unittest.TestCase):
         other = {"source": "payloadsallthethings", "id": "payloadsallthethings/a.txt:1", "label": "sqli",
                  "group": "payloadsallthethings/a.txt", "dedup_key": "k1"}
         self.assertEqual(split.split_group(other), "payloadsallthethings/a.txt")
+        # The attack lab's benign baseline keeps its own group.
+        benign = dict(rec, id="attack-lab-benign/20261211T115127Z/baseline/e1", source="attack-lab-benign",
+                      label="benign")
+        self.assertEqual(split.split_group(benign), "20261211T115127Z/sink")
 
     def test_dedup_folds_random_tokens(self):
         from shrike_training import dedup

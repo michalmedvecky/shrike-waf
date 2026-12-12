@@ -7,7 +7,7 @@
   with VALIDATION_PERCENT of the hash range going to validation.
 - **Attack-lab groups** (issue #117): the adapter's group `<run>/<target>`
   gave one recording only four training groups, so whole tools and classes
-  fell on one side. split groups an attack-lab record instead by
+  fell on one side. split groups an attack-lab attack record instead by
   `<source>/<tool>/<class>/b<bucket>`, the bucket being the SHA-256 of its
   deduplication key modulo GROUP_BUCKETS (`split_group`). Equal requests
   share a key, so they share a bucket and a side: a deterministic tool that
@@ -19,16 +19,28 @@
   holds requests of the training tools that train does not hold, which
   differ from train's by more than the values deduplication folds (#93);
   requests one tool generates resemble each other more than that, so
-  validation within a tool is optimistic. Generalisation to unseen tools
-  and applications is measured on test (held-out tools and targets).
-- Every class, and every (tool, class) of the attack lab, found in two or
-  more groups gets at least one validation group and keeps at least one
-  train group: if the hash gave it no validation group, its group with the
-  lowest hash moves to validation; if it left it no train group, its
-  validation group with the highest hash moves back. One with a single
-  group stays on its hash's side and is listed in the report
+  validation within a tool is optimistic: the same payload on another
+  parameter, or a tool's short random values, get other keys and fall
+  into other buckets. Calibration fits thresholds on benign validation
+  only, so this does not move them; but validation loss on attacks is
+  optimistic, so it must not drive early stopping or model selection
+  until near duplicates are grouped. Generalisation to unseen tools and
+  applications is measured on test (held-out tools and targets).
+  The benign baseline of the attack lab (`attack-lab-benign`, one tool
+  and one class) keeps its `<run>/<target>` group, so its near duplicates
+  (one page with other query values) do not sit on both sides of the
+  benign calibration set.
+- Every class, and every (tool, class) of attack-lab attack records, found
+  in two or more groups gets at least one validation group and keeps at
+  least one train group: if the hash gave it no validation group, its
+  group with the lowest hash moves to validation; if it left it no train
+  group, its validation group with the highest hash moves back. Unflagged
+  attack requests (below) count for no class or pair, since they are
+  never written to train or validation. The report lists the classes and
+  pairs that the *written* files leave without a side
   (`classes_without_validation`, `tool_classes_without_validation`,
-  `tool_classes_without_train`).
+  `tool_classes_without_train`): one with a single group, one whose
+  records were all dropped as overlap, duplicates or by a cap.
 - For the public model line, only sources with `public_model: true` reach
   train or validation (spec 10.5.6). Calibrating the public model on live
   traffic (product owner, 2026-12-07) is left to the calibrate stage.
@@ -43,6 +55,10 @@
   are neither benign nor attack. They are left out of train and
   validation and counted per source and tool (`unflagged_attack_requests`);
   test keeps them, and `evaluate` reports them on their own (issue #110).
+  In train and validation such a record does not claim its dedup key: a
+  benign copy of the same request (the baseline's `GET /` beside nikto's)
+  is still written, in the same split or the other one. Its key still
+  blocks test.
 - **Per-(tool, class) cap** (issue #110): train keeps at most
   TOOL_CLASS_CAP records of one (tool, class) pair, the ones with the
   lowest SHA-256 of their id, so one tool's volume cannot dominate a class.
@@ -57,10 +73,10 @@
   default), chosen in the same hash order, so validation's mix of tools
   within a class matches train's and thresholds do not lean on the
   highest-volume tools. Test is never capped.
-- The dedup keys of train and validation records dropped by a cap or the
-  unflagged rule stay train or validation keys, so their duplicates are
-  dropped from validation and test too (the safe direction;
-  `dropped_overlap` counts them).
+- The dedup keys of train and validation records dropped by a cap stay
+  train or validation keys, so their duplicates are dropped from
+  validation and test too (the safe direction; `dropped_overlap` counts
+  them).
 
 `check` verifies spec 10.4 on the written files before `stage.json` is
 written, so a split that fails it is never marked finished. `check-split`
@@ -104,11 +120,12 @@ def tool_of(rec):
 
 def split_group(rec, buckets=GROUP_BUCKETS):
     """The group split assigns a record by: `<source>/<tool>/<class>/b<bucket>` for an
-    attack-lab record (bucket from its dedup key, issue #117), else the record's group."""
+    attack-lab attack record (bucket from its dedup key, issue #117), else the record's
+    own group (benign attack-lab records keep `<run>/<target>`)."""
     tool = tool_of(rec)
-    if tool is None:
+    if tool is None or rec["label"] == "benign":
         return rec["group"]
-    bucket = int(hashlib.sha256(rec["dedup_key"].encode("utf-8")).hexdigest()[:8], 16) % buckets
+    bucket = int(hashlib.sha256(rec["dedup_key"].encode("utf-8")).hexdigest(), 16) % buckets
     return f"{rec['source']}/{tool}/{rec['label']}/b{bucket:02d}"
 
 
@@ -163,7 +180,9 @@ def assign_groups(group_labels, validation_percent=VALIDATION_PERCENT, group_too
     validation group and a train group.
 
     Returns (sides, moved, missing): moved lists the groups moved to validation and back to
-    train, missing the classes and pairs left without a side, by kind.
+    train, missing the classes and pairs left without a side, by kind. One pass each way,
+    no fixpoint: a move back to train that empties another stratum's validation shows up
+    in missing (and in the report, which split computes from the written files).
     """
     sides = {g: side(g, validation_percent) for g in sorted(group_labels)}
     strata = {}
@@ -217,11 +236,16 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                 excluded[name] = excluded.get(name, 0) + 1
                 continue
             g = split_group(rec, group_buckets)
-            group_labels.setdefault(g, set()).add(rec["label"])
+            labels = group_labels.setdefault(g, set())
+            if unflagged(rec):
+                continue  # never written to train or validation: counts for no class or pair
+            labels.add(rec["label"])
             tool = tool_of(rec)
-            if tool is not None and not unflagged(rec):
+            if tool is not None and rec["label"] != "benign":
                 group_tools.setdefault(g, set()).add(f"{tool}/{rec['label']}")
-    sides, moved, missing = assign_groups(group_labels, validation_percent, group_tools)
+    sides, moved, _ = assign_groups(group_labels, validation_percent, group_tools)
+    wanted = {"class": {lb for ls in group_labels.values() for lb in ls},
+              "tool_class": {p for ps in group_tools.values() for p in ps}}
 
     def split_of(dest, rec):
         return sides[split_group(rec, group_buckets)] if dest == "auto" else dest
@@ -230,14 +254,20 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
     # (tool, class) pair as pass 3 will meet them (first of their key in
     # their split, not unflagged; in validation, not a key of train), for
     # the caps.
+    # Unflagged records claim no key in train or validation; their keys
+    # block test only.
     keys = {"train": set(), "validation": set()}
+    unflagged_keys = set()
     candidates = {"train": {}, "validation": {}}
     for name, path in inputs:
         dest = destination(manifest.source(name), line)
         if dest == "auto":
             for rec in records.read_jsonl_gz(path):
                 side_ = sides[split_group(rec, group_buckets)]
-                if rec["dedup_key"] not in keys[side_] and not unflagged(rec):
+                if unflagged(rec):
+                    unflagged_keys.add(rec["dedup_key"])
+                    continue
+                if rec["dedup_key"] not in keys[side_]:
                     tool = tool_of(rec)
                     if tool is not None:
                         candidates[side_].setdefault((tool, rec["label"]), []).append((rec["id"], rec["dedup_key"]))
@@ -262,7 +292,6 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                    "group_buckets": group_buckets},
         "moved_to_validation": moved["to_validation"],
         "moved_to_train": moved["to_train"],
-        **missing,
         "shrike_core": windows.versions(),
         "tool_class_cap": {"cap": tool_class_cap, "pairs": pairs,
                            "validation_cap": val_cap, "validation_pairs": val_pairs,
@@ -270,13 +299,15 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                                        "attack-lab ones) are not capped"},
         "splits": {},
     }
+    written = {s: {"class": set(), "tool_class": set()} for s in ("train", "validation")}
     for split in SPLITS:
-        blocked = set() if split == "train" else keys["train"] | (keys["validation"] if split == "test" else set())
+        blocked = (set() if split == "train" else
+                   keys["train"] | (keys["validation"] | unflagged_keys if split == "test" else set()))
         rep = {"sources": {}, "dropped_overlap": 0, "dropped_duplicate": 0, "label_conflicts": 0,
                "unflagged_attack_requests": {}, "dropped_by_cap": 0}
 
         def records_for(table, split=split, blocked=blocked, rep=rep):
-            first_label = {}
+            first_label, unflagged_seen = {}, set()
             for name, path in inputs:
                 dest = destination(manifest.source(name), line)
                 if dest is None:
@@ -288,19 +319,29 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                     if k in blocked:
                         rep["dropped_overlap"] += 1
                         continue
+                    if split != "test" and unflagged(rec):
+                        # Claims no key: a later benign copy is still written.
+                        if k in first_label or k in unflagged_seen:
+                            rep["dropped_duplicate"] += 1
+                            continue
+                        unflagged_seen.add(k)
+                        u = rep["unflagged_attack_requests"].setdefault(name, {})
+                        tool = tool_of(rec) or "(none)"
+                        u[tool] = u.get(tool, 0) + 1
+                        continue
                     if k in first_label:
                         rep["dropped_duplicate"] += 1
                         rep["label_conflicts"] += first_label[k] != rec["label"]
                         continue
                     first_label[k] = rec["label"]
-                    if split != "test" and unflagged(rec):
-                        u = rep["unflagged_attack_requests"].setdefault(name, {})
-                        tool = tool_of(rec) or "(none)"
-                        u[tool] = u.get(tool, 0) + 1
-                        continue
                     if (split == "train" and rec["id"] in capped) or (split == "validation" and rec["id"] in val_capped):
                         rep["dropped_by_cap"] += 1
                         continue
+                    if split != "test":
+                        written[split]["class"].add(rec["label"])
+                        tool = tool_of(rec)
+                        if tool is not None and rec["label"] != "benign":
+                            written[split]["tool_class"].add(f"{tool}/{rec['label']}")
                     counts = rep["sources"].setdefault(name, {})
                     counts[rec["label"]] = counts.get(rec["label"], 0) + 1
                     # The windows again, into this split's own table (same module, checked above).
@@ -313,6 +354,10 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         rep["windows"] = table.stats
         report["splits"][split] = rep
 
+    # What the written files leave without a side (not what the groups promised).
+    report["classes_without_validation"] = sorted(wanted["class"] - written["validation"]["class"])
+    report["tool_classes_without_validation"] = sorted(wanted["tool_class"] - written["validation"]["tool_class"])
+    report["tool_classes_without_train"] = sorted(wanted["tool_class"] - written["train"]["tool_class"])
     errors = check_files(manifest, out, line, tool_class_cap, group_buckets, val_cap)
     if errors:
         # No stage.json: later stages refuse this split.
@@ -330,7 +375,8 @@ def check(manifest, work):
                        rep.get("groups", {}).get("group_buckets", GROUP_BUCKETS), cap.get("validation_cap"))
 
 
-def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GROUP_BUCKETS, validation_cap_=None):
+def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GROUP_BUCKETS,
+                validation_cap_=None):
     """Errors in the split files of directory for model line `line`.
 
     With tool_class_cap, also that train holds at most that many records of
