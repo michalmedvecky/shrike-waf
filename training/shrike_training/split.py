@@ -5,10 +5,30 @@
   groups, never by row: a group (a run and persona of a lab capture, one
   file of a payload list) lands on one side, chosen by a hash of its name,
   with VALIDATION_PERCENT of the hash range going to validation.
-- Every class found in two or more groups gets at least one validation
-  group: if the hash gave it none, its group with the lowest hash moves to
-  validation. A class with a single group stays in train and is listed in
-  the report (`classes_without_validation`).
+- **Attack-lab groups** (issue #117): the adapter's group `<run>/<target>`
+  gave one recording only four training groups, so whole tools and classes
+  fell on one side. split groups an attack-lab record instead by
+  `<source>/<tool>/<class>/b<bucket>`, the bucket being the SHA-256 of its
+  deduplication key modulo GROUP_BUCKETS (`split_group`). Equal requests
+  share a key, so they share a bucket and a side: a deterministic tool that
+  sends the same probes in every round does not lose its validation records
+  to the overlap rule. Neither the run nor the target is in the key: the
+  target hold-out is by source (test targets are separate `test` sources),
+  and a request a tool sends to two targets or in two runs stays on one
+  side. The record's own `group` is kept, for later stages. Validation then
+  holds requests of the training tools that train does not hold, which
+  differ from train's by more than the values deduplication folds (#93);
+  requests one tool generates resemble each other more than that, so
+  validation within a tool is optimistic. Generalisation to unseen tools
+  and applications is measured on test (held-out tools and targets).
+- Every class, and every (tool, class) of the attack lab, found in two or
+  more groups gets at least one validation group and keeps at least one
+  train group: if the hash gave it no validation group, its group with the
+  lowest hash moves to validation; if it left it no train group, its
+  validation group with the highest hash moves back. One with a single
+  group stays on its hash's side and is listed in the report
+  (`classes_without_validation`, `tool_classes_without_validation`,
+  `tool_classes_without_train`).
 - For the public model line, only sources with `public_model: true` reach
   train or validation (spec 10.5.6). Calibrating the public model on live
   traffic (product owner, 2026-12-07) is left to the calibrate stage.
@@ -59,6 +79,11 @@ VALIDATION_PERCENT = 10
 # without drowning the others. Recorded in split/stage.json. Set from one
 # run: revisit once the driver is rebalanced (#108).
 TOOL_CLASS_CAP = 1000
+# Buckets per (tool, class) of an attack-lab source (issue #117): enough that
+# VALIDATION_PERCENT of the hash range gives each pair about its share of
+# validation, few enough that a pair with a few dozen distinct requests
+# still fills two buckets. Recorded in split/stage.json.
+GROUP_BUCKETS = 20
 
 
 def tool_of(rec):
@@ -69,6 +94,16 @@ def tool_of(rec):
     if len(parts) != 4 or parts[0] != rec["source"]:
         raise StageError(f"record {rec['id']}: an attack-lab id is <source>/<run>/<tool>/<event>")
     return parts[2]
+
+
+def split_group(rec, buckets=GROUP_BUCKETS):
+    """The group split assigns a record by: `<source>/<tool>/<class>/b<bucket>` for an
+    attack-lab record (bucket from its dedup key, issue #117), else the record's group."""
+    tool = tool_of(rec)
+    if tool is None:
+        return rec["group"]
+    bucket = int(hashlib.sha256(rec["dedup_key"].encode("utf-8")).hexdigest()[:8], 16) % buckets
+    return f"{rec['source']}/{tool}/{rec['label']}/b{bucket:02d}"
 
 
 def unflagged(rec):
@@ -109,34 +144,49 @@ def destination(source, line):
     return "auto"
 
 
-def assign_groups(group_labels, validation_percent=VALIDATION_PERCENT):
-    """Group -> side, with at least one validation group per class that has two or more.
+def assign_groups(group_labels, validation_percent=VALIDATION_PERCENT, group_tools=None):
+    """Group -> side, so that every class (group_labels: group -> classes) and every
+    (tool, class) (group_tools: group -> "tool/class") found in two or more groups has a
+    validation group and a train group.
 
-    Returns (sides, moved, classes_without_validation).
+    Returns (sides, moved, missing): moved lists the groups moved to validation and back to
+    train, missing the classes and pairs left without a side, by kind.
     """
     sides = {g: side(g, validation_percent) for g in sorted(group_labels)}
-    by_class = {}
-    for g, labels in group_labels.items():
-        for label in labels:
-            by_class.setdefault(label, []).append(g)
-    moved, single = [], []
-    for label in sorted(by_class):
-        groups = sorted(by_class[label], key=lambda g: (_hash(g), g))
-        if any(sides[g] == "validation" for g in groups):
-            continue
-        if len(groups) < 2:
-            single.append(label)
-            continue
-        sides[groups[0]] = "validation"
-        moved.append(groups[0])
-    return sides, moved, single
+    strata = {}
+    for kind, table in (("class", group_labels), ("tool_class", group_tools or {})):
+        for g, keys in table.items():
+            for k in keys:
+                strata.setdefault((kind, k), []).append(g)
+    order = {s: sorted(gs, key=lambda g: (_hash(g), g)) for s, gs in strata.items()}
+    moved = {"to_validation": [], "to_train": []}
+    for s in sorted(order):
+        groups = order[s]
+        if len(groups) >= 2 and not any(sides[g] == "validation" for g in groups):
+            sides[groups[0]] = "validation"
+            moved["to_validation"].append(groups[0])
+    for s in sorted(order):
+        groups = order[s]
+        if len(groups) >= 2 and not any(sides[g] == "train" for g in groups):
+            sides[groups[-1]] = "train"
+            moved["to_train"].append(groups[-1])
+    missing = {"classes_without_validation": [], "tool_classes_without_validation": [],
+               "tool_classes_without_train": []}
+    for (kind, k), groups in sorted(order.items()):
+        got = {sides[g] for g in groups}
+        if "validation" not in got:
+            missing[f"{'classes' if kind == 'class' else 'tool_classes'}_without_validation"].append(k)
+        if kind == "tool_class" and "train" not in got:
+            missing["tool_classes_without_train"].append(k)
+    return sides, moved, missing
 
 
 def _sources(work, ext):
     return [(n, work / "extract" / f"{n}.jsonl.gz") for n in sorted(ext["report"]["sources"])]
 
 
-def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, tool_class_cap=TOOL_CLASS_CAP):
+def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, tool_class_cap=TOOL_CLASS_CAP,
+        group_buckets=GROUP_BUCKETS):
     if line not in LINES:
         raise ValueError(f"line must be one of {', '.join(LINES)}")
     ext = read_stage(work, "extract", manifest)
@@ -144,7 +194,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
     inputs = _sources(work, ext)
 
     # Pass 1: the groups of auto sources and their classes, then their sides.
-    group_labels, excluded = {}, {}
+    group_labels, group_tools, excluded = {}, {}, {}
     for name, path in inputs:
         dest = destination(manifest.source(name), line)
         if dest == "test":
@@ -152,12 +202,16 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         for rec in records.read_jsonl_gz(path):
             if dest is None:
                 excluded[name] = excluded.get(name, 0) + 1
-            else:
-                group_labels.setdefault(rec["group"], set()).add(rec["label"])
-    sides, moved, single = assign_groups(group_labels, validation_percent)
+                continue
+            g = split_group(rec, group_buckets)
+            group_labels.setdefault(g, set()).add(rec["label"])
+            tool = tool_of(rec)
+            if tool is not None and not unflagged(rec):
+                group_tools.setdefault(g, set()).add(f"{tool}/{rec['label']}")
+    sides, moved, missing = assign_groups(group_labels, validation_percent, group_tools)
 
     def split_of(dest, rec):
-        return sides[rec["group"]] if dest == "auto" else dest
+        return sides[split_group(rec, group_buckets)] if dest == "auto" else dest
 
     # Pass 2: the keys of train and validation, and the training records of
     # each (tool, class) pair as pass 3 will meet them (first of their key,
@@ -168,7 +222,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         dest = destination(manifest.source(name), line)
         if dest == "auto":
             for rec in records.read_jsonl_gz(path):
-                side_ = sides[rec["group"]]
+                side_ = sides[split_group(rec, group_buckets)]
                 if side_ == "train" and rec["dedup_key"] not in keys["train"] and not unflagged(rec):
                     tool = tool_of(rec)
                     if tool is not None:
@@ -182,8 +236,12 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         "line": line,
         "validation_percent": validation_percent,
         "excluded_by_line": excluded,
-        "moved_to_validation": moved,
-        "classes_without_validation": single,
+        "groups": {"attack_lab": "<source>/<tool>/<class>/b<bucket>, bucket = SHA-256 of the dedup key "
+                                 "modulo group_buckets (issue #117); other sources: the record's group",
+                   "group_buckets": group_buckets},
+        "moved_to_validation": moved["to_validation"],
+        "moved_to_train": moved["to_train"],
+        **missing,
         "shrike_core": windows.versions(),
         "tool_class_cap": {"cap": tool_class_cap, "pairs": pairs,
                            "uncapped": "records of sources without a tool in their id (every source but the "
@@ -233,7 +291,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         rep["windows"] = table.stats
         report["splits"][split] = rep
 
-    errors = check_files(manifest, out, line, tool_class_cap)
+    errors = check_files(manifest, out, line, tool_class_cap, group_buckets)
     if errors:
         # No stage.json: later stages refuse this split.
         raise StageError("split check failed, split/stage.json not written:\n" + "\n".join(errors))
@@ -245,10 +303,11 @@ def check(manifest, work):
     """Errors in a finished split (its stage.json verified first); empty means spec 10.4 holds."""
     doc = read_stage(work, "split", manifest)
     rep = doc["report"]
-    return check_files(manifest, work / "split", rep["line"], rep.get("tool_class_cap", {}).get("cap"))
+    return check_files(manifest, work / "split", rep["line"], rep.get("tool_class_cap", {}).get("cap"),
+                       rep.get("groups", {}).get("group_buckets", GROUP_BUCKETS))
 
 
-def check_files(manifest, directory, line, tool_class_cap=None):
+def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GROUP_BUCKETS):
     """Errors in the split files of directory for model line `line`.
 
     With tool_class_cap, also that train holds at most that many records of
@@ -278,18 +337,17 @@ def check_files(manifest, directory, line, tool_class_cap=None):
             if split != "test" and unflagged(rec):
                 errors.append(f"{where}: an attack request with no prefilter-flagged field is never trained "
                               "or validated on (issue #110)")
-            if split == "train":
-                try:
-                    tool = tool_of(rec)
-                except StageError as e:
-                    errors.append(f"{where}: {e}")
-                    tool = None
-                if tool is not None:
-                    per_pair[(tool, rec["label"])] = per_pair.get((tool, rec["label"]), 0) + 1
+            try:
+                tool, group = tool_of(rec), split_group(rec, group_buckets)
+            except StageError as e:
+                errors.append(f"{where}: {e}")
+                tool, group = None, rec["group"]
+            if split == "train" and tool is not None:
+                per_pair[(tool, rec["label"])] = per_pair.get((tool, rec["label"]), 0) + 1
             if rec["dedup_key"] in keys[split]:
                 errors.append(f"{where}: duplicate of another {split} record")
             keys[split].add(rec["dedup_key"])
-            groups[split].add(rec["group"])
+            groups[split].add(group)
         errors.extend(windows.check_file(directory / f"{split}.jsonl.gz"))
     for k in sorted(keys["test"] & (keys["train"] | keys["validation"]))[:20]:
         errors.append(f"test: dedup key {k} also occurs in train or validation")

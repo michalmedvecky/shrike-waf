@@ -780,8 +780,8 @@ class SplitRules(Base):
         self.assertEqual(first, {p.name: p.read_bytes() for p in (self.work / "split").glob("*.gz")})
 
 
-class AttackLabSplit(Base):
-    """Issue #110: the per-(tool, class) cap and unflagged attack requests, on attack-lab records."""
+class AttackLabBase(Base):
+    """The fixture sources plus the real manifest's attack-lab sources, ingested."""
 
     RUN = "20261211T115127Z"
 
@@ -798,34 +798,6 @@ class AttackLabSplit(Base):
             yaml.safe_dump(doc, f, sort_keys=False)
         self.m = Manifest(self.manifest_path)
         ingest.run(self.m, self.raw, self.work, ["benign-lab", "benign-lab-test", "payloadsallthethings"])
-        # The sqli group of the payload list moves to validation only if its
-        # hash is the lower one: pick a target whose group hashes higher, so
-        # the attack-lab records stay in train with validation_percent 0.
-        pat = next(r["group"] for r in read(self.work / "ingest" / "payloadsallthethings.jsonl.gz")
-                   if r["label"] == "sqli")
-        target = next(t for t in (f"target{i}" for i in range(1000))
-                      if split._hash(f"{self.RUN}/{t}") > split._hash(pat))
-        # Distinct after deduplication, which folds digit runs: words, not numbers.
-        lab = [self.request("attack-lab", "ghauri", f"g{i}", "sqli", target, f"/vulnerable?id=1%27+OR+%27{w}%27%3D%27{w}")
-               for i, w in enumerate(("alpha", "bravo", "charlie", "delta", "echo"))]
-        # A crawl inside ghauri's window: no field the prefilter flags.
-        lab.append(self.request("attack-lab", "ghauri", "crawl", "sqli", target, "/about"))
-        test = [self.request("attack-lab-test", "sqlmap", "s0", "sqli", "mutillidae", "/index.php?page=1%27+AND+SLEEP(5)--+"),
-                self.request("attack-lab-test", "sqlmap", "s1", "sqli", "mutillidae", "/home")]
-        self.add_ingest({"attack-lab": lab, "attack-lab-test": test})
-        extract.run(self.m, self.work)
-        # Prefilter version 1 flags every path (it holds `/`), so no real
-        # request is unflagged today; clear the crawl's fields by hand.
-        for name, ident in (("attack-lab", "ghauri/crawl"), ("attack-lab-test", "sqlmap/s1")):
-            path = self.work / "extract" / f"{name}.jsonl.gz"
-            recs = read(path)
-            for r in recs:
-                if r["id"].endswith(ident):
-                    r["fields"] = [dict(f, windows=[0, 0]) for f in r["fields"]]
-                    r["windows"] = 0
-            records.write_jsonl_gz(path, recs)
-        doc = json.loads((self.work / "extract" / "stage.json").read_text())
-        stage.write_stage(self.work, "extract", self.m, doc["inputs"], doc["report"])
 
     def request(self, source, tool, ident, label, target, path):
         return records.request_record(
@@ -840,6 +812,47 @@ class AttackLabSplit(Base):
             doc["report"]["sources"][name] = {"records": len(recs)}
         stage.write_stage(self.work, "ingest", self.m, doc["inputs"], doc["report"])
 
+
+class AttackLabSplit(AttackLabBase):
+    """Issue #110: the per-(tool, class) cap and unflagged attack requests, on attack-lab records.
+
+    These tests use one bucket per (tool, class) (group_buckets=1), so the tool's records
+    form one group that stays in train with validation_percent 0.
+    """
+
+    def setUp(self):
+        super().setUp()
+        # The sqli group of the payload list moves to validation only if its
+        # hash is the lower one: pick a training tool whose split group (one
+        # bucket) hashes higher, so the attack-lab records stay in train with
+        # validation_percent 0.
+        pat = next(r["group"] for r in read(self.work / "ingest" / "payloadsallthethings.jsonl.gz")
+                   if r["label"] == "sqli")
+        self.tool = tool = next(t for t in sorted(adapters.TRAIN_TOOLS - {"baseline"})
+                                if split._hash(f"attack-lab/{t}/sqli/b00") > split._hash(pat))
+        target = "dvwa"
+        # Distinct after deduplication, which folds digit runs: words, not numbers.
+        lab = [self.request("attack-lab", tool, f"g{i}", "sqli", target, f"/vulnerable?id=1%27+OR+%27{w}%27%3D%27{w}")
+               for i, w in enumerate(("alpha", "bravo", "charlie", "delta", "echo"))]
+        # A crawl inside the tool's window: no field the prefilter flags.
+        lab.append(self.request("attack-lab", tool, "crawl", "sqli", target, "/about"))
+        test = [self.request("attack-lab-test", "sqlmap", "s0", "sqli", "mutillidae", "/index.php?page=1%27+AND+SLEEP(5)--+"),
+                self.request("attack-lab-test", "sqlmap", "s1", "sqli", "mutillidae", "/home")]
+        self.add_ingest({"attack-lab": lab, "attack-lab-test": test})
+        extract.run(self.m, self.work)
+        # Prefilter version 1 flags every path (it holds `/`), so no real
+        # request is unflagged today; clear the crawl's fields by hand.
+        for name, ident in (("attack-lab", f"{tool}/crawl"), ("attack-lab-test", "sqlmap/s1")):
+            path = self.work / "extract" / f"{name}.jsonl.gz"
+            recs = read(path)
+            for r in recs:
+                if r["id"].endswith(ident):
+                    r["fields"] = [dict(f, windows=[0, 0]) for f in r["fields"]]
+                    r["windows"] = 0
+            records.write_jsonl_gz(path, recs)
+        doc = json.loads((self.work / "extract" / "stage.json").read_text())
+        stage.write_stage(self.work, "extract", self.m, doc["inputs"], doc["report"])
+
     def test_tool_of_reads_the_attack_lab_id(self):
         self.assertEqual(split.tool_of({"source": "attack-lab", "id": f"attack-lab/{self.RUN}/commix/01J"}), "commix")
         self.assertIsNone(split.tool_of({"source": "payloadsallthethings", "id": "payloadsallthethings/a.txt:1"}))
@@ -847,28 +860,28 @@ class AttackLabSplit(Base):
             split.tool_of({"source": "attack-lab", "id": "attack-lab/no-tool"})
 
     def test_cap_and_unflagged_requests(self):
-        rep = split.run(self.m, self.work, "public", 0, tool_class_cap=2)
+        rep = split.run(self.m, self.work, "public", 0, tool_class_cap=2, group_buckets=1)
         cap = rep["tool_class_cap"]
         self.assertEqual(cap["cap"], 2)
-        self.assertEqual(cap["pairs"], {"ghauri/sqli": {"records": 5, "kept": 2, "dropped": 3}})
+        self.assertEqual(cap["pairs"], {f"{self.tool}/sqli": {"records": 5, "kept": 2, "dropped": 3}})
         self.assertIn("not capped", cap["uncapped"])
         train = read(self.work / "split" / "train.jsonl.gz")
         lab = [r for r in train if r["source"] == "attack-lab"]
         self.assertEqual(len(lab), 2)
         self.assertEqual(rep["splits"]["train"]["dropped_by_cap"], 3)
         # The kept records are the ones with the lowest SHA-256 of their id.
-        ids = sorted((f"attack-lab/{self.RUN}/ghauri/g{i}" for i in range(5)),
+        ids = sorted((f"attack-lab/{self.RUN}/{self.tool}/g{i}" for i in range(5)),
                      key=lambda i: hashlib.sha256(i.encode()).hexdigest())
         self.assertEqual(sorted(r["id"] for r in lab), sorted(ids[:2]))
         # The crawl is neither benign nor attack: not in train, counted per source and tool.
-        self.assertNotIn(f"attack-lab/{self.RUN}/ghauri/crawl", {r["id"] for r in train})
-        self.assertEqual(rep["splits"]["train"]["unflagged_attack_requests"], {"attack-lab": {"ghauri": 1}})
+        self.assertNotIn(f"attack-lab/{self.RUN}/{self.tool}/crawl", {r["id"] for r in train})
+        self.assertEqual(rep["splits"]["train"]["unflagged_attack_requests"], {"attack-lab": {self.tool: 1}})
         # Other sources are never capped.
         self.assertEqual(rep["splits"]["train"]["sources"]["payloadsallthethings"],
-                         split.run(self.m, self.work, "public", 0, tool_class_cap=1)["splits"]["train"]["sources"]
+                         split.run(self.m, self.work, "public", 0, tool_class_cap=1, group_buckets=1)["splits"]["train"]["sources"]
                          ["payloadsallthethings"])
         # Test keeps its unflagged request; evaluate counts it on its own and scores the other.
-        split.run(self.m, self.work, "public", 0, tool_class_cap=2)
+        split.run(self.m, self.work, "public", 0, tool_class_cap=2, group_buckets=1)
         test = read(self.work / "split" / "test.jsonl.gz")
         self.assertEqual({r["id"] for r in test if r["source"] == "attack-lab-test"},
                          {f"attack-lab-test/{self.RUN}/sqlmap/s0", f"attack-lab-test/{self.RUN}/sqlmap/s1"})
@@ -889,13 +902,13 @@ class AttackLabSplit(Base):
         self.assertEqual(attacks.tool, ["sqlmap"])
 
     def test_check_catches_cap_and_unflagged_violations(self):
-        split.run(self.m, self.work, "public", 0, tool_class_cap=2)
+        split.run(self.m, self.work, "public", 0, tool_class_cap=2, group_buckets=1)
         self.assertEqual(split.check(self.m, self.work), [])
         doc = json.loads((self.work / "split" / "stage.json").read_text())
         doc["report"]["tool_class_cap"]["cap"] = 1
         stage.write_stage(self.work, "split", self.m, doc["inputs"], doc["report"])
         errors = split.check(self.m, self.work)
-        self.assertTrue(any("tool ghauri, class sqli; the cap is 1" in e for e in errors), errors)
+        self.assertTrue(any(f"tool {self.tool}, class sqli; the cap is 1" in e for e in errors), errors)
         crawl = next(r for r in read(self.work / "extract" / "attack-lab.jsonl.gz") if r["windows"] == 0)
         train = read(self.work / "split" / "train.jsonl.gz")
         records.write_jsonl_gz(self.work / "split" / "train.jsonl.gz", train + [crawl])
@@ -903,6 +916,77 @@ class AttackLabSplit(Base):
         stage.write_stage(self.work, "split", self.m, doc["inputs"], doc["report"])
         errors = split.check(self.m, self.work)
         self.assertTrue(any("no prefilter-flagged field" in e for e in errors), errors)
+
+
+class AttackLabGroups(AttackLabBase):
+    """Issue #117: every (tool, class) allowed in training reaches train and validation,
+    while the held-out targets reach only test."""
+
+    PAIRS = (("ghauri", "sqli", "dvwa"), ("commix", "cmdi", "juice"), ("ffuf", "cmdi", "sink"),
+             ("ffuf", "xxe", "sink"), ("ffuf", "other_attack", "sink"), ("xsstrike", "xss", "webgoat"),
+             ("nuclei", "traversal", "dvwa"), ("payload-xxe", "xxe", "sink"))
+    PER_PAIR = 40
+
+    def setUp(self):
+        super().setUp()
+        # Words of letters g-z only, so deduplication folds none of them (digits, hex).
+        syll = ("go", "ki", "lu", "mo", "ny", "po", "ru", "su", "tu", "vo", "wi", "zy")
+        words = [a + b + c for a in syll for b in syll for c in syll]
+        lab, test, n = [], [], 0
+        for tool, cls, target in self.PAIRS:
+            for _ in range(self.PER_PAIR):
+                w = words[n]
+                n += 1
+                lab.append(self.request("attack-lab", tool, f"e{n}", cls, target, f"/{cls}?q={w}+%27{w}%3C{w}"))
+            # One request repeated, as a tool sends it every round: one key, one bucket.
+            lab += [self.request("attack-lab", tool, f"r{n}-{k}", cls, target, f"/{cls}?again={words[n]}")
+                    for k, target in enumerate(("dvwa", "juice"))]
+            n += 1
+            test.append(self.request("attack-lab-test", tool, f"t{n}", cls, "mutillidae", f"/{cls}?t={words[n]}"))
+            n += 1
+        self.add_ingest({"attack-lab": lab, "attack-lab-test": test})
+        extract.run(self.m, self.work)
+
+    def test_every_tool_class_on_both_sides(self):
+        rep = split.run(self.m, self.work, "public")
+        self.assertEqual(split.check(self.m, self.work), [])
+        self.assertEqual(rep["groups"]["group_buckets"], split.GROUP_BUCKETS)
+        self.assertIn("<source>/<tool>/<class>/b<bucket>", rep["groups"]["attack_lab"])
+        self.assertEqual(rep["tool_classes_without_validation"], [])
+        self.assertEqual(rep["tool_classes_without_train"], [])
+        doc = json.loads((self.work / "split" / "stage.json").read_text())
+        self.assertEqual(doc["report"]["groups"], rep["groups"])
+        out = {s: read(self.work / "split" / f"{s}.jsonl.gz") for s in split.SPLITS}
+        for s in ("train", "validation"):
+            got = {(split.tool_of(r), r["label"]) for r in out[s] if r["source"] == "attack-lab"}
+            self.assertEqual(got, {(t, c) for t, c, _ in self.PAIRS}, s)
+            # The target hold-out: held-out applications never reach train or validation.
+            self.assertNotIn("attack-lab-test", {r["source"] for r in out[s]}, s)
+        self.assertEqual(len([r for r in out["test"] if r["source"] == "attack-lab-test"]), len(self.PAIRS))
+        # A repeated request (one key, two targets) lands on one side only.
+        again = {r["dedup_key"] for r in read(self.work / "extract" / "attack-lab.jsonl.gz")
+                 if "/r" in r["id"]}
+        self.assertEqual(len(again), len(self.PAIRS))
+        keys = {s: {r["dedup_key"] for r in out[s]} for s in ("train", "validation")}
+        for k in again:
+            self.assertEqual((k in keys["train"]) + (k in keys["validation"]), 1)
+        # Deterministic.
+        first = {p.name: p.read_bytes() for p in (self.work / "split").glob("*.gz")}
+        split.run(self.m, self.work, "public")
+        self.assertEqual(first, {p.name: p.read_bytes() for p in (self.work / "split").glob("*.gz")})
+
+    def test_check_catches_a_bucket_on_both_sides(self):
+        split.run(self.m, self.work, "public")
+        train = read(self.work / "split" / "train.jsonl.gz")
+        validation = read(self.work / "split" / "validation.jsonl.gz")
+        v = next(r for r in validation if r["source"] == "attack-lab")
+        t = next(r for r in train if r["source"] == "attack-lab")
+        # A validation record whose key puts it in a train bucket.
+        records.write_jsonl_gz(self.work / "split" / "validation.jsonl.gz",
+                               [dict(v, label=t["label"], id=t["id"].rsplit("/", 1)[0] + "/moved",
+                                     dedup_key=t["dedup_key"])] + validation)
+        errors = split.check(self.m, self.work)
+        self.assertTrue(any("in both train and validation" in e for e in errors), errors)
 
 
 class HardNegatives(Base):
@@ -964,14 +1048,41 @@ class Units(unittest.TestCase):
     def test_every_class_with_two_groups_gets_validation(self):
         groups = {f"g{i}": {"benign"} for i in range(5)}
         groups.update({"x1": {"xxe"}, "x2": {"xxe"}, "s1": {"ssti"}})
-        sides, moved, single = split.assign_groups(groups, validation_percent=1)
+        sides, moved, missing = split.assign_groups(groups, validation_percent=1)
         for label in ("benign", "xxe"):
             members = [g for g, ls in groups.items() if label in ls]
             self.assertIn("validation", {sides[g] for g in members}, label)
             self.assertIn("train", {sides[g] for g in members}, label)
-        self.assertEqual(single, ["ssti"])
+        self.assertEqual(missing["classes_without_validation"], ["ssti"])
         self.assertEqual(sides["s1"], "train")
-        self.assertEqual(split.assign_groups(groups, validation_percent=1), (sides, moved, single))
+        self.assertEqual(split.assign_groups(groups, validation_percent=1), (sides, moved, missing))
+
+    def test_every_tool_class_with_two_groups_gets_both_sides(self):
+        # Issue #117: each (tool, class) of the attack lab, not only each class.
+        tools = {f"lab/commix/cmdi/b{i:02d}": {"commix/cmdi"} for i in range(3)}
+        tools.update({f"lab/ffuf/cmdi/b{i:02d}": {"ffuf/cmdi"} for i in range(4)})
+        tools["lab/ffuf/xxe/b00"] = {"ffuf/xxe"}
+        labels = {g: {t.split("/")[1]} for g, ts in tools.items() for t in ts}
+        for percent in (0, 1, 99, 100):
+            sides, moved, missing = split.assign_groups(labels, percent, tools)
+            for pair in ("commix/cmdi", "ffuf/cmdi"):
+                got = {sides[g] for g, ts in tools.items() if pair in ts}
+                self.assertEqual(got, {"train", "validation"}, (percent, pair))
+            self.assertEqual(missing["tool_classes_without_validation" if sides["lab/ffuf/xxe/b00"] == "train"
+                                     else "tool_classes_without_train"], ["ffuf/xxe"])
+            self.assertEqual(split.assign_groups(labels, percent, tools), (sides, moved, missing))
+
+    def test_split_group(self):
+        rec = {"source": "attack-lab", "id": "attack-lab/20261211T115127Z/ffuf/e1", "label": "cmdi",
+               "group": "20261211T115127Z/sink", "dedup_key": "k1"}
+        g = split.split_group(rec)
+        self.assertRegex(g, r"^attack-lab/ffuf/cmdi/b[0-9]{2}$")
+        # Equal requests (one key) share a group whatever their run, target or event.
+        self.assertEqual(split.split_group(dict(rec, id="attack-lab/20270101T000000Z/ffuf/e9", group="x/dvwa")), g)
+        self.assertEqual(split.split_group(rec, buckets=1), "attack-lab/ffuf/cmdi/b00")
+        other = {"source": "payloadsallthethings", "id": "payloadsallthethings/a.txt:1", "label": "sqli",
+                 "group": "payloadsallthethings/a.txt", "dedup_key": "k1"}
+        self.assertEqual(split.split_group(other), "payloadsallthethings/a.txt")
 
     def test_dedup_folds_random_tokens(self):
         from shrike_training import dedup

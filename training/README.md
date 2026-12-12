@@ -153,10 +153,26 @@ same `pip install` of the lock file), with `shrike_core` built there from
     group, chosen by a hash of the group name (10% of the hash range goes
     to validation, `VALIDATION_PERCENT`, fixed until calibration shows it
     should change), so a group is never divided;
-  - every class found in two or more groups gets at least one validation
-    group: if the hash gave it none, its group with the lowest hash moves
-    to validation (`moved_to_validation` in the report); a class with one
-    group stays in train and is listed as `classes_without_validation`;
+  - an attack-lab record is grouped for the split not by its own group
+    (`<run>/<target>`, which gave one recording four training groups and
+    put whole tools and classes on one side, issue #117) but by
+    `<source>/<tool>/<class>/b<bucket>`, the bucket being the SHA-256 of its
+    deduplication key modulo `GROUP_BUCKETS` (20). Equal requests share a
+    bucket, so a tool that repeats its probes every round keeps validation
+    records the overlap rule would otherwise drop. The target hold-out is
+    by source and unchanged. Validation within a training tool is
+    optimistic (its requests resemble each other beyond what deduplication
+    folds); unseen tools and applications are measured on test. The
+    record's own group is kept for later stages; `groups` in the report
+    names the key and the bucket count;
+  - every class, and every (tool, class) of the attack lab, found in two or
+    more groups gets at least one validation group and keeps a train
+    group: if the hash gave it no validation group, its group with the
+    lowest hash moves to validation, and if none is left in train, its
+    validation group with the highest hash moves back (`moved_to_validation`
+    and `moved_to_train` in the report); one with a single group stays on
+    its hash's side and is listed in `classes_without_validation`,
+    `tool_classes_without_validation` or `tool_classes_without_train`;
   - the public model line (default `--line public`) takes train and
     validation only from sources with `public_model: true` (spec 10.5.6);
   - a record whose deduplication key occurs in train is dropped from
