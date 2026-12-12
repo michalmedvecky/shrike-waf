@@ -72,8 +72,12 @@ questions for team 2.
   data (decision 0006 rule 4), licence `own`. The product owner allowed
   training on the recordings of commix, XSStrike, SSTImap and ghauri on
   2026-12-11, sqlmap evaluation only, and of nikto (GPL-2.0) on
-  2026-12-12; nikto's own data files are not copied. The tools and payload lists are pinned in
-  `labs/attack/tools/Dockerfile` and in the manifest `generators`.
+  2026-12-12; nikto's own data files are not copied. Lead note: nikto is
+  not a held-out tool, so its recordings on the training targets feed
+  `attack-lab`. Most of the lab's `other_attack` requests are nikto's, so
+  `split`'s cap per (tool, class) keeps it from dominating that class. The
+  tools and payload lists are pinned in `labs/attack/tools/Dockerfile` and
+  in the manifest `generators`.
 
 ## Manifest sources
 
@@ -162,9 +166,9 @@ the second review: User-Agent chosen by request content, hosts enforced):
 | `attack-lab-benign-test` | 720 | 130 | 509 | 0 |
 
 `attack-lab` read 23,886 events and left out 108,772 nikto events (pending
-the product owner) and no held-out-tool event (the driver no longer sends
-any to a training target); no window broke the hosts rule and no event was
-for another host. Written records per class, train / test: sqli 4,006 /
+the product owner, before the 2026-12-12 decision) and no held-out-tool
+event (the driver no longer sends any to a training target); no window
+broke the hosts rule and no event was for another host. Written records per class, train / test: sqli 4,006 /
 24,541, xss 158 / 2,195, cmdi 141 / 4,280, ssti 125 / 203, other_attack 66 /
 11,795, traversal 51 / 1,346, xxe 1 / 34, benign 211 / 130. With the
 User-Agent chosen by request content, equal requests stay duplicates: an
@@ -179,7 +183,8 @@ What this run shows, for the next ones:
   ghauri's SQL injection, and one XXE record. The test side is ten times
   larger. Rebalancing the driver (more training-tool runs and injection
   points, the sink's lists, SSTI and XXE, per-class ZAP runs) is #108; the
-  product owner's answer on nikto changes `other_attack` by itself.
+  product owner's answer on nikto changes `other_attack` by itself (written
+  before the 2026-12-12 decision, which lets nikto train).
 - **Label conflicts are gone on the training side** (0, from 5,477 in the
   first run, where nikto and nuclei's tag runs sent the same probes under
   several classes); 3,497 remain on the test side for the same reason.

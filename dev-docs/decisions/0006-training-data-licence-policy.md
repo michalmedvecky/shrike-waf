@@ -40,9 +40,9 @@ review procedure in `training/data/README.md` spells them out.
    (directly or via SecLists' `sqlmap-risk-classified/`) and the dotdotpwn
    list in PayloadsAllTheThings are excluded, while lab recordings of
    commix, XSStrike, SSTImap and ghauri (the product owner's decision of
-   2026-12-11) and of nikto (2026-12-12) are ours. The exception is a tool whose
-   authors claim that their output is covered (sqlmap): its recordings are
-   evaluation only.
+   2026-12-11) and of nikto (2026-12-12) are ours. The exception is a tool
+   whose authors claim that their output is covered (sqlmap): its
+   recordings are evaluation only.
 5. Derived sources inherit the restrictions of their inputs: a source that
    may train the public model draws only on sources that may train it, so
    no live, eval-only or excluded content reaches the public model through
@@ -88,10 +88,9 @@ review procedure in `training/data/README.md` spells them out.
   probe under rule 4. The product owner decided on 2026-12-12 that rule 4
   applies to nikto (GPL-2.0) too: the model may train on recordings of the
   requests nikto sends at runtime; nikto's own data files (its plugin and
-  test databases) are not copied into the dataset. nikto is not a held-out
-  tool, so its recordings on the training targets feed `attack-lab`. Most
-  of the lab's `other_attack` requests are nikto's, so `split`'s cap per
-  (tool, class) keeps it from dominating that class. nuclei's tag runs over
+  test databases) are not copied into the dataset. How the teams carry
+  this out (nikto is not a held-out tool; the cap per (tool, class)) is in
+  dev-docs/attack-lab/README.md. nuclei's tag runs over
   `http/` use templates whose origins were not traced, so they are
   evaluation only until reviewed.
 - Changing the retention in rule 8 is a one-line manifest change.
