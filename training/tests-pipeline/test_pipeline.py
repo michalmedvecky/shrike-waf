@@ -906,8 +906,10 @@ class AttackLabSplit(AttackLabBase):
     def test_unflagged_record_claims_no_key(self):
         # The unflagged crawl (attack-lab) is read before the baseline's
         # identical benign request (attack-lab-benign); the benign copy is
-        # still written, with no label conflict, and the key blocks test.
-        rep = split.run(self.m, self.work, "public", 0, tool_class_cap=2, group_buckets=1)
+        # still written, with no label conflict. (Validation percent 1 so the
+        # validation cap, 200 x 1 // 99 = 2, keeps the baseline record
+        # wherever the benign class puts its group.)
+        rep = split.run(self.m, self.work, "public", 1, tool_class_cap=200, group_buckets=1)
         self.assertEqual(split.check(self.m, self.work), [])
         written = {r["id"]: r for s in ("train", "validation") for r in read(self.work / "split" / f"{s}.jsonl.gz")}
         b0 = f"attack-lab-benign/{self.RUN}/baseline/b0"
