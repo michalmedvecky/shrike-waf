@@ -985,6 +985,8 @@ class AttackLabGroups(AttackLabBase):
         records.write_jsonl_gz(self.work / "split" / "validation.jsonl.gz",
                                [dict(v, label=t["label"], id=t["id"].rsplit("/", 1)[0] + "/moved",
                                      dedup_key=t["dedup_key"])] + validation)
+        doc = json.loads((self.work / "split" / "stage.json").read_text())
+        stage.write_stage(self.work, "split", self.m, doc["inputs"], doc["report"])
         errors = split.check(self.m, self.work)
         self.assertTrue(any("in both train and validation" in e for e in errors), errors)
 
