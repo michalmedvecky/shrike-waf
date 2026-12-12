@@ -147,14 +147,35 @@ class AttackLab(unittest.TestCase):
         self.assertEqual(recs, [])
         self.assertEqual(rep["runs"][RUN]["held_out_tool"], len(tools))
 
-    def test_pending_tool_never_trains(self):
+    def test_nikto_trains(self):
+        # Decision 0006 rule 4, product owner 2026-12-12: nikto's recordings
+        # on a training target feed the train source; it is not held out.
+        self.assertIn("nikto", adapters.TRAIN_TOOLS)
+        self.assertNotIn("nikto", adapters.PENDING_TOOLS | adapters.HELD_OUT_TOOLS)
         self.write([ev(1, "juice.lab.test", "n1"), ev(3, "mutillidae.lab.test", "n2")],
                    [window(1, 1, "nikto", "other_attack", "juice", "train", "attack"),
                     window(3, 3, "nikto", "other_attack", "mutillidae", "test", "attack")])
         recs, rep = self.read("attack", "train")
-        self.assertEqual((recs, rep["runs"][RUN]["pending_tool"]), ([], 1))
+        self.assertEqual([(r["label"], r["id"].split("/")[2]) for r in recs], [("other_attack", "nikto")])
+        self.assertEqual(rep["runs"][RUN]["pending_tool"], 0)
         recs, _ = self.read("attack", "test")
         self.assertEqual(len(recs), 1)
+
+    def test_pending_tool_never_trains(self):
+        # A tool still waiting for a rule-4 decision is kept out of the train
+        # source like a held-out tool (none is pending today).
+        saved = adapters.PENDING_TOOLS
+        adapters.PENDING_TOOLS = frozenset({"newtool"})
+        try:
+            self.write([ev(1, "juice.lab.test", "n1"), ev(3, "mutillidae.lab.test", "n2")],
+                       [window(1, 1, "newtool", "other_attack", "juice", "train", "attack"),
+                        window(3, 3, "newtool", "other_attack", "mutillidae", "test", "attack")])
+            recs, rep = self.read("attack", "train")
+            self.assertEqual((recs, rep["runs"][RUN]["pending_tool"]), ([], 1))
+            recs, _ = self.read("attack", "test")
+            self.assertEqual(len(recs), 1)
+        finally:
+            adapters.PENDING_TOOLS = saved
 
     def test_unknown_tool_refused(self):
         self.write([ev(1, "dvwa.lab.test", "a1")], [window(1, 1, "newtool", "sqli", "dvwa", "train", "attack")])

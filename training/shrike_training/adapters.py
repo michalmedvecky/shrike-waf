@@ -218,12 +218,13 @@ def _epoch(ts):
 # training on SSTImap's recordings as far as the licence goes, but the
 # hold-out table keeps it on the test side until it says otherwise. A window
 # of any other tool is refused, so a new tool needs a decision here. The
-# same decision allows training on commix, XSStrike and ghauri.
+# same decision allows training on commix, XSStrike and ghauri, and the
+# product owner's 2026-12-12 decision on nikto (GPL-2.0).
 # Tools whose recordings wait for a product-owner decision under decision
-# 0006 rule 4 (nikto, GPL-2.0, was not part of the 2026-12-11 decision): kept
-# out of the train sources like a held-out tool until it is made.
-TRAIN_TOOLS = frozenset({"baseline", "ffuf", "payload-xxe", "ghauri", "commix", "xsstrike", "nuclei"})
-PENDING_TOOLS = frozenset({"nikto"})
+# 0006 rule 4 are kept out of the train sources like a held-out tool until it
+# is made; none does now.
+TRAIN_TOOLS = frozenset({"baseline", "ffuf", "payload-xxe", "ghauri", "commix", "xsstrike", "nuclei", "nikto"})
+PENDING_TOOLS = frozenset()
 HELD_OUT_TOOLS = frozenset({"sqlmap", "dalfox", "zap", "tplmap", "sstimap", "nuclei-tags"})
 
 # More events than this share outside every window (and outside the excluded

@@ -198,7 +198,7 @@ per-class held-out tool:
 | `traversal` | nuclei, ffuf lists | none yet |
 | `ssti` | nuclei | none yet (tplmap or SSTImap if added) |
 | `xxe` | nuclei, scripted XXE posts | none yet |
-| `other_attack` | payload lists (LDAP, SSI, NoSQL, format string, open redirect); nikto once the product owner decides on it | ZAP |
+| `other_attack` | payload lists (LDAP, SSI, NoSQL, format string, open redirect); nikto | ZAP |
 
 ZAP's active scan runs in one window and is labelled `other_attack` as a
 whole, so it measures attack-versus-benign detection by an unseen tool,
@@ -262,9 +262,8 @@ per-tool `lab-*` placeholders, and the held-out tools stay held out inside
 it (see above). The ground truth keeps the tool, so detection can be
 reported per tool and per target. The product owner allowed training on
 the recordings of commix, XSStrike, SSTImap and ghauri on 2026-12-11
-(decision 0006 rule 4; sqlmap evaluation only). nikto was not part of that
-decision: its windows are kept out of the train sources
-(`adapters.PENDING_TOOLS`) until the product owner answers, a PROPOSAL.
+(decision 0006 rule 4; sqlmap evaluation only), and of nikto on 2026-12-12
+(its own data files are not copied).
 
 The adapter reads only the runs a source lists in `runs`. Each run must
 carry its `lab-commit.txt`, equal to the `lab_commit` the manifest lists for
