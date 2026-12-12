@@ -360,9 +360,11 @@ class AttackLabExport:
     Accept-Encoding, Connection); that residual fingerprint is a known
     limitation (dev-docs/attack-lab/README.md).
     Client and peer addresses are never copied (the lab is synthetic and they
-    are not a feature). The record's group is `<run>/<target>`, so the split
-    keeps one target's requests together; its id carries the tool
-    (`<source>/<run>/<tool>/<event>`), for a cap per tool and class.
+    are not a feature). The record's group is `<run>/<target>`; split
+    assigns attack-lab records by tool, class and deduplication key instead
+    (`split.split_group`, issue #117). Its id carries the tool
+    (`<source>/<run>/<tool>/<event>`), for that and for a cap per tool and
+    class.
     """
 
     location = ("recordings", "attack")
