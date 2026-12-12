@@ -195,14 +195,17 @@ same `pip install` of the lock file), with `shrike_core` built there from
     cannot dominate a class (issue #110). The tool comes from the id of the
     attack-lab records (`<source>/<run>/<tool>/<event>`); other sources have
     no tool and are not capped. `tool_class_cap` in the report holds the cap
-    and, per pair, the records kept and dropped; validation and test are
-    never capped;
-  - the dedup keys of train records that the cap or the unflagged rule
-    drops still count as train keys: their duplicates are dropped from
-    validation and test, although the records themselves are not trained
-    on. This is the safe direction for leakage, and it means
-    `dropped_overlap` of validation and test also counts records that only
-    overlap with records capped or dropped from train;
+    and, per pair, the records kept and dropped. Validation keeps at most
+    the train cap times the validation share per pair (`validation_cap`,
+    1,000 x 10 / 90 = 111 by default; `validation_pairs` in the report), in
+    the same hash order, so a high-volume tool cannot dominate the classes
+    the thresholds are calibrated on; test is never capped;
+  - the dedup keys of train and validation records that a cap or the
+    unflagged rule drops still count as train or validation keys: their
+    duplicates are dropped from validation and test, although the records
+    themselves are not used. This is the safe direction for leakage, and it
+    means `dropped_overlap` of validation and test also counts records that
+    only overlap with records capped or dropped;
 
   - every split gets its own token table, written again with
     `shrike_core.tokens`; `split` refuses to start when the module's

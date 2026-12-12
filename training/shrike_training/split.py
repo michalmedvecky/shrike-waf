@@ -51,10 +51,16 @@
   other sources have no tool and are not capped (payload lists are capped
   by their curation, the benign captures by their personas). The cap and
   the records kept and dropped per pair are in the report
-  (`tool_class_cap`). Validation and test are never capped.
-- The dedup keys of train records dropped by the cap or the unflagged rule
-  stay train keys, so their duplicates are dropped from validation and
-  test too (the safe direction; `dropped_overlap` counts them).
+  (`tool_class_cap`). Validation keeps at most the validation cap per pair,
+  the train cap times the validation share (`validation_cap`: TOOL_CLASS_CAP
+  x VALIDATION_PERCENT / (100 - VALIDATION_PERCENT), rounded down, 111 by
+  default), chosen in the same hash order, so validation's mix of tools
+  within a class matches train's and thresholds do not lean on the
+  highest-volume tools. Test is never capped.
+- The dedup keys of train and validation records dropped by a cap or the
+  unflagged rule stay train or validation keys, so their duplicates are
+  dropped from validation and test too (the safe direction;
+  `dropped_overlap` counts them).
 
 `check` verifies spec 10.4 on the written files before `stage.json` is
 written, so a split that fails it is never marked finished. `check-split`
@@ -120,6 +126,13 @@ def cap_selection(candidates, cap):
         pairs[f"{tool}/{label}"] = {"records": len(ids), "kept": min(cap, len(ids)),
                                     "dropped": max(0, len(ids) - cap)}
     return dropped, pairs
+
+
+def validation_cap(cap, validation_percent):
+    """The per-(tool, class) cap of validation: the train cap times the validation share."""
+    if validation_percent >= 100:
+        return cap
+    return cap * validation_percent // (100 - validation_percent)
 
 
 def _hash(group):
@@ -213,22 +226,30 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
     def split_of(dest, rec):
         return sides[split_group(rec, group_buckets)] if dest == "auto" else dest
 
-    # Pass 2: the keys of train and validation, and the training records of
-    # each (tool, class) pair as pass 3 will meet them (first of their key,
-    # not unflagged), for the cap.
+    # Pass 2: the keys of train and validation, and the records of each
+    # (tool, class) pair as pass 3 will meet them (first of their key in
+    # their split, not unflagged; in validation, not a key of train), for
+    # the caps.
     keys = {"train": set(), "validation": set()}
-    candidates = {}
+    candidates = {"train": {}, "validation": {}}
     for name, path in inputs:
         dest = destination(manifest.source(name), line)
         if dest == "auto":
             for rec in records.read_jsonl_gz(path):
                 side_ = sides[split_group(rec, group_buckets)]
-                if side_ == "train" and rec["dedup_key"] not in keys["train"] and not unflagged(rec):
+                if rec["dedup_key"] not in keys[side_] and not unflagged(rec):
                     tool = tool_of(rec)
                     if tool is not None:
-                        candidates.setdefault((tool, rec["label"]), []).append(rec["id"])
+                        candidates[side_].setdefault((tool, rec["label"]), []).append((rec["id"], rec["dedup_key"]))
                 keys[side_].add(rec["dedup_key"])
-    capped, pairs = cap_selection(candidates, tool_class_cap)
+    capped, pairs = cap_selection({p: [i for i, _ in c] for p, c in candidates["train"].items()}, tool_class_cap)
+    val_cap = validation_cap(tool_class_cap, validation_percent)
+    val_candidates = {}
+    for p, c in candidates["validation"].items():
+        ids = [i for i, k in c if k not in keys["train"]]
+        if ids:
+            val_candidates[p] = ids
+    val_capped, val_pairs = cap_selection(val_candidates, val_cap)
 
     # Pass 3, once per split: write, dropping overlaps.
     out = fresh_dir(work, "split")
@@ -244,6 +265,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         **missing,
         "shrike_core": windows.versions(),
         "tool_class_cap": {"cap": tool_class_cap, "pairs": pairs,
+                           "validation_cap": val_cap, "validation_pairs": val_pairs,
                            "uncapped": "records of sources without a tool in their id (every source but the "
                                        "attack-lab ones) are not capped"},
         "splits": {},
@@ -276,7 +298,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                         tool = tool_of(rec) or "(none)"
                         u[tool] = u.get(tool, 0) + 1
                         continue
-                    if split == "train" and rec["id"] in capped:
+                    if (split == "train" and rec["id"] in capped) or (split == "validation" and rec["id"] in val_capped):
                         rep["dropped_by_cap"] += 1
                         continue
                     counts = rep["sources"].setdefault(name, {})
@@ -291,7 +313,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         rep["windows"] = table.stats
         report["splits"][split] = rep
 
-    errors = check_files(manifest, out, line, tool_class_cap, group_buckets)
+    errors = check_files(manifest, out, line, tool_class_cap, group_buckets, val_cap)
     if errors:
         # No stage.json: later stages refuse this split.
         raise StageError("split check failed, split/stage.json not written:\n" + "\n".join(errors))
@@ -303,15 +325,16 @@ def check(manifest, work):
     """Errors in a finished split (its stage.json verified first); empty means spec 10.4 holds."""
     doc = read_stage(work, "split", manifest)
     rep = doc["report"]
-    return check_files(manifest, work / "split", rep["line"], rep.get("tool_class_cap", {}).get("cap"),
-                       rep.get("groups", {}).get("group_buckets", GROUP_BUCKETS))
+    cap = rep.get("tool_class_cap", {})
+    return check_files(manifest, work / "split", rep["line"], cap.get("cap"),
+                       rep.get("groups", {}).get("group_buckets", GROUP_BUCKETS), cap.get("validation_cap"))
 
 
-def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GROUP_BUCKETS):
+def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GROUP_BUCKETS, validation_cap_=None):
     """Errors in the split files of directory for model line `line`.
 
     With tool_class_cap, also that train holds at most that many records of
-    one (tool, class) pair. Train and validation never hold an attack
+    one (tool, class) pair; with validation_cap_, the same for validation. Train and validation never hold an attack
     request with no prefilter-flagged field.
     """
     errors = []
@@ -342,8 +365,9 @@ def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GR
             except StageError as e:
                 errors.append(f"{where}: {e}")
                 tool, group = None, rec["group"]
-            if split == "train" and tool is not None:
-                per_pair[(tool, rec["label"])] = per_pair.get((tool, rec["label"]), 0) + 1
+            if split != "test" and tool is not None:
+                k = (split, tool, rec["label"])
+                per_pair[k] = per_pair.get(k, 0) + 1
             if rec["dedup_key"] in keys[split]:
                 errors.append(f"{where}: duplicate of another {split} record")
             keys[split].add(rec["dedup_key"])
@@ -355,8 +379,8 @@ def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GR
         errors.append(f"validation: dedup key {k} also occurs in train")
     for g in sorted(groups["validation"] & groups["train"])[:20]:
         errors.append(f"group {g} is in both train and validation; groups are never split")
-    if tool_class_cap is not None:
-        for (tool, label), n in sorted(per_pair.items()):
-            if n > tool_class_cap:
-                errors.append(f"train: {n} records of tool {tool}, class {label}; the cap is {tool_class_cap}")
+    for (split, tool, label), n in sorted(per_pair.items()):
+        cap = tool_class_cap if split == "train" else validation_cap_
+        if cap is not None and n > cap:
+            errors.append(f"{split}: {n} records of tool {tool}, class {label}; the cap is {cap}")
     return errors

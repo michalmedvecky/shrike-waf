@@ -975,6 +975,61 @@ class AttackLabGroups(AttackLabBase):
         split.run(self.m, self.work, "public")
         self.assertEqual(first, {p.name: p.read_bytes() for p in (self.work / "split").glob("*.gz")})
 
+    def test_validation_cap(self):
+        self.assertEqual((split.validation_cap(1000, 10), split.validation_cap(1000, 0),
+                          split.validation_cap(1000, 100)), (111, 0, 1000))
+        rep = split.run(self.m, self.work, "public", 40, tool_class_cap=10)
+        self.assertEqual(split.check(self.m, self.work), [])
+        cap = rep["tool_class_cap"]
+        self.assertEqual(cap["validation_cap"], 6)  # 10 x 40 / 60
+        self.assertEqual(json.loads((self.work / "split" / "stage.json").read_text())["report"]["tool_class_cap"],
+                         cap)
+        validation = read(self.work / "split" / "validation.jsonl.gz")
+        lab = [r for r in validation if r["source"] == "attack-lab"]
+        per_pair = {}
+        for r in lab:
+            per_pair.setdefault(f"{split.tool_of(r)}/{r['label']}", []).append(r["id"])
+        self.assertTrue(any(v["dropped"] for v in cap["validation_pairs"].values()), cap["validation_pairs"])
+        self.assertEqual(rep["splits"]["validation"]["dropped_by_cap"],
+                         sum(v["dropped"] for v in cap["validation_pairs"].values()))
+        for pair, v in cap["validation_pairs"].items():
+            self.assertEqual(len(per_pair.get(pair, [])), v["kept"], pair)
+            self.assertLessEqual(v["kept"], 6)
+        # Every pair still reaches validation.
+        self.assertEqual(set(per_pair), {f"{t}/{c}" for t, c, _ in self.PAIRS})
+        # Kept: the lowest SHA-256 of their id, as for the train cap.
+        groups = {split.split_group(r) for r in lab}
+        extracted = read(self.work / "extract" / "attack-lab.jsonl.gz")
+        dropped = [r for r in extracted if split.split_group(r) in groups and r["id"] not in {x["id"] for x in lab}]
+        self.assertTrue(dropped)
+        h = lambda i: hashlib.sha256(i.encode()).hexdigest()  # noqa: E731
+        for r in dropped:
+            pair = f"{split.tool_of(r)}/{r['label']}"
+            self.assertGreater(h(r["id"]), max(h(i) for i in per_pair[pair]), r["id"])
+        # A test request equal to a capped validation record is still dropped from test.
+        d = dropped[0]
+        method, target, headers, body, state = records.request_parts(
+            next(r for r in read(self.work / "ingest" / "attack-lab.jsonl.gz") if r["id"] == d["id"]))
+        twin = records.request_record(id=f"attack-lab-test/{self.RUN}/sqlmap/twin", source="attack-lab-test",
+                                      licence="own", label=d["label"], group=f"{self.RUN}/mutillidae",
+                                      method=method, target=target,
+                                      headers=[(b"Host", b"mutillidae.lab.test")], body=body or b"",
+                                      body_state=state)
+        tests = read(self.work / "ingest" / "attack-lab-test.jsonl.gz")
+        self.add_ingest({"attack-lab-test": tests + [twin]})
+        extract.run(self.m, self.work)
+        self.assertIn(d["dedup_key"], {r["dedup_key"] for r in read(self.work / "extract" / "attack-lab-test.jsonl.gz")})
+        split.run(self.m, self.work, "public", 40, tool_class_cap=10)
+        test = read(self.work / "split" / "test.jsonl.gz")
+        self.assertNotIn(f"attack-lab-test/{self.RUN}/sqlmap/twin", {r["id"] for r in test})
+        self.assertNotIn(d["dedup_key"], {r["dedup_key"] for r in test})
+        # check catches a validation over its cap.
+        doc = json.loads((self.work / "split" / "stage.json").read_text())
+        doc["report"]["tool_class_cap"]["validation_cap"] = 1
+        stage.write_stage(self.work, "split", self.m, doc["inputs"], doc["report"])
+        self.assertTrue(any(e.startswith("validation: ") and "the cap is 1" in e
+                            for e in split.check(self.m, self.work)))
+
     def test_check_catches_a_bucket_on_both_sides(self):
         split.run(self.m, self.work, "public")
         train = read(self.work / "split" / "train.jsonl.gz")
