@@ -71,9 +71,8 @@ questions for team 2.
 - **Licences.** Recording the requests a tool sends at runtime is our own
   data (decision 0006 rule 4), licence `own`. The product owner allowed
   training on the recordings of commix, XSStrike, SSTImap and ghauri on
-  2026-12-11, sqlmap evaluation only. nikto (GPL-2.0) was not part of that
-  decision; its windows stay out of training (`PENDING_TOOLS`) until it is
-  made. The tools and payload lists are pinned in
+  2026-12-11, sqlmap evaluation only, and of nikto (GPL-2.0) on
+  2026-12-12; nikto's own data files are not copied. The tools and payload lists are pinned in
   `labs/attack/tools/Dockerfile` and in the manifest `generators`.
 
 ## Manifest sources
@@ -84,7 +83,7 @@ reads (`runs`):
 
 | Source | kind | split | public_model | targets |
 | --- | --- | --- | --- | --- |
-| `attack-lab` | attack | auto | true | DVWA, Juice Shop, WebGoat, sink (training tools only; nikto pending) |
+| `attack-lab` | attack | auto | true | DVWA, Juice Shop, WebGoat, sink (training tools only) |
 | `attack-lab-test` | attack | test | false | Mutillidae II, sink-test (all tools) |
 | `attack-lab-benign` | benign | auto | true | the training targets |
 | `attack-lab-benign-test` | benign | test | false | the held-out targets |
@@ -107,7 +106,7 @@ Decided by the team-2 and team-5 leads on #107:
    the record ids carry the tool, `<source>/<run>/<tool>/<event>`).
    Rebalancing the driver for SSTI and XXE: #108.
 4. **Rule 4:** decided by the product owner on 2026-12-11 (decision 0006),
-   except nikto, which is pending.
+   and for nikto on 2026-12-12.
 5. **Response status:** events carry none, so a 5xx burst cannot be
    attributed: #109 (team 1).
 

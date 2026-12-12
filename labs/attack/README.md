@@ -196,8 +196,8 @@ Held-out tools never reach `attack-lab`, whatever target they ran
 against: the adapter drops them (`HELD_OUT_TOOLS`), so the rule does not
 depend on the driver. The product owner allowed training on the recordings
 of commix, XSStrike, SSTImap and ghauri on 2026-12-11 (decision 0006 rule 4;
-sqlmap evaluation only). nikto was not part of that decision, so the adapter
-keeps its windows out of `attack-lab` (`PENDING_TOOLS`) until it is made.
+sqlmap evaluation only), and of nikto on 2026-12-12; nikto's own data files
+are not copied.
 See [training/data/README.md](../../training/data/README.md).
 
 The two sink instances share every path, and Host is not a feature, so
