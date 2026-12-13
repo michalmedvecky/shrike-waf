@@ -153,10 +153,36 @@ same `pip install` of the lock file), with `shrike_core` built there from
     group, chosen by a hash of the group name (10% of the hash range goes
     to validation, `VALIDATION_PERCENT`, fixed until calibration shows it
     should change), so a group is never divided;
-  - every class found in two or more groups gets at least one validation
-    group: if the hash gave it none, its group with the lowest hash moves
-    to validation (`moved_to_validation` in the report); a class with one
-    group stays in train and is listed as `classes_without_validation`;
+  - an attack-lab attack record is grouped for the split not by its own group
+    (`<run>/<target>`, which gave one recording four training groups and
+    put whole tools and classes on one side, issue #117) but by
+    `<source>/<tool>/<class>/b<bucket>`, the bucket being the SHA-256 of its
+    deduplication key modulo `GROUP_BUCKETS` (20). Equal requests share a
+    bucket, so a tool that repeats its probes every round keeps validation
+    records the overlap rule would otherwise drop. The target hold-out is
+    by source and unchanged. Validation within a training tool is
+    optimistic: its requests resemble each other beyond what deduplication
+    folds (the same payload on another parameter, short random values get
+    other keys). `calibrate` fits thresholds on benign validation only, so
+    attack near duplicates do not move them, but validation loss on
+    attacks is optimistic and must not drive early stopping or model
+    selection (`train`) until near duplicates are grouped; unseen tools
+    and applications are measured on test. Benign attack-lab records (the
+    baseline, `attack-lab-benign`) keep their `<run>/<target>` group, so
+    the benign calibration set does not get near duplicates of training
+    pages. The record's own group is kept for later stages; `groups` in
+    the report names the key and the bucket count;
+  - every class, and every (tool, class) of attack-lab attack records,
+    found in two or more groups gets at least one validation group and
+    keeps a train group: if the hash gave it no validation group, its
+    group with the lowest hash moves to validation, and if none is left in
+    train, its validation group with the highest hash moves back
+    (`moved_to_validation` and `moved_to_train` in the report). Unflagged
+    attack requests count for no class or pair. `classes_without_validation`,
+    `tool_classes_without_validation` and `tool_classes_without_train` list
+    what the written files leave without a side: a class or pair with one
+    group, or whose records were all dropped as overlap, duplicates or by a
+    cap;
   - the public model line (default `--line public`) takes train and
     validation only from sources with `public_model: true` (spec 10.5.6);
   - a record whose deduplication key occurs in train is dropped from
@@ -168,7 +194,10 @@ same `pip install` of the lock file), with `shrike_core` built there from
     inside a tool's window) is neither benign nor attack: it is left out of
     train and validation and counted per source and tool
     (`unflagged_attack_requests`); test keeps it, and `evaluate` reports it
-    on its own (issue #110). On real data this rule drops nothing: prefilter
+    on its own (issue #110). In train and validation it claims no dedup
+    key, so a benign copy of the same request (the baseline's `GET /`
+    beside a scanner's neutral probe) is still written in either split;
+    its key still blocks test. On real data this rule drops nothing: prefilter
     version 1 flags every path (it holds `/`), so every recorded request has
     a flagged field (0 of 48,942 attack-lab records in run
     `20261211T115127Z`). It is not the defence against label noise inside a
@@ -179,14 +208,18 @@ same `pip install` of the lock file), with `shrike_core` built there from
     cannot dominate a class (issue #110). The tool comes from the id of the
     attack-lab records (`<source>/<run>/<tool>/<event>`); other sources have
     no tool and are not capped. `tool_class_cap` in the report holds the cap
-    and, per pair, the records kept and dropped; validation and test are
-    never capped;
-  - the dedup keys of train records that the cap or the unflagged rule
-    drops still count as train keys: their duplicates are dropped from
-    validation and test, although the records themselves are not trained
-    on. This is the safe direction for leakage, and it means
-    `dropped_overlap` of validation and test also counts records that only
-    overlap with records capped or dropped from train;
+    and, per pair, the records kept and dropped. Validation keeps at most
+    the train cap times the validation share per pair (`validation_cap`,
+    1,000 x 10 / 90 = 111 by default; `validation_pairs` in the report), in
+    the same hash order, so a high-volume tool cannot dominate the classes
+    the thresholds are calibrated on; test is never capped;
+  - the dedup keys of train and validation records that a cap drops still
+    count as train or validation keys, and those of unflagged records
+    block test: their duplicates are dropped from validation and test
+    (unflagged: test only), although the records themselves are not used.
+    This is the safe direction for leakage, and it means `dropped_overlap`
+    of validation and test also counts records that only overlap with
+    records capped or dropped;
 
   - every split gets its own token table, written again with
     `shrike_core.tokens`; `split` refuses to start when the module's
