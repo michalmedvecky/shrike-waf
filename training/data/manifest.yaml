@@ -258,8 +258,8 @@ sources:
   # authors claim that output is covered (sqlmap). Responses are discarded
   # and the recordings are never distributed. The product owner allowed
   # training on the recordings of commix, XSStrike, SSTImap and ghauri on
-  # 2026-12-11 (sqlmap evaluation only); nikto is still a PROPOSAL and is kept
-  # out of training until decided (adapters.PENDING_TOOLS).
+  # 2026-12-11 (sqlmap evaluation only) and of nikto on 2026-12-12; nikto's
+  # own data files are not copied.
   #
   # Held out by target application (lead decision on #107), so a test target
   # is never trained on: DVWA, Juice Shop, WebGoat and the generated sink feed
@@ -275,8 +275,8 @@ sources:
       Attack requests the pinned training tools send against the training
       targets (DVWA, Juice Shop, WebGoat and the generated sink), recorded
       through shriked. Labelled per request by the ground truth (tool,
-      class, target, host). nikto's requests are recorded but not read here
-      until the product owner decides on them (decision 0006 rule 4).
+      class, target, host). nikto's requests count since the product
+      owner's decision of 2026-12-12 (decision 0006 rule 4).
     kind: attack
     origin: local
     pin: null
@@ -361,10 +361,9 @@ sources:
         may train on the recordings of commix, XSStrike and ghauri (MIT, but
         its payload templates in ghauri/common/payloads.py follow sqlmap's
         placeholders and boolean and time-based templates without being
-        verbatim copies), and of SSTImap, which is not run. nikto (GPL-2.0)
-        was not part of that decision: PROPOSAL, and the adapter keeps its
-        windows out of this source until the product owner answers
-        (adapters.PENDING_TOOLS). nuclei runs only the DAST templates in
+        verbatim copies), and of SSTImap, which is not run; on 2026-12-12
+        the same for nikto (GPL-2.0), whose own data files are not copied.
+        nuclei runs only the DAST templates in
         dast/vulnerabilities/{cmdi,lfi,sqli,ssti,xss,xxe}, traced through
         their references at the pin, and leaves out
         ssti/reflection-ssti.yaml (ZAP's SstiScanRule delimiters) and

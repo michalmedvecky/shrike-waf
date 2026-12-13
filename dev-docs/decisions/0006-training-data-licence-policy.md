@@ -3,7 +3,8 @@
 Status: partly decided (proposed 2026-12-03, X6). Licensing and data
 handling are the product owner's decisions. The product owner decided on
 2026-12-07 that live traffic may calibrate the public model's thresholds
-(rule 6) and on 2026-12-11 on tool recordings under rule 4 (Consequences);
+(rule 6), and on 2026-12-11 and 2026-12-12 on tool recordings under rule
+4 (Consequences);
 the rest of this record states what the data manifest assumes until the
 product owner accepts or changes it.
 
@@ -38,10 +39,10 @@ review procedure in `training/data/README.md` spells them out.
    list in SecLists (`command-injection-commix.txt`), sqlmap's payload files
    (directly or via SecLists' `sqlmap-risk-classified/`) and the dotdotpwn
    list in PayloadsAllTheThings are excluded, while lab recordings of
-   commix, XSStrike, SSTImap and ghauri are ours (the product owner's
-   decision of 2026-12-11). The exception is a tool whose
-   authors claim that their output is covered (sqlmap): its recordings are
-   evaluation only.
+   commix, XSStrike, SSTImap and ghauri (the product owner's decision of
+   2026-12-11) and of nikto (2026-12-12) are ours. The exception is a tool
+   whose authors claim that their output is covered (sqlmap): its
+   recordings are evaluation only.
 5. Derived sources inherit the restrictions of their inputs: a source that
    may train the public model draws only on sources that may train it, so
    no live, eval-only or excluded content reaches the public model through
@@ -84,9 +85,12 @@ review procedure in `training/data/README.md` spells them out.
   targets (`attack-lab`); SSTImap is not run yet, and if it is added it is
   a held-out SSTI tool until the hold-out table says otherwise. nuclei's
   XXE template, which cites w3af (GPL-2.0), is kept as a short generic
-  probe under rule 4. nikto (GPL-2.0) was not part of that decision: its
-  recordings are kept out of training (the adapter treats nikto as pending)
-  until the product owner answers, a PROPOSAL. nuclei's tag runs over
+  probe under rule 4. The product owner decided on 2026-12-12 that rule 4
+  applies to nikto (GPL-2.0) too: the model may train on recordings of the
+  requests nikto sends at runtime; nikto's own data files (its plugin and
+  test databases) are not copied into the dataset. How the teams carry
+  this out (nikto is not a held-out tool; the cap per (tool, class)) is in
+  dev-docs/attack-lab/README.md. nuclei's tag runs over
   `http/` use templates whose origins were not traced, so they are
   evaluation only until reviewed.
 - Changing the retention in rule 8 is a one-line manifest change.
