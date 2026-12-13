@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -1148,7 +1149,26 @@ class HardNegatives(Base):
         self.assertGreater(rep["written"], 1000)
         kinds = {f["kind"] for r in read(self.work / "extract" / "hard-negatives.jsonl.gz") for f in r["fields"]
                  if f["windows"][1]}
-        self.assertTrue({"body_raw", "cookie", "header", "query"} <= kinds, kinds)
+        self.assertTrue({"body_raw", "cookie", "header", "query", "form", "json"} <= kinds, kinds)
+
+    def test_identifiers_never_hold_a_canary(self):
+        # Issue #125: the family teaches slash-separated identifiers as values; evaluate's canaries
+        # (real tz database names) must stay unseen, so no generated value may be one.
+        import random
+
+        from shrike_training import canaries, hardneg
+
+        names = set(canaries.timezones())
+        self.assertIn("America/Mexico_City", names)
+        self.assertGreater(len(names), 400)
+        values = [hardneg.identifier(random.Random(i)) for i in range(20_000)]
+        self.assertEqual(names & set(values), set())
+        self.assertTrue(all("/" in v and ".." not in v and not v.startswith("/") for v in values))
+        for i in range(hardneg.COUNTS["identifiers"]):
+            _method, target, headers, body, _state = hardneg.identifiers(i)
+            blob = urllib.parse.unquote(" ".join([target, body.decode()] + [v for _k, v in headers]))
+            for name in names:
+                self.assertNotIn(name, blob, i)
 
 
 class Units(unittest.TestCase):

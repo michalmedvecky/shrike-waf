@@ -105,6 +105,27 @@ class Tiny(unittest.TestCase):
         self.assertIn("# Evaluation report", (self.work / "evaluate" / "report.md").read_text())
         results = {g["gate"]: g["result"] for g in rep["gates"]}
         self.assertEqual(results["Regression against the previous released model"], "not applicable")
+        # Benign canaries (issue #125): every tz name in every place, reported, never a gate.
+        from shrike_training import canaries
+
+        c = rep["sets"]["benign_canaries"]
+        self.assertEqual(c["values"], len(canaries.timezones()))
+        self.assertEqual(c["requests"], c["values"] * len(canaries.PLACES))
+        self.assertEqual(sum(v["requests"] for v in c["per_place"].values()), c["requests"])
+        measured = [v for v in c["per_place"].values() if v["measured"]]
+        self.assertEqual(sum(v["requests"] for v in measured), c["measured_requests"])
+        self.assertEqual(sum(v["blocked"] for v in measured), c["blocked"])
+        for v in c["per_place"].values():
+            # A place whose baseline is detected or blocked measures nothing about the value.
+            self.assertEqual(v["measured"], not (v["baseline_blocked"] or v["baseline_detected"]))
+            self.assertEqual(v["blocked"] is None, not v["measured"])
+        self.assertLessEqual(c["blocked"], c["detected"])  # detect <= block
+        self.assertLessEqual(len(c["blocked_values"]), c["blocked"])
+        self.assertEqual(any(w.startswith("Benign canaries not measured") for w in rep["weaknesses"]),
+                         c["measured_requests"] < c["requests"])
+        self.assertNotIn("canar", " ".join(g["gate"].lower() for g in rep["gates"]))
+        self.assertIn("## Benign canaries", (self.work / "evaluate" / "report.md").read_text())
+        self.assertEqual(any(w.startswith("Benign canaries") for w in rep["weaknesses"]), c["blocked"] > 0)
 
     def test_bundle_passes_every_check_and_is_canonical(self):
         b = self.bundle_bytes()

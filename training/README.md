@@ -353,11 +353,15 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
 ### The hard negatives
 
 `hard-negatives` (split `auto`) is generated, not read from RAW
-(`shrike_training/hardneg.py`, generator version 1, one fixed seed): 4,500
-benign requests in three families, `webdav` (WebDAV, CalDAV and CardDAV
+(`shrike_training/hardneg.py`, generator version 2, one fixed seed): 6,000
+benign requests in four families, `webdav` (WebDAV, CalDAV and CardDAV
 methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
-documents) and `tokens` (opaque values in cookies, bearer and CSRF
-headers, query and form fields; `text/plain` and octet-stream bodies).
+documents), `tokens` (opaque values in cookies, bearer and CSRF
+headers, query and form fields; `text/plain` and octet-stream bodies) and
+`identifiers` (slash-separated identifiers as values: zone-style
+`Area/Place_Name` names with invented places, media types,
+`owner/repository` names, relative file paths and settings keys; issue
+#125).
 Groups are 25 consecutive requests of one family. No document has a
 DOCTYPE, an entity or an external reference. The families came from the
 false positives of model 0.1.0 on Nextcloud, so Nextcloud is a development
@@ -630,7 +634,16 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   test data of the size the spec requires. For information, never
   a gate: the same numbers on validation attacks and on validation attacks
   under the evasion transforms (the "validation proxy"; optimistic, because
-  validation shares payload families with training). The report states
+  validation shares payload families with training). Also never a gate:
+  the benign canaries (`canaries.py`, issue #125), every time zone name of
+  the tz database (`canary-timezones.txt`) in a form field, a query
+  parameter and a JSON body, with the blocked values listed and a known
+  weakness when any is blocked, so a false positive on that class of
+  values shows in every report whatever the test set holds. Each place
+  has a baseline request with the value `UTC` (cleared by the prefilter);
+  when the baseline is already detected or blocked, that place is reported
+  as not measured. The hard negatives never contain a canary (a test
+  checks it). The report states
   every gap in plain words; the model card repeats them.
 - **`bundle`** (`bundle.py`, `bundlecheck.py`). Writes `manifest.json`
   (C6 JSON form), `model.onnx`, `vectors.jsonl` and `MODEL_CARD.md` into a
