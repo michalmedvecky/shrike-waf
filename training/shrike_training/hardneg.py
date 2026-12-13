@@ -23,8 +23,9 @@ templates and a seeded generator, never from captured traffic:
   `owner/repository` names, relative file paths and settings keys, in
   form fields, query parameters, JSON bodies, cookies and headers. Model
   0.3.0 scored such values as nikto's discovery probes (`/8ZoqTpgg.tcl`,
-  `/Web_Store/web_store.cgi`): 64 of 483 tz database names were blocked
-  as form values, `America/Mexico_City` among them. The place names are
+  `/Web_Store/web_store.cgi`): through the engine at 0.3.0's medium
+  thresholds, 67 of 483 tz database names are blocked in a form field,
+  query parameter or JSON body, `America/Mexico_City` among them. The place names are
   invented, so no real tz name is trained and evaluate's canaries
   (`canaries.py`) stay unseen; a test checks it.
 
@@ -366,6 +367,7 @@ MEDIA_TYPES = ("application/json", "application/pdf", "application/zip", "applic
                "audio/mpeg", "video/mp4", "font/woff2", "multipart/form-data")
 TOP_FOLDERS = ("Documents", "Photos", "Music", "Shared", "Projects", "Templates", "Downloads", "Notes", "Archive",
                "Work", "Private", "Public")
+OWNERS = tuple(u for u in USERS if "." not in u)
 IDENTIFIER_NAMES = ("timezone", "tz", "zone", "type", "mimetype", "format", "repo", "repository", "path", "folder",
                     "file", "key", "setting", "view", "sort", "category", "source", "target", "dir", "location")
 
@@ -399,7 +401,8 @@ def identifier(rng):
         return rng.choice(MEDIA_TYPES)
     if kind == 3:
         project = rng.choice(("_", "-", "")).join(_title(rng) for _ in range(rng.randrange(1, 4)))
-        return f"{rng.choice(USERS)}/{project if rng.random() < 0.5 else project.lower()}"
+        # Forge logins have no dots: `j.smith/team` would look like a host and path (SSRF, redirects).
+        return f"{rng.choice(OWNERS)}/{project if rng.random() < 0.5 else project.lower()}"
     if kind == 4:
         parts = [rng.choice(TOP_FOLDERS)] + [_title(rng) for _ in range(rng.randrange(0, 3))]
         name = rng.choice(("_", "-", " ")).join(_title(rng) for _ in range(rng.randrange(1, 4)))

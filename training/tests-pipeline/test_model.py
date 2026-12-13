@@ -125,7 +125,21 @@ class Tiny(unittest.TestCase):
                          c["measured_requests"] < c["requests"])
         self.assertNotIn("canar", " ".join(g["gate"].lower() for g in rep["gates"]))
         self.assertIn("## Benign canaries", (self.work / "evaluate" / "report.md").read_text())
-        self.assertEqual(any(w.startswith("Benign canaries") for w in rep["weaknesses"]), c["blocked"] > 0)
+        self.assertEqual(any(w.startswith("Benign canaries:") for w in rep["weaknesses"]), c["blocked"] > 0)
+
+    def test_no_training_or_validation_record_holds_a_canary(self):
+        # Issue #125: the canaries measure only while no train or validation value holds one.
+        from shrike_training import canaries
+
+        names = [n.encode() for n in canaries.timezones()]
+        files = [self.work / "split" / "train.jsonl.gz", self.work / "split" / "validation.jsonl.gz",
+                 self.work / "augment" / "train.jsonl.gz"]
+        for path in files:
+            for rec in records.read_jsonl_gz(path):
+                for f in rec["fields"]:
+                    value = records.get_bytes(f, "decoded")
+                    if b"/" in value:
+                        self.assertFalse([n for n in names if n in value], (path.name, rec["id"]))
 
     def test_bundle_passes_every_check_and_is_canonical(self):
         b = self.bundle_bytes()

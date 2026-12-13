@@ -1,8 +1,10 @@
 """Benign canaries: fixed benign values that `evaluate` scores in every run (issue #125).
 
 Model 0.3.0 blocked the Nextcloud form value `America/Mexico_City` in all
-402 test requests that carried it, and 64 of the 483 time zone names of
-the tz database as form values, because nikto's discovery probes
+402 test requests that carried it. Through the engine at its medium
+thresholds it blocks 67 of the 483 time zone names of the tz database in
+at least one place (150 of the 1,449 canary requests), because nikto's
+discovery probes
 (`/8ZoqTpgg.tcl`, `/Web_Store/web_store.cgi`) trained it to read
 slash-separated mixed-case identifiers as attacks. No gate measured it:
 the benign test set held one of those names. The canaries make such a
@@ -24,7 +26,10 @@ the baseline itself is blocked or detected (0.3.0 blocks the path
 `/settings`), the canaries of that place say nothing about the value and
 are reported as not measured, never as passing.
 
-The canaries are never training data. The hard-negative family
+The canaries are never training data. The `identifiers` family is built
+for the same shape (`Area/Place` with invented places), so a canary score
+of 0 shows that invented places transfer to real ones, not that every
+slash-separated identifier is solved. The hard-negative family
 `identifiers` (hardneg.py) generates zone-style names with invented
 places, and a test checks that none is a canary.
 """
