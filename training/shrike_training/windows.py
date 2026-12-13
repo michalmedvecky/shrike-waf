@@ -1,6 +1,7 @@
 """Token windows of fields (spec 9.1 steps 2 and 4, contract C6), stored compactly.
 
-Every token sequence comes from `shrike_core.tokens(kind, decoded)`: the
+Every token sequence comes from `shrike_core.tokens(kind, decoded,
+prefilter_version)`: the
 Rust prefilter, windowing and token layout the engine runs, through the
 bindings. Nothing here cuts, pads or filters a value; this module only
 stores what `shrike_core` returns and finds it again (spec 10.1).
@@ -38,9 +39,32 @@ if array.array("H").itemsize != 2:
     raise ImportError("array('H') is not 16 bits on this platform; the token table format needs it")
 
 
-def versions():
+def prefilter_version(version=None):
+    """The prefilter version a run uses: `version`, or shrike_core's newest (contract C6).
+
+    `extract` chooses it (`--prefilter-version`); every later stage reads it
+    from the stage report before it (`recorded_prefilter_version`), so one
+    run never mixes two versions, and runs of version 1 and 2 can be built
+    side by side from the same data and compared.
+    """
+    if version is None:
+        return shrike_core.PREFILTER_VERSION
+    if version not in shrike_core.PREFILTER_VERSIONS:
+        raise StageError(f"prefilter version {version} is not supported; shrike_core supports "
+                         f"{', '.join(map(str, shrike_core.PREFILTER_VERSIONS))}")
+    return version
+
+
+def recorded_prefilter_version(doc):
+    """The prefilter version a stage report's `shrike_core` records."""
+    recorded = doc["report"].get("shrike_core") or {}
+    return prefilter_version(recorded.get("prefilter_version"))
+
+
+def versions(prefilter=None):
     """What the token rows depend on; recorded in each stage report as `shrike_core`.
 
+    `prefilter` is the run's prefilter version (default: the newest).
     Besides the versions and constants, the hash of the module file itself:
     a behaviour change that forgot to raise a version still shows up as
     another module.
@@ -48,7 +72,7 @@ def versions():
     s = shrike_core
     return {
         "normaliser_version": s.NORMALISER_VERSION,
-        "prefilter_version": s.PREFILTER_VERSION,
+        "prefilter_version": prefilter_version(prefilter),
         "window": {"bytes": s.WINDOW_BYTES, "stride": s.WINDOW_STRIDE, "max_per_field": s.MAX_WINDOWS_PER_FIELD,
                    "head": s.WINDOW_HEAD, "tail": s.WINDOW_TAIL},
         "tokens": {"sequence_length": s.SEQUENCE_LENGTH, "vocabulary_size": s.VOCABULARY_SIZE,
@@ -66,7 +90,7 @@ def check_versions(doc, stage):
     token layout, or module build would mix two inputs in one data set.
     """
     recorded = doc["report"].get("shrike_core")
-    current = versions()
+    current = versions(recorded_prefilter_version(doc))
     if recorded != current:
         what = _brief(recorded) + ", this module is " + _brief(current)
         if recorded and {k: v for k, v in recorded.items() if k != "module_sha256"} == \
@@ -97,8 +121,9 @@ class TokenTable:
     included, needs about 0.9 GB while it is written.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, prefilter):
         self.path = path
+        self.prefilter = prefilter_version(prefilter)
         self._raw = open(path, "wb")
         self._gz = gzip.GzipFile(fileobj=self._raw, mode="wb", mtime=0, filename="", compresslevel=_COMPRESSLEVEL)
         self._index = {}
@@ -124,7 +149,7 @@ class TokenTable:
         key = int.from_bytes(hashlib.blake2b(kind.encode() + b"\0" + decoded, digest_size=16).digest(), "little")
         ref = self._index.get(key)
         if ref is None:
-            seqs = shrike_core.tokens(kind, decoded)
+            seqs = shrike_core.tokens(kind, decoded, self.prefilter)
             ref = (self.rows << 8 | len(seqs)) if seqs else 0
             if seqs:
                 a = array.array("H")

@@ -1,0 +1,12 @@
+{
+ "name": "prefilter2-segments",
+ "description": "plain segments with every byte of the segment set",
+ "prefilter_version": 2,
+ "kind": "path",
+ "value": "/ocs/v2.php/cloud/ABCXYZabcxyz0123456789_-.,@",
+ "length": 45,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

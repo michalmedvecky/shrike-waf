@@ -235,7 +235,8 @@ class Tiny(unittest.TestCase):
         vectors = (self.work / "export" / "vectors.jsonl").read_bytes()
         parsed = bundlecheck.parse_vectors(vectors)
         recs = [json.loads(line) for line in vectors.splitlines()]
-        self.assertEqual(export.coverage_errors(recs, list(shrike_core.LOCATION_KINDS)), [])
+        kinds = list(shrike_core.LOCATION_KINDS)
+        self.assertEqual(export.coverage_errors(recs, kinds, shrike_core.PREFILTER_VERSION), [])
         model = (self.work / "export" / "model.onnx").read_bytes()
         self.assertLessEqual(bundlecheck.golden(model, parsed), 1e-4)
         # Expected probabilities are ONNX Runtime's on one window per call.

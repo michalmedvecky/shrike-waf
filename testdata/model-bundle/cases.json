@@ -19,6 +19,10 @@
   "code": "bundle.golden",
   "description": "one probability 0.03 off"
  },
+ "golden-prefilter-1-path": {
+  "code": "bundle.golden",
+  "description": "prefilter version 1 with the golden vectors of valid/prefilter-2.swm: version 1 scores the plain path"
+ },
  "golden-window-count": {
   "code": "bundle.golden",
   "description": "a record with one window too few"
@@ -269,7 +273,7 @@
  },
  "prefilter-version": {
   "code": "bundle.prefilter_version",
-  "description": "a newer prefilter version"
+  "description": "a prefilter version the engine does not support"
  },
  "size-model-card": {
   "code": "bundle.size",

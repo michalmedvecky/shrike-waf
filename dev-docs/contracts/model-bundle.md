@@ -7,6 +7,21 @@ windowing in `shrike-core`, issue #88), team 3 (artifact upload and the
 bundle, C9). The consumer leads approved it with changes on PR #91; those
 changes are in this version ([Decisions from the review](#decisions-from-the-review)).
 
+**Revision (issue #114, PR #128): prefilter version 2.** A second
+prefilter version also clears plain request paths, and the engine supports
+a set of prefilter versions, applying the one each bundle records, instead
+of exactly one. Bundles of version 1 (every bundle released so far) keep
+loading and keep being scored with version 1. The revision touches B6,
+[Prefilter version](#prefilter-version), the manifest's `prefilter_version`
+row, load checks 8 and 16, and
+[Versioning and compatibility](#versioning-and-compatibility); it is
+carried by `prefilter_version`, not `format`. With it, C8
+([metrics.md](metrics.md)) adds the label `prefilter_version` to
+`shrike_ml_model_info` (spec 9.6 gains it with the next spec update).
+**Approved** on 2026-12-13:
+the product owner's decision is recorded on PR #128, and the lead of teams
+2, 3 and 5 approved this contract change there; team 1 proposed it.
+
 Spec sections 9.1 to 9.4 are the source. This page fixes the bytes of a
 bundle, what the `bundle` stage of the training pipeline (W11, spec 10.2)
 writes, and exactly what the engine checks when it builds an instance from
@@ -35,7 +50,7 @@ W12 as written.
 | B3 | Location class = location kind id, token `256 + id`; classes 14 and 15 reserved for future kinds; a 17th kind is a format change. A new kind with an id of at most 15 does not change the bundle format. | [Tokens](#tokens) |
 | B4 | Every window is exactly 257 tokens: the class token, the bytes, then padding on the right. | [Tokens](#tokens) |
 | B5 | Windows start every 192 bytes; the last one may be shorter than 256; "first 4 and last 4" counts windows. | [Windowing](#windowing) |
-| B6 | `PREFILTER_VERSION` 1 is the spec 9.1 rule on decoded bytes, nothing more. | [Prefilter version](#prefilter-version) |
+| B6 | Prefilter version 1 is the spec 9.1 rule on decoded bytes, nothing more. Version 2 adds plain request paths (issue #114). The engine supports both and applies the bundle's. | [Prefilter version](#prefilter-version) |
 | B7 | Model I/O: one input `tokens` (int64, `[batch, 257]`), one output `probabilities` (float32, `[batch, 8]`), one opset from 17 to 21, default domain only, no external data; the protobuf is checked before ONNX Runtime sees it. | [The model](#the-model-modelonnx) |
 | B8 | A golden vector is one field (kind and decoded value) with the expected probabilities of each of its windows; the tolerance is absolute, per class, per window; at least 200 vectors have windows. | [Golden vectors](#golden-vectors-vectorsjsonl) |
 | B9 | Golden vector values never come from live traffic, in either model line. Confirmed by the product owner on 2026-12-10. | [Golden vectors](#golden-vectors-vectorsjsonl) |
@@ -43,7 +58,17 @@ W12 as written.
 | B11 | The engine does not check the evaluation metrics or the release gates; the release process does (W13). `gates_passed` is a label of `shrike_ml_model_info`. | [What the engine checks](#what-the-engine-checks-on-build) |
 | B12 | Stable error codes in the `ConfigError` message. | [Error codes](#error-codes) |
 
-**Divergences from the spec: none.**
+**Divergences from the spec** (from prefilter version 2, issue #114; to be
+applied to the spec with the next spec update, which goes to the product
+owner):
+
+- Spec 9.1 step 2 defines one prefilter rule. Version 2 also clears a
+  `path` field whose segments are all plain ([Prefilter
+  version](#prefilter-version)).
+- Spec 9.3 says the bundle's prefilter version must equal the engine's. The
+  engine instead supports a set of versions and applies the bundle's one
+  (step 8), so a daemon that adds a prefilter version does not make
+  released bundles unloadable.
 
 **Changes to other contracts and the spec made with this one:** C8
 ([metrics.md](metrics.md)) adds the label `gates_passed` to
@@ -234,24 +259,31 @@ The per-request budget `max_windows` (spec 9.1, engine config) is applied
 by the engine after this; it is not part of the bundle.
 
 The implementation is in `shrike-core`, with no second copy anywhere:
-`prefilter_clears`, `windows` and `Window::tokens`. The engine runs them
+`Prefilter::clears`, `windows` and `Window::tokens`. The engine runs them
 with the score cache between the prefilter and the windowing (spec 9.1
 step 3). The Python bindings expose them for the training pipeline as one
-call, `tokens(kind, value)`, that runs all three steps (spec 10.1, issue
-#88).
+call, `tokens(kind, value, prefilter_version)`, that runs all three steps
+(spec 10.1, issue #88).
 
 ## Prefilter version
 
 (B6)
 
-`PREFILTER_VERSION` is an integer constant in `shrike-core`, next to
-`NORMALISER_VERSION`, and exposed by the Python bindings. It is raised on any
-change to which fields the prefilter clears. A bundle records the version
-its training data was prefiltered with, and the engine refuses a bundle
-whose version differs from its own (spec 9.3).
+A prefilter version is an integer. `shrike-core` has one `Prefilter` value
+per supported version (`Prefilter::ALL`), and `PREFILTER_VERSION`, the
+newest one, which new training data is prefiltered with; the Python
+bindings expose both (`PREFILTER_VERSIONS`, `PREFILTER_VERSION`). A new
+version is added for any change to which fields the prefilter clears; an
+existing version never changes. A bundle records the version its training
+data was prefiltered with, and the engine scores traffic with exactly that
+version (step 8). It refuses a bundle whose version it does not support
+(spec 9.3).
 
-**Version 1** is spec 9.1 step 2, applied to a field's decoded bytes `v`:
-the field is cleared, and not scored, if and only if
+Every version clears at least what version 1 clears, and applies to a
+field's kind and decoded bytes `v` only (never its name).
+
+**Version 1** is spec 9.1 step 2. The field is cleared, and not scored, if
+and only if
 
 - `v` is empty, or
 - `v` is at most 256 bytes long, every byte of `v` is an ASCII letter
@@ -261,6 +293,65 @@ the field is cleared, and not scored, if and only if
 The rule does not look at the kind or the name. "Values with whitespace are
 always scored" follows from the byte set, which has no whitespace. Bytes at
 or above 0x80 are never in the set.
+
+**Version 2** (issue #114) is version 1 for every kind, and in addition
+clears a field of kind `path` whose decoded value is a **plain path**:
+
+- `v` is at most 256 bytes long and starts with `/`;
+- the parts of `v` after the first byte, split at every `/`, are the
+  segments. Every segment but the last is non-empty (the last is empty
+  when `v` ends with `/`, as in `/` or `/apps/files/`);
+- every byte of every segment is an ASCII letter, an ASCII digit or one of
+  `_ - . , @` (version 1's set **without `:`**);
+- no segment starts or ends with `.`, and no segment contains `..` or
+  `@@` (`@@version`, an SQL server variable, is an error-based injection
+  fingerprint).
+
+So a path is scored if it has a dot segment (`/a/../b`, `/a/./b`), a hidden
+file or trailing dot (`/.env`, `/index.php.`), an empty segment (`//a`,
+`/a//b`), an escape the normaliser left (`%`, C5 "Residuals"), a byte at or
+above 0x80 (overlong UTF-8 such as `C0 AE`), a control byte, whitespace, a
+backslash, a colon (`/c:/windows`, `/https://...`), `@@` or any other
+metacharacter, or more than 256 bytes. Absolute-form and asterisk-form
+targets (C5 G5) are never plain. Values of every other kind, also those
+that look like paths, are handled as in version 1.
+
+Every version reads the **decoded** bytes (C5), never the raw target:
+`/a%2fb` and `/a%252fb` decode to `/a/b` and are two plain segments, while
+a backend that keeps encoded slashes (Tomcat by default, Apache without
+`AllowEncodedSlashes`) sees one. Encoding anomalies that decoding removes
+are invisible to both versions; version 1's model only ever saw `/a/b`
+too.
+
+Why: version 1 never clears a path, because `/` is not in its set, so the
+model scores every path whole. A plain path carries no injection syntax;
+scoring it can only tell application paths apart by their names, which is
+what made paths the largest source of false positives on an application
+the model had not seen (issue #114). Everything that makes a path an
+attack vector rather than a name (traversal, encodings, metacharacters,
+odd shapes and lengths) keeps the path scored.
+
+**Known costs.** Plain paths that version 2 clears and that may still
+matter:
+
+- **Name probes:** requests that are attacks only by which path they ask
+  for: `/etc/passwd`, `/WEB-INF/web.xml`, `/actuator/heapdump`,
+  `/mambo/index.php`, and scanners such as nikto, nuclei and ZAP requesting
+  known-vulnerable files. Nothing in such a path is attack syntax; the
+  model could only have recognised the name. Issue #114 and PR #128 have
+  the measurements (without retraining, `other_attack` detection fell from
+  86.66% to 48.91% on the 0.3.0 test set).
+- **Segments starting with `-`** (`/--help`, `/-oProxyCommand`): argument
+  injection without `=`, a space or a quote is rarely exploitable.
+- **Path info tricks** such as `/uploads/a.jpg/x.php`, and short numeric
+  expressions such as `/item/2-1` or `/item/1,2,3`.
+- Gaps the value rule already has in every other kind (such as `@@` in a
+  query value) are tracked for the next prefilter version in issue
+  #129.
+
+The implementation is `Prefilter::clears` (the value rule is
+`prefilter_clears`, the path rule `path_is_plain`); golden vectors for both
+versions are in `testdata/windowing/`.
 
 ## Manifest (`manifest.json`)
 
@@ -291,7 +382,7 @@ so the bytes do not depend on the Python version.
 | `version` | `MAJOR.MINOR.PATCH` | The model's version. A label in `shrike_ml_model_info`. | shape |
 | `line` | `public` or `private` | Which model line it belongs to (spec 10.5 rule 6). | shape |
 | `normaliser_version` | integer | `NORMALISER_VERSION` the training data was normalised with. | equals the engine's |
-| `prefilter_version` | integer | `PREFILTER_VERSION` the training data was prefiltered with. | equals the engine's |
+| `prefilter_version` | integer | The prefilter version the training data was prefiltered with ([Prefilter version](#prefilter-version)). | one the engine supports; the engine applies it |
 | `window` | object | `{"bytes": 256, "stride": 192, "max_per_field": 8, "head": 4, "tail": 4}` | equal to these |
 | `tokens` | object | `{"vocabulary": 273, "sequence": 257, "location_class_base": 256, "location_class_count": 16, "padding": 272, "location_classes": {"path": 0, ...}}`; `location_classes` maps location kind names to classes 0 to 15. | layout equal to [Tokens](#tokens); every kind the engine knows mapped to its id; no other names |
 | `classes` | array of strings | The output classes in output order: `["benign", "sqli", "xss", "cmdi", "traversal", "ssti", "xxe", "other_attack"]`. | equal to this list |
@@ -412,7 +503,8 @@ prefilter clears do not count). Each record:
 | `value_base64` | The field's decoded bytes, standard base64 with padding (RFC 4648 section 4, as conventions "Binary data"). At most 65,536 bytes decoded. |
 | `windows` | The expected output: one array of 8 finite probabilities (manifest `classes` order) per window the engine uses for this value, in window order. Empty when the prefilter clears the value. |
 
-The engine, for each record: applies its prefilter to the value; if it
+The engine, for each record: applies the bundle's prefilter version to the
+record's kind and value; if it
 clears it, `windows` must be empty; otherwise it windows the value with the
 record's kind (at most 8 windows, [Windowing](#windowing)), and the number
 of windows must equal the length of `windows`. It then runs all windows of
@@ -503,7 +595,7 @@ fails the build (spec 4.1 rule 2, 9.3), so the running instance stays.
 | 5 | `manifest.json` is UTF-8 JSON without duplicate keys, and passes checks equivalent to the schema (no unknown keys outside `evaluation`), except the schema's `const` values, which steps 6 to 11 check with their own codes. A threshold outside 0..1 fails here. | `bundle.manifest` |
 | 6 | `format` is one the engine supports (1). | `bundle.format` |
 | 7 | `normaliser_version` equals `NORMALISER_VERSION`. | `bundle.normaliser_version` |
-| 8 | `prefilter_version` equals `PREFILTER_VERSION`. | `bundle.prefilter_version` |
+| 8 | `prefilter_version` is a version the engine supports (`Prefilter::ALL`: 1 and 2). The instance applies that version to the golden vectors (step 16) and to all traffic it scores. | `bundle.prefilter_version` |
 | 9 | `window` equals the fixed parameters. | `bundle.window` |
 | 10 | `tokens` equals the token layout; `location_classes` maps every kind the engine knows to its id and names no other kind. | `bundle.tokens` |
 | 11 | `classes` equals the fixed class list. | `bundle.classes` |
@@ -512,7 +604,7 @@ fails the build (spec 4.1 rule 2, 9.3), so the running instance stays.
 | 14a | `model.onnx` decodes as a `ModelProto`, before any ONNX Runtime call: IR version 8 or later; `opset_import` holds only the default domain (`""` or `ai.onnx`), at one version from 17 to 21; every node's domain is the default one; no `If`, `Loop` or `Scan` node; no `functions`; no tensor with external data or `data_location` `EXTERNAL` among initializers, sparse initializers or attribute tensors; no graph-valued attribute (`g`, `graphs`) on any node; no `training_info`; no `metadata_props` entry with key `ort_config` (ONNX Runtime can read session options from it); no singular field that these checks read occurs twice (a protobuf parser merges repeated singular messages, so ONNX Runtime would see fields the checks did not). ONNX Runtime then loads the bytes in the ONNX format only (`session.load_model_format` = `ONNX`), never as an ORT-format model. | `bundle.model` |
 | 14b | ONNX Runtime builds a session from the bytes in memory; exactly one input `tokens` (int64, `[symbolic, 257]`) and one output `probabilities` (float32, `[symbolic, 8]`). | `bundle.model` |
 | 15 | `vectors.jsonl` parses, without duplicate keys; every record is valid, with at most 8 windows and on a line of at most 128 KiB; ids are unique; at most 10,000 records; at least 200 with non-empty `windows`. | `bundle.vectors` |
-| 16 | Every record's prefilter result and window count match, and every probability is finite and within 0.02, on every session the instance will serve traffic with. | `bundle.golden` |
+| 16 | Every record's prefilter result (of the bundle's prefilter version) and window count match, and every probability is finite and within 0.02, on every session the instance will serve traffic with. | `bundle.golden` |
 
 After step 16 the instance drops the bundle bytes ([Tar layout](#tar-layout),
 memory).
@@ -522,9 +614,9 @@ The engine does not check `evaluation` values, `gates_passed`,
 graph. Spec 9.3 lists what the engine must refuse; the release gates are
 the release process's job (W13), and an operator may load a private or
 experimental model that misses a gate. (B11) The engine logs the manifest's
-`name`, `version`, `line`, `gates_passed` and the digest at info level when
-an instance becomes active, and exports `gates_passed` as a label of
-`shrike_ml_model_info` (C8), so an operator or the control plane can alert
+`name`, `version`, `line`, `gates_passed`, `prefilter_version` and the digest at info level when
+an instance becomes active, and exports `gates_passed` (and the bundle's
+`prefilter_version`) as labels of `shrike_ml_model_info` (C8), so an operator or the control plane can alert
 on `shrike_ml_model_info{gates_passed="false"} == 1`. There is no admin API
 field, config knob or health state for it: a model that misses a gate is
 not degraded.
@@ -551,7 +643,8 @@ bytes; it never contains model or vector bytes beyond ids and numbers.
 
 ## Versioning and compatibility
 
-- **`format`** is raised for any change the engine must understand: the tar
+- **`format`** is raised for any change the engine must understand that no
+  other version field carries: the tar
   layout, a manifest key the engine reads or its meaning, the token layout,
   the windowing algorithm or its parameters, the model's inputs and
   outputs, the golden vector record or check. An engine supports a set of
@@ -561,10 +654,18 @@ bytes; it never contains model or vector bytes beyond ids and numbers.
   a key inside `evaluation`, and a new location kind with an id of at
   most 15 (classes 14 and 15, [Tokens](#tokens)), which raises
   `NORMALISER_VERSION` only. A 17th kind is a format change.
-- **`normaliser_version`** and **`prefilter_version`** must equal the
-  engine's. Raising either one makes every existing bundle unloadable until
-  a model is retrained, so a daemon release that raises one ships a
-  retrained built-in bundle with it.
+- **`normaliser_version`** must equal the engine's. Raising it makes every
+  existing bundle unloadable until a model is retrained, so a daemon
+  release that raises it ships a retrained built-in bundle with it.
+- **`prefilter_version`** is its own compatibility axis, like
+  `normaliser_version`: a change to which fields the prefilter clears is a
+  new prefilter version, not a new `format` (an engine that does not know
+  the version refuses the bundle at step 8). It must be one the engine
+  supports. A new prefilter
+  version is added next to the old ones, so released bundles keep loading
+  and keep their prefilter; only bundles trained after it use it. A version
+  is removed only when no supported bundle uses it, and removing one is a
+  breaking change for bundles of that version.
 - **`version`** is the model's own version and is informational to the
   engine. The training team raises MAJOR for a change of architecture,
   class list or format, MINOR for a retrain, PATCH for a recalibration of
@@ -611,8 +712,9 @@ Obligations of W11 and W12, so that the Rust and Python sides cannot drift:
    two reserved for future kinds (B3).
 3. How the last window and "the first 4 and the last 4" are cut (9.1): on
    the stride grid, counting windows (B5).
-4. "Prefilter version" (9.3) is not defined in the spec: an integer
-   constant, version 1 is the 9.1 rule exactly (B6).
+4. "Prefilter version" (9.3) is not defined in the spec: an integer,
+   version 1 is the 9.1 rule exactly (B6). Version 2 diverges from 9.1 and
+   9.3 (see "Divergences from the spec").
 5. What a golden input is (9.3): a field, not a token sequence and not a
    whole request, so that the check also covers the prefilter and the
    windowing; the normaliser has its own golden vectors (C5) (B8). The 200
@@ -664,6 +766,12 @@ either model line) on 2026-12-10.
 
 ## Changing this contract
 
-A change needs approval from the leads of teams 1, 3 and 5. A change that
-the engine must understand raises `format` (above). The JSON Schema and the
+A change needs approval from the leads of every team that depends on this
+page: team 2 (owner), team 1 (the loader, the prefilter and the windowing),
+team 3 (artifact upload, `shrike_ml_model_info`) and team 5 (the built-in
+bundle in the packages); the team that proposes a change counts as
+approving it. A change that the engine must understand raises `format`,
+unless a version field carries it (`normaliser_version`,
+`prefilter_version`; [Versioning and
+compatibility](#versioning-and-compatibility)). The JSON Schema and the
 example change together with this page.

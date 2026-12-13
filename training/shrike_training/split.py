@@ -223,6 +223,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         raise ValueError(f"line must be one of {', '.join(LINES)}")
     ext = read_stage(work, "extract", manifest)
     windows.check_versions(ext, "extract")
+    prefilter = windows.recorded_prefilter_version(ext)
     inputs = _sources(work, ext)
 
     # Pass 1: the groups of auto sources and their classes, then their sides.
@@ -292,7 +293,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                    "group_buckets": group_buckets},
         "moved_to_validation": moved["to_validation"],
         "moved_to_train": moved["to_train"],
-        "shrike_core": windows.versions(),
+        "shrike_core": windows.versions(prefilter),
         "tool_class_cap": {"cap": tool_class_cap, "pairs": pairs,
                            "validation_cap": val_cap, "validation_pairs": val_pairs,
                            "uncapped": "records of sources without a tool in their id (every source but the "
@@ -349,7 +350,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                     yield rec
 
         path = out / f"{split}.jsonl.gz"
-        with windows.TokenTable(windows.table_path(path)) as table:
+        with windows.TokenTable(windows.table_path(path), prefilter) as table:
             rep["records"] = records.write_jsonl_gz(path, records_for(table))
         rep["windows"] = table.stats
         report["splits"][split] = rep

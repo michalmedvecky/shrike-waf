@@ -70,10 +70,12 @@ def _core():
 
 
 def engine_constants():
-    """(normaliser version, prefilter version, window, tokens, kinds) of the engine's code.
+    """(normaliser version, prefilter versions, window, tokens, kinds) of the engine's code.
 
     From shrike_core, which is the engine's own code; without it the
-    versions are unknown (None) and the layout is C6 format 1.
+    versions are unknown (None) and the layout is C6 format 1. The engine
+    loads a bundle of any of its prefilter versions and applies the bundle's
+    one, so the prefilter entry is the tuple of supported versions.
     """
     core = _core()
     if core is None:
@@ -83,7 +85,7 @@ def engine_constants():
     tokens = {"vocabulary": core.VOCABULARY_SIZE, "sequence": core.SEQUENCE_LENGTH,
               "location_class_base": core.LOCATION_CLASS_BASE,
               "location_class_count": core.LOCATION_CLASS_COUNT, "padding": core.PADDING_TOKEN}
-    return core.NORMALISER_VERSION, core.PREFILTER_VERSION, window, tokens, tuple(core.LOCATION_KINDS)
+    return core.NORMALISER_VERSION, tuple(core.PREFILTER_VERSIONS), window, tokens, tuple(core.LOCATION_KINDS)
 
 
 # --- Check 3: the tar archive -------------------------------------------------
@@ -381,11 +383,14 @@ def check_manifest(data):
     if not any(_equals(m["format"], f) for f in SUPPORTED_FORMATS):
         raise BundleError("bundle.format",
                           f"bundle format {m['format']} is not supported, this engine supports format 1")
-    for key, code, mine in (("normaliser_version", "bundle.normaliser_version", normaliser),
-                            ("prefilter_version", "bundle.prefilter_version", prefilter)):
-        if mine is not None and not _equals(m[key], mine):
-            what = key.replace("_version", "")
-            raise BundleError(code, f"bundle was trained with {what} version {m[key]}, this engine has {mine}")
+    if normaliser is not None and not _equals(m["normaliser_version"], normaliser):
+        raise BundleError("bundle.normaliser_version",
+                          f"bundle was trained with normaliser version {m['normaliser_version']}, "
+                          f"this engine has {normaliser}")
+    if prefilter is not None and not any(_equals(m["prefilter_version"], v) for v in prefilter):
+        raise BundleError("bundle.prefilter_version",
+                          f"bundle was trained with prefilter version {m['prefilter_version']}, "
+                          f"this engine supports versions {list(prefilter)}")
     for key, want in window.items():
         if not _equals(m["window"][key], want):
             raise BundleError("bundle.window", f"window.{key} is {m['window'][key]}, this engine supports {want}")
@@ -753,25 +758,28 @@ def parse_vectors(data, kinds=None):
 
 # --- Check 16: the golden check -------------------------------------------------------------
 
-def golden(model, vectors, sessions=1):
+def golden(model, vectors, sessions=1, prefilter_version=None):
     """Check 16 on `sessions` sessions; returns the largest absolute difference seen.
 
-    Every record's prefilter result and window count, then every window of
+    Every record's prefilter result (of the bundle's `prefilter_version`,
+    by default shrike_core's newest) and window count, then every window of
     every record in batches of up to 32, records mixed, each probability
     finite and within 0.02 of the expected one.
     """
     np, _ort, core = _runtime()
+    if prefilter_version is None:
+        prefilter_version = core.PREFILTER_VERSION
 
     def err(detail):
         return BundleError("bundle.golden", detail)
 
     slots, toks = [], []
     for r, v in enumerate(vectors):
-        if core.prefilter_clears(v["value"]):
+        if core.prefilter_clears(v["kind"], v["value"], prefilter_version):
             if v["windows"]:
                 raise err(f"vector {v['id']!r}: the prefilter clears the value, but {len(v['windows'])} windows are expected")
             continue
-        seqs = core.tokens(v["kind"], v["value"])
+        seqs = core.tokens(v["kind"], v["value"], prefilter_version)
         if len(seqs) != len(v["windows"]):
             raise err(f"vector {v['id']!r}: the value has {len(seqs)} windows, {len(v['windows'])} are expected")
         for w, seq in enumerate(seqs):
@@ -833,5 +841,5 @@ def check_bundle(data, golden=True):
         check_session_io(files["model.onnx"])
     vectors = parse_vectors(files["vectors.jsonl"])
     if golden:
-        _golden_check(files["model.onnx"], vectors)
+        _golden_check(files["model.onnx"], vectors, prefilter_version=int(manifest["prefilter_version"]))
     return manifest

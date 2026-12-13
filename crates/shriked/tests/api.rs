@@ -2082,7 +2082,7 @@ async fn ml_engine_from_an_uploaded_bundle() {
     let text = api.get("/metrics").await.text();
     for want in [
         format!(
-            "shrike_ml_model_info{{config=\"m\",name=\"fixture\",version=\"0.1.0\",digest=\"{model}\",gates_passed=\"false\"}} 1\n"
+            "shrike_ml_model_info{{config=\"m\",name=\"fixture\",version=\"0.1.0\",digest=\"{model}\",gates_passed=\"false\",prefilter_version=\"1\"}} 1\n"
         ),
         "shrike_ml_fields_total{config=\"m\",outcome=\"scored\"} ".to_owned(),
         "shrike_ml_windows_per_request_count{config=\"m\"} 2\n".to_owned(),

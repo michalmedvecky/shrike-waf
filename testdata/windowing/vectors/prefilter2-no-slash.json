@@ -1,0 +1,12 @@
+{
+ "name": "prefilter2-no-slash",
+ "description": "a plain value without a slash: cleared by the value rule, as in version 1",
+ "prefilter_version": 2,
+ "kind": "path",
+ "value": "v1.2.3",
+ "length": 6,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

@@ -32,7 +32,8 @@ ML engine runtime. Owner: team 2. Specified in section 9 of the
 `inspect` runs in phases `request_headers` and `request_body`. In each
 phase it takes the fields of the view not handled in an earlier phase
 (the body view starts with the header fields, C1), skips excluded fields
-and switched-off location kinds, and then per field: the prefilter, the
+and switched-off location kinds, and then per field: the prefilter (of the
+bundle's prefilter version, C6), the
 score cache (key: two 64-bit SipHash-1-3 values of the location class and
 the decoded bytes, domain-separated, under one random key per instance), a
 repeat of a value already planned in this request, or the windows. All
@@ -98,7 +99,9 @@ to 3 million parameters), so these numbers bound the engine's own overhead,
 not a real model's latency; W13 measures that with the trained bundle.
 
 The prefilter, the windowing and the tokens are `shrike-core`'s
-(`prefilter_clears`, `windows`, `Window::tokens`); this crate has no copy.
+(`Prefilter::clears`, `windows`, `Window::tokens`); this crate has no copy.
+An instance applies the prefilter version its bundle records (C6 step 8):
+every version in `Prefilter::ALL` loads.
 
 ## ONNX Runtime
 

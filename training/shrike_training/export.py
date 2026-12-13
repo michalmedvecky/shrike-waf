@@ -209,8 +209,10 @@ def _real_values(work, manifest, line):
     return [(c, v) for c in data.CLASSES for v in picked[c]]
 
 
-def golden_vectors(model_bytes, values, kinds):
-    """vectors.jsonl records: each value at a kind (round robin), probabilities one window per call."""
+def golden_vectors(model_bytes, values, kinds, prefilter):
+    """vectors.jsonl records: each value at a kind (round robin), probabilities one window per call.
+
+    `prefilter`: the run's prefilter version, which the bundle records."""
     import shrike_core
 
     _runtime()
@@ -219,7 +221,7 @@ def golden_vectors(model_bytes, values, kinds):
     for n, (label, value) in enumerate(values):
         kind = kinds[n % len(kinds)]
         windows = []
-        for seq in shrike_core.tokens(kind, value):
+        for seq in shrike_core.tokens(kind, value, prefilter):
             p = s.run(["probabilities"], {"tokens": np.array([seq], dtype=np.int64)})[0][0]
             windows.append([float(np.format_float_positional(np.float32(x), unique=True, trim="-")) for x in p])
         if total + len(windows) > MAX_TOTAL_WINDOWS:
@@ -245,8 +247,8 @@ def check_reproduces_training(float_bytes, work):
     return float(np.abs(got.astype(np.float64) - probs.astype(np.float64)).max())
 
 
-def coverage_errors(vectors, kinds):
-    """The C6 "The set must contain" rules."""
+def coverage_errors(vectors, kinds, prefilter):
+    """The C6 "The set must contain" rules, with the run's prefilter version."""
     import shrike_core
 
     errors = []
@@ -262,7 +264,8 @@ def coverage_errors(vectors, kinds):
             errors.append(f"no vector of location kind {k}")
     multi = sum(1 for v in vectors if len(v["windows"]) > 1)
     long_ = sum(1 for v in vectors if len(base64.b64decode(v["value_base64"])) > 1600)
-    cleared = sum(1 for v in vectors if shrike_core.prefilter_clears(base64.b64decode(v["value_base64"])))
+    cleared = sum(1 for v in vectors
+                  if shrike_core.prefilter_clears(v["kind"], base64.b64decode(v["value_base64"]), prefilter))
     total = sum(len(v["windows"]) for v in vectors)
     if multi < 20:
         errors.append(f"{multi} vectors with more than one window, at least 20 are needed")
@@ -281,17 +284,18 @@ def dump_vectors(vectors):
     return "".join(json.dumps(v, separators=(",", ":")) + "\n" for v in vectors).encode()
 
 
-def verify(model_bytes, vectors_bytes):
-    """The golden check (C6 step 16) on this machine: a dict for the report or the verify file."""
+def verify(model_bytes, vectors_bytes, prefilter):
+    """The golden check (C6 step 16) on this machine, with the run's prefilter version: a dict for the
+    report or the verify file."""
     _runtime()
     vectors = bundlecheck.parse_vectors(vectors_bytes)
     try:
-        worst = bundlecheck.golden(model_bytes, vectors)
+        worst = bundlecheck.golden(model_bytes, vectors, prefilter_version=prefilter)
         ok, error = True, None
     except bundlecheck.BundleError as e:
         worst, ok, error = None, False, str(e)
     return {"arch": arch(), "cpu_flags": cpu_flags(), "onnxruntime": ORT_VERSION, "passed": ok,
-            "largest_difference": worst, "error": error, "vectors": len(vectors),
+            "largest_difference": worst, "error": error, "vectors": len(vectors), "prefilter_version": prefilter,
             "windows": sum(len(v["windows"]) for v in vectors)}
 
 
@@ -333,12 +337,15 @@ def run(manifest, work, log=print):
                          f"at most {MAX_QUANTISATION_LOSS} is allowed (spec 10.2)")
 
     values = _synthetic_values(kinds) + _real_values(work, manifest, sp["report"]["line"])
-    vectors = golden_vectors(quant_bytes, values, kinds)
-    errors = coverage_errors(vectors, kinds)
+    from . import windows  # needs shrike_core, like the rest of this function
+
+    prefilter = windows.recorded_prefilter_version(sp)
+    vectors = golden_vectors(quant_bytes, values, kinds, prefilter)
+    errors = coverage_errors(vectors, kinds, prefilter)
     if errors:
         raise StageError("the golden vectors do not cover what C6 requires:\n" + "\n".join(errors))
     vectors_bytes = dump_vectors(vectors)
-    local = verify(quant_bytes, vectors_bytes)
+    local = verify(quant_bytes, vectors_bytes, prefilter)
     if not local["passed"]:
         raise StageError(f"the golden check fails on this machine ({local['arch']}): {local['error']}")
 
@@ -367,10 +374,13 @@ def run(manifest, work, log=print):
 
 def verify_run(manifest, work):
     """`verify-vectors`: the golden check of the exported files on this machine, into WORK/verify/<arch>.json."""
+    from . import windows  # needs shrike_core, like the golden check
+
     doc = read_stage(work, "export", manifest)
+    prefilter = windows.recorded_prefilter_version(read_stage(work, "split", manifest))
     model_bytes = (work / "export" / "model.onnx").read_bytes()
     vectors_bytes = (work / "export" / "vectors.jsonl").read_bytes()
-    result = verify(model_bytes, vectors_bytes)
+    result = verify(model_bytes, vectors_bytes, prefilter)
     result["export_stage_sha256"] = sha256_file(work / "export" / "stage.json")
     result["model_sha256"] = doc["outputs"]["model.onnx"]
     result["vectors_sha256"] = doc["outputs"]["vectors.jsonl"]

@@ -16,7 +16,8 @@ fields, partial_parse = shrike_core.normalise(
 for kind, name, raw, decoded in fields:
     print(kind, name, decoded)
     # The model inputs of the field: [] when the prefilter clears it, else
-    # one list of 257 token ids per window.
+    # one list of 257 token ids per window. The newest prefilter version
+    # (PREFILTER_VERSION) unless prefilter_version= names another one.
     sequences = shrike_core.tokens(kind, decoded)
 ```
 

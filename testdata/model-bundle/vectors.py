@@ -102,7 +102,7 @@ def compute():
     records = []
     for rid, kind, label, value in values():
         windows = []
-        for seq in shrike_core.tokens(kind, value):
+        for seq in shrike_core.tokens(kind, value, generate.PREFILTER_VERSION):
             probs = session.run(["probabilities"], {"tokens": np.array([seq], dtype=np.int64)})[0][0]
             windows.append([float(np.format_float_positional(np.float32(p), unique=True, trim="-")) for p in probs])
         records.append({"id": rid, "kind": kind, "label": label,

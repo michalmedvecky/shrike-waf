@@ -476,8 +476,11 @@ reference):
 
 | Item | Meaning |
 | --- | --- |
-| `PREFILTER_VERSION` (1, also at the crate root) | The prefilter rule's version, recorded in a bundle's manifest. |
-| `prefilter_clears(&[u8]) -> bool` | Whether a decoded value is cleared without scoring. Does not depend on the kind. |
+| `Prefilter` (also at the crate root) | One prefilter version: `V1`, `V2`. `Prefilter::ALL` lists the supported versions, `from_version(u32)` and `version()` convert to and from the number a bundle's manifest records. |
+| `Prefilter::clears(self, LocationKind, &[u8]) -> bool` | Whether that version clears a field of that kind and decoded value without scoring. Version 1 does not look at the kind; version 2 also clears a `path` of plain segments (C6). |
+| `PREFILTER_VERSION` (2, also at the crate root) | The newest version, `Prefilter::NEWEST.version()`: the one new training data is prefiltered with. |
+| `prefilter_clears(&[u8]) -> bool` | The value rule: all of version 1, and version 2 for every kind but `path`. Does not depend on the kind. |
+| `path_is_plain(&[u8]) -> bool` | The path rule that version 2 adds. |
 | `window::windows(&[u8]) -> Windows` | The windows the model scores, in order: an `ExactSizeIterator` of `Window` (at most 8; none for an empty value). Does not allocate and does not apply the prefilter. `Windows::total()` is the count before the head and tail selection. |
 | `Window::bytes()`, `start()` | The window's 1 to 256 bytes and its offset in the value. |
 | `Window::tokens(LocationKind) -> [u16; 257]` | The model input: class token, bytes, padding. |
@@ -516,13 +519,14 @@ shrike_core.decode("query", b"a+b%2527")  # b"a b'"
 | `NORMALISER_VERSION` | int, equal to the Rust constant. |
 | `LOCATION_KINDS` | tuple of the kind names in id order: `LOCATION_KINDS[i]` has id `i` (`LocationKind::as_u8`), the id the model's location tokens use. `LOCATION_KINDS.index(kind)` gives a field's id. |
 | `MAX_FIELDS`, `MAX_JSON_DEPTH` | ints. |
-| `prefilter_clears(value)` | `value`: bytes, a decoded value. True when the prefilter clears it ([Prefilter and windowing](#prefilter-and-windowing)). |
-| `tokens(kind, value)` | `kind`: a str from `LOCATION_KINDS`; `value`: bytes. The model inputs of the field exactly as the engine builds them: `[]` when the prefilter clears the value, else one list of 257 int token ids per window the model scores (at most 8). |
-| `PREFILTER_VERSION` | int, equal to the Rust constant. |
+| `prefilter_clears(kind, value, prefilter_version=PREFILTER_VERSION)` | `kind`: a str from `LOCATION_KINDS`; `value`: bytes, a decoded value; `prefilter_version`: an int from `PREFILTER_VERSIONS`. True when that prefilter version clears the field ([Prefilter and windowing](#prefilter-and-windowing)). |
+| `tokens(kind, value, prefilter_version=PREFILTER_VERSION)` | `kind`: a str from `LOCATION_KINDS`; `value`: bytes. The model inputs of the field exactly as the engine builds them with a bundle of `prefilter_version`: `[]` when the prefilter clears the value, else one list of 257 int token ids per window the model scores (at most 8). |
+| `PREFILTER_VERSION` | int, equal to the Rust constant: the newest version, and the default above. |
+| `PREFILTER_VERSIONS` | tuple of ints: every supported version, oldest first. |
 | `WINDOW_BYTES`, `WINDOW_STRIDE`, `MAX_WINDOWS_PER_FIELD`, `WINDOW_HEAD`, `WINDOW_TAIL` | ints: the window parameters. |
 | `SEQUENCE_LENGTH`, `VOCABULARY_SIZE`, `LOCATION_CLASS_BASE`, `LOCATION_CLASS_COUNT`, `PADDING_TOKEN` | ints: the token layout. |
 
-Errors: `ValueError` for an unknown kind or body state, `TypeError` for
+Errors: `ValueError` for an unknown kind, body state or prefilter version, `TypeError` for
 anything but `bytes` where bytes are expected (bytes only: `str`,
 `bytearray` and `memoryview` are refused).
 

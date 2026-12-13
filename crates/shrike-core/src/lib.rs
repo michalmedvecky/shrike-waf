@@ -20,7 +20,8 @@
 //!   `dev-docs/contracts/normaliser.md`); also usable without a
 //!   [`Transaction`], for the Python bindings and the training pipeline.
 //! - [`prefilter`]: which fields the ML engine clears without scoring
-//!   (spec 9.1 step 2, contract C6), and [`PREFILTER_VERSION`].
+//!   (spec 9.1 step 2, contract C6): every supported [`Prefilter`] version,
+//!   and the newest, [`PREFILTER_VERSION`].
 //! - [`window`]: how the ML engine cuts a field into windows and token
 //!   sequences for the model (spec 9.1 step 4, 9.2, contract C6). Both are
 //!   also used by the training pipeline through the Python bindings.
@@ -127,7 +128,7 @@ pub use normalised::{
 };
 pub use phase::{Phase, PhaseSet};
 pub use policy::{Action, FailMode, FailureReason, Mode};
-pub use prefilter::PREFILTER_VERSION;
+pub use prefilter::{PREFILTER_VERSION, Prefilter};
 pub use store::{
     Artifact, ArtifactRef, ArtifactStore, Counter, Gauge, Histogram, InvalidArtifactRef,
     MetricsError, MetricsRegistry, Sha256Digest, StateStore, StoreError,

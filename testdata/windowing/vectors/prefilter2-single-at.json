@@ -1,0 +1,12 @@
+{
+ "name": "prefilter2-single-at",
+ "description": "one @ per run, as in an e-mail address, is plain",
+ "prefilter_version": 2,
+ "kind": "path",
+ "value": "/files/a@example.com/b@c",
+ "length": 24,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

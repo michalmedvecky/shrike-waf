@@ -47,7 +47,7 @@
       "minimum": 1
     },
     "prefilter_version": {
-      "description": "PREFILTER_VERSION the training data was prefiltered with.",
+      "description": "The prefilter version the training data was prefiltered with; the engine supports a set of versions (1 and 2) and applies the bundle's one.",
       "type": "integer",
       "minimum": 1
     },

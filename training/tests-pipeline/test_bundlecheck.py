@@ -43,6 +43,13 @@ class Fixtures(unittest.TestCase):
         m = bundlecheck.check_bundle(data, golden=HAVE_ORT)
         self.assertEqual(m["name"], "fixture")
 
+    def test_prefilter_2_bundle_passes(self):
+        # Its golden check runs with the bundle's prefilter version 2; the
+        # same vectors fail with version 1 (invalid/golden-prefilter-1-path).
+        data = (FIXTURES / "valid" / "prefilter-2.swm").read_bytes()
+        m = bundlecheck.check_bundle(data, golden=HAVE_ORT)
+        self.assertEqual(m["prefilter_version"], 2)
+
     @unittest.skipUnless(HAVE_ORT, "onnxruntime is not installed")
     def test_valid_bundle_golden_difference_is_small(self):
         files = bundlecheck.read_tar((FIXTURES / "valid" / "tiny.swm").read_bytes())

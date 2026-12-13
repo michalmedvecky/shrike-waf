@@ -3,7 +3,7 @@
 # bundle, from the data in RAW into WORK. training/README.md explains each
 # stage, and "Training on the DGX Spark" the real run.
 #
-#   make model RAW=~/data/raw WORK=~/data/work [PYTHON=~/venv-w11/bin/python]
+#   make model RAW=~/data/raw WORK=~/data/work [PYTHON=~/venv-w11/bin/python] [PREFILTER_VERSION=1]
 #   make verify-vectors WORK=...   (on the other architecture, before bundle; C6)
 #   make model-stages WORK=...     (train to bundle, on a finished `run`)
 #
@@ -20,6 +20,9 @@ NAME ?= general
 VERSION ?= 0.1.0
 # Extra arguments for train, such as --epochs 5.
 TRAIN_ARGS ?=
+# Prefilter version of the run (contract C6); empty: shrike_core's newest.
+# Every stage after extract inherits it from extract's report.
+PREFILTER_VERSION ?=
 
 PYMOD := $(CURDIR)/target/shrike-core-py
 STAGE = cd training && PYTHONPATH=$(PYMOD) SHRIKE_ML_REPLAY=$(CURDIR)/target/release/ml-replay \
@@ -33,7 +36,8 @@ need-work:
 	@case "$(abspath $(WORK))/" in /|"$(CURDIR)"/*) echo "make: set WORK to a directory outside the repository" >&2; exit 2;; esac
 
 model: need-raw need-work tools
-	$(STAGE) run --raw $(abspath $(RAW)) --work $(abspath $(WORK))
+	$(STAGE) run --raw $(abspath $(RAW)) --work $(abspath $(WORK)) \
+		$(if $(PREFILTER_VERSION),--prefilter-version $(PREFILTER_VERSION))
 	$(MAKE) model-stages
 
 model-stages: need-work tools

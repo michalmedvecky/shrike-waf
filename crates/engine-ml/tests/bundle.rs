@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use engine_ml::bundle::{self, Code, GOLDEN_TOLERANCE, MAX_BUNDLE_BYTES};
 use serde_json::Value;
+use shrike_core::prefilter::Prefilter;
 
 fn dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/model-bundle")
@@ -34,6 +35,19 @@ fn the_valid_bundle_loads() {
         "loaded the fixture bundle with 2 sessions and {} golden windows each in {took:?}",
         loaded.golden_windows
     );
+}
+
+/// A bundle of prefilter version 2 loads, and its golden check runs with
+/// version 2: its extra vector, a plain path with no windows, passes only
+/// because version 2 clears it (`invalid/golden-prefilter-1-path.swm` is the
+/// same bundle with version 1). The fixture bundle keeps version 1.
+#[test]
+fn bundles_of_every_prefilter_version_load() {
+    let tiny = bundle::load(&read("valid/tiny.swm"), 1).unwrap();
+    assert_eq!(tiny.manifest.prefilter, Prefilter::V1);
+    let v2 = bundle::load(&read("valid/prefilter-2.swm"), 1).unwrap();
+    assert_eq!(v2.manifest.prefilter, Prefilter::V2);
+    assert_eq!(v2.golden_windows, tiny.golden_windows);
 }
 
 #[test]
@@ -99,7 +113,7 @@ fn runtime_agrees_with_the_generator_far_within_tolerance() {
     let vectors = bundle::vectors::parse(&read("vectors.jsonl")).unwrap();
     let mut worst = 0.0f64;
     for v in &vectors {
-        if shrike_core::prefilter::prefilter_clears(&v.value) {
+        if loaded.manifest.prefilter.clears(v.kind, &v.value) {
             continue;
         }
         for (w, window) in shrike_core::window::windows(&v.value).enumerate() {

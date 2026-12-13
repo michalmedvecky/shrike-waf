@@ -8,7 +8,10 @@ the training pipeline's `bundle` stage (W11):
 - model.onnx: a tiny ONNX model with the C6 inputs and outputs, built here
   byte by byte (no onnx package), with 8-bit weights in the QDQ form;
 - valid/tiny.swm: a complete bundle with that model and the golden vectors
-  of vectors.jsonl, written canonically as the `bundle` stage writes one;
+  of vectors.jsonl, written canonically as the `bundle` stage writes one,
+  prefiltered with prefilter version 1;
+- valid/prefilter-2.swm: the same bundle with prefilter version 2 and one
+  more golden vector, a plain path that only version 2 clears;
 - invalid/<case>.swm: one bundle per failing load check, each with the error
   code the engine must report, listed in cases.json.
 
@@ -32,9 +35,12 @@ import tarfile
 
 HERE = pathlib.Path(__file__).resolve().parent
 
-# Keep in step with crates/shrike-core (NORMALISER_VERSION, PREFILTER_VERSION).
+# Keep in step with crates/shrike-core (NORMALISER_VERSION, Prefilter::ALL).
+# The fixture bundle stays on prefilter version 1, the version of the
+# released bundles, so the engine is tested to keep loading it.
 NORMALISER_VERSION = 2
 PREFILTER_VERSION = 1
+SUPPORTED_PREFILTER_VERSIONS = (1, 2)
 
 KINDS = [
     "path", "query", "query_name", "header", "cookie", "form", "form_name",
@@ -594,8 +600,8 @@ def cases():
         # Steps 7, 8.
         ("normaliser-version", lambda m: m.__setitem__("normaliser_version", NORMALISER_VERSION - 1),
          "trained with an older normaliser"),
-        ("prefilter-version", lambda m: m.__setitem__("prefilter_version", PREFILTER_VERSION + 1),
-         "a newer prefilter version"),
+        ("prefilter-version", lambda m: m.__setitem__("prefilter_version", max(SUPPORTED_PREFILTER_VERSIONS) + 1),
+         "a prefilter version the engine does not support"),
         # Step 9.
         ("window-stride", lambda m: set_path(m, ["window", "stride"], 128), "stride 128"),
         # Step 10.
@@ -768,7 +774,24 @@ def cases():
     i = next(k for k, x in enumerate(r) if len(x["windows"]) == 1 and x["kind"] != "body_raw")
     r[i] = dict(r[i], kind="body_raw")
     vec("golden-kind", jsonl(r), "a record whose kind (class token) was changed", "bundle.golden")
+    add("golden-prefilter-1-path", "bundle.golden", canonical_tar(parts(vectors=plain_path_vectors())),
+        "prefilter version 1 with the golden vectors of valid/prefilter-2.swm: version 1 scores the plain path")
     return c
+
+
+# A plain path: prefilter version 2 clears it (no windows), version 1 scores it.
+PLAIN_PATH_RECORD = {"id": "benign-plain-path", "kind": "path", "label": "benign",
+                     "value_base64": base64.b64encode(b"/news/item/").decode(), "windows": []}
+
+
+def plain_path_vectors():
+    return read_vectors() + jsonl([PLAIN_PATH_RECORD])
+
+
+def prefilter_2_bundle():
+    m = manifest_obj()
+    m["prefilter_version"] = 2
+    return canonical_tar(parts(manifest=m, vectors=plain_path_vectors()))
 
 
 def write(out):
@@ -778,6 +801,7 @@ def write(out):
     model = build_model()
     (out / "model.onnx").write_bytes(model)
     (out / "valid" / "tiny.swm").write_bytes(canonical_tar(parts(vectors=read_vectors())))
+    (out / "valid" / "prefilter-2.swm").write_bytes(prefilter_2_bundle())
     index = {}
     for name, (code, data, description) in sorted(cases().items()):
         (out / "invalid" / (name + ".swm")).write_bytes(data)
@@ -789,7 +813,7 @@ def main():
     out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE
     out.mkdir(parents=True, exist_ok=True)
     write(out)
-    print(f"wrote model.onnx, valid/tiny.swm and {len(cases())} invalid bundles to {out}")
+    print(f"wrote model.onnx, valid/tiny.swm, valid/prefilter-2.swm and {len(cases())} invalid bundles to {out}")
 
 
 if __name__ == "__main__":

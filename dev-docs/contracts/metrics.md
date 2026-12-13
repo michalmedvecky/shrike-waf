@@ -96,7 +96,7 @@ place.
 | `shrike_ml_fields_total` | counter | `config`, `outcome`: `prefiltered`, `cached`, `scored` | Fields by how they were handled. |
 | `shrike_ml_windows_per_request` | histogram | `config` | Windows scored per request, both phases together, observed once per request that needed inference, in the `log` phase; buckets `1, 2, 4, 8, 16, 32`. It undercounts when the `log` phase queue is full: those requests are counted in `shrike_log_phase_dropped_total` instead. |
 | `shrike_ml_inference_duration_seconds` | histogram | `config` | Time of one inference batch; the duration buckets above. |
-| `shrike_ml_model_info` | gauge | `config`, `name`, `version`, `digest`, `gates_passed`: `true`, `false` | Always `1`; `digest` is `sha256:<hex>` (C1 point 11). `gates_passed` is the bundle manifest's `evaluation.gates_passed` (C6, [model-bundle.md](model-bundle.md)); alert on `shrike_ml_model_info{gates_passed="false"} == 1` to find a model that missed a release gate of spec 11.3. |
+| `shrike_ml_model_info` | gauge | `config`, `name`, `version`, `digest`, `gates_passed`: `true`, `false`; `prefilter_version`: `1`, `2` | Always `1`; `digest` is `sha256:<hex>` (C1 point 11). `gates_passed` is the bundle manifest's `evaluation.gates_passed` (C6, [model-bundle.md](model-bundle.md)); alert on `shrike_ml_model_info{gates_passed="false"} == 1` to find a model that missed a release gate of spec 11.3. `prefilter_version` is the manifest's `prefilter_version`, the prefilter the instance applies (C6). |
 
 ## Process
 
@@ -164,3 +164,8 @@ For the lead to confirm. Each adds to or interprets spec 6.8.
    control plane sees it, without an admin API field or a config knob. Its
    value comes from the bundle, so cardinality stays bounded. Spec 9.6
    gains the label.
+10. `shrike_ml_model_info` gets a `prefilter_version` label (PR #128, issue
+    #114): the engine supports several prefilter versions and applies the
+    bundle's, so two instances with the same model name can prefilter
+    differently. Its values are the supported versions, so cardinality
+    stays bounded. Spec 9.6 gains the label.
