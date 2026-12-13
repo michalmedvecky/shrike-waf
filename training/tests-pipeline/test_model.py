@@ -363,6 +363,129 @@ class TinyBags(unittest.TestCase):
         self.assertEqual(ra["bag_picks"], rb["bag_picks"])
 
 
+def _diagnose():
+    """training/scripts/diagnose.py as a module."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("diagnose", HERE.parent / "scripts" / "diagnose.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _tree_digest(root):
+    return {str(p.relative_to(root)): hashlib.sha256(p.read_bytes()).hexdigest()
+            for p in sorted(root.rglob("*")) if p.is_file()}
+
+
+class TinyDiagnose(unittest.TestCase):
+    """training/scripts/diagnose.py agrees with evaluate and calibrate and writes nothing.
+
+    The Tiny run, plus recorded attack-lab test requests (no payload_fields),
+    the kind `diagnose.py compare` scores as `evaluate` does.
+    """
+
+    RUN = "20261211T115127Z"
+
+    @classmethod
+    def setUpClass(cls):
+        import yaml
+        from shrike_training import ingest, stage
+
+        cls.tmp = pathlib.Path(tempfile.mkdtemp(prefix="shrike-diagnose-"))
+        cls.raw, cls.work = cls.tmp / "raw", cls.tmp / "work"
+        pin = fixtures.build_raw(cls.raw)
+        cls.manifest_path = fixtures.manifest(cls.tmp / "manifest.yaml", pin)
+        with open(fixtures.REAL_MANIFEST, encoding="utf-8") as f:
+            real = {x["name"]: x for x in yaml.safe_load(f)["sources"]}
+        with open(cls.manifest_path, encoding="utf-8") as f:
+            doc = yaml.safe_load(f)
+        doc["sources"].append(real["attack-lab-test"])
+        with open(cls.manifest_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(doc, f, sort_keys=False)
+        cls.manifest = Manifest(cls.manifest_path)
+        ingest.run(cls.manifest, cls.raw, cls.work, ["benign-lab", "benign-lab-test", "payloadsallthethings"])
+        paths = [("sqlmap", "sqli", "/index.php?id=1%27+AND+SLEEP(5)--+"),
+                 ("sqlmap", "sqli", "/index.php?id=1+UNION+SELECT+username,password+FROM+users--"),
+                 ("xsstrike", "xss", "/search?q=%3Cscript%3Ealert(1)%3C/script%3E"),
+                 ("xsstrike", "xss", "/search?q=%22%3E%3Csvg/onload=confirm(1)%3E"),
+                 ("commix", "cmdi", "/ping?host=127.0.0.1%3Bcat+/etc/passwd"),
+                 ("commix", "cmdi", "/home")]
+        test = [records.request_record(
+            id=f"attack-lab-test/{cls.RUN}/{tool}/e{i}", source="attack-lab-test", licence="own", label=label,
+            group=f"{cls.RUN}/mutillidae", method=b"GET", target=path.encode(),
+            headers=[(b"Host", b"mutillidae.lab.test")], body=b"", body_state="none")
+            for i, (tool, label, path) in enumerate(paths)]
+        records.write_jsonl_gz(cls.work / "ingest" / "attack-lab-test.jsonl.gz", test)
+        doc = json.loads((cls.work / "ingest" / "stage.json").read_text())
+        doc["report"]["sources"]["attack-lab-test"] = {"records": len(test)}
+        stage.write_stage(cls.work, "ingest", cls.manifest, doc["inputs"], doc["report"])
+        steps = [["extract"], ["split"], ["augment"], ["train", "--epochs", EPOCHS, "--device", "cpu"], ["export"],
+                 ["calibrate", "--workers", "2"], ["evaluate", "--workers", "2"]]
+        out = io.StringIO()
+        for args in steps:
+            with contextlib.redirect_stdout(out):
+                code = cli.main([args[0], "--manifest", str(cls.manifest_path), "--work", str(cls.work), *args[1:]])
+            assert code == 0, f"{args[0]} failed"
+        cls.diagnose = _diagnose()
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp)
+
+    def run_quietly(self, fn, *args):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fn(*args)
+
+    def test_compare_reproduces_evaluate(self):
+        before = _tree_digest(self.work)
+        got = self.run_quietly(self.diagnose.compare, self.work, [self.work], [0.5])[self.work]
+        self.assertEqual(_tree_digest(self.work), before)  # read-only
+        self.assertEqual([n for n, _t in got["points"]][:2], ["block", "detect"])
+        rep = json.loads((self.work / "evaluate" / "stage.json").read_text())["report"]["sets"]
+        rows = got["rows"]
+        benign = {src: a for (kind, src), a in rows.items() if kind == "benign"}
+        self.assertEqual(set(benign), set(rep["benign"]["per_source"]))
+        for src, a in benign.items():
+            e = rep["benign"]["per_source"][src]
+            self.assertEqual((a[0], a[1], a[2]),
+                             (e["requests"], e["false_positives_at_block"], e["false_positives_at_detect"]), src)
+        attacks = {f"{tool}/{cls}": a for (tool, cls), a in rows.items() if tool != "benign"}
+        per_tool = rep["attack"]["per_tool_and_class"]
+        self.assertEqual(set(attacks), set(per_tool))
+        self.assertEqual(sum(a[0] for a in attacks.values()), rep["attack"]["requests"])
+        self.assertGreater(len(attacks), 1)
+        for k, a in attacks.items():
+            self.assertEqual(a[0], per_tool[k]["samples"], k)
+            self.assertAlmostEqual(a[1] / a[0], per_tool[k]["rate"], places=12, msg=k)
+        hit = sum(a[1] for a in attacks.values())
+        self.assertAlmostEqual(hit / rep["attack"]["requests"], rep["attack"]["detection_at_block"], places=12)
+
+    def test_tool_and_unflagged_mirror_split(self):
+        from shrike_training import split
+
+        for name in ("train", "validation", "test"):
+            for rec in records.read_jsonl_gz(self.work / "split" / f"{name}.jsonl.gz"):
+                self.assertEqual(self.diagnose._tool(rec), split.tool_of(rec), rec["id"])
+                self.assertEqual(self.diagnose._unflagged(rec), split.unflagged(rec), rec["id"])
+
+    def test_ties_agree_with_calibrate(self):
+        before = _tree_digest(self.work)
+        got = self.run_quietly(self.diagnose.ties, self.work)
+        self.assertEqual(_tree_digest(self.work), before)  # read-only
+        how = json.loads((self.work / "calibrate" / "stage.json").read_text())["report"]["how"]
+        self.assertEqual({k: v["at_or_above"] for k, v in got.items()},
+                         {(sens, kind): h["at_or_above"] for sens, d in how.items() for kind, h in d.items()})
+        for v in got.values():
+            self.assertGreaterEqual(v["tied_below"], 0 if v["tied_score"] is None else 1)
+
+    def test_fields_is_read_only(self):
+        before = _tree_digest(self.work)
+        self.run_quietly(self.diagnose.fields, self.work, None)
+        self.run_quietly(self.diagnose.fields, self.work, "query")
+        self.assertEqual(_tree_digest(self.work), before)
+
+
 class _Manifest:
     """The few manifest fields data.load reads."""
 

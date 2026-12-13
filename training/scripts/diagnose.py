@@ -14,8 +14,15 @@ Usage (from training/, with the training virtual environment):
   detect thresholds and at every extra threshold given with --at. Two
   models compared on one WORK see the same requests (a like-for-like
   comparison across runs). The token tables are WORK's, so the models
-  must share the normaliser and prefilter versions; the script refuses
-  otherwise.
+  must share the normaliser and prefilter versions and the window and
+  token settings (the module's hash may differ); the script refuses
+  otherwise. It scores what `evaluate` scores as recorded requests: the
+  benign test records and the attack records without `payload_fields`.
+  Unflagged attack requests are left out, as in `evaluate`. Payload-list
+  attack records are counted but not scored here, because `evaluate`
+  scores them placed into a request. A request over the window budget
+  counts as detected at the detect threshold (and every threshold at or
+  below it), never as blocked, as in the engine.
 - `fields` counts, for the benign test requests of WORK, the fields whose
   highest window reaches the medium block threshold, per field kind (and
   name for headers, cookies and query). With --kind it lists the values of
@@ -42,7 +49,7 @@ import numpy as np
 import onnxruntime as ort
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from shrike_training import data, records  # noqa: E402
+from shrike_training import adapters, data, records  # noqa: E402
 
 WIDTH = 257
 
@@ -74,13 +81,29 @@ def _load(work, split):
     return path, data.read_table(data.records_path_table(path), WIDTH)
 
 
-def _request_score(rec, scores):
-    rows = data.engine_rows(rec["fields"], 32)
-    return float(scores[rows].max()) if rows else 0.0
+def _tool(rec):
+    """split.tool_of without importing split (which needs shrike_core); tests check they agree."""
+    if not isinstance(adapters.ADAPTERS.get(rec["source"]), adapters.AttackLabExport):
+        return None
+    return rec["id"].split("/")[2]
+
+
+def _unflagged(rec):
+    """split.unflagged: an attack request none of whose fields the prefilter flagged (issue #110)."""
+    return rec["label"] != "benign" and rec.get("payload_fields") is None and rec["windows"] == 0
+
+
+def _request_score(rec, scores, max_windows=32):
+    """(score, partial) as the engine computes them: float64, the first max_windows windows."""
+    rows = data.engine_rows(rec["fields"], max_windows)
+    partial = len(data.engine_rows(rec["fields"], 1 << 30)) > max_windows
+    return (float(scores[rows].max()) if rows else 0.0), partial
 
 
 def compare(work, model_works, extra):
+    """Counts per (benign, source) and (tool, class) for each model: {model: {"points", "rows", "not_scored"}}."""
     path, table = _load(work, "test")
+    result = {}
     for mw in model_works:
         if _versions(mw) != _versions(work):
             sys.exit(f"diagnose: the shrike_core versions or window settings of {mw} differ from {work}'s: "
@@ -89,13 +112,25 @@ def compare(work, model_works, extra):
         points = [("block", th["block"]), ("detect", th["detect"])] + [(f"{t:g}", t) for t in extra]
         sc = _scores(mw, table)
         agg = collections.defaultdict(lambda: [0] * (1 + len(points)))
+        not_scored = collections.Counter()
         for rec in records.read_jsonl_gz(path):
-            s = _request_score(rec, sc)
-            key = ("benign", rec["source"]) if rec["label"] == "benign" else (rec["id"].split("/")[2], rec["label"])
+            if rec["label"] == "benign":
+                key = ("benign", rec["source"])
+            elif _unflagged(rec):
+                not_scored["unflagged (left out, as in evaluate)"] += 1
+                continue
+            elif rec.get("payload_fields") is not None:
+                not_scored["payload-list values (evaluate places them into requests)"] += 1
+                continue
+            else:
+                key = (_tool(rec) or rec["source"], rec["label"])
+            s, partial = _request_score(rec, sc)
             a = agg[key]
             a[0] += 1
-            for i, (_n, t) in enumerate(points):
-                a[1 + i] += s >= t
+            for i, (name, t) in enumerate(points):
+                # Python floats: the comparison is in float64, as in the engine (a float32 one moves ties).
+                a[1 + i] += s >= t or (partial and name != "block" and t <= th["detect"])
+        result[mw] = {"points": points, "rows": dict(agg), "not_scored": dict(not_scored)}
         print(f"model {mw} on the test split of {work}")
         print("  thresholds: " + ", ".join(f"{n} {t:.6g}" for n, t in points))
         groups = collections.defaultdict(lambda: [0] * (1 + len(points)))
@@ -109,6 +144,9 @@ def compare(work, model_works, extra):
                 groups[g] = [x + y for x, y in zip(groups[g], a)]
         for g, a in sorted(groups.items()):
             print(f"  {g:37s} {a[0]:6d} " + " ".join(f"{100 * x / a[0]:7.2f}% ({x})" for x in a[1:]))
+        for what, n in sorted(not_scored.items()):
+            print(f"  not scored: {n} {what}")
+    return result
 
 
 def _field_key(f):
@@ -148,13 +186,15 @@ def ties(work):
     scores = [json.loads(line) for line in (work / "calibrate" / "scores.jsonl").read_text().splitlines()]
     values = np.array([s["score"] for s in scores], dtype=np.float64)
     print(f"{len(values)} benign calibration requests of {work}")
-    tied_ids = {}
+    tied_ids, out = {}, {}
     for sens, ths in sorted(rep["thresholds"].items()):
         for kind, t in sorted(ths.items()):
             below = values[values < t]
             v = float(below.max()) if below.size else None
             n = int((values == v).sum()) if v is not None else 0
-            print(f"  {sens:6s} {kind:6s} {t:.17g}: {int((values >= t).sum())} at or above; "
+            above = int((values >= t).sum())
+            out[(sens, kind)] = {"threshold": t, "at_or_above": above, "tied_below": n, "tied_score": v}
+            print(f"  {sens:6s} {kind:6s} {t:.17g}: {above} at or above; "
                   f"{n} tied at the highest score below it ({v!r}), {t - v if v is not None else 0:.3g} below")
             if v is not None:
                 tied_ids[v] = {s["id"] for s in scores if s["score"] == v}
@@ -165,13 +205,17 @@ def ties(work):
         for rec in records.read_jsonl_gz(path):
             if rec["id"] not in ids:
                 continue
-            best = max((float(sc[f["windows"][0]:f["windows"][0] + f["windows"][1]].max()), i)
-                       for i, f in enumerate(rec["fields"]) if f["windows"][1])
+            best = max(((float(sc[f["windows"][0]:f["windows"][0] + f["windows"][1]].max()), i)
+                        for i, f in enumerate(rec["fields"]) if f["windows"][1]), default=None)
+            if best is None:
+                c[("(no scored field)", "")] += 1
+                continue
             f = rec["fields"][best[1]]
             c[(_field_key(f), _value(f))] += 1
         print(f"  the {len(ids)} requests at {v!r}, by the field holding their highest window:")
         for (k, val), n in c.most_common(5):
             print(f"    {n:6d}  {k}  {val!r}")
+    return out
 
 
 def main(argv=None):
