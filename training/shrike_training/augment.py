@@ -233,6 +233,7 @@ def run(manifest, work):
     read_stage(work, "extract", manifest)  # verifies that ingest is the one split was built from
     ing = read_stage(work, "ingest", manifest)
     windows.check_versions(sp, "split")
+    prefilter = windows.recorded_prefilter_version(sp)
     raw = _raw_values(work, ing["report"]["sources"])
     eval_keys, eval_payloads = _split_sets(work, ("validation", "test"))
 
@@ -240,7 +241,7 @@ def run(manifest, work):
     report = {
         "seed": SEED,
         "line": sp["report"]["line"],
-        "shrike_core": windows.versions(),
+        "shrike_core": windows.versions(prefilter),
         "placements": list(PLACEMENTS),
         "training_transforms": {t.name: t.describe() for t in TRAINING},
         "evasion_transforms": {t.name: t.describe() for t in EVASION},
@@ -250,7 +251,7 @@ def run(manifest, work):
     rep = _counter() | {"copied": 0, "dropped_originals_payload_overlap": 0, "not_varied_requests": 0,
                         "not_placeable": 0, "decodes_to_plain": {}}
     path = out / "train.jsonl.gz"
-    with windows.TokenTable(windows.table_path(path)) as table:
+    with windows.TokenTable(windows.table_path(path), prefilter) as table:
         rep["records"] = records.write_jsonl_gz(
             path, _train_records(work, raw, rep, table, eval_keys, eval_payloads, train_payloads))
     rep["windows"] = table.stats
@@ -260,7 +261,7 @@ def run(manifest, work):
     val_keys, val_payloads = _split_sets(work, ("validation",))
     rep = _counter() | {"attacks": 0, "not_varied_requests": 0, "not_placeable": 0}
     path = out / "test-evasion.jsonl.gz"
-    with windows.TokenTable(windows.table_path(path)) as table:
+    with windows.TokenTable(windows.table_path(path), prefilter) as table:
         rep["records"] = records.write_jsonl_gz(
             path, _evasion_records(work, raw, rep, table, train_keys | val_keys, train_payloads | val_payloads))
     rep["windows"] = table.stats

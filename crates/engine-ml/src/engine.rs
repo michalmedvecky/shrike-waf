@@ -162,6 +162,7 @@ impl MlEngine {
             )
         };
         let digest_label = format!("sha256:{digest}");
+        let prefilter_label = manifest.prefilter.version().to_string();
         let model_info = m
             .gauge(
                 "shrike_ml_model_info",
@@ -178,6 +179,7 @@ impl MlEngine {
                             "false"
                         },
                     ),
+                    ("prefilter_version", &prefilter_label),
                 ],
             )
             .map_err(metrics_error)?;

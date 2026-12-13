@@ -254,10 +254,41 @@ class Windows(Base):
         m = self.manifest()
         ingest.run(m, self.raw, self.work)
         doc = extract.run(m, self.work)
-        doc["report"]["shrike_core"]["prefilter_version"] += 1
+        doc["report"]["shrike_core"]["normaliser_version"] += 1
         stage.write_stage(self.work, "extract", m, doc["inputs"], doc["report"])
         with self.assertRaisesRegex(stage.StageError, "ran with shrike_core normaliser .* prefilter"):
             split.run(m, self.work)
+        doc["report"]["shrike_core"]["normaliser_version"] -= 1
+        doc["report"]["shrike_core"]["prefilter_version"] = max(shrike_core.PREFILTER_VERSIONS) + 1
+        stage.write_stage(self.work, "extract", m, doc["inputs"], doc["report"])
+        with self.assertRaisesRegex(stage.StageError, "prefilter version .* is not supported"):
+            split.run(m, self.work)
+
+    def test_prefilter_version_is_chosen_at_extract_and_inherited(self):
+        # Issue #114: a run of version 1 and one of version 2 from the same data.
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        with self.assertRaisesRegex(stage.StageError, "prefilter version 0 is not supported"):
+            extract.run(m, self.work, 0)
+        cleared = {}
+        for version in shrike_core.PREFILTER_VERSIONS:
+            doc = extract.run(m, self.work, version)
+            self.assertEqual(doc["report"]["shrike_core"]["prefilter_version"], version)
+            sp = split.run(m, self.work, "public", 40)
+            self.assertEqual(sp["shrike_core"]["prefilter_version"], version)
+            self.assertEqual(split.check(m, self.work), [])
+            cleared[version] = 0
+            for d, name in (("extract", "benign-lab"), ("split", "train")):
+                path = self.work / d / f"{name}.jsonl.gz"
+                table = windows.read_table(windows.table_path(path))
+                for rec in read(path):
+                    for f, (kind, _name, decoded) in zip(rec["fields"], windows.fields_of_record(rec)):
+                        self.assertEqual(windows.rows(table, f["windows"]),
+                                         shrike_core.tokens(kind, decoded, version), (path, rec["id"], kind))
+                        cleared[version] += kind == "path" and f["windows"][1] == 0
+        # Version 1 never clears a path with a slash; version 2 clears the plain ones.
+        self.assertEqual(cleared[1], 0)
+        self.assertGreater(cleared[2], 0)
 
     def test_check_catches_bad_window_references(self):
         m, _ = self.run_all()

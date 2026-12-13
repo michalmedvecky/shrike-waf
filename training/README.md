@@ -135,7 +135,7 @@ same `pip install` of the lock file), with `shrike_core` built there from
   query parameter value (`query`). Within a source, a record whose
   [deduplication key](#deduplication) was seen before is dropped. Every
   field of a kept record then goes through `shrike_core.tokens(kind,
-  decoded)`: the prefilter and the windowing of spec 9.1 steps 2 and 4 and
+  decoded, prefilter_version)`: the prefilter and the windowing of spec 9.1 steps 2 and 4 and
   the token layout of contract C6, the engine's own code. A cleared field
   gets no windows, any other field one to eight token sequences, stored in
   the [token table](#token-tables). Neither step exists in Python, because
@@ -144,10 +144,16 @@ same `pip install` of the lock file), with `shrike_core` built there from
   windows, the table rows, the largest number of windows in one record and
   the records above the default request budget of 32 windows (spec 9.1
   `max_windows`, which the engine applies, not the pipeline), and under
-  `shrike_core` the module's `NORMALISER_VERSION`, `PREFILTER_VERSION`,
-  window parameters, token layout and the SHA-256 of the module file
+  `shrike_core` the module's `NORMALISER_VERSION`, the run's prefilter
+  version, window parameters, token layout and the SHA-256 of the module file
   (`module_sha256`, so a rebuilt module that changed behaviour without
   raising a version is caught too).
+  **Prefilter version** (contract C6, issue #114): `--prefilter-version`
+  (`make model PREFILTER_VERSION=...`), default the newest the module
+  supports (2: plain paths are cleared; 1: every path is scored). `split`,
+  `augment` and `export` take the version from the stage report before
+  them, never from the module's default, and the bundle records it, so
+  runs of both versions can be built from the same data and compared.
 - **`split`** (spec 10.4):
   - a source in split `test` goes to test, whole, and nothing else does;
   - a source in split `auto` goes to train or validation by the record's
@@ -495,7 +501,8 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
       attack in them. A crawl or a neutral probe inside a tool's window
       still trains one window as attack, and that label noise is not
       measured. The split's rule for unflagged requests does not catch
-      such requests either, because prefilter version 1 flags every path.
+      such requests either under prefilter version 1, which flags every
+      path; version 2 clears plain paths, so it catches more of them.
       A request with no candidate left is not trained
       (`attack_requests_no_candidates`; 2 of 1,068 in the 0.2.0 run).
     - **Watching the picks:** after the last epoch, `bag_picks` in the train

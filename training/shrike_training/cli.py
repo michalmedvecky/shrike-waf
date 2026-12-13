@@ -3,12 +3,12 @@
 Usage (from training/, or with training/ on PYTHONPATH):
 
     python3 -m shrike_training ingest  --raw RAW --work WORK [--source NAME ...]
-    python3 -m shrike_training extract --work WORK
+    python3 -m shrike_training extract --work WORK [--prefilter-version 1|2]
     python3 -m shrike_training split   --work WORK [--line public|private]
     python3 -m shrike_training check-split --work WORK
     python3 -m shrike_training augment --work WORK
     python3 -m shrike_training check-augment --work WORK
-    python3 -m shrike_training run     --raw RAW --work WORK   (the four in order)
+    python3 -m shrike_training run     --raw RAW --work WORK [--prefilter-version 1|2]   (the four in order)
     python3 -m shrike_training train   --work WORK [--epochs N] [--batch-size N] [--lr X] [--device auto|cpu|cuda]
     python3 -m shrike_training export  --work WORK
     python3 -m shrike_training verify-vectors --work WORK  (golden check on this machine's architecture)
@@ -31,6 +31,15 @@ from .manifest import DEFAULT_MANIFEST, Manifest, ManifestError
 from .stage import StageError
 
 
+def _prefilter_option(c):
+    import shrike_core
+
+    c.add_argument("--prefilter-version", type=int, choices=shrike_core.PREFILTER_VERSIONS,
+                   default=shrike_core.PREFILTER_VERSION,
+                   help="prefilter version of the run (contract C6; default the newest, "
+                        f"{shrike_core.PREFILTER_VERSION}); later stages inherit it from extract's report")
+
+
 def _parser():
     p = argparse.ArgumentParser(prog="python3 -m shrike_training", description="Shrike training data pipeline.")
     sub = p.add_subparsers(dest="command", required=True)
@@ -50,12 +59,13 @@ def _parser():
         return c
 
     cmd("ingest", "read manifest sources into common records", raw=True)
-    cmd("extract", "normalise records with shrike_core and deduplicate")
+    c = cmd("extract", "normalise records with shrike_core and deduplicate")
+    _prefilter_option(c)
     cmd("split", "assign train, validation and test by source", split=True)
     cmd("check-split", "verify a finished split again, for example after copying WORK (spec 10.4)")
     cmd("augment", "variants of training attacks, and the test evasion subset")
     cmd("check-augment", "verify a finished augment stage again (spec 10.4, transform lists)")
-    cmd("run", "ingest, extract, split and augment", raw=True, split=True)
+    _prefilter_option(cmd("run", "ingest, extract, split and augment", raw=True, split=True))
     c = cmd("train", "train the model with fixed seeds")
     c.add_argument("--epochs", type=int)
     c.add_argument("--batch-size", type=int)
@@ -88,7 +98,7 @@ def main(argv=None):
             doc = ingest.run(manifest, args.raw, work, args.sources)
             _summary("ingest", {n: r["records"] for n, r in doc["report"]["sources"].items()})
         if args.command in ("extract", "run"):
-            doc = extract.run(manifest, work)
+            doc = extract.run(manifest, work, args.prefilter_version)
             _summary("extract", {n: r["written"] for n, r in doc["report"]["sources"].items()})
             _summary("extract windows", {n: r["windows"] for n, r in doc["report"]["sources"].items()})
         if args.command in ("split", "run"):

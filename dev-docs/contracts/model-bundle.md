@@ -7,17 +7,20 @@ windowing in `shrike-core`, issue #88), team 3 (artifact upload and the
 bundle, C9). The consumer leads approved it with changes on PR #91; those
 changes are in this version ([Decisions from the review](#decisions-from-the-review)).
 
-**Proposed change (issue #114, team 1): prefilter version 2.** It adds a
-second prefilter version that also clears plain request paths, and makes
-the engine support a set of prefilter versions, applying the one each
-bundle records, instead of exactly one. Bundles of version 1 (every bundle
-released so far) keep loading and keep being scored with version 1. The
-change touches B6, [Prefilter version](#prefilter-version), the manifest's
-`prefilter_version` row, golden check step 8 and 16, and
-[Versioning and compatibility](#versioning-and-compatibility). It needs the
-approval of the team 2 lead (owner, and the training pipeline that
-prefilters new training data with the newest version) and of the leads of
-teams 3 and 5 ([Changing this contract](#changing-this-contract)).
+**Revision (issue #114, PR #128): prefilter version 2.** A second
+prefilter version also clears plain request paths, and the engine supports
+a set of prefilter versions, applying the one each bundle records, instead
+of exactly one. Bundles of version 1 (every bundle released so far) keep
+loading and keep being scored with version 1. The revision touches B6,
+[Prefilter version](#prefilter-version), the manifest's `prefilter_version`
+row, load checks 8 and 16, and
+[Versioning and compatibility](#versioning-and-compatibility); it is
+carried by `prefilter_version`, not `format`. With it, C8
+([metrics.md](metrics.md)) adds the label `prefilter_version` to
+`shrike_ml_model_info` (spec 9.6 gains it with the next spec update).
+**Approved** on 2026-12-13:
+the product owner's decision is recorded on PR #128, and the lead of teams
+2, 3 and 5 approved this contract change there; team 1 proposed it.
 
 Spec sections 9.1 to 9.4 are the source. This page fixes the bytes of a
 bundle, what the `bundle` stage of the training pipeline (W11, spec 10.2)
@@ -300,16 +303,25 @@ clears a field of kind `path` whose decoded value is a **plain path**:
   when `v` ends with `/`, as in `/` or `/apps/files/`);
 - every byte of every segment is an ASCII letter, an ASCII digit or one of
   `_ - . , @` (version 1's set **without `:`**);
-- no segment starts or ends with `.`, and no segment contains `..`.
+- no segment starts or ends with `.`, and no segment contains `..` or
+  `@@` (`@@version`, an SQL server variable, is an error-based injection
+  fingerprint).
 
 So a path is scored if it has a dot segment (`/a/../b`, `/a/./b`), a hidden
 file or trailing dot (`/.env`, `/index.php.`), an empty segment (`//a`,
 `/a//b`), an escape the normaliser left (`%`, C5 "Residuals"), a byte at or
 above 0x80 (overlong UTF-8 such as `C0 AE`), a control byte, whitespace, a
-backslash, a colon (`/c:/windows`, `/https://...`) or any other
+backslash, a colon (`/c:/windows`, `/https://...`), `@@` or any other
 metacharacter, or more than 256 bytes. Absolute-form and asterisk-form
 targets (C5 G5) are never plain. Values of every other kind, also those
 that look like paths, are handled as in version 1.
+
+Every version reads the **decoded** bytes (C5), never the raw target:
+`/a%2fb` and `/a%252fb` decode to `/a/b` and are two plain segments, while
+a backend that keeps encoded slashes (Tomcat by default, Apache without
+`AllowEncodedSlashes`) sees one. Encoding anomalies that decoding removes
+are invisible to both versions; version 1's model only ever saw `/a/b`
+too.
 
 Why: version 1 never clears a path, because `/` is not in its set, so the
 model scores every path whole. A plain path carries no injection syntax;
@@ -317,10 +329,25 @@ scoring it can only tell application paths apart by their names, which is
 what made paths the largest source of false positives on an application
 the model had not seen (issue #114). Everything that makes a path an
 attack vector rather than a name (traversal, encodings, metacharacters,
-odd shapes and lengths) keeps the path scored. The cost: requests that are
-attacks only by which path they probe (scanners such as nikto requesting
-known-vulnerable files) are no longer seen through the path. Issue #114
-has the measurements.
+odd shapes and lengths) keeps the path scored.
+
+**Known costs.** Plain paths that version 2 clears and that may still
+matter:
+
+- **Name probes:** requests that are attacks only by which path they ask
+  for: `/etc/passwd`, `/WEB-INF/web.xml`, `/actuator/heapdump`,
+  `/mambo/index.php`, and scanners such as nikto, nuclei and ZAP requesting
+  known-vulnerable files. Nothing in such a path is attack syntax; the
+  model could only have recognised the name. Issue #114 and PR #128 have
+  the measurements (without retraining, `other_attack` detection fell from
+  86.66% to 48.91% on the 0.3.0 test set).
+- **Segments starting with `-`** (`/--help`, `/-oProxyCommand`): argument
+  injection without `=`, a space or a quote is rarely exploitable.
+- **Path info tricks** such as `/uploads/a.jpg/x.php`, and short numeric
+  expressions such as `/item/2-1` or `/item/1,2,3`.
+- Gaps the value rule already has in every other kind (such as `@@` in a
+  query value) are tracked for the next prefilter version in issue
+  #129.
 
 The implementation is `Prefilter::clears` (the value rule is
 `prefilter_clears`, the path rule `path_is_plain`); golden vectors for both
@@ -587,9 +614,9 @@ The engine does not check `evaluation` values, `gates_passed`,
 graph. Spec 9.3 lists what the engine must refuse; the release gates are
 the release process's job (W13), and an operator may load a private or
 experimental model that misses a gate. (B11) The engine logs the manifest's
-`name`, `version`, `line`, `gates_passed` and the digest at info level when
-an instance becomes active, and exports `gates_passed` as a label of
-`shrike_ml_model_info` (C8), so an operator or the control plane can alert
+`name`, `version`, `line`, `gates_passed`, `prefilter_version` and the digest at info level when
+an instance becomes active, and exports `gates_passed` (and the bundle's
+`prefilter_version`) as labels of `shrike_ml_model_info` (C8), so an operator or the control plane can alert
 on `shrike_ml_model_info{gates_passed="false"} == 1`. There is no admin API
 field, config knob or health state for it: a model that misses a gate is
 not degraded.
@@ -616,7 +643,8 @@ bytes; it never contains model or vector bytes beyond ids and numbers.
 
 ## Versioning and compatibility
 
-- **`format`** is raised for any change the engine must understand: the tar
+- **`format`** is raised for any change the engine must understand that no
+  other version field carries: the tar
   layout, a manifest key the engine reads or its meaning, the token layout,
   the windowing algorithm or its parameters, the model's inputs and
   outputs, the golden vector record or check. An engine supports a set of
@@ -629,7 +657,11 @@ bytes; it never contains model or vector bytes beyond ids and numbers.
 - **`normaliser_version`** must equal the engine's. Raising it makes every
   existing bundle unloadable until a model is retrained, so a daemon
   release that raises it ships a retrained built-in bundle with it.
-- **`prefilter_version`** must be one the engine supports. A new prefilter
+- **`prefilter_version`** is its own compatibility axis, like
+  `normaliser_version`: a change to which fields the prefilter clears is a
+  new prefilter version, not a new `format` (an engine that does not know
+  the version refuses the bundle at step 8). It must be one the engine
+  supports. A new prefilter
   version is added next to the old ones, so released bundles keep loading
   and keep their prefilter; only bundles trained after it use it. A version
   is removed only when no supported bundle uses it, and removing one is a
@@ -734,6 +766,12 @@ either model line) on 2026-12-10.
 
 ## Changing this contract
 
-A change needs approval from the leads of teams 1, 3 and 5. A change that
-the engine must understand raises `format` (above). The JSON Schema and the
+A change needs approval from the leads of every team that depends on this
+page: team 2 (owner), team 1 (the loader, the prefilter and the windowing),
+team 3 (artifact upload, `shrike_ml_model_info`) and team 5 (the built-in
+bundle in the packages); the team that proposes a change counts as
+approving it. A change that the engine must understand raises `format`,
+unless a version field carries it (`normaliser_version`,
+`prefilter_version`; [Versioning and
+compatibility](#versioning-and-compatibility)). The JSON Schema and the
 example change together with this page.

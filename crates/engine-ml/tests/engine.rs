@@ -291,6 +291,7 @@ async fn builds_with_metrics_and_health() {
             ("version", "0.1.0"),
             ("digest", &format!("sha256:{DIGEST}")),
             ("gates_passed", "false"),
+            ("prefilter_version", "1"),
         ],
     );
     assert_eq!(f64::from_bits(info.value.load(Ordering::Relaxed)), 1.0);
@@ -325,6 +326,14 @@ async fn applies_the_bundles_prefilter_version() {
     );
     let d = inspect(&e2, &t).await;
     assert_eq!(d.verdict, Verdict::Pass);
+    assert!(
+        env2.metrics
+            .names()
+            .iter()
+            .any(|n| n.starts_with("shrike_ml_model_info{") && n.contains("prefilter_version=2")),
+        "{:?}",
+        env2.metrics.names()
+    );
     assert_eq!(fields(&env2.metrics, "scored"), 0);
     assert_eq!(fields(&env2.metrics, "prefiltered"), 3);
 

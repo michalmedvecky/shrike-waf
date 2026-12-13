@@ -153,7 +153,14 @@ pub fn prefilter_clears(decoded: &[u8]) -> bool {
 ///   value rule's set without `:`;
 /// - neither its first nor its last byte is `.` (no dot segments, no hidden
 ///   files such as `/.env`, no trailing dots such as `/index.php.`), and it
-///   does not contain `..`.
+///   does not contain `..`;
+/// - it does not contain `@@` (`@@version`, an SQL server variable, is an
+///   error-based injection fingerprint; one `@`, as in an e-mail address,
+///   is plain).
+///
+/// The rule reads decoded bytes (C5): `%2f` and `%252f` have become `/`
+/// and split segments, even though a backend that keeps encoded slashes
+/// sees one segment there. Version 1 never saw the raw bytes either.
 ///
 /// So a path with a percent sign (an escape left after decoding), a
 /// backslash, whitespace, a control byte, a byte at or above 0x80 (overlong
@@ -173,6 +180,7 @@ pub fn prefilter_clears(decoded: &[u8]) -> bool {
 /// assert!(!path_is_plain(b"/.git/config"));
 /// assert!(!path_is_plain(b"//etc/passwd"));
 /// assert!(!path_is_plain(b"/c:/windows/win.ini"));
+/// assert!(!path_is_plain(b"/products/@@version"));
 /// ```
 pub fn path_is_plain(decoded: &[u8]) -> bool {
     let Some((&b'/', rest)) = decoded.split_first() else {
@@ -202,16 +210,15 @@ fn segment_is_plain(segment: &[u8]) -> bool {
     if segment.first() == Some(&b'.') || segment.last() == Some(&b'.') {
         return false;
     }
-    let mut previous_dot = false;
+    let mut previous = 0u8;
     for &byte in segment {
         if byte == b':' || !is_plain(byte) {
             return false;
         }
-        let dot = byte == b'.';
-        if dot && previous_dot {
+        if (byte == b'.' || byte == b'@') && byte == previous {
             return false;
         }
-        previous_dot = dot;
+        previous = byte;
     }
     true
 }
@@ -353,6 +360,8 @@ mod tests {
             b"/remote.php/dav/files/alice@example.com/Photos/a_b-c,d.jpg",
             b"/v1.2.3/x",
             b"/a.b.c",
+            b"/@evil.example",
+            b"/a@b@c",
         ] {
             assert!(path_is_plain(v), "{v:?}");
             assert!(Prefilter::V2.clears(LocationKind::Path, v), "{v:?}");
@@ -425,6 +434,10 @@ mod tests {
             b"/a[0]",
             b"/a%b",
             b"/+CSCOE+/saml/sp/acs",
+            // An SQL server variable.
+            b"/products/@@version",
+            b"/@@",
+            b"/a@@b/c",
         ] {
             assert!(!path_is_plain(v), "{v:?}");
             assert!(!Prefilter::V2.clears(LocationKind::Path, v), "{v:?}");

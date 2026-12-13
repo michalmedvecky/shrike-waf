@@ -23,7 +23,7 @@ import shrike_core
 from . import dedup, records
 from .ingest import refusal
 from .stage import fresh_dir, read_stage, sha256_file, write_stage
-from .windows import TokenTable, table_path, versions
+from .windows import TokenTable, prefilter_version, table_path, versions
 
 DEFAULT_LOCATION = "query"
 
@@ -77,17 +77,19 @@ def _extract(path, rep, table):
         yield extracted(rec, fields, partial, payload, table, k)
 
 
-def run(manifest, work):
+def run(manifest, work, prefilter=None):
+    """`prefilter`: the prefilter version of this run (default shrike_core's newest); later stages inherit it."""
+    prefilter = prefilter_version(prefilter)
     ing = read_stage(work, "ingest", manifest)
     out = fresh_dir(work, "extract")
-    report = {"shrike_core": versions(), "sources": {}}
+    report = {"shrike_core": versions(prefilter), "sources": {}}
     for name in sorted(ing["report"]["sources"]):
         why = refusal(manifest.source(name))
         if why:
             raise records.RecordError(f"ingest output holds source {name}, which is not read: {why}")
         rep = dict.fromkeys(("records", "written", "duplicates", "label_conflicts", "partial_parse"), 0)
         path = out / f"{name}.jsonl.gz"
-        with TokenTable(table_path(path)) as table:
+        with TokenTable(table_path(path), prefilter) as table:
             records.write_jsonl_gz(path, _extract(work / "ingest" / f"{name}.jsonl.gz", rep, table))
         report["sources"][name] = rep | table.stats
     inputs = {"ingest/stage.json": sha256_file(work / "ingest" / "stage.json")}
