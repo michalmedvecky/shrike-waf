@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::Value;
-use shrike_core::prefilter::prefilter_clears;
+use shrike_core::prefilter::Prefilter;
 use shrike_core::window::{SEQUENCE_LENGTH, windows};
 use shrike_core::{
     ArtifactRef, ConfigError, Counter, Decision, Engine, EngineCx, EngineDeps, EngineError,
@@ -78,6 +78,8 @@ struct Metrics {
 /// An instance of the `ml` engine: one model, one cache, one worker pool.
 pub struct MlEngine {
     config: MlConfig,
+    /// The bundle's prefilter version (C6).
+    prefilter: Prefilter,
     thresholds: ThresholdPair,
     cache: ScoreCache,
     /// False only for replays (`without_cache`).
@@ -89,6 +91,7 @@ pub struct MlEngine {
 impl std::fmt::Debug for MlEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MlEngine")
+            .field("prefilter", &self.prefilter)
             .field("thresholds", &self.thresholds)
             .field("max_windows", &self.config.max_windows)
             .field("pool", &self.pool)
@@ -213,6 +216,7 @@ impl MlEngine {
             version = %manifest.version,
             line = %manifest.line,
             gates_passed = manifest.gates_passed,
+            prefilter_version = manifest.prefilter.version(),
             digest = %digest_label,
             workers,
             golden_windows = loaded.golden_windows,
@@ -221,6 +225,7 @@ impl MlEngine {
         );
         Ok(MlEngine {
             config,
+            prefilter: manifest.prefilter,
             thresholds,
             cache: ScoreCache::new(CAPACITY),
             use_cache: true,
@@ -422,7 +427,7 @@ impl Engine for MlEngine {
             if !self.config.scores(f.kind) || cx.is_excluded(f) {
                 continue;
             }
-            if prefilter_clears(&f.decoded) {
+            if self.prefilter.clears(f.kind, &f.decoded) {
                 prefiltered += 1;
                 continue;
             }

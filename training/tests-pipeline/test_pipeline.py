@@ -203,7 +203,7 @@ class Windows(Base):
                 for f, (kind, _name, decoded) in zip(rec["fields"], windows.fields_of_record(rec)):
                     want = shrike_core.tokens(kind, decoded)
                     self.assertEqual(windows.rows(table, f["windows"]), want, (path, rec["id"], kind))
-                    self.assertEqual(f["windows"][1] == 0, shrike_core.prefilter_clears(decoded))
+                    self.assertEqual(f["windows"][1] == 0, shrike_core.prefilter_clears(kind, decoded))
                     cleared += f["windows"][1] == 0
                     scored += f["windows"][1] > 0
                     total += f["windows"][1]
@@ -961,7 +961,8 @@ class AttackLabGroups(AttackLabBase):
                 n += 1
                 lab.append(self.request("attack-lab", tool, f"e{n}", cls, target, f"/{cls}?q={w}+%27{w}%3C{w}"))
             # One request repeated, as a tool sends it every round: one key, one bucket.
-            lab += [self.request("attack-lab", tool, f"r{n}-{k}", cls, target, f"/{cls}?again={words[n]}")
+            # The quote keeps a field flagged: prefilter version 2 clears the plain path.
+            lab += [self.request("attack-lab", tool, f"r{n}-{k}", cls, target, f"/{cls}?again={words[n]}%27")
                     for k, target in enumerate(("dvwa", "juice"))]
             n += 1
             test.append(self.request("attack-lab-test", tool, f"t{n}", cls, "mutillidae", f"/{cls}?t={words[n]}"))

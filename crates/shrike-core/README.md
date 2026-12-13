@@ -21,11 +21,11 @@ Owner: team 1. Specified in sections 3 and 4 of the
 | `store` | `StateStore`, `ArtifactStore`, `ArtifactRef`, `MetricsRegistry` and its series handles. |
 | `pipeline` | `Site`, `Sites`, `Policy`, `EngineEntry`, `Exception`, `Run`, `Report`, `Observer`: runs a transaction through a site's engines. Used by the daemon; see [dev-docs/pipeline.md](../../dev-docs/pipeline.md). Behind the default-on cargo feature `pipeline`, the only part that needs tokio: crates that use only the types and the normaliser (Python bindings, training) build with `default-features = false`. |
 | `normaliser` | `normalise`, `decode` and the limits: builds the normalised view (spec 3.2). Contract C5, [dev-docs/contracts/normaliser.md](../../dev-docs/contracts/normaliser.md). |
-| `prefilter` | `prefilter_clears`, `PREFILTER_VERSION`: which fields the ML engine clears without scoring (spec 9.1 step 2). |
+| `prefilter` | `Prefilter` (one value per supported version, `clears(kind, value)`), `PREFILTER_VERSION` (the newest), and the rules `prefilter_clears` and `path_is_plain`: which fields the ML engine clears without scoring (spec 9.1 step 2). |
 | `window` | `windows`, `Window::tokens`, the window and token constants: how the ML engine cuts a field into model inputs (spec 9.1 step 4, 9.2). |
 
 Everything except `normaliser`, `pipeline`, `prefilter` and `window` is also
-re-exported at the crate root, and `PREFILTER_VERSION` too.
+re-exported at the crate root, and `Prefilter` and `PREFILTER_VERSION` too.
 
 ## Prefilter and windowing
 

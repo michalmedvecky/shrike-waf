@@ -24,9 +24,10 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 
-# Keep in step with PREFILTER_VERSION in crates/shrike-core. Raising it means
-# every model bundle must be retrained (spec 9.3, C6).
-PREFILTER_VERSION = 1
+# The prefilter versions of crates/shrike-core (`Prefilter::ALL`). Each case
+# is written for one version; a bundle records the version it was trained
+# with and the engine applies that one (spec 9.3, C6).
+PREFILTER_VERSIONS = (1, 2)
 
 # C6 "Tokens": class = location kind id (C5), token 256 + class.
 KIND_IDS = {
@@ -83,10 +84,11 @@ def full(start):
 CASES = []
 
 
-def case(name, description, kind, value, cleared, total, windows=()):
-    """One field: whether the prefilter clears it, its window count before
-    selection, and the ranges of the windows the model scores (none when the
-    value is cleared)."""
+def case(name, description, kind, value, cleared, total, windows=(), version=1):
+    """One field: whether prefilter `version` clears it, its window count
+    before selection, and the ranges of the windows the model scores (none
+    when the value is cleared)."""
+    assert version in PREFILTER_VERSIONS, name
     data = b(value)
     windows = list(windows)
     assert not (cleared and windows), name
@@ -99,7 +101,7 @@ def case(name, description, kind, value, cleared, total, windows=()):
     CASES.append({
         "name": name,
         "description": description,
-        "prefilter_version": PREFILTER_VERSION,
+        "prefilter_version": version,
         "kind": kind,
         "value": j(value),
         "length": len(data),
@@ -154,6 +156,52 @@ for byte, label in [(0x2F, "slash"), (0x3B, "semicolon"), (0x3F, "question"),
          "query", bytes([0x61, byte]), False, 1, [(0, 2)])
 case("prefilter-257-plain", "257 plain bytes are too long to clear",
      "cookie", Rep("a", 257), False, 2, [full(0), (192, 257)])
+
+# --- Prefilter version 2: plain paths (C6 "Prefilter version", #114) -----
+# Every case above is written for version 1; version 2 gives the same for
+# every kind but path (the tests check it). These cases are version 2.
+
+
+def v2(name, description, kind, value, cleared, total, windows=()):
+    case("prefilter2-" + name, description, kind, value, cleared, total, windows, version=2)
+
+
+def scored_path(name, description, value):
+    n = len(b(value))
+    assert n <= 256, name
+    v2(name, description, "path", value, False, 1, [(0, n)])
+
+
+v2("root", "the path / is plain", "path", "/", True, 1)
+v2("login", "/login is plain in version 2 (version 1 scores it: prefilter-slash)",
+   "path", "/login", True, 1)
+v2("segments", "plain segments with every byte of the segment set",
+   "path", "/ocs/v2.php/cloud/ABCXYZabcxyz0123456789_-.,@", True, 1)
+v2("trailing-slash", "a trailing slash is allowed", "path", "/apps/activity/", True, 1)
+v2("single-dots", "dots inside a segment, never at its ends, never adjacent",
+   "path", "/a.b.c/v1.2.3", True, 1)
+v2("no-slash", "a plain value without a slash: cleared by the value rule, as in version 1",
+   "path", "v1.2.3", True, 1)
+v2("256", "a plain path of 256 bytes is cleared", "path", ["/", Rep("a", 255)], True, 1)
+v2("257", "a plain path of 257 bytes is scored", "path", ["/", Rep("a", 256)], False, 2,
+   [full(0), (192, 257)])
+v2("query-shape", "only the path is split into segments: a query value with slashes is scored",
+   "query", "/ocs/v2.php", False, 1, [(0, 11)])
+scored_path("dot-dot", "a .. segment is scored", "/a/../etc/passwd")
+scored_path("dot-segment", "a . segment is scored", "/a/./b")
+scored_path("dot-dot-inside", "a segment containing .. is scored", "/a..b/c")
+scored_path("hidden", "a segment starting with a dot is scored", "/.env")
+scored_path("trailing-dot", "a segment ending with a dot is scored", "/index.php.")
+scored_path("empty-segment", "an empty segment (double slash) is scored", "//etc/passwd")
+scored_path("colon", "a colon is not in the segment set", "/c:/windows/win.ini")
+scored_path("percent", "an escape left after decoding is scored", "/a/%2e%2e/b")
+scored_path("overlong", "overlong UTF-8 (C0 AE) is scored", b"/a/\xc0\xae/b")
+scored_path("nul", "a NUL byte is scored", b"/index.php\x00.jpg")
+scored_path("backslash", "a backslash is scored", "/a\\..\\b")
+scored_path("semicolon", "a metacharacter is scored", "/x;id")
+scored_path("space", "whitespace is scored", "/a b")
+scored_path("absolute-form", "an absolute-form target is scored", "http://h.example/a")
+scored_path("asterisk", "an asterisk-form target is scored", "*")
 
 # --- Location class tokens: one case per kind (C6 "Tokens") -------------
 

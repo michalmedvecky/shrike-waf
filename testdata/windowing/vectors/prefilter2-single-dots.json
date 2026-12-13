@@ -1,0 +1,12 @@
+{
+ "name": "prefilter2-single-dots",
+ "description": "dots inside a segment, never at its ends, never adjacent",
+ "prefilter_version": 2,
+ "kind": "path",
+ "value": "/a.b.c/v1.2.3",
+ "length": 13,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

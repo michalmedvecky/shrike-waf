@@ -12,7 +12,7 @@ use shrike_core::window::{
     LOCATION_CLASS_BASE, LOCATION_CLASS_COUNT, MAX_WINDOWS_PER_FIELD, PADDING_TOKEN,
     SEQUENCE_LENGTH, VOCABULARY_SIZE, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
 };
-use shrike_core::{LocationKind, NORMALISER_VERSION, PREFILTER_VERSION};
+use shrike_core::{LocationKind, NORMALISER_VERSION, Prefilter};
 
 use super::{BundleError, Code, json};
 
@@ -64,6 +64,9 @@ pub struct Manifest {
     pub thresholds: Thresholds,
     /// `evaluation.gates_passed` (a label of `shrike_ml_model_info`).
     pub gates_passed: bool,
+    /// The prefilter version the training data was prefiltered with
+    /// (`prefilter_version`); the engine applies the same one (C6).
+    pub prefilter: Prefilter,
 }
 
 type R<T> = Result<T, String>;
@@ -393,14 +396,18 @@ pub fn check(bytes: &[u8]) -> Result<Manifest, BundleError> {
         ));
     }
     let pv = &m["prefilter_version"];
-    if !equals(pv, u64::from(PREFILTER_VERSION)) {
+    let Some(prefilter) = Prefilter::ALL
+        .into_iter()
+        .find(|p| equals(pv, u64::from(p.version())))
+    else {
+        let supported: Vec<u32> = Prefilter::ALL.iter().map(|p| p.version()).collect();
         return Err(BundleError::new(
             Code::PrefilterVersion,
             format!(
-                "bundle was trained with prefilter version {pv}, this engine has {PREFILTER_VERSION}"
+                "bundle was trained with prefilter version {pv}, this engine supports versions {supported:?}"
             ),
         ));
-    }
+    };
     // 9.
     let w = &m["window"];
     for (key, want) in [
@@ -493,6 +500,7 @@ pub fn check(bytes: &[u8]) -> Result<Manifest, BundleError> {
         line,
         thresholds,
         gates_passed,
+        prefilter,
     })
 }
 

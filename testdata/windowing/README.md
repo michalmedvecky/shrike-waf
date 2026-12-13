@@ -45,8 +45,8 @@ These vectors are not the model bundle's golden vectors (`vectors.jsonl` in a
 | --- | --- |
 | `name` | The file name without `.json`. |
 | `description` | What the case shows. |
-| `prefilter_version` | The `PREFILTER_VERSION` the case was written for. A test fails when it differs from the implementation's: raising the version means regenerating the vectors. |
-| `kind` | The field's location kind name (C5). It picks the class token only; the prefilter and the windows do not depend on it. |
+| `prefilter_version` | The prefilter version (C6) the case's `cleared`, `windows` and `tokens` are for; the tests apply that version. Cases of version 1 whose kind is not `path` must give the same result under every version, and the tests check that too. |
+| `kind` | The field's location kind name (C5). It picks the class token; the windows do not depend on it, and the prefilter only from version 2, which splits a `path` into segments. |
 | `value` | The field's decoded bytes. |
 | `length` | The value's length in bytes. |
 | `cleared` | Whether the prefilter clears the value. |
@@ -57,7 +57,8 @@ These vectors are not the model bundle's golden vectors (`vectors.jsonl` in a
 A test of a case checks the prefilter result and the window count; when the
 value is not cleared, that the windows of the value are exactly `windows`
 (their bytes and positions) and that their token sequences are exactly
-`tokens`. The Python test checks that the bindings' `tokens(kind, value)`
+`tokens`. The Python test checks that the bindings'
+`tokens(kind, value, prefilter_version)`
 (prefilter, windows and tokens in one call) returns `tokens`, and that it
 equals the sequences built from the `windows` ranges.
 

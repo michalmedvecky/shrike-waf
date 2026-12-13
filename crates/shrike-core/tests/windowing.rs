@@ -1,5 +1,6 @@
 //! Runs every prefilter and windowing golden vector in `testdata/windowing/`
-//! (spec 9.1 steps 2 and 4, contract C6). The file format is described in
+//! (spec 9.1 steps 2 and 4, contract C6), each with the prefilter version
+//! it was written for. The file format is described in
 //! `testdata/windowing/README.md`. The Python bindings run the same vectors
 //! (`bindings/python/tests/test_windowing.py`), so both give the same model
 //! inputs.
@@ -8,7 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use shrike_core::prefilter::prefilter_clears;
+use shrike_core::prefilter::{Prefilter, prefilter_clears};
 use shrike_core::window::{self, WINDOW_STRIDE};
 use shrike_core::{LocationKind, PREFILTER_VERSION};
 
@@ -71,17 +72,28 @@ fn usize_of(v: &Value) -> usize {
 #[test]
 fn golden_vectors() {
     for (name, case) in cases() {
-        assert_eq!(
-            case["prefilter_version"].as_u64(),
-            Some(u64::from(PREFILTER_VERSION)),
-            "{name}: written for another prefilter version"
-        );
+        let version = u32::try_from(case["prefilter_version"].as_u64().unwrap()).unwrap();
+        let prefilter = Prefilter::from_version(version)
+            .unwrap_or_else(|| panic!("{name}: prefilter version {version} is not supported"));
         let kind = kind(case["kind"].as_str().unwrap());
         let value = bytes(&case["value"]);
         assert_eq!(value.len(), usize_of(&case["length"]), "{name}: length");
 
         let cleared = case["cleared"].as_bool().unwrap();
-        assert_eq!(prefilter_clears(&value), cleared, "{name}: prefilter");
+        assert_eq!(prefilter.clears(kind, &value), cleared, "{name}: prefilter");
+        // Version 1 is the value rule; every later version gives the same
+        // for every kind but the path, and clears at least what version 1
+        // clears.
+        if prefilter == Prefilter::V1 {
+            assert_eq!(prefilter_clears(&value), cleared, "{name}: value rule");
+            for p in Prefilter::ALL {
+                if kind != LocationKind::Path {
+                    assert_eq!(p.clears(kind, &value), cleared, "{name}: {p:?}");
+                } else if cleared {
+                    assert!(p.clears(kind, &value), "{name}: {p:?}");
+                }
+            }
+        }
         assert_eq!(
             window::windows(&value).total(),
             usize_of(&case["window_count"]),
@@ -113,6 +125,25 @@ fn golden_vectors() {
             assert_eq!(w.tokens(kind).as_slice(), want, "{name}: window {k} tokens");
         }
     }
+}
+
+/// Every supported prefilter version has vectors, and the newest is
+/// [`PREFILTER_VERSION`].
+#[test]
+fn vectors_cover_every_prefilter_version() {
+    let cases = cases();
+    for p in Prefilter::ALL {
+        for cleared in [false, true] {
+            assert!(
+                cases.iter().any(|(_, c)| {
+                    c["prefilter_version"].as_u64() == Some(u64::from(p.version()))
+                        && c["cleared"].as_bool() == Some(cleared)
+                }),
+                "no vector of {p:?} with cleared {cleared}"
+            );
+        }
+    }
+    assert_eq!(PREFILTER_VERSION, Prefilter::NEWEST.version());
 }
 
 /// Every location kind and the long-field cases are covered by the vectors.

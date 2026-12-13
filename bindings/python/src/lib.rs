@@ -13,7 +13,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyTuple};
 use shrike_core::normaliser::{self, MAX_FIELDS, MAX_JSON_DEPTH};
-use shrike_core::prefilter::prefilter_clears as clears;
+use shrike_core::prefilter::Prefilter;
 use shrike_core::window::{
     self, LOCATION_CLASS_BASE, LOCATION_CLASS_COUNT, MAX_WINDOWS_PER_FIELD, PADDING_TOKEN,
     SEQUENCE_LENGTH, VOCABULARY_SIZE, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
@@ -115,31 +115,45 @@ fn decode<'py>(py: Python<'py>, kind: &str, value: &[u8]) -> PyResult<Bound<'py,
     Ok(PyBytes::new(py, &out))
 }
 
-/// prefilter_clears(value)
-/// --
-///
-/// Whether the prefilter clears a field whose decoded value is `value`
-/// (bytes), so that it is not scored (spec 9.1 step 2, `PREFILTER_VERSION`
-/// 1, contract C6). The rule does not depend on the field's kind.
-#[pyfunction]
-fn prefilter_clears(value: &[u8]) -> bool {
-    clears(value)
+fn prefilter_by_version(version: u32) -> PyResult<Prefilter> {
+    Prefilter::from_version(version).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "prefilter version {version} is not supported: expected one of PREFILTER_VERSIONS"
+        ))
+    })
 }
 
-/// tokens(kind, value)
+/// prefilter_clears(kind, value, prefilter_version=PREFILTER_VERSION)
+/// --
+///
+/// Whether the prefilter clears a field of `kind` (a name from
+/// `LOCATION_KINDS`) whose decoded value is `value` (bytes), so that it is
+/// not scored (spec 9.1 step 2, contract C6 "Prefilter version").
+/// `prefilter_version` is one of `PREFILTER_VERSIONS`: version 1 does not
+/// look at the kind; version 2 also clears a `path` of plain segments.
+#[pyfunction]
+#[pyo3(signature = (kind, value, prefilter_version = PREFILTER_VERSION))]
+fn prefilter_clears(kind: &str, value: &[u8], prefilter_version: u32) -> PyResult<bool> {
+    let kind = kind_by_name(kind)?;
+    Ok(prefilter_by_version(prefilter_version)?.clears(kind, value))
+}
+
+/// tokens(kind, value, prefilter_version=PREFILTER_VERSION)
 /// --
 ///
 /// The model inputs of one field of `kind` (a name from `LOCATION_KINDS`)
 /// with the decoded value `value` (bytes), exactly as the ML engine builds
-/// them: an empty list when the prefilter clears the value, else one list
+/// them with a bundle of `prefilter_version` (one of `PREFILTER_VERSIONS`):
+/// an empty list when the prefilter clears the value, else one list
 /// of `SEQUENCE_LENGTH` token ids per window the model scores (at most
 /// `MAX_WINDOWS_PER_FIELD`: the first `WINDOW_HEAD` and the last
 /// `WINDOW_TAIL` of a longer value, spec 9.1 step 4, contract C6): the
 /// location class token, the window's bytes, then `PADDING_TOKEN`.
 #[pyfunction]
-fn tokens(kind: &str, value: &[u8]) -> PyResult<Vec<Vec<u16>>> {
+#[pyo3(signature = (kind, value, prefilter_version = PREFILTER_VERSION))]
+fn tokens(kind: &str, value: &[u8], prefilter_version: u32) -> PyResult<Vec<Vec<u16>>> {
     let kind = kind_by_name(kind)?;
-    if clears(value) {
+    if prefilter_by_version(prefilter_version)?.clears(kind, value) {
         return Ok(Vec::new());
     }
     Ok(window::windows(value)
@@ -156,6 +170,8 @@ fn shrike_core_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(tokens, m)?)?;
     m.add("NORMALISER_VERSION", NORMALISER_VERSION)?;
     m.add("PREFILTER_VERSION", PREFILTER_VERSION)?;
+    let versions: Vec<u32> = Prefilter::ALL.iter().map(|p| p.version()).collect();
+    m.add("PREFILTER_VERSIONS", PyTuple::new(m.py(), versions)?)?;
     m.add("WINDOW_BYTES", WINDOW_BYTES)?;
     m.add("WINDOW_STRIDE", WINDOW_STRIDE)?;
     m.add("MAX_WINDOWS_PER_FIELD", MAX_WINDOWS_PER_FIELD)?;

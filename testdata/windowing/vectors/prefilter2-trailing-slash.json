@@ -1,0 +1,12 @@
+{
+ "name": "prefilter2-trailing-slash",
+ "description": "a trailing slash is allowed",
+ "prefilter_version": 2,
+ "kind": "path",
+ "value": "/apps/activity/",
+ "length": 15,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

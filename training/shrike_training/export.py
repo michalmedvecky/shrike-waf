@@ -262,7 +262,7 @@ def coverage_errors(vectors, kinds):
             errors.append(f"no vector of location kind {k}")
     multi = sum(1 for v in vectors if len(v["windows"]) > 1)
     long_ = sum(1 for v in vectors if len(base64.b64decode(v["value_base64"])) > 1600)
-    cleared = sum(1 for v in vectors if shrike_core.prefilter_clears(base64.b64decode(v["value_base64"])))
+    cleared = sum(1 for v in vectors if shrike_core.prefilter_clears(v["kind"], base64.b64decode(v["value_base64"])))
     total = sum(len(v["windows"]) for v in vectors)
     if multi < 20:
         errors.append(f"{multi} vectors with more than one window, at least 20 are needed")

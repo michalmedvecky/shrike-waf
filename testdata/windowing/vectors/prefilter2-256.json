@@ -1,0 +1,12 @@
+{
+ "name": "prefilter2-256",
+ "description": "a plain path of 256 bytes is cleared",
+ "prefilter_version": 2,
+ "kind": "path",
+ "value": ["/", {"repeat": "a", "count": 255}],
+ "length": 256,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}

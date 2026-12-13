@@ -13,7 +13,7 @@ use std::fmt;
 use ort::session::Session;
 use ort::session::builder::PrepackedWeights;
 use shrike_core::ConfigError;
-use shrike_core::prefilter::prefilter_clears;
+use shrike_core::prefilter::Prefilter;
 use shrike_core::window::{SEQUENCE_LENGTH, windows};
 
 pub mod json;
@@ -258,7 +258,7 @@ pub fn load(bytes: &[u8], sessions: usize) -> Result<Loaded, BundleError> {
     let vectors = vectors::parse(entries.vectors)?;
     // 16.
     let mut slots: Vec<&mut Session> = built.iter_mut().collect();
-    let counts = parallel_mut(&mut slots, |s| golden(s, &vectors))?;
+    let counts = parallel_mut(&mut slots, |s| golden(s, &vectors, manifest.prefilter))?;
     let golden_windows = counts.first().copied().unwrap_or(0);
     Ok(Loaded {
         manifest,
@@ -315,17 +315,22 @@ fn parallel_mut<S: Send, T: Send>(
     })
 }
 
-/// Check 16 on one session: the prefilter result and the window count of
-/// every record, then every probability within the tolerance. Windows of
+/// Check 16 on one session: the prefilter result (of the bundle's prefilter
+/// version) and the window count of every record, then every probability
+/// within the tolerance. Windows of
 /// all records are run in batches of up to 32, records mixed. Returns the
 /// number of windows run.
-pub fn golden(session: &mut Session, vectors: &[vectors::Vector]) -> Result<usize, BundleError> {
+pub fn golden(
+    session: &mut Session,
+    vectors: &[vectors::Vector],
+    prefilter: Prefilter,
+) -> Result<usize, BundleError> {
     let err = |d: String| BundleError::new(Code::Golden, d);
     // (record index, window index) of every window. Tokens are built per
     // batch, so memory stays at one batch whatever the number of records.
     let mut slots: Vec<(usize, usize)> = Vec::new();
     for (r, v) in vectors.iter().enumerate() {
-        if prefilter_clears(&v.value) {
+        if prefilter.clears(v.kind, &v.value) {
             if !v.windows.is_empty() {
                 return Err(err(format!(
                     "vector {:?}: the prefilter clears the value, but {} windows are expected",

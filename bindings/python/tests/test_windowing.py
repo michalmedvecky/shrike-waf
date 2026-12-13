@@ -43,24 +43,32 @@ class GoldenVectors(unittest.TestCase):
     def test_vectors(self):
         for case in cases():
             with self.subTest(case["name"]):
-                self.assertEqual(case["prefilter_version"], shrike_core.PREFILTER_VERSION)
+                version = case["prefilter_version"]
+                self.assertIn(version, shrike_core.PREFILTER_VERSIONS)
+                kind = case["kind"]
                 v = value(case["value"])
                 self.assertEqual(len(v), case["length"])
-                self.assertIs(shrike_core.prefilter_clears(v), case["cleared"])
-                self.assertEqual(shrike_core.tokens(case["kind"], v), case["tokens"])
+                self.assertIs(shrike_core.prefilter_clears(kind, v, version), case["cleared"])
+                self.assertEqual(shrike_core.tokens(kind, v, version), case["tokens"])
+                if version == 1 and kind != "path":
+                    # Every later version handles kinds other than path as version 1.
+                    for other in shrike_core.PREFILTER_VERSIONS:
+                        self.assertIs(shrike_core.prefilter_clears(kind, v, other), case["cleared"])
+                        self.assertEqual(shrike_core.tokens(kind, v, prefilter_version=other), case["tokens"])
                 if not case["cleared"]:
                     want = [[shrike_core.LOCATION_CLASS_BASE
                              + shrike_core.LOCATION_KINDS.index(case["kind"])]
                             + list(v[s:e]) for s, e in case["windows"]]
                     want = [t + [shrike_core.PADDING_TOKEN] * (257 - len(t)) for t in want]
-                    self.assertEqual(shrike_core.tokens(case["kind"], v), want)
+                    self.assertEqual(shrike_core.tokens(kind, v, version), want)
 
 
 class Interface(unittest.TestCase):
     def test_constants(self):
         # C6 "Tokens", "Windowing" and "Prefilter version"; the manifest's
         # `window` and `tokens` objects carry the same numbers.
-        self.assertEqual(shrike_core.PREFILTER_VERSION, 1)
+        self.assertEqual(shrike_core.PREFILTER_VERSION, 2)
+        self.assertEqual(shrike_core.PREFILTER_VERSIONS, (1, 2))
         self.assertEqual(shrike_core.WINDOW_BYTES, 256)
         self.assertEqual(shrike_core.WINDOW_STRIDE, 192)
         self.assertEqual(shrike_core.MAX_WINDOWS_PER_FIELD, 8)
@@ -89,8 +97,18 @@ class Interface(unittest.TestCase):
             c = chr(b)
             want = c.isascii() and (c.isalnum() or c in "_-.,@:")
             with self.subTest(byte=b):
-                self.assertIs(shrike_core.prefilter_clears(bytes([b])), want)
+                for version in shrike_core.PREFILTER_VERSIONS:
+                    self.assertIs(shrike_core.prefilter_clears("query", bytes([b]), version), want)
                 self.assertEqual(len(shrike_core.tokens("query", bytes([b]))), 0 if want else 1)
+
+    def test_default_is_the_newest_version(self):
+        # Version 2 clears a plain path, version 1 scores it (C6, #114).
+        path = b"/ocs/v2.php/cloud/user"
+        self.assertTrue(shrike_core.prefilter_clears("path", path))
+        self.assertEqual(shrike_core.tokens("path", path), [])
+        self.assertFalse(shrike_core.prefilter_clears("path", path, 1))
+        self.assertEqual(len(shrike_core.tokens("path", path, prefilter_version=1)), 1)
+        self.assertFalse(shrike_core.prefilter_clears("path", b"/a/../b"))
 
     def test_long_value_uses_head_and_tail(self):
         v = bytes(i % 251 for i in range(100_000))
@@ -106,7 +124,16 @@ class Interface(unittest.TestCase):
         with self.assertRaises(ValueError):
             shrike_core.tokens("nope", b"'")
         with self.assertRaises(TypeError):
-            shrike_core.prefilter_clears("text")
+            shrike_core.prefilter_clears("query", "text")
+        with self.assertRaises(TypeError):
+            shrike_core.prefilter_clears(b"no kind")
+        with self.assertRaises(ValueError):
+            shrike_core.prefilter_clears("nope", b"a")
+        for bad in (0, 3):
+            with self.assertRaises(ValueError):
+                shrike_core.prefilter_clears("query", b"a", bad)
+            with self.assertRaises(ValueError):
+                shrike_core.tokens("query", b"'", prefilter_version=bad)
         with self.assertRaises(TypeError):
             shrike_core.tokens("query", "text")
 

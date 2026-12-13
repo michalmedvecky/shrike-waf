@@ -25,6 +25,8 @@ use shrike_core::{
 };
 
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+/// `valid/prefilter-2.swm`: the fixture model with prefilter version 2.
+const PREFILTER_2_DIGEST: &str = "3333333333333333333333333333333333333333333333333333333333333333";
 
 fn fixture(rel: &str) -> Vec<u8> {
     std::fs::read(
@@ -167,6 +169,10 @@ fn env() -> Env {
         "1".repeat(64),
         Arc::from(fixture("invalid/golden-off-tolerance.swm")),
     );
+    files.insert(
+        PREFILTER_2_DIGEST.to_owned(),
+        Arc::from(fixture("valid/prefilter-2.swm")),
+    );
     let metrics = Arc::new(Recorder::default());
     Env {
         deps: EngineDeps {
@@ -298,6 +304,47 @@ async fn builds_with_metrics_and_health() {
     ] {
         assert!(names.iter().any(|x| x == n), "{n} missing from {names:?}");
     }
+}
+
+/// The engine applies the bundle's prefilter version (C6): the fixture
+/// bundle has version 1 and scores the plain path `/search`; the same model
+/// with version 2 clears it. Everything else is cleared by both.
+#[tokio::test]
+async fn applies_the_bundles_prefilter_version() {
+    let t = tx(&[("page", b"2")], &[]);
+    let env1 = env();
+    let e1 = build(&env1, json!({}));
+    inspect(&e1, &t).await;
+    assert_eq!(fields(&env1.metrics, "scored"), 1);
+    assert_eq!(fields(&env1.metrics, "prefiltered"), 2);
+
+    let env2 = env();
+    let e2 = build(
+        &env2,
+        json!({"model": format!("sha256:{PREFILTER_2_DIGEST}")}),
+    );
+    let d = inspect(&e2, &t).await;
+    assert_eq!(d.verdict, Verdict::Pass);
+    assert_eq!(fields(&env2.metrics, "scored"), 0);
+    assert_eq!(fields(&env2.metrics, "prefiltered"), 3);
+
+    // A path that is not plain is still scored with version 2.
+    let r = Request::new(
+        Bytes::from_static(b"GET"),
+        Bytes::from_static(b"/a/%2e%2e/etc/passwd"),
+        HttpVersion::Http11,
+    );
+    let t = Transaction::new(
+        TransactionId::from_bytes([8; 16]),
+        Arc::from("default"),
+        Client {
+            peer: None,
+            address: None,
+        },
+        r,
+    );
+    inspect(&e2, &t).await;
+    assert_eq!(fields(&env2.metrics, "scored"), 1);
 }
 
 #[tokio::test]
