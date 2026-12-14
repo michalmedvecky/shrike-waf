@@ -30,6 +30,7 @@ try:
 except ImportError as e:  # the lock file installs all three
     raise unittest.SkipTest(f"the model stages need training/requirements.lock: {e}") from None
 
+import numpy as np  # noqa: E402
 import shrike_core  # noqa: E402
 from shrike_training import bundle, bundlecheck, cli, data, export, records, replay, train  # noqa: E402
 from shrike_training import model as M  # noqa: E402
@@ -89,6 +90,25 @@ class Tiny(unittest.TestCase):
         self.assertEqual(rep["resolution"], 1 / rep["benign_requests"])
         h = rep["how"]["medium"]["block"]
         self.assertAlmostEqual(h["upper_bound_95"], data.upper_bound_95(h["at_or_above"], h["requests"]))
+        # Issue #124: every threshold more than the margin above the benign scores below its fitted value,
+        # raised by at most the margin, and reported.
+        self.assertEqual(rep["tie_margin"], data.TIE_MARGIN)
+        scores = [json.loads(x)["score"] for x in (self.work / "calibrate" / "scores.jsonl").read_text().splitlines()]
+        for sens, pair in rep["how"].items():
+            for kind, h in pair.items():
+                t, x = rep["thresholds"][sens][kind], h["ties"]
+                self.assertGreaterEqual(t, x["fitted"])
+                self.assertLessEqual(x["raised_by"], data.TIE_MARGIN + 1e-12)
+                if not x["margin_reduced"]:
+                    self.assertFalse(any(s < x["fitted"] and s + data.TIE_MARGIN >= t for s in scores), (sens, kind))
+                    if x["margin_below"] is not None:
+                        self.assertGreater(x["margin_below"], data.TIE_MARGIN)
+        ev = self.stage("evaluate")["report"]["calibration_ties"]
+        self.assertEqual(ev["tie_margin"], data.TIE_MARGIN)
+        self.assertEqual(ev["thresholds"]["medium"]["block"]["threshold"], rep["thresholds"]["medium"]["block"])
+        self.assertEqual(len(ev["warnings"]), sum(h["ties"]["margin_reduced"] for p in rep["how"].values()
+                                                  for h in p.values()))
+        self.assertIn("## Threshold margins", (self.work / "evaluate" / "report.md").read_text())
 
     def test_evaluate(self):
         rep = self.stage("evaluate")["report"]
@@ -690,6 +710,101 @@ class Units(unittest.TestCase):
         self.assertEqual(sum(s >= t for s in scores), 0)
         t, _, ok = data.threshold_at_fpr([1.0, 0.2], 1e-4)
         self.assertFalse(ok)
+
+    def test_thresholds_clear_a_tied_mass(self):
+        # Issue #124, as in 0.3.0: 622 of 12,350 benign requests share one score, 8 score above it.
+        tie = 0.052772462368011475
+        scores = np.concatenate([np.full(622, tie), [0.204, 0.204, 0.185, 0.185, 0.116, 0.102, 0.096, 0.096],
+                                 np.linspace(0.0, 0.05, 12_350 - 630)])
+        t, how = data.fit_thresholds(scores)
+        h = how["medium"]["detect"]
+        self.assertEqual(h["allowed"], 12)
+        fitted = h["ties"]["fitted"]
+        self.assertEqual(fitted, float(np.nextafter(tie, 1)))  # one rounding step above the tie
+        self.assertEqual(h["ties"]["top_below_fitted"], tie)
+        self.assertEqual(h["ties"]["top_below_fitted_count"], 622)
+        self.assertEqual(h["ties"]["within_margin_of_fitted"],
+                         int(((scores < fitted) & (fitted - scores < data.TIE_MARGIN)).sum()))
+        self.assertGreater(h["ties"]["within_margin_of_fitted"], 622)
+        # Strictly more than the margin: a drift of exactly the tolerance still leaves the tie below.
+        self.assertFalse(tie + data.TIE_MARGIN >= t["medium"]["detect"])
+        self.assertGreater(h["ties"]["margin_below"], data.TIE_MARGIN)
+        self.assertLessEqual(h["ties"]["raised_by"], data.TIE_MARGIN + 1e-12)
+        self.assertFalse(h["ties"]["margin_reduced"])
+        self.assertLessEqual(h["at_or_above"], h["allowed"])
+        self.assertTrue(h["attainable"])
+        # The top benign score sets medium block; the threshold moves the margin above it.
+        self.assertAlmostEqual(t["medium"]["block"], 0.204 + data.TIE_MARGIN)
+        self.assertEqual(how["medium"]["block"]["ties"]["top_below_fitted_count"], 2)
+        bundlecheck.check_order(t)
+
+    def _check_bounded(self, scores):
+        """Every threshold: raised by at most the margin, allowed counts hold, also after a drift of the margin."""
+        t, how = data.fit_thresholds(scores)
+        bundlecheck.check_order(t)
+        for sens, pair in how.items():
+            for kind, h in pair.items():
+                self.assertTrue(h["attainable"], (sens, kind))
+                self.assertLessEqual(h["ties"]["raised_by"], data.TIE_MARGIN + 1e-12, (sens, kind))
+                self.assertLessEqual(h["at_or_above"], h["allowed"], (sens, kind))
+                if h["ties"]["margin_reduced"]:  # capped at 1.0: the margin is smaller, and reported
+                    self.assertEqual(t[sens][kind], 1.0)
+                    self.assertLess(h["ties"]["margin_below"], data.TIE_MARGIN)
+                    continue
+                for sign in (1.0, -1.0):  # every score moved by exactly the tolerance
+                    self.assertLessEqual(int((scores + sign * data.TIE_MARGIN >= t[sens][kind]).sum()), h["allowed"])
+        return t, how
+
+    def test_margin_on_a_smooth_distribution(self):
+        # No ties (prefilter v2 removed 0.3.0's tie at `/`): the raise stays the margin, and high detect still
+        # admits a good part of its allowed count instead of jumping to the next gap in the scores.
+        scores = np.random.default_rng(3).beta(0.5, 12, 12_350)
+        t, how = self._check_bounded(scores)
+        h = how["high"]["detect"]
+        self.assertEqual(h["allowed"], 123)
+        self.assertGreater(h["at_or_above"], 0.5 * h["allowed"])
+        self.assertLess(t["high"]["detect"], t["medium"]["detect"])
+
+    def test_margin_on_a_mixture_keeps_the_sensitivities_apart(self):
+        # 97% low scores and a 3% uniform tail: an unbounded raise put all six thresholds at one value.
+        rng = np.random.default_rng(5)
+        scores = np.concatenate([rng.beta(1, 60, 11_980), rng.uniform(0, 1, 370)])
+        t, how = self._check_bounded(scores)
+        self.assertLess(t["high"]["detect"], t["medium"]["detect"])
+        self.assertLess(t["medium"]["detect"], t["low"]["detect"])
+        self.assertTrue(how["low"]["block"]["ties"]["margin_reduced"])  # the tail reaches 0.999: capped
+        self.assertGreater(how["high"]["detect"]["at_or_above"], 0.5 * how["high"]["detect"]["allowed"])
+
+    def test_a_drift_within_the_margin_adds_no_false_positive(self):
+        rng = np.random.default_rng(7)
+        scores = np.concatenate([rng.beta(1, 30, 20_000), np.full(900, 0.07), np.full(300, 0.31)])
+        t, how = data.fit_thresholds(scores)
+        for _ in range(20):
+            drifted = scores + rng.uniform(-1.0, 1.0, len(scores)) * data.TIE_MARGIN
+            for sens, pair in t.items():
+                for kind, th in pair.items():
+                    self.assertLessEqual(int((drifted >= th).sum()), how[sens][kind]["allowed"], (sens, kind))
+
+    def test_with_margin_caps_at_one(self):
+        self.assertEqual(data.with_margin([0.1, 0.5], 0.05), (0.05, False))  # nothing below: unchanged
+        t, capped = data.with_margin([0.5, 0.2], float(np.nextafter(0.5, 1)))
+        self.assertFalse(capped)
+        self.assertGreater(t - 0.5, data.TIE_MARGIN)
+        self.assertLessEqual(t - 0.5, data.TIE_MARGIN + 1e-12)
+        # A top benign score of 0.99: low block is capped at 1.0 with a reduced margin, not failed.
+        t, how = data.fit_thresholds([0.99, 0.2])
+        h = how["low"]["block"]
+        self.assertTrue(h["attainable"])
+        self.assertEqual(t["low"]["block"], 1.0)
+        self.assertTrue(h["ties"]["margin_reduced"])
+        self.assertAlmostEqual(h["ties"]["margin_below"], 0.01)
+        bundlecheck.check_order(t)
+        # A score of 1 is still not attainable (no threshold up to 1 excludes it).
+        _t, how = data.fit_thresholds([1.0, 0.2])
+        self.assertFalse(how["low"]["block"]["attainable"])
+
+    def test_tie_margin_is_the_golden_tolerance(self):
+        self.assertEqual(data.TIE_MARGIN, bundlecheck.GOLDEN_TOLERANCE)
 
     def test_fitted_thresholds_are_ordered(self):
         import numpy as np

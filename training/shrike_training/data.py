@@ -347,19 +347,91 @@ def threshold_at_fpr(benign_scores, rate, fixed=0):
     return t, allowed, True
 
 
+# Issue #124: every threshold is placed more than TIE_MARGIN above the benign calibration score it was fitted
+# above, so a drift of the scores of up to TIE_MARGIN (another machine, ONNX Runtime build or comparison
+# precision) cannot carry a tied benign mass, or any benign score below the fitted threshold, across it.
+# 0.02 is a policy choice tied to the bundle check, not a measured bound: it is the golden-vector tolerance
+# of contract C6 (bundlecheck.GOLDEN_TOLERANCE, at most 0.02 per class probability, accepted when the
+# difference is <= 0.02; a test keeps the two equal), the largest drift a bundle that passes its load checks
+# may show on the golden vectors. It bounds nothing on other inputs, where a request score (a maximum over
+# windows) may drift more. The drift measured so far is far smaller: 6.7e-6 between x86-64 and aarch64 on
+# 0.3.0's golden vectors (#124).
+TIE_MARGIN = 0.02
+
+
+def with_margin(benign_scores, fitted, margin=TIE_MARGIN):
+    """(threshold, capped): `fitted` raised to more than `margin` above the highest benign score below it.
+
+    The raise is at most `margin` (plus a rounding step), so the
+    sensitivities stay as far apart as their rates put them. Every benign
+    score below the fitted threshold stays below the result after a drift
+    of up to `margin` (score + margin < threshold, compared in float64 as
+    the engine compares with `score >= threshold`), and scores above it can
+    only drift down, so the false positive count the fitted threshold met
+    holds under such a drift. When the result would be above 1 it is capped
+    at 1.0 and `capped` is True: the margin is then smaller than `margin`,
+    which calibrate records and evaluate reports as a warning (issue #124).
+    """
+    s = np.asarray(benign_scores, dtype=np.float64)
+    below = s[s < fitted]
+    if not below.size:
+        return float(fitted), False
+    x = float(below.max())
+    t = max(float(fitted), x + margin)
+    # Both forms, because float64 rounds them differently: the engine sees a drifted score `x + d`.
+    while x + margin >= t or t - x <= margin:
+        t = float(np.nextafter(t, np.inf))
+    if t > 1.0:
+        return 1.0, True
+    return t, False
+
+
+def tie_report(benign_scores, fitted, t, margin=TIE_MARGIN, capped=False):
+    """What moving a threshold from `fitted` (just above a benign score) to `t` (with the margin) did.
+
+    `top_below_fitted` is the highest benign score below the fitted
+    threshold and `top_below_fitted_count` how many requests score exactly
+    that (a tie when more than one: 622 at the path `/` in 0.3.0);
+    `within_margin_of_fitted`: benign requests less than `margin` below
+    the fitted threshold, which a drift of `margin` could carry across it;
+    `margin_below`: the final threshold's distance to `top_below_fitted`
+    (more than `margin` unless `capped`; benign scores between the fitted
+    and the final threshold are ones the rate already allowed, and drifting
+    down only removes them); `margin_reduced`: the threshold was capped at
+    1.0, so `margin_below` is smaller than `margin_required`.
+    """
+    s = np.asarray(benign_scores, dtype=np.float64)
+    below_fitted = s[s < fitted]
+    top = float(below_fitted.max()) if below_fitted.size else None
+    return {"fitted": float(fitted), "margin_required": margin,
+            "top_below_fitted": top,
+            "top_below_fitted_count": int((s == top).sum()) if top is not None else 0,
+            "within_margin_of_fitted": int(((s < fitted) & (fitted - s < margin)).sum()),
+            "margin_below": (float(t) - top) if top is not None else None,
+            "margin_reduced": bool(capped),
+            "raised_by": float(t) - float(fitted)}
+
+
 # Spec 9.4: request-level false positive rates on the benign validation set.
 TARGET_RATES = {"low": {"detect": 1e-4, "block": 1e-5},
                 "medium": {"detect": 1e-3, "block": 1e-4},
                 "high": {"detect": 1e-2, "block": 1e-3}}
 
 
-def fit_thresholds(benign_scores, partial=None):
+def fit_thresholds(benign_scores, partial=None, margin=TIE_MARGIN):
     """The six thresholds of spec 9.4 and how each was reached.
 
     A request over the window budget (`partial`) is raised to the detect
     threshold by the engine and never blocked for it: it is a false positive
     at every detect threshold and does not count at a block threshold, so
     block thresholds are fitted on the other requests only.
+
+    Each threshold is then placed `margin` above the score it was fitted
+    above (`with_margin`, issue #124), so a score drift up to the
+    golden-vector tolerance cannot carry benign requests below it across.
+    `how` records the fitted value, the tied mass and the margin
+    (`tie_report`). A threshold whose margin would take it above 1 is capped
+    at 1.0 with a reduced margin (`margin_reduced`), never failed for it.
     """
     scores = np.asarray(benign_scores, dtype=np.float64)
     partial = np.zeros(len(scores), dtype=bool) if partial is None else np.asarray(partial, dtype=bool)
@@ -369,18 +441,16 @@ def fit_thresholds(benign_scores, partial=None):
     for sens, pair in TARGET_RATES.items():
         out[sens], how[sens] = {}, {}
         for kind, rate in pair.items():
-            if kind == "detect":
-                t, allowed, ok = threshold_at_fpr(whole, rate, fixed=n_partial)
-                met = int((whole >= t).sum()) + n_partial
-                n = len(scores)
-            else:
-                t, allowed, ok = threshold_at_fpr(whole, rate)
-                met = int((whole >= t).sum())
-                n = len(whole)
+            fixed = n_partial if kind == "detect" else 0
+            fitted, allowed, ok = threshold_at_fpr(whole, rate, fixed=fixed)
+            t, capped = with_margin(whole, fitted, margin) if ok else (fitted, False)
+            met = int((whole >= t).sum()) + fixed
+            n = len(whole) + fixed
             out[sens][kind] = t
             how[sens][kind] = {"target_rate": rate, "requests": n, "allowed": allowed, "at_or_above": met,
                                "measured_rate": met / n if n else None,
-                               "upper_bound_95": upper_bound_95(met, n), "attainable": ok}
+                               "upper_bound_95": upper_bound_95(met, n), "attainable": ok,
+                               "ties": tie_report(whole, fitted, t, margin, capped)}
     return out, how
 
 

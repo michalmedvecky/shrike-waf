@@ -597,7 +597,26 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   threshold to its spec 9.4 rate: the lowest threshold that at most
   floor(rate x n) of the n benign requests reach. With fewer requests than
   1 / rate, that count is 0 and the threshold sits just above the highest
-  benign score; the report gives the resolution (1 / n) and, for each
+  benign score. Each threshold is then placed more than `data.TIE_MARGIN`
+  (0.02) above the benign score it was fitted above (issue #124): benign
+  requests often share one score exactly (0.3.0 had 622 at the path `/`,
+  one rounding step below two thresholds), and another machine or ONNX
+  Runtime build may score them a little differently, which must not carry
+  them across. The raise is at most the margin, so the sensitivities stay
+  apart, and only lowers the false positive count; after it a drift of up
+  to 0.02 (the engine blocks at `score >= threshold`) adds no false
+  positive to the calibration set. 0.02 is a policy choice tied to the
+  bundle check, not a measured bound: it is C6's golden-vector tolerance,
+  which bounds the drift only on the golden vectors (the measured
+  difference between x86-64 and aarch64 on 0.3.0's vectors is 6.7e-6). A
+  threshold that the margin would take above 1 is capped at 1.0 with a
+  smaller margin (`margin_reduced`); evaluate lists it under warnings, not
+  as a gate, and the stage does not fail for it. Which precision engine
+  and pipeline compare in is #132 (C6). `how.<sensitivity>.<kind>.ties`
+  records the fitted value, the top benign score below it and how many
+  requests have it, those within the margin, the nearest benign score
+  below the final threshold and the margin to it; `evaluate` repeats them
+  (`calibration_ties`, with `warnings`, and a table in report.md). The report gives the resolution (1 / n) and, for each
   threshold, the 95% upper bound of its rate (Clopper-Pearson): on 11,900
   requests a threshold that admits none is only known to be below about
   0.03%. The engine's `max_windows` budget applies, as in production
