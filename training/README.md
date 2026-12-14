@@ -658,8 +658,8 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   (never `Content-Type` or `Content-Encoding`, which parse the body), and
   reports how much detection rests on them, gross and net, per header,
   per tool and per value, or per value shape for a source that is not
-  public (`unseen_headers`). Model 0.3.0 blocked commix requests through
-  the attack lab's `Referer` alone. Two score-only probe sets
+  public (`unseen_headers`). Model 0.3.0 blocked 244 commix requests
+  through the attack lab's `Referer` alone. Two score-only probe sets
   (`probes.py`) are replayed beside the canaries: ordinary referers on
   invented `.com`, `.org` and `.net` hosts, and absolute-path traversal
   targets. Each spec 11.3 gate is `pass`,

@@ -40,7 +40,7 @@ What is measured, all at `medium` sensitivity:
   `Content-Encoding` are never stripped, because the body is parsed by
   them. The difference, gross (lost and gained) and net, overall and per
   tool, is how much detection rests on them (`attack.unseen_headers`).
-  0.3.0 blocked 533 commix requests only through the attack lab's
+  0.3.0 blocked 244 commix requests only through the attack lab's
   `Referer: http://mutillidae.lab.test/index.php`, a property of the
   recording, not of the attack. A header that carries the payload
   (Shellshock in `User-Agent`) is counted too. Values of a source that is
