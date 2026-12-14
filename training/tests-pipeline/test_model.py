@@ -502,7 +502,8 @@ class TinyDiagnose(unittest.TestCase):
         test = [records.request_record(
             id=f"attack-lab-test/{cls.RUN}/{tool}/e{i}", source="attack-lab-test", licence="own", label=label,
             group=f"{cls.RUN}/mutillidae", method=b"GET", target=path.encode(),
-            headers=[(b"Host", b"mutillidae.lab.test")], body=b"", body_state="none")
+            headers=[(b"Host", b"mutillidae.lab.test"), (b"User-Agent", b"Mozilla/5.0 (fixture persona 1)"),
+                     (b"Referer", b"http://mutillidae.lab.test/index.php")], body=b"", body_state="none")
             for i, (tool, label, path) in enumerate(paths)]
         records.write_jsonl_gz(cls.work / "ingest" / "attack-lab-test.jsonl.gz", test)
         doc = json.loads((cls.work / "ingest" / "stage.json").read_text())
@@ -548,6 +549,42 @@ class TinyDiagnose(unittest.TestCase):
             self.assertAlmostEqual(a[1] / a[0], per_tool[k]["rate"], places=12, msg=k)
         hit = sum(a[1] for a in attacks.values())
         self.assertAlmostEqual(hit / rep["attack"]["requests"], rep["attack"]["detection_at_block"], places=12)
+
+    def test_unseen_headers_report(self):
+        # The shortcut report: recorded attack requests whose flagged header value no train or validation
+        # request holds (the lab Referer here; the persona user agent is in training, so it never counts) are
+        # replayed without those headers, and the difference is reported.
+        from shrike_training import evaluate
+
+        rep = json.loads((self.work / "evaluate" / "stage.json").read_text())["report"]
+        a, u = rep["sets"]["attack"], rep["sets"]["attack"]["unseen_headers"]
+        carrying = [r for r in records.read_jsonl_gz(self.work / "split" / "test.jsonl.gz")
+                    if r["label"] != "benign" and any(f["kind"] == "header" and f["windows"][1] and
+                                                      records.get_bytes(f, "name").lower() == b"referer"
+                                                      for f in r["fields"])]
+        self.assertGreater(len(carrying), 0)
+        self.assertEqual(u["requests"], len(carrying))
+        self.assertEqual(u["per_header"], {"referer": len(carrying)})
+        self.assertEqual(len(u["values"]), 1)
+        self.assertTrue(u["values"][0]["value"].startswith("sha256:"))  # attack-lab-test is not public
+        self.assertLessEqual(u["blocked_without"], u["blocked"])
+        self.assertLessEqual(u["blocked"], u["detected"])
+        self.assertEqual(u["lost_at_block"], u["blocked"] - u["blocked_without"])
+        hits = round(a["detection_at_block"] * a["requests"])
+        self.assertAlmostEqual(u["detection_at_block_without"], (hits - u["lost_at_block"]) / a["requests"])
+        self.assertEqual(sum(u["lost_at_block_per_tool_and_class"].values()), u["lost_at_block"])
+        self.assertEqual(any(w.startswith("Detection rests on header values") for w in rep["weaknesses"]),
+                         u["lost_at_block"] > 0)
+        self.assertNotIn("header values", " ".join(g["gate"].lower() for g in rep["gates"]))
+        self.assertIn("## Header values training never saw", (self.work / "evaluate" / "report.md").read_text())
+        # The replayed request differs only by the headers taken out.
+        req = replay.Raw(self.work).request(carrying[0])
+        stripped = evaluate.without_headers(req, {b"referer"})
+        names = [records.get_bytes(h, "name").lower() for h in stripped["headers"]]
+        self.assertNotIn(b"referer", names)
+        self.assertEqual(len(names), len(req["headers"]) - 1)
+        fields, _partial = shrike_core.normalise(*records.request_parts({"request": stripped}))
+        self.assertFalse([f for f in fields if f[0] == "header" and f[1].lower() == b"referer"])
 
     def test_tool_and_unflagged_mirror_split(self):
         from shrike_training import split

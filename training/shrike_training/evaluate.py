@@ -33,6 +33,16 @@ What is measured, all at `medium` sensitivity:
   is neither benign nor attack. It is left out of detection and reported
   as a count of its own, per source and per tool
   (`unflagged_requests`);
+- **header values training never saw** (a shortcut report, not a gate):
+  a recorded attack request whose flagged header (`Referer`, `Origin`,
+  ...) holds a value that no train or validation request holds is
+  replayed again without those headers. The difference is how much
+  detection rests on them (`attack.unseen_headers`). 0.3.0 blocked 533
+  commix requests only through the attack lab's
+  `Referer: http://mutillidae.lab.test/index.php`, a property of the
+  recording, not of the attack. A header that carries the payload
+  (Shellshock in `User-Agent`) is counted too, so the report lists the
+  header names and values, and a reader decides;
 - **benign canaries** (issue #125, `canaries.py`): every time zone name
   of the tz database in a form field, a query parameter and a JSON body,
   replayed like the test set; blocked and detected counts, per place, and
@@ -59,10 +69,11 @@ The Core Rule Set comparison of spec 11.3 needs the ModSecurity engine
 """
 
 import collections
+import hashlib
 
 import numpy as np
 
-from . import canaries, data, records, replay, split
+from . import canaries, data, hardneg, records, replay, split
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 from .transforms import EVASION
 
@@ -118,6 +129,66 @@ def _attack_sets(raw, path, name, report):
             continue
         s.add(placed[0], rec["label"], placed[1])
     return s, cleared, fields
+
+
+def _seen_headers(paths):
+    """(lowercased name, decoded value) of every header field of these records files."""
+    seen = set()
+    for path in paths:
+        for rec in records.read_jsonl_gz(path):
+            seen |= {(records.get_bytes(f, "name").lower(), records.get_bytes(f, "decoded"))
+                     for f in rec["fields"] if f["kind"] == "header"}
+    return seen
+
+
+def without_headers(req, names):
+    """The raw request without its headers of these lowercased names."""
+    return dict(req, headers=[h for h in req["headers"] if records.get_bytes(h, "name").lower() not in names])
+
+
+def _unseen_header_sets(raw, path, seen, manifest):
+    """Recorded attack requests with a flagged header value no train or validation request holds.
+
+    (requests as recorded, the same without those headers, per header name,
+    per (header, value) with the value or, for a source that is not
+    public, its SHA-256), in the order of `_attack_sets`.
+    """
+    s, w = Set("attack-test-unseen-headers"), Set("attack-test-without-unseen-headers")
+    per_header, per_value = collections.Counter(), collections.Counter()
+    for rec in records.read_jsonl_gz(path):
+        if rec["label"] == "benign" or split.unflagged(rec) or rec.get("payload_fields") is not None:
+            continue
+        unseen = [(records.get_bytes(f, "name").lower(), records.get_bytes(f, "decoded")) for f in rec["fields"]
+                  if f["kind"] == "header" and f["windows"][1]]
+        unseen = [k for k in unseen if k not in seen]
+        if not unseen:
+            continue
+        req = raw.request(rec)
+        tool = split.tool_of(rec)
+        s.add(req, rec["label"], "recorded", tool)
+        w.add(without_headers(req, {n for n, _v in unseen}), rec["label"], "recorded", tool)
+        public = bool(manifest.source(rec["source"]).get("public_model"))
+        for n, v in set(unseen):
+            per_header[n.decode("utf-8", "replace")] += 1
+            shown = v.decode("utf-8", "replace")[:120] if public else "sha256:" + hashlib.sha256(v).hexdigest()
+            per_value[(n.decode("utf-8", "replace"), shown)] += 1
+    return s, w, per_header, per_value
+
+
+def _unseen_report(s, scored, per_header, per_value, attacks, a_block, a_detect):
+    """How much of the attack detection rests on header values training never saw."""
+    (b1, d1), (b2, d2) = scored
+    n = len(attacks.requests)
+    lost_b, lost_d = int(b1.sum() - b2.sum()), int(d1.sum() - d2.sum())
+    tools = collections.Counter(f"{t}/{c}" for t, c, x, y in zip(s.tool, s.label, b1, b2) if t and x and not y)
+    return {"requests": len(s.requests), "per_header": dict(per_header.most_common()),
+            "values": [{"header": h, "value": v, "requests": k} for (h, v), k in per_value.most_common(10)],
+            "blocked": int(b1.sum()), "blocked_without": int(b2.sum()),
+            "detected": int(d1.sum()), "detected_without": int(d2.sum()),
+            "lost_at_block": lost_b, "lost_at_detect": lost_d,
+            "detection_at_block_without": _rate(a_block.sum() - lost_b, n),
+            "detection_at_detect_without": _rate(a_detect.sum() - lost_d, n),
+            "lost_at_block_per_tool_and_class": dict(tools.most_common())}
 
 
 def _proxy_evasion(raw, path):
@@ -203,8 +274,15 @@ def run(manifest, work, workers=None, log=print):
     # Attack test requests, and the prefilter count.
     side = {}
     attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", side)
-    rep["attack"] = _detection(attacks, *_score(cand, attacks, workers, log, t))
+    a_block, a_detect = _score(cand, attacks, workers, log, t)
+    rep["attack"] = _detection(attacks, a_block, a_detect)
     rep["attack"].update(side)
+    # Shortcut report: detection that rests on header values training never saw.
+    seen = _seen_headers([work / "split" / "train.jsonl.gz", work / "split" / "validation.jsonl.gz"])
+    s, w, per_header, per_value = _unseen_header_sets(raw, work / "split" / "test.jsonl.gz", seen, manifest)
+    rep["attack"]["unseen_headers"] = _unseen_report(
+        s, (_score(cand, s, workers, log, t), _score(cand, w, workers, log, t)), per_header, per_value,
+        attacks, a_block, a_detect)
     rep["attack"]["fields"] = attack_fields
     rep["attack"]["fields_cleared_by_prefilter"] = cleared
 
@@ -396,6 +474,15 @@ def _weaknesses(rep):
         out.append(f"Benign canaries not measured in: {unmeasured}. The baseline request (time zone "
                    f"`{c['baseline']}`, which the prefilter clears) is already detected or blocked there, so the "
                    "request around the value scores too high (issue #125).")
+    u = rep["attack"].get("unseen_headers")
+    if u and u["lost_at_block"]:
+        names = ", ".join(f"`{h}`" for h in list(u["per_header"])[:3])
+        out.append(f"Detection rests on header values training never saw: without the flagged headers whose value "
+                   f"no train or validation request holds (most often {names}), {u['lost_at_block']:,} detected test "
+                   f"attack requests are no longer blocked, and detection at block falls from "
+                   f"{_fmt(rep['attack']['detection_at_block'])} to {_fmt(u['detection_at_block_without'])}. Such a "
+                   "value is usually a property of the recording (a lab host in a `Referer`), not of the attack; "
+                   "check the values in the report.")
     for name in ("attack", "validation_proxy"):
         for c, v in sorted(rep[name]["per_class"].items()):
             if v["rate"] is not None and v["rate"] < 0.8:
@@ -409,8 +496,9 @@ def _weaknesses(rep):
     for g, v in sorted(rep["validation_proxy"]["per_group"].items()):
         if v["rate"] is not None and v["rate"] < 0.8:
             out.append(f"Placement `{g}`: {_fmt(v['rate'])} detection on {v['samples']} validation proxy requests.")
-    out.append("Hard negatives cover only WebDAV and other XML bodies, opaque tokens and slash-separated identifiers "
-               "as values (6,000 generated requests "
+    out.append("Hard negatives cover only WebDAV and other XML bodies, opaque tokens, slash-separated identifiers "
+               "and folder names as values, and referers to script pages "
+               f"({sum(hardneg.COUNTS.values()):,} generated requests "
                "of the 500,000 the manifest expects; no prose about SQL or shell, no code in forum posts), and the "
                "benign traffic comes from a few lab applications: false positives on other sites are likely higher "
                "than measured here.")
@@ -482,6 +570,23 @@ def markdown(r):
         if d.get("per_tool_and_class"):
             lines += ["", "| Tool / class (recorded) | Requests | Detection at block |", "| --- | --- | --- |"]
             lines += [f"| {g} | {v['samples']} | {_fmt(v['rate'])} |" for g, v in d["per_tool_and_class"].items()]
+    u = s["attack"].get("unseen_headers")
+    if u:
+        lines += ["", "## Header values training never saw (shortcut report, not a gate)", "",
+                  f"{u['requests']:,} recorded attack test requests carry a flagged header whose value no train or "
+                  f"validation request holds. Replayed without those headers: {u['blocked']:,} blocked become "
+                  f"{u['blocked_without']:,}, {u['detected']:,} detected become {u['detected_without']:,}. "
+                  f"Detection without them: {_fmt(u['detection_at_block_without'])} at block, "
+                  f"{_fmt(u['detection_at_detect_without'])} at detect. A header that carries the payload counts "
+                  "here too.", ""]
+        if u["per_header"]:
+            lines += ["| Header | Requests |", "| --- | --- |"]
+            lines += [f"| {h} | {k:,} |" for h, k in u["per_header"].items()]
+            lines += ["", "| Header | Value | Requests |", "| --- | --- | --- |"]
+            lines += [f"| {x['header']} | `{x['value'].replace('|', '/')}` | {x['requests']:,} |" for x in u["values"]]
+        if u["lost_at_block_per_tool_and_class"]:
+            lines += ["", "Blocked only with them, per tool and class: " + ", ".join(
+                f"{k} {v}" for k, v in u["lost_at_block_per_tool_and_class"].items()) + "."]
     c = s.get("benign_canaries")
     if c:
         lines += ["", "## Benign canaries (issue #125, not a gate)", "",

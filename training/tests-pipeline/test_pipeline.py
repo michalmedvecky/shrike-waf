@@ -1181,6 +1181,126 @@ class HardNegatives(Base):
             for name in names:
                 self.assertNotIn(name, blob, i)
 
+    def _family_values(self, family):
+        """Every value an identifiers, folders or referers request carries: parameters, JSON, Referer, Origin."""
+        from shrike_training import hardneg
+
+        out = []
+        for i in range(hardneg.COUNTS[family]):
+            _method, target, headers, body, _state = hardneg.FAMILIES[family](i)
+            if "?" in target:
+                out += [v for _k, v in urllib.parse.parse_qsl(target.split("?", 1)[1])]
+            ctype = dict(headers).get("Content-Type", "")
+            if ctype.startswith("application/json"):
+                out += [v for v in json.loads(body).values()]
+            elif ctype.startswith("application/x-www-form-urlencoded"):
+                out += [v for k, v in urllib.parse.parse_qsl(body.decode()) if k != "csrf_token"]
+            out += [v for k, v in headers if k in ("Referer", "Origin")]
+        return out
+
+    def test_benign_test_folder_names_are_held_out(self):
+        # The benign test set (Nextcloud) carries its persona's folder names; no generated identifier, folder
+        # or referer may hold one as a segment, or that set stops measuring unseen names. The list must
+        # cover what the persona sends: a new folder there fails here until HELD_OUT_NAMES has it.
+        import ast
+        import random
+
+        from shrike_training import hardneg
+
+        persona = fixtures.TRAINING.parent / "labs" / "benign" / "personas" / "lab_traffic.py"
+        sent = set()
+        for node in ast.walk(ast.parse(persona.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "folder" for t in node.targets):
+                for arg in node.value.args:
+                    if isinstance(arg, ast.List):
+                        sent |= {e.value for e in arg.elts if isinstance(e, ast.Constant)}
+        self.assertIn("Uploads", sent)
+        self.assertLessEqual(sent, set(hardneg.HELD_OUT_NAMES))
+        held = {n.lower() for n in hardneg.HELD_OUT_NAMES}
+        values = [hardneg.identifier(random.Random(i)) for i in range(5000)]
+        values += [hardneg.folder(random.Random(i)) for i in range(5000)]
+        values += [hardneg.etc_zone(random.Random(i)) for i in range(2000)]
+        values += [hardneg.page_url(random.Random(i)) for i in range(5000)]
+        for family in ("identifiers", "folders", "referers"):
+            values += self._family_values(family)
+        for v in values:
+            path = urllib.parse.urlsplit(v).path if "://" in v else v
+            for seg in path.split("/"):
+                for word in [seg.rsplit(".", 1)[0]] + re.split(r"[ _-]", seg.rsplit(".", 1)[0]):
+                    self.assertNotIn(word.lower(), held, v)
+
+    def test_folders_are_plain_folder_names(self):
+        # Leading-slash folder names as values (0.4.0 blocked `/Uploads`), and nothing a traversal or
+        # injection payload carries, so the family cannot teach the model to clear one.
+        import random
+
+        from shrike_training import hardneg
+
+        values = [hardneg.folder(random.Random(i)) for i in range(20_000)] + self._family_values("folders")
+        folders = [v for v in values if v.startswith("/")]
+        self.assertGreater(len(folders), 1000)
+        names = r"[A-Za-z][A-Za-z0-9 _-]*"
+        targets = {"etc", "passwd", "shadow", "proc", "bin", "sbin", "var", "usr", "boot", "sys", "dev", "root",
+                   "home", "tmp", "opt", "windows", "winnt", "system32", "web-inf", "cgi-bin", "admin", "config",
+                   "upload", "uploads"}
+        for v in folders:
+            self.assertRegex(v, rf"^(/{names})+/?$")
+            self.assertNotIn("//", v)
+            for seg in v.strip("/").split("/"):
+                self.assertNotIn(seg.lower(), targets, v)
+
+    def test_referers_are_ordinary_pages_on_invented_hosts(self):
+        # Referer and Origin headers and URL values ending in script and index pages (0.3.0 scored a
+        # referer to `…/index.php` as an attack): invented hosts under reserved top-level domains, never
+        # a lab host, an IP address or localhost, and no payload characters.
+        import random
+
+        from shrike_training import hardneg
+
+        urls = [hardneg.page_url(random.Random(i)) for i in range(20_000)]
+        urls += [v for v in self._family_values("referers") if "://" in v]
+        self.assertGreater(len(urls), 21_000)
+        pages = set(hardneg.SCRIPT_PAGES)
+        seen = set()
+        for u in urls:
+            parts = urllib.parse.urlsplit(u)
+            self.assertIn(parts.scheme, ("http", "https"), u)
+            host = parts.hostname
+            self.assertIn(host.rsplit(".", 1)[1], hardneg.RESERVED_TLDS, u)
+            self.assertNotRegex(host, r"(^|\.)lab\.test$|localhost|^[0-9.]+$", u)
+            self.assertRegex(host, r"^[a-z0-9.-]+$", u)
+            self.assertFalse(parts.username or parts.port or parts.fragment, u)
+            if parts.path:
+                page = "/" + parts.path.rsplit("/", 1)[1]
+                self.assertIn(page, pages, u)
+                seen.add(page)
+                self.assertRegex(parts.path, r"^(/[a-z]+)*/[a-z]*(\.[a-z]+)?$", u)
+            self.assertRegex(parts.query, r"^([a-z]+=[A-Za-z0-9]+)?$", u)
+            low = u.lower()
+            for m in ("..", "'", '"', "<", ">", "`", "$", ";", "|", "{", "}", "%", "\\", "@", "etc/", "passwd",
+                      "file:", "javascript:", "data:", "remote.php", "nextcloud", "redirect"):
+                self.assertNotIn(m, low, u)
+        self.assertGreater(len(seen), 20)
+        for i in range(hardneg.COUNTS["referers"]):
+            _method, target, headers, body, _state = hardneg.referers(i)
+            names = [k for k, _v in urllib.parse.parse_qsl(body.decode())] if body[:1] != b"{" else list(json.loads(body))
+            self.assertFalse({"next", "redirect", "url", "redirect_uri", "return_to"} & set(names), i)
+
+    def test_etc_zones_are_invented(self):
+        # 0.4.0 read `Etc/…` canaries as the traversal target `/etc`; the family teaches the area with invented
+        # names only, because every real `Etc` name is a canary.
+        import random
+
+        from shrike_training import canaries, hardneg
+
+        names = set(canaries.timezones())
+        self.assertIn("Etc/UCT", names)
+        values = [hardneg.etc_zone(random.Random(i)) for i in range(20_000)]
+        for v in values:
+            self.assertRegex(v, r"^Etc/[A-Z][a-z]+$")
+            self.assertNotIn(v, names)
+        self.assertTrue(any(v.startswith("Etc/") for v in self._family_values("identifiers")))
+
     def test_only_test_applications_send_canary_names(self):
         # Issue #125: the benign lab personas send real tz names only to Nextcloud, whose captures are
         # test only. A persona of a training application that sent one would make the canaries seen.
