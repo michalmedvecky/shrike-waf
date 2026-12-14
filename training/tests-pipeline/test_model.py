@@ -559,6 +559,20 @@ class TinyBags(unittest.TestCase):
         ra = json.loads((self.work / "train" / "stage.json").read_text())["report"]
         rb = json.loads((other / "train" / "stage.json").read_text())["report"]
         self.assertEqual(ra["bag_picks"], rb["bag_picks"])
+        self.assertEqual(ra["seed"], train.SEED)  # the default, unchanged
+
+    def test_seed_is_an_option_and_recorded(self):
+        import numpy as np
+
+        other = self.tmp / "seeded"
+        shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify"))
+        code = cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs", "1",
+                         "--device", "cpu", "--seed", "7"])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads((other / "train" / "stage.json").read_text())["report"]["seed"], 7)
+        a = dict(np.load(self.work / "train" / "weights.npz"))
+        b = dict(np.load(other / "train" / "weights.npz"))
+        self.assertTrue(any((a[k] != b[k]).any() for k in a))  # another seed, other weights
 
 
 def _diagnose():
