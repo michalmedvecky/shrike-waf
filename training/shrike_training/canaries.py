@@ -53,17 +53,17 @@ def timezones():
     return [x.strip() for x in lines if x.strip() and not x.startswith("#")]
 
 
-def request(value, place):
-    """One ordinary request (C2 shape, as `replay` sends it) carrying `value` as the time zone, in one place."""
+def request(value, place, name="timezone"):
+    """One ordinary request (C2 shape, as `replay` sends it) carrying `value` as parameter `name`, in one place."""
     headers = [(b"Host", HOST), (b"User-Agent", b"Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 "
                                                 b"Firefox/128.0")]
     if place == "query":
-        target = PATH + b"?" + urllib.parse.urlencode({"timezone": value}).encode()
+        target = PATH + b"?" + urllib.parse.urlencode({name: value}).encode()
         return as_request(b"GET", target, headers, b"", "none")
     if place == "form":
-        body, ctype = urllib.parse.urlencode({"timezone": value}).encode(), b"application/x-www-form-urlencoded"
+        body, ctype = urllib.parse.urlencode({name: value}).encode(), b"application/x-www-form-urlencoded"
     elif place == "json":
-        body, ctype = json.dumps({"timezone": value}).encode(), b"application/json"
+        body, ctype = json.dumps({name: value}).encode(), b"application/json"
     else:
         raise ValueError(f"unknown canary place {place!r}")
     headers += [(b"Content-Type", ctype), (b"Content-Length", str(len(body)).encode())]

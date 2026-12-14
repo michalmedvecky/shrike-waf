@@ -353,15 +353,25 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
 ### The hard negatives
 
 `hard-negatives` (split `auto`) is generated, not read from RAW
-(`shrike_training/hardneg.py`, generator version 2, one fixed seed): 6,000
-benign requests in four families, `webdav` (WebDAV, CalDAV and CardDAV
+(`shrike_training/hardneg.py`, generator version 3, one fixed seed): 8,000
+benign requests in six families, `webdav` (WebDAV, CalDAV and CardDAV
 methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
 documents), `tokens` (opaque values in cookies, bearer and CSRF
 headers, query and form fields; `text/plain` and octet-stream bodies) and
 `identifiers` (slash-separated identifiers as values: zone-style
 `Area/Place_Name` names with invented places, media types,
-`owner/repository` names, relative file paths and settings keys; issue
-#125).
+`owner/repository` names, relative file paths and settings keys, and from
+version 3 `Etc/` zones with invented names; issue #125), `folders`
+(leading-slash folder names as values, `/Invoices/2026`, version 3) and
+`referers` (`Referer`, `Origin` and URL values ending in script and index
+pages, `…/index.php`, on invented hosts under `.test` and `.invalid`,
+version 3). What keeps open-redirect and SSRF values out of `referers` is
+the value shape, which a test enforces (parameter names are not model
+input). The benign test set's folder names (`HELD_OUT_NAMES`), and their
+stems and singulars (`HELD_OUT_STEMS`), never occur in any request of
+any family, from version 3 in `webdav`, `xml` and `tokens` too; a test
+checks the lists against the Nextcloud persona and seed and scans every
+whole request.
 Groups are 25 consecutive requests of one family. No document has a
 DOCTYPE, an entity or an external reference. The families came from the
 false positives of model 0.1.0 on Nextcloud, so Nextcloud is a development
@@ -644,7 +654,17 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   (`unflagged_requests`, issue #110). The false positive rate is also
   given per benign test source, and detection of recorded attack-lab
   requests per (tool, class) (`per_tool_and_class`), so a class's rate
-  shows which tools it rests on. Each spec 11.3 gate is `pass`,
+  shows which tools it rests on. A shortcut report, never a gate,
+  replays the recorded attack requests whose flagged header holds a value
+  that no train or validation request holds again without those headers
+  (never `Content-Type` or `Content-Encoding`, which parse the body), and
+  reports how much detection rests on them, gross and net, per header,
+  per tool and per value, or per value shape for a source that is not
+  public (`unseen_headers`). Model 0.3.0 blocked 244 commix requests
+  through the attack lab's `Referer` alone. Two score-only probe sets
+  (`probes.py`) are replayed beside the canaries: ordinary referers on
+  invented `.com`, `.org` and `.net` hosts, and absolute-path traversal
+  targets. Each spec 11.3 gate is `pass`,
   `fail`, `not measured` or `not applicable`: a gate without test data does
   not pass; the false positive gate on fewer than 1,000,000 benign requests
   (spec 10.3) is `not measured`, or `fail` once its false blocks exceed

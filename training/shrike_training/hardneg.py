@@ -27,7 +27,43 @@ templates and a seeded generator, never from captured traffic:
   thresholds, 67 of 483 tz database names are blocked in a form field,
   query parameter or JSON body, `America/Mexico_City` among them. The place names are
   invented, so no real tz name is trained and evaluate's canaries
-  (`canaries.py`) stay unseen; a test checks it.
+  (`canaries.py`) stay unseen; a test checks it. Version 3 adds the
+  tz database's `Etc` area with invented names (`Etc/Kalomar`): 0.4.0
+  blocked `Etc/UCT` and `Etc/GMT…` canaries because the only `Etc/`
+  values it had seen were traversal targets (`/etc/group`). Real `Etc`
+  names (`Etc/UTC`, `Etc/GMT+5`) are canaries, so offset forms are not
+  generated.
+- `folders` (generator version 3): leading-slash folder names as values
+  (`/Invoices`, `/Kalomar/Scans/`) in form fields, query parameters and
+  JSON bodies, where file applications put a target folder. Prefilter v2
+  clears plain request paths, which removed nearly every benign
+  path-shaped example from training (87,969 scored benign `path` fields
+  for 0.3.0, 2,479 for 0.4.0), and 0.4.0 blocked the Nextcloud form value
+  `/Uploads` in all 98 test requests that carried it.
+- `referers` (generator version 3): `Referer` and `Origin` headers, and a
+  few URL values in form and JSON bodies (`source_url`, `page_url`),
+  that end in common script and index pages (`/index.php`,
+  `/default.aspx`, `/login.php`) on invented hosts under the reserved
+  top-level domains `.test` and `.invalid` (not `.example`: the bytes of
+  `example` pull 0.4.0's score of commix payloads down, #133). Model 0.3.0
+  scored a referer to `…/index.php` as an attack, and 0.4.0 still scores
+  `https://shop.example.com/index.php` at 0.96. Parameter names are not
+  model input (a field's kind and value are), so they protect nothing
+  against teaching open-redirect or SSRF values as benign; the value shape
+  does, and a test enforces it: an absolute `http(s)` URL on an invented
+  host, no lab host (`*.lab.test`), IP address, `localhost`, port,
+  userinfo, `//` host-relative form, backslash, `%`, `@`, `file:` or
+  `data:`, and a query of one `word=alnum` pair at most.
+
+The names of the benign test set's folders (`HELD_OUT_NAMES`, the
+Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
+occur anywhere in a request of any family (target, body, header names and
+values), nor any stem or singular of them (`HELD_OUT_STEMS`: `upload`,
+`photo`, ...), so that set still measures folder names the model has not
+seen. Every family draws its words from `NAME_WORDS`, and random base64 is
+drawn again when it spells a stem. A test checks the lists against the
+persona and the seed, and every whole request for the stems as substrings
+in any case, raw and percent-decoded.
 
 No XML document here has a DOCTYPE, an entity declaration or an external
 reference: those are what XXE payloads carry, and the model has to learn
@@ -55,14 +91,29 @@ import urllib.parse
 
 from . import records
 
-GENERATOR_VERSION = 2
+GENERATOR_VERSION = 3
 SEED = 20261211
-COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500}
+COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
          "archive", "music", "backup", "minutes", "plan", "roadmap", "design", "contract", "receipt", "travel",
          "garden", "recipe", "family", "team", "shared", "public", "personal", "work", "school", "scan")
+# Folder names of the benign test set's Nextcloud traffic: the persona's (labs/benign/personas/lab_traffic.py,
+# cloud_dav) and the seed's (seed.py, seed_nextcloud). No identifier, folder or referer value holds one, nor a
+# stem or singular of one (`Receipt_Contract` is as close to `/Receipts` as a byte-level model needs), so the
+# test set still measures folder names the model has not seen; a test checks both lists and every value.
+HELD_OUT_NAMES = ("Projects", "Receipts", "Photos", "Notes", "Uploads", "Reisen", "Účty")
+HELD_OUT_STEMS = ("project", "receipt", "photo", "note", "upload", "reise", "účt", "ucty")
+
+
+def held_out(word):
+    """Whether a word holds a held-out stem anywhere, in any case."""
+    low = word.lower()
+    return any(stem in low for stem in HELD_OUT_STEMS)
+
+
+NAME_WORDS = tuple(w for w in WORDS if not held_out(w))
 USERS = ("alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi", "ivan", "judy", "mallory", "oscar",
          "peggy", "trent", "victor", "walter", "anna.novak", "j.smith", "m-garcia", "li_wei")
 EXTENSIONS = ("pdf", "docx", "odt", "txt", "md", "jpg", "png", "xlsx", "ods", "csv", "mp3", "zip")
@@ -82,9 +133,11 @@ def _rng(family, i):
 
 
 def _b64(rng, n, urlsafe=False, pad=True):
-    raw = bytes(rng.getrandbits(8) for _ in range(n))
-    s = (base64.urlsafe_b64encode(raw) if urlsafe else base64.b64encode(raw)).decode()
-    return s if pad else s.rstrip("=")
+    while True:  # random bytes can spell a held-out stem (`knote`); draw again so no family carries one
+        raw = bytes(rng.getrandbits(8) for _ in range(n))
+        s = (base64.urlsafe_b64encode(raw) if urlsafe else base64.b64encode(raw)).decode()
+        if not held_out(s):
+            return s if pad else s.rstrip("=")
 
 
 def _hex(rng, n):
@@ -131,7 +184,7 @@ def token(rng):
 
 
 def _file(rng):
-    return f"{rng.choice(WORDS)}{rng.choice(('', '-' + str(rng.randrange(2010, 2027)), ' (copy)', '_v2', ' final'))}" \
+    return f"{rng.choice(NAME_WORDS)}{rng.choice(('', '-' + str(rng.randrange(2010, 2027)), ' (copy)', '_v2', ' final'))}" \
            f".{rng.choice(EXTENSIONS)}"
 
 
@@ -170,7 +223,7 @@ def _propfind(rng):
 def _proppatch(rng):
     p, u = rng.choice(VENDOR_NS)
     names = rng.sample(VENDOR_PROPS, rng.randrange(1, 3))
-    sets = "".join(f"<{p}:{n}>{rng.choice(('1', '0', rng.choice(WORDS)))}</{p}:{n}>" for n in names)
+    sets = "".join(f"<{p}:{n}>{rng.choice(('1', '0', rng.choice(NAME_WORDS)))}</{p}:{n}>" for n in names)
     body = f"<d:set><d:prop>{sets}</d:prop></d:set>"
     if rng.random() < 0.3:
         body += f"<d:remove><d:prop><{p}:{rng.choice(VENDOR_PROPS)}/></d:prop></d:remove>"
@@ -209,7 +262,7 @@ def _dav_path(rng, user):
         return f"/caldav/{user}/{rng.choice(('calendar', 'personal', 'work', 'tasks'))}/"
     if kind == 1:
         return f"/carddav/{user}/{rng.choice(('contacts', 'addressbook'))}/"
-    parts = [user] + [rng.choice(WORDS) for _ in range(rng.randrange(0, 3))]
+    parts = [user] + [rng.choice(NAME_WORDS) for _ in range(rng.randrange(0, 3))]
     if rng.random() < 0.5:
         parts.append(_file(rng))
     return f"{root}/{_quote_path(*parts)}" + ("/" if rng.random() < 0.3 else "")
@@ -248,10 +301,10 @@ def webdav(i):
 
 def _soap(rng):
     op = rng.choice(("GetOrder", "UpdateCustomer", "ListInvoices", "CheckStock", "SubmitTimesheet"))
-    ns = f"http://example.org/{rng.choice(WORDS)}/v{rng.randrange(1, 4)}"
+    ns = f"http://example.org/{rng.choice(NAME_WORDS)}/v{rng.randrange(1, 4)}"
     fields = "".join(f"<m:{k}>{v}</m:{k}>" for k, v in rng.sample(
         [("Id", rng.randrange(10 ** 6)), ("Name", rng.choice(USERS)), ("Quantity", rng.randrange(1, 50)),
-         ("Date", f"2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}"), ("Note", rng.choice(WORDS)),
+         ("Date", f"2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}"), ("Memo", rng.choice(NAME_WORDS)),
          ("Currency", rng.choice(("EUR", "USD", "CZK")))], rng.randrange(1, 5)))
     if rng.random() < 0.5:
         env, ctype = "http://schemas.xmlsoap.org/soap/envelope/", "text/xml; charset=utf-8"
@@ -263,7 +316,7 @@ def _soap(rng):
     doc = (f'{rng.choice(XML_DECL)}<soap:Envelope xmlns:soap="{env}" xmlns:m="{ns}">{header}<soap:Body>'
            f"<m:{op}>{fields}</m:{op}></soap:Body></soap:Envelope>")
     extra = [("SOAPAction", f'"{ns}/{op}"')] if "xmlsoap" in env else []
-    return f"/services/{rng.choice(WORDS)}", doc, ctype, extra
+    return f"/services/{rng.choice(NAME_WORDS)}", doc, ctype, extra
 
 
 def _xmlrpc(rng):
@@ -279,21 +332,21 @@ def _xmlrpc(rng):
 
 
 def _atom(rng):
-    title = " ".join(rng.choice(WORDS) for _ in range(rng.randrange(2, 6)))
+    title = " ".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(2, 6)))
     doc = (f'{rng.choice(XML_DECL)}<entry xmlns="http://www.w3.org/2005/Atom"><title type="text">{title}</title>'
            f"<id>urn:uuid:{_uuid(rng)}</id><updated>2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}T10:00:00Z"
            f"</updated><author><name>{rng.choice(USERS)}</name></author><content type=\"html\">&lt;p&gt;{title}"
            f"&lt;/p&gt;</content></entry>")
-    return f"/feeds/{rng.choice(WORDS)}/entries", doc, "application/atom+xml;type=entry", []
+    return f"/feeds/{rng.choice(NAME_WORDS)}/entries", doc, "application/atom+xml;type=entry", []
 
 
 def _data(rng):
-    items = "".join(f'<item sku="{_hex(rng, 8)}" qty="{rng.randrange(1, 9)}"><name>{rng.choice(WORDS)}</name>'
+    items = "".join(f'<item sku="{_hex(rng, 8)}" qty="{rng.randrange(1, 9)}"><name>{rng.choice(NAME_WORDS)}</name>'
                     f"<price currency=\"EUR\">{rng.randrange(1, 500)}.{rng.randrange(100):02d}</price></item>"
                     for _ in range(rng.randrange(1, 5)))
     root = rng.choice(("order", "invoice", "shipment", "basket"))
     doc = (f'{rng.choice(XML_DECL)}<{root} id="{rng.randrange(10 ** 6)}" created="2026-{rng.randrange(1, 13):02d}-01">'
-           f"<customer>{rng.choice(USERS)}</customer>{items}<!-- {rng.choice(WORDS)} --></{root}>")
+           f"<customer>{rng.choice(USERS)}</customer>{items}<!-- {rng.choice(NAME_WORDS)} --></{root}>")
     return f"/api/{root}s", doc, rng.choice(("application/xml", "text/xml", "application/xml; charset=UTF-8")), []
 
 
@@ -327,7 +380,7 @@ def tokens(i):
     if rng.random() < 0.5:
         headers.append((rng.choice(CSRF_HEADERS), token(rng)))
     base = rng.choice(("/api/v1/", "/app/", "/auth/", "/oauth/", "/s/", "/download/"))
-    path = base + "/".join(rng.choice(WORDS) for _ in range(rng.randrange(1, 3)))
+    path = base + "/".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(1, 3)))
     if rng.random() < 0.3:
         path += "/" + rng.choice((token(rng), _uuid(rng), _hex(rng, 40)))
     query = []
@@ -339,11 +392,11 @@ def tokens(i):
         return "GET", target, headers, b"", "none"
     style = rng.randrange(3)
     if style == 0:
-        form = {"csrf_token": token(rng), rng.choice(("name", "title", "q")): rng.choice(WORDS)}
+        form = {"csrf_token": token(rng), rng.choice(("name", "title", "q")): rng.choice(NAME_WORDS)}
         body = urllib.parse.urlencode(form).encode()
         ctype = "application/x-www-form-urlencoded"
     elif style == 1:
-        body = " ".join(rng.choice(WORDS) for _ in range(rng.randrange(3, 30))).encode()
+        body = " ".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(3, 30))).encode()
         ctype = rng.choice(("text/plain", "text/plain;charset=UTF-8", "text/plain; charset=utf-8"))
     else:
         body = json.dumps({"token": token(rng), "device": _uuid(rng), "ts": rng.randrange(10 ** 9)}).encode()
@@ -365,8 +418,7 @@ MEDIA_TYPES = ("application/json", "application/pdf", "application/zip", "applic
                "application/vnd.oasis.opendocument.text", "application/octet-stream", "image/png", "image/jpeg",
                "image/svg+xml", "image/webp", "text/plain", "text/csv", "text/markdown", "text/x-python",
                "audio/mpeg", "video/mp4", "font/woff2", "multipart/form-data")
-TOP_FOLDERS = ("Documents", "Photos", "Music", "Shared", "Projects", "Templates", "Downloads", "Notes", "Archive",
-               "Work", "Private", "Public")
+TOP_FOLDERS = ("Documents", "Music", "Shared", "Templates", "Downloads", "Archive", "Work", "Private", "Public")
 OWNERS = tuple(u for u in USERS if "." not in u)
 IDENTIFIER_NAMES = ("timezone", "tz", "zone", "type", "mimetype", "format", "repo", "repository", "path", "folder",
                     "file", "key", "setting", "view", "sort", "category", "source", "target", "dir", "location")
@@ -389,7 +441,20 @@ def _zone(rng):
 
 
 def _title(rng):
-    return rng.choice(WORDS).capitalize()
+    return rng.choice(NAME_WORDS).capitalize()
+
+
+def _invented(rng):
+    """An invented word that is not a held-out name."""
+    while True:
+        w = _place_word(rng)
+        if not held_out(w):
+            return w
+
+
+def etc_zone(rng):
+    """A zone name in the tz database's `Etc` area with an invented name (never a real one, which is a canary)."""
+    return f"Etc/{_invented(rng)}"
 
 
 def identifier(rng):
@@ -415,13 +480,19 @@ def identifier(rng):
 def identifiers(i):
     rng = _rng("identifiers", i)
     headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
-    values = [(rng.choice(IDENTIFIER_NAMES), identifier(rng)) for _ in range(rng.randrange(1, 4))]
+    values = [(rng.choice(IDENTIFIER_NAMES), etc_zone(rng) if rng.random() < 0.1 else identifier(rng))
+              for _ in range(rng.randrange(1, 4))]
     if rng.random() < 0.2:
         headers.append(("Cookie", f"{rng.choice(('tz', 'timezone', 'last_view', 'prefs_folder'))}="
                                   f"{urllib.parse.quote(identifier(rng), safe='/')}"))
     if rng.random() < 0.1:
         headers.append((rng.choice(("X-Timezone", "X-Time-Zone", "X-Client-Zone")), _zone(rng)))
     path = rng.choice(("/settings", "/api/v1/preferences", "/profile", "/search", "/files", "/app/view"))
+    return _send(rng, path, values, headers)
+
+
+def _send(rng, path, values, headers):
+    """A request carrying the (name, value) pairs as a query string, a form body or a JSON body."""
     style = rng.randrange(3)
     if style == 0:
         safe = rng.choice(("", "/"))
@@ -433,11 +504,98 @@ def identifiers(i):
     else:
         body = json.dumps(dict(values)).encode()
         ctype = rng.choice(("application/json", "application/json; charset=utf-8"))
-    headers += [("Content-Type", ctype), ("Content-Length", str(len(body)))]
+    headers = headers + [("Content-Type", ctype), ("Content-Length", str(len(body)))]
     return rng.choice(("POST", "PUT", "PATCH")), path, headers, body, "complete"
 
 
-FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers}
+# ---------------------------------------------------------------------- folders
+
+FOLDER_NAMES = tuple(n for n in TOP_FOLDERS + (
+    "Videos", "Pictures", "Invoices", "Backups", "Scans", "Clients", "Exports", "Media", "Inbox", "Drafts", "Reports",
+    "Screenshots", "Desktop", "Books", "Contracts", "Taxes", "Travel", "Family", "Recordings", "Assets", "Designs",
+    "Slides", "Courses", "Letters", "Images", "Movies", "Podcasts", "Wallpapers", "Camera", "Imports", "Misc",
+    "Personal", "Team", "Finance", "Marketing", "Sales", "Support", "Legal", "Meetings", "Archive 2024")
+    if not held_out(n))
+FOLDER_PARAMS = ("dir", "path", "folder", "parent", "target", "destination", "location", "file_target", "cwd",
+                 "album", "collection")
+
+
+def folder(rng):
+    """One leading-slash folder value: `/Name`, `/Name/Sub` or `/Name/Sub/`, from real and invented names."""
+    def segment():
+        kind = rng.randrange(4)
+        if kind <= 1:
+            return rng.choice(FOLDER_NAMES)
+        if kind == 2:
+            return _invented(rng)
+        return rng.choice(("_", "-", " ", "")).join(_title(rng) for _ in range(rng.randrange(1, 3)))
+    parts = [segment() for _ in range(rng.choice((1, 1, 1, 2, 2, 3)))]
+    if rng.random() < 0.15:
+        parts = [p.lower() for p in parts]
+    return "/" + "/".join(parts) + ("/" if rng.random() < 0.2 else "")
+
+
+def folders(i):
+    rng = _rng("folders", i)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
+    values = [(rng.choice(FOLDER_PARAMS), folder(rng))]
+    if rng.random() < 0.3:
+        values.append((rng.choice(("name", "file", "title")), _file(rng)))
+    path = rng.choice(("/files", "/api/v1/files", "/api/v1/move", "/share", "/app/files", "/gallery/album",
+                       "/drive/list", "/sync"))
+    return _send(rng, path, values, headers)
+
+
+# --------------------------------------------------------------------- referers
+
+# RFC 6761 reserved names. Not `.example`: 0.4.0 misses commix payloads because `example` bytes pull its
+# score down (#133), and more benign values holding them would add weight in that direction.
+RESERVED_TLDS = ("test", "invalid")
+SUBDOMAINS = ("", "", "www.", "shop.", "blog.", "app.", "portal.", "intranet.", "news.", "forum.")
+SCRIPT_PAGES = ("/", "/index.php", "/index.html", "/index.htm", "/index.asp", "/index.aspx", "/index.jsp",
+                "/index.cfm", "/default.asp", "/default.aspx", "/default.htm", "/home.php", "/home.aspx", "/login.php",
+                "/login.aspx", "/main.php", "/search.php", "/view.php", "/page.php", "/products.php", "/cart.php",
+                "/account.php", "/profile.php", "/show.asp", "/list.jsp")
+URL_PARAMS = ("source_url", "page_url", "referrer", "canonical_url", "origin_page")
+
+
+def _host(rng):
+    words = [_invented(rng).lower() for _ in range(rng.choice((1, 1, 2)))]
+    return f"{rng.choice(SUBDOMAINS)}{'-'.join(words)}.{rng.choice(RESERVED_TLDS)}"
+
+
+def page_url(rng, host=None):
+    """A URL of an ordinary page on an invented host, ending in a common script or index page."""
+    dirs = [rng.choice((rng.choice(NAME_WORDS), _invented(rng).lower())) for _ in range(rng.choice((0, 0, 1, 1, 2)))]
+    url = f"{rng.choice(('https', 'https', 'http'))}://{host or _host(rng)}" + "".join("/" + d for d in dirs) + \
+        rng.choice(SCRIPT_PAGES)
+    if rng.random() < 0.35:
+        q = rng.choice((("page", rng.choice(NAME_WORDS)), ("id", str(rng.randrange(1, 100000))),
+                        ("p", str(rng.randrange(1, 500))), ("lang", rng.choice(("en", "de", "cs", "fr"))),
+                        ("q", rng.choice(NAME_WORDS)), ("cat", str(rng.randrange(1, 60)))))
+        url += f"?{q[0]}={q[1]}"
+    return url
+
+
+def referers(i):
+    rng = _rng("referers", i)
+    host = _host(rng)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS[:2] + DAV_CLIENTS[:1])),
+               ("Referer", page_url(rng, host if rng.random() < 0.5 else None))]
+    if rng.random() < 0.5:
+        headers.append(("Origin", f"{rng.choice(('https', 'http'))}://{host}"))
+    path = rng.choice(("/api/v1/stats", "/comments", "/track", "/cart/add", "/newsletter", "/feedback", "/search",
+                       "/login"))
+    if rng.random() < 0.6:
+        return "GET", f"{path}?{rng.choice(('page', 'ref', 'id'))}={rng.randrange(1, 1000)}", headers, b"", "none"
+    values = [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS))]
+    if rng.random() < 0.5:
+        values.append((rng.choice(URL_PARAMS), page_url(rng)))
+    return _send(rng, path, values, headers)
+
+
+FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
+            "referers": referers}
 
 
 class HardNegatives:

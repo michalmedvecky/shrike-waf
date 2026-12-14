@@ -937,15 +937,16 @@ sources:
     description: >-
       Generated locally by the W10 generator (training/shrike_training/
       hardneg.py): ordinary requests that look dangerous to a naive model,
-      spec 10.3. Generator version 2 builds WebDAV, CalDAV and CardDAV
+      spec 10.3. Generator version 3 builds WebDAV, CalDAV and CardDAV
       requests with their XML bodies, other XML API bodies (SOAP, XML-RPC,
       Atom, data documents), opaque tokens (base64, JWT, hex, UUID) in
-      cookies, headers, query and form fields, and slash-separated
+      cookies, headers, query and form fields, slash-separated
       identifiers as values (zone-style names with invented places, media
-      types, repository names, relative file paths): 6,000 requests, from
-      templates only. Still to build: names with apostrophes, prose about
-      SQL or shell, code in forum posts, Markdown, maths, long URLs, and
-      text from the inputs.
+      types, repository names, relative file paths), leading-slash folder
+      names as values, and referers and URL values ending in script pages
+      on invented hosts: 8,000 requests, from templates only. Still to
+      build: names with apostrophes, prose about SQL or shell, code in
+      forum posts, Markdown, maths, long URLs, and text from the inputs.
     kind: benign
     origin: local
     pin: null

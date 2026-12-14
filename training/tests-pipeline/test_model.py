@@ -146,6 +146,34 @@ class Tiny(unittest.TestCase):
         self.assertNotIn("canar", " ".join(g["gate"].lower() for g in rep["gates"]))
         self.assertIn("## Benign canaries", (self.work / "evaluate" / "report.md").read_text())
         self.assertEqual(any(w.startswith("Benign canaries:") for w in rep["weaknesses"]), c["blocked"] > 0)
+        # Referer and traversal probes (probes.py): reported, never gates.
+        from shrike_training import probes
+
+        r, tr = rep["sets"]["referer_probes"], rep["sets"]["traversal_probes"]
+        self.assertEqual(r["values"], len(probes.REFERER_HOSTS) * len(probes.REFERER_PAGES))
+        self.assertEqual(r["requests"], r["values"] * len(probes.REFERER_PLACES))
+        self.assertEqual(tr["requests"], len(probes.TRAVERSAL_TARGETS) * len(probes.TRAVERSAL_PLACES))
+        for pr in (r, tr):
+            measured = [v for v in pr["per_place"].values() if v["measured"]]
+            self.assertEqual(sum(v["requests"] for v in measured), pr["measured_requests"])
+            self.assertEqual(sum(v["blocked"] for v in measured), pr["blocked"])
+            self.assertLessEqual(pr["blocked"], pr["detected"])
+        self.assertEqual(len(tr["not_blocked_values"]) > 0, tr["measured_requests"] > tr["blocked"])
+        self.assertEqual(any(w.startswith("Referer probes:") for w in rep["weaknesses"]), r["blocked"] > 0)
+        self.assertEqual(any(w.startswith("Traversal probes:") for w in rep["weaknesses"]),
+                         tr["measured_requests"] > tr["blocked"])
+        self.assertNotIn("probe", " ".join(g["gate"].lower() for g in rep["gates"]))
+        md = (self.work / "evaluate" / "report.md").read_text()
+        self.assertIn("## Referer probes", md)
+        self.assertIn("## Absolute-path traversal probes", md)
+        # A probe request carries its value where it says (header or form) and the baseline does not.
+        reqs, bases = probes.referer_probes()
+        for value, place, req in reqs[:4]:
+            fields, _p = shrike_core.normalise(*records.request_parts({"request": req}))
+            kinds = {(k, d) for k, _n, _r, d in fields}
+            self.assertIn(("header" if place == "header" else "form", value.encode()), kinds)
+        fields, _p = shrike_core.normalise(*records.request_parts({"request": dict(bases)["header"]}))
+        self.assertFalse([f for f in fields if f[0] == "header" and f[1].lower() == b"referer"])
 
     def test_no_training_or_validation_record_holds_a_canary(self):
         # Issue #125: the canaries measure only while no train or validation value holds one.
@@ -160,6 +188,21 @@ class Tiny(unittest.TestCase):
                     value = records.get_bytes(f, "decoded")
                     if b"/" in value:
                         self.assertFalse([n for n in names if n in value], (path.name, rec["id"]))
+
+    def test_no_training_or_validation_record_holds_a_referer_probe_host(self):
+        # The referer probes (probes.py) measure transfer only while no train or validation value holds a probe
+        # host; the hard negatives use reserved top-level domains only.
+        from shrike_training import hardneg, probes
+
+        hosts = [h.encode() for h in probes.REFERER_HOSTS]
+        self.assertFalse({h.rsplit(".", 1)[1] for h in probes.REFERER_HOSTS} & set(hardneg.RESERVED_TLDS))
+        files = [self.work / "split" / "train.jsonl.gz", self.work / "split" / "validation.jsonl.gz",
+                 self.work / "augment" / "train.jsonl.gz"]
+        for path in files:
+            for rec in records.read_jsonl_gz(path):
+                for f in rec["fields"]:
+                    value = records.get_bytes(f, "decoded").lower()
+                    self.assertFalse([h for h in hosts if h in value], (path.name, rec["id"]))
 
     def test_bundle_passes_every_check_and_is_canonical(self):
         b = self.bundle_bytes()
@@ -502,8 +545,24 @@ class TinyDiagnose(unittest.TestCase):
         test = [records.request_record(
             id=f"attack-lab-test/{cls.RUN}/{tool}/e{i}", source="attack-lab-test", licence="own", label=label,
             group=f"{cls.RUN}/mutillidae", method=b"GET", target=path.encode(),
-            headers=[(b"Host", b"mutillidae.lab.test")], body=b"", body_state="none")
+            headers=[(b"Host", b"mutillidae.lab.test"), (b"User-Agent", b"Mozilla/5.0 (fixture persona 1)"),
+                     (b"Referer", b"http://mutillidae.lab.test/index.php")], body=b"", body_state="none")
             for i, (tool, label, path) in enumerate(paths)]
+        # Bodies whose Content-Type training never saw: a form with a charset and a multipart body with its own
+        # boundary. The shortcut report must keep that header, or the payload would stop being a form field.
+        form = b"target_host=example.org%3Bcat+%2Fetc%2Fpasswd&dns-lookup-php-submit-button=Lookup+DNS"
+        boundary = b"fixtureboundary7f3a9c"
+        multipart = (b"--" + boundary + b"\r\nContent-Disposition: form-data; name=\"comment\"\r\n\r\n"
+                     b"<script>alert(document.domain)</script>\r\n--" + boundary + b"--\r\n")
+        bodies = [("commix", "cmdi", b"application/x-www-form-urlencoded; charset=utf-8", form),
+                  ("xsstrike", "xss", b"multipart/form-data; boundary=" + boundary, multipart)]
+        test += [records.request_record(
+            id=f"attack-lab-test/{cls.RUN}/{tool}/p{i}", source="attack-lab-test", licence="own", label=label,
+            group=f"{cls.RUN}/mutillidae", method=b"POST", target=b"/index.php?page=dns-lookup.php",
+            headers=[(b"Host", b"mutillidae.lab.test"), (b"User-Agent", b"Mozilla/5.0 (fixture persona 1)"),
+                     (b"Referer", b"http://mutillidae.lab.test/index.php"), (b"Content-Type", ctype),
+                     (b"Content-Length", str(len(body)).encode())], body=body, body_state="complete")
+            for i, (tool, label, ctype, body) in enumerate(bodies)]
         records.write_jsonl_gz(cls.work / "ingest" / "attack-lab-test.jsonl.gz", test)
         doc = json.loads((cls.work / "ingest" / "stage.json").read_text())
         doc["report"]["sources"]["attack-lab-test"] = {"records": len(test)}
@@ -548,6 +607,72 @@ class TinyDiagnose(unittest.TestCase):
             self.assertAlmostEqual(a[1] / a[0], per_tool[k]["rate"], places=12, msg=k)
         hit = sum(a[1] for a in attacks.values())
         self.assertAlmostEqual(hit / rep["attack"]["requests"], rep["attack"]["detection_at_block"], places=12)
+
+    def test_unseen_headers_report(self):
+        # The shortcut report: recorded attack requests whose flagged header value no train or validation
+        # request holds (the lab Referer here; the persona user agent is in training, so it never counts) are
+        # replayed without those headers, and the difference is reported, gross and net.
+        from shrike_training import evaluate
+
+        rep = json.loads((self.work / "evaluate" / "stage.json").read_text())["report"]
+        a, u = rep["sets"]["attack"], rep["sets"]["attack"]["unseen_headers"]
+        carrying = [r for r in records.read_jsonl_gz(self.work / "split" / "test.jsonl.gz")
+                    if r["label"] != "benign" and any(f["kind"] == "header" and f["windows"][1] and
+                                                      records.get_bytes(f, "name").lower() == b"referer"
+                                                      for f in r["fields"])]
+        self.assertGreater(len(carrying), 0)
+        self.assertEqual(u["requests"], len(carrying))
+        self.assertEqual(u["per_header"], {"referer": len(carrying)})  # never content-type or user-agent
+        self.assertGreaterEqual(u["body_header_kept_requests"], 2)
+        self.assertEqual(len(u["values"]), 1)
+        self.assertNotIn("value", u["values"][0])  # attack-lab-test is not public: a shape, not the value
+        self.assertEqual(u["values"][0]["shape"], {"kind": "plain URL", "length": "32 to 127", "lab_host": True})
+        for kind, k in (("block", "blocked"), ("detect", "detected")):
+            self.assertEqual(u[f"{k}_without"], u[k] - u[f"lost_at_{kind}"] + u[f"gained_at_{kind}"])
+            self.assertEqual(u[f"net_at_{kind}"], u[f"lost_at_{kind}"] - u[f"gained_at_{kind}"])
+            hits = round(a[f"detection_at_{kind}"] * a["requests"])
+            self.assertAlmostEqual(u[f"detection_at_{kind}_without"], (hits - u[f"net_at_{kind}"]) / a["requests"])
+            for g in ("lost", "gained"):
+                self.assertEqual(sum(v[f"{g}_at_{kind}"] for v in u["per_tool_and_class"].values()),
+                                 u[f"{g}_at_{kind}"])
+        self.assertLessEqual(u["lost_at_block_plain_url_only"], u["lost_at_block"])
+        self.assertEqual(any(w.startswith("Detection rests on header values") for w in rep["weaknesses"]),
+                         u["lost_at_block"] > 0)
+        self.assertNotIn("header values", " ".join(g["gate"].lower() for g in rep["gates"]))
+        self.assertIn("## Header values training never saw", (self.work / "evaluate" / "report.md").read_text())
+        # The replayed request differs only by the headers taken out, and its body fields are unchanged.
+        seen = evaluate._seen_headers([self.work / "split" / "train.jsonl.gz",
+                                       self.work / "split" / "validation.jsonl.gz"])
+        raw = replay.Raw(self.work)
+        bodies = 0
+        for rec in carrying:
+            names, unseen = evaluate.unseen_header_names(rec, seen)
+            self.assertEqual(names, {b"referer"}, rec["id"])
+            req = raw.request(rec)
+            stripped = evaluate.without_headers(req, names)
+            kept = [records.get_bytes(h, "name").lower() for h in stripped["headers"]]
+            self.assertNotIn(b"referer", kept)
+            self.assertEqual(len(kept), len(req["headers"]) - 1)
+            before, _p = shrike_core.normalise(*records.request_parts({"request": req}))
+            after, _p = shrike_core.normalise(*records.request_parts({"request": stripped}))
+            self.assertFalse([f for f in after if f[0] == "header" and f[1].lower() == b"referer"])
+            self.assertEqual([f for f in before if f[0] != "header"], [f for f in after if f[0] != "header"])
+            if any(n == b"content-type" for n, _v in unseen):
+                bodies += 1
+                self.assertTrue([f for f in after if f[0] in ("form", "multipart")], rec["id"])
+        self.assertEqual(bodies, 2)
+
+    def test_value_shape(self):
+        from shrike_training import evaluate
+
+        shape = evaluate.value_shape
+        self.assertEqual(shape(b"http://mutillidae.lab.test/index.php"),
+                         {"kind": "plain URL", "length": "32 to 127", "lab_host": True})
+        self.assertEqual(shape(b"Mozilla/5.0 (Windows NT 10.0; Win64; x64)")["kind"], "plain text")
+        self.assertEqual(shape(b"() { :; }; /bin/cat /etc/passwd")["kind"], "metacharacters")
+        self.assertEqual(shape(b"http://x.test/?q=1' OR '1'='1")["kind"], "metacharacters")
+        self.assertFalse(shape(b"https://lab.test.example.org/")["lab_host"])
+        self.assertEqual(shape(b"x" * 200)["length"], "128 or more")
 
     def test_tool_and_unflagged_mirror_split(self):
         from shrike_training import split
