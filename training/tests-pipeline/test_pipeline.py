@@ -1199,24 +1199,36 @@ class HardNegatives(Base):
         return out
 
     def test_benign_test_folder_names_are_held_out(self):
-        # The benign test set (Nextcloud) carries its persona's folder names; no generated identifier, folder
-        # or referer may hold one as a segment, or that set stops measuring unseen names. The list must
-        # cover what the persona sends: a new folder there fails here until HELD_OUT_NAMES has it.
+        # The benign test set (Nextcloud) carries the folder names its persona and its seed create; no generated
+        # identifier, folder or referer may hold one, or a stem or singular of one, anywhere and in any case, or
+        # that set stops measuring unseen names. The lists must cover what the lab sends: a new folder there
+        # fails here until HELD_OUT_NAMES has it.
         import ast
         import random
 
         from shrike_training import hardneg
 
-        persona = fixtures.TRAINING.parent / "labs" / "benign" / "personas" / "lab_traffic.py"
+        personas = fixtures.TRAINING.parent / "labs" / "benign" / "personas"
         sent = set()
-        for node in ast.walk(ast.parse(persona.read_text(encoding="utf-8"))):
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "folder" for t in node.targets):
-                for arg in node.value.args:
-                    if isinstance(arg, ast.List):
-                        sent |= {e.value for e in arg.elts if isinstance(e, ast.Constant)}
-        self.assertIn("Uploads", sent)
+        for name in ("lab_traffic.py", "seed.py"):
+            for node in ast.walk(ast.parse((personas / name).read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Assign):
+                    targets, value = node.targets, node.value
+                elif isinstance(node, ast.For):
+                    targets, value = [node.target], node.iter
+                else:
+                    continue
+                if not any(isinstance(t, ast.Name) and t.id == "folder" for t in targets):
+                    continue
+                for sub in ast.walk(value):
+                    if isinstance(sub, ast.List):
+                        sent |= {e.value for e in sub.elts if isinstance(e, ast.Constant)}
+        self.assertTrue({"Uploads", "Účty"} <= sent, sent)
         self.assertLessEqual(sent, set(hardneg.HELD_OUT_NAMES))
-        held = {n.lower() for n in hardneg.HELD_OUT_NAMES}
+        for name in hardneg.HELD_OUT_NAMES:
+            self.assertTrue(hardneg.held_out(name), name)
+        for word in ("Project", "receipt", "PHOTO", "Notes", "upload", "Reise"):
+            self.assertTrue(hardneg.held_out(word), word)
         values = [hardneg.identifier(random.Random(i)) for i in range(5000)]
         values += [hardneg.folder(random.Random(i)) for i in range(5000)]
         values += [hardneg.etc_zone(random.Random(i)) for i in range(2000)]
@@ -1224,10 +1236,9 @@ class HardNegatives(Base):
         for family in ("identifiers", "folders", "referers"):
             values += self._family_values(family)
         for v in values:
-            path = urllib.parse.urlsplit(v).path if "://" in v else v
-            for seg in path.split("/"):
-                for word in [seg.rsplit(".", 1)[0]] + re.split(r"[ _-]", seg.rsplit(".", 1)[0]):
-                    self.assertNotIn(word.lower(), held, v)
+            low = v.lower()
+            for stem in hardneg.HELD_OUT_STEMS:
+                self.assertNotIn(stem, low, v)
 
     def test_folders_are_plain_folder_names(self):
         # Leading-slash folder names as values (0.4.0 blocked `/Uploads`), and nothing a traversal or
@@ -1252,7 +1263,8 @@ class HardNegatives(Base):
     def test_referers_are_ordinary_pages_on_invented_hosts(self):
         # Referer and Origin headers and URL values ending in script and index pages (0.3.0 scored a
         # referer to `…/index.php` as an attack): invented hosts under reserved top-level domains, never
-        # a lab host, an IP address or localhost, and no payload characters.
+        # a lab host, an IP address or localhost, and no payload characters. Parameter names are not model
+        # input, so this value shape is what keeps open-redirect and SSRF values out of the family.
         import random
 
         from shrike_training import hardneg
@@ -1278,13 +1290,10 @@ class HardNegatives(Base):
             self.assertRegex(parts.query, r"^([a-z]+=[A-Za-z0-9]+)?$", u)
             low = u.lower()
             for m in ("..", "'", '"', "<", ">", "`", "$", ";", "|", "{", "}", "%", "\\", "@", "etc/", "passwd",
-                      "file:", "javascript:", "data:", "remote.php", "nextcloud", "redirect"):
+                      "file:", "javascript:", "data:", "remote.php", "nextcloud", "redirect", "example"):
                 self.assertNotIn(m, low, u)
         self.assertGreater(len(seen), 20)
-        for i in range(hardneg.COUNTS["referers"]):
-            _method, target, headers, body, _state = hardneg.referers(i)
-            names = [k for k, _v in urllib.parse.parse_qsl(body.decode())] if body[:1] != b"{" else list(json.loads(body))
-            self.assertFalse({"next", "redirect", "url", "redirect_uri", "return_to"} & set(names), i)
+        self.assertEqual(set(hardneg.RESERVED_TLDS), {"test", "invalid"})
 
     def test_etc_zones_are_invented(self):
         # 0.4.0 read `Etc/…` canaries as the traversal target `/etc`; the family teaches the area with invented

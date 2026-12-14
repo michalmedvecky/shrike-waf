@@ -944,9 +944,9 @@ sources:
       identifiers as values (zone-style names with invented places, media
       types, repository names, relative file paths), leading-slash folder
       names as values, and referers and URL values ending in script pages
-      on invented hosts: 8,000 requests, from templates only. Still to build: names with apostrophes, prose about
-      SQL or shell, code in forum posts, Markdown, maths, long URLs, and
-      text from the inputs.
+      on invented hosts: 8,000 requests, from templates only. Still to
+      build: names with apostrophes, prose about SQL or shell, code in
+      forum posts, Markdown, maths, long URLs, and text from the inputs.
     kind: benign
     origin: local
     pin: null

@@ -36,18 +36,27 @@ What is measured, all at `medium` sensitivity:
 - **header values training never saw** (a shortcut report, not a gate):
   a recorded attack request whose flagged header (`Referer`, `Origin`,
   ...) holds a value that no train or validation request holds is
-  replayed again without those headers. The difference is how much
-  detection rests on them (`attack.unseen_headers`). 0.3.0 blocked 533
-  commix requests only through the attack lab's
+  replayed again without those headers. `Content-Type` and
+  `Content-Encoding` are never stripped, because the body is parsed by
+  them. The difference, gross (lost and gained) and net, overall and per
+  tool, is how much detection rests on them (`attack.unseen_headers`).
+  0.3.0 blocked 533 commix requests only through the attack lab's
   `Referer: http://mutillidae.lab.test/index.php`, a property of the
   recording, not of the attack. A header that carries the payload
-  (Shellshock in `User-Agent`) is counted too, so the report lists the
-  header names and values, and a reader decides;
+  (Shellshock in `User-Agent`) is counted too. Values of a source that is
+  not public are described by a non-reversible shape instead (`plain
+  URL`, `plain text` or `metacharacters`, a length bucket, and whether a
+  lab host is named), so a reader can tell a recording's `Referer` from a
+  payload;
 - **benign canaries** (issue #125, `canaries.py`): every time zone name
   of the tz database in a form field, a query parameter and a JSON body,
   replayed like the test set; blocked and detected counts, per place, and
   the blocked values. A report and a known weakness when any is blocked,
   never a gate;
+- **referer and traversal probes** (`probes.py`, not gates): ordinary
+  referers on invented `.com`, `.org` and `.net` hosts (do the reserved
+  domain `referers` hard negatives transfer?), and absolute-path
+  traversal targets (a tripwire for the `folders` family);
 - **gates** of spec 11.3, each `pass`, `fail`, `not measured` or `not
   applicable`. A gate without test data does not pass. The false positive
   gate on fewer benign requests than the one million of spec 10.3 is `not
@@ -70,10 +79,12 @@ The Core Rule Set comparison of spec 11.3 needs the ModSecurity engine
 
 import collections
 import hashlib
+import json
+import re
 
 import numpy as np
 
-from . import canaries, data, hardneg, records, replay, split
+from . import canaries, data, hardneg, probes, records, replay, split
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 from .transforms import EVASION
 
@@ -131,64 +142,114 @@ def _attack_sets(raw, path, name, report):
     return s, cleared, fields
 
 
+# Headers the normaliser reads to split a body into fields. They are never stripped: without a held-out
+# `Content-Type` a form or multipart payload would become another field, and its loss would look like a shortcut.
+BODY_HEADERS = frozenset({b"content-type", b"content-encoding"})
+PLAIN_URL = re.compile(rb"^https?://[a-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~-]*)*(\?[A-Za-z0-9=&._~-]*)?$", re.I)
+PLAIN_TEXT = re.compile(rb"^[A-Za-z0-9 ._/,:;()+=*-]*$")
+LAB_HOST = re.compile(rb"[a-z0-9-]\.lab\.test(?![a-z0-9-])", re.I)
+
+
+def _digest(name, value):
+    return hashlib.blake2b(name + b"\0" + value, digest_size=16).digest()
+
+
 def _seen_headers(paths):
-    """(lowercased name, decoded value) of every header field of these records files."""
+    """Digests of (lowercased name, decoded value) of every header field of these records files (16 bytes each)."""
     seen = set()
     for path in paths:
         for rec in records.read_jsonl_gz(path):
-            seen |= {(records.get_bytes(f, "name").lower(), records.get_bytes(f, "decoded"))
-                     for f in rec["fields"] if f["kind"] == "header"}
+            seen.update(_digest(records.get_bytes(f, "name").lower(), records.get_bytes(f, "decoded"))
+                        for f in rec["fields"] if f["kind"] == "header")
     return seen
 
 
+def value_shape(value):
+    """A non-reversible description of a header value: its kind, a length bucket, and whether it names a lab host.
+
+    Kinds: `plain URL` (an absolute http(s) URL of plain characters, the shape of a lab `Referer`), `plain text`
+    (letters, digits, spaces and `._/,:;()+=*-`, the shape of a user agent) and `metacharacters` (anything else:
+    quotes, `<>`, `$`, `|`, `{}`, `%`, backslash, control or non-ASCII bytes, the shape of most payloads).
+    """
+    kind = "plain URL" if PLAIN_URL.match(value) else "plain text" if PLAIN_TEXT.match(value) else "metacharacters"
+    length = "under 32" if len(value) < 32 else "32 to 127" if len(value) < 128 else "128 or more"
+    return {"kind": kind, "length": length, "lab_host": bool(LAB_HOST.search(value))}
+
+
+def unseen_header_names(rec, seen):
+    """(names to strip, unseen values), the names lowercased: the record's flagged header fields whose value
+    no train or validation request holds, except the body headers (BODY_HEADERS), which are kept."""
+    unseen = [(records.get_bytes(f, "name").lower(), records.get_bytes(f, "decoded")) for f in rec["fields"]
+              if f["kind"] == "header" and f["windows"][1]]
+    unseen = [(n, v) for n, v in unseen if _digest(n, v) not in seen]
+    return {n for n, _v in unseen if n not in BODY_HEADERS}, unseen
+
+
 def without_headers(req, names):
-    """The raw request without its headers of these lowercased names."""
+    """The raw request without its headers of these lowercased names: every header of the name, including one
+    whose value training holds when it shares the name with an unseen one (a rare repeated header)."""
     return dict(req, headers=[h for h in req["headers"] if records.get_bytes(h, "name").lower() not in names])
 
 
 def _unseen_header_sets(raw, path, seen, manifest):
     """Recorded attack requests with a flagged header value no train or validation request holds.
 
-    (requests as recorded, the same without those headers, per header name,
-    per (header, value) with the value or, for a source that is not
-    public, its SHA-256), in the order of `_attack_sets`.
+    Returns the requests as recorded and without those headers (two Sets, in the same order), a list per
+    request of whether every stripped value is a plain URL, per header counts, per value counts (the value
+    for a public source, else `value_shape`) and the number of requests whose unseen body header was kept.
     """
     s, w = Set("attack-test-unseen-headers"), Set("attack-test-without-unseen-headers")
-    per_header, per_value = collections.Counter(), collections.Counter()
+    plain_only, per_header, per_value, kept = [], collections.Counter(), collections.Counter(), 0
     for rec in records.read_jsonl_gz(path):
         if rec["label"] == "benign" or split.unflagged(rec) or rec.get("payload_fields") is not None:
             continue
-        unseen = [(records.get_bytes(f, "name").lower(), records.get_bytes(f, "decoded")) for f in rec["fields"]
-                  if f["kind"] == "header" and f["windows"][1]]
-        unseen = [k for k in unseen if k not in seen]
-        if not unseen:
+        names, unseen = unseen_header_names(rec, seen)
+        kept += any(n in BODY_HEADERS for n, _v in unseen)
+        if not names:
             continue
+        stripped = {(n, v) for n, v in unseen if n in names}
         req = raw.request(rec)
         tool = split.tool_of(rec)
         s.add(req, rec["label"], "recorded", tool)
-        w.add(without_headers(req, {n for n, _v in unseen}), rec["label"], "recorded", tool)
+        w.add(without_headers(req, names), rec["label"], "recorded", tool)
+        plain_only.append(all(PLAIN_URL.match(v) for _n, v in stripped))
         public = bool(manifest.source(rec["source"]).get("public_model"))
-        for n, v in set(unseen):
-            per_header[n.decode("utf-8", "replace")] += 1
-            shown = v.decode("utf-8", "replace")[:120] if public else "sha256:" + hashlib.sha256(v).hexdigest()
-            per_value[(n.decode("utf-8", "replace"), shown)] += 1
-    return s, w, per_header, per_value
+        for n, v in stripped:
+            name = n.decode("utf-8", "replace")
+            per_header[name] += 1
+            shown = v.decode("utf-8", "replace")[:120] if public else json.dumps(value_shape(v), sort_keys=True)
+            per_value[(name, shown, public)] += 1
+    return s, w, plain_only, per_header, per_value, kept
 
 
-def _unseen_report(s, scored, per_header, per_value, attacks, a_block, a_detect):
-    """How much of the attack detection rests on header values training never saw."""
+def _unseen_report(s, scored, plain_only, per_header, per_value, kept, attacks, a_block, a_detect):
+    """How much of the attack detection rests on header values training never saw: gross and net counts."""
     (b1, d1), (b2, d2) = scored
     n = len(attacks.requests)
-    lost_b, lost_d = int(b1.sum() - b2.sum()), int(d1.sum() - d2.sum())
-    tools = collections.Counter(f"{t}/{c}" for t, c, x, y in zip(s.tool, s.label, b1, b2) if t and x and not y)
-    return {"requests": len(s.requests), "per_header": dict(per_header.most_common()),
-            "values": [{"header": h, "value": v, "requests": k} for (h, v), k in per_value.most_common(10)],
-            "blocked": int(b1.sum()), "blocked_without": int(b2.sum()),
-            "detected": int(d1.sum()), "detected_without": int(d2.sum()),
-            "lost_at_block": lost_b, "lost_at_detect": lost_d,
-            "detection_at_block_without": _rate(a_block.sum() - lost_b, n),
-            "detection_at_detect_without": _rate(a_detect.sum() - lost_d, n),
-            "lost_at_block_per_tool_and_class": dict(tools.most_common())}
+    plain = np.array(plain_only, dtype=bool)
+    out = {"requests": len(s.requests), "body_header_kept_requests": kept,
+           "per_header": dict(per_header.most_common()),
+           "values": [dict({"header": h, "requests": k}, **({"value": v} if pub else {"shape": json.loads(v)}))
+                      for (h, v, pub), k in per_value.most_common(10)],
+           "blocked": int(b1.sum()), "blocked_without": int(b2.sum()),
+           "detected": int(d1.sum()), "detected_without": int(d2.sum())}
+    for kind, x, y, hits in (("block", b1, b2, a_block), ("detect", d1, d2, a_detect)):
+        lost, gained = x & ~y, y & ~x
+        out[f"lost_at_{kind}"], out[f"gained_at_{kind}"] = int(lost.sum()), int(gained.sum())
+        out[f"net_at_{kind}"] = int(lost.sum() - gained.sum())
+        out[f"detection_at_{kind}_without"] = _rate(hits.sum() - lost.sum() + gained.sum(), n)
+        if kind == "block":
+            out["lost_at_block_plain_url_only"] = int((lost & plain).sum()) if len(plain) else 0
+    tools = collections.defaultdict(lambda: {"lost_at_block": 0, "gained_at_block": 0,
+                                             "lost_at_detect": 0, "gained_at_detect": 0})
+    for t, c, x1, x2, y1, y2 in zip(s.tool, s.label, b1, b2, d1, d2):
+        k = f"{t}/{c}" if t else c
+        tools[k]["lost_at_block"] += int(x1 and not x2)
+        tools[k]["gained_at_block"] += int(x2 and not x1)
+        tools[k]["lost_at_detect"] += int(y1 and not y2)
+        tools[k]["gained_at_detect"] += int(y2 and not y1)
+    out["per_tool_and_class"] = {k: v for k, v in sorted(tools.items()) if any(v.values())}
+    return out
 
 
 def _proxy_evasion(raw, path):
@@ -279,10 +340,11 @@ def run(manifest, work, workers=None, log=print):
     rep["attack"].update(side)
     # Shortcut report: detection that rests on header values training never saw.
     seen = _seen_headers([work / "split" / "train.jsonl.gz", work / "split" / "validation.jsonl.gz"])
-    s, w, per_header, per_value = _unseen_header_sets(raw, work / "split" / "test.jsonl.gz", seen, manifest)
+    s, w, plain_only, per_header, per_value, kept = _unseen_header_sets(
+        raw, work / "split" / "test.jsonl.gz", seen, manifest)
     rep["attack"]["unseen_headers"] = _unseen_report(
-        s, (_score(cand, s, workers, log, t), _score(cand, w, workers, log, t)), per_header, per_value,
-        attacks, a_block, a_detect)
+        s, (_score(cand, s, workers, log, t), _score(cand, w, workers, log, t)), plain_only, per_header, per_value,
+        kept, attacks, a_block, a_detect)
     rep["attack"]["fields"] = attack_fields
     rep["attack"]["fields_cleared_by_prefilter"] = cleared
 
@@ -309,6 +371,9 @@ def run(manifest, work, workers=None, log=print):
 
     # Benign canaries (issue #125): report only, never a gate.
     rep["benign_canaries"] = _canaries(cand, workers, log, t)
+    # Score-only probes (probes.py): reports, never gates.
+    rep["referer_probes"] = _referer_probes(cand, workers, log, t)
+    rep["traversal_probes"] = _traversal_probes(cand, workers, log, t)
 
     quant = ex["report"]["quantisation"]["loss"]
     gates, gaps = _gates(rep, n_benign)
@@ -348,10 +413,14 @@ def run(manifest, work, workers=None, log=print):
     return report
 
 
-def _canaries(cand, workers, log, t):
-    """Benign canaries (issue #125): per place, blocked and detected canaries, unless the baseline already is."""
-    reqs, bases = canaries.requests(), canaries.baselines()
-    s = Set("benign-canaries")
+def _probe_set(cand, workers, log, t, name, probe, places, values, baseline, missed=False):
+    """A set of probe values in several places: per place, blocked and detected, unless the baseline already is.
+
+    probe: ([(value, place, request)], [(place, baseline request)]). With missed, the measured values that
+    are not blocked are listed too (for attack probes).
+    """
+    reqs, bases = probe
+    s = Set(name)
     for _value, place, req in reqs:
         s.add(req, "benign", place)
     for place, req in bases:
@@ -359,8 +428,8 @@ def _canaries(cand, workers, log, t):
     block, detect = _score(cand, s, workers, log, t)
     n = len(reqs)
     base = {p: (bool(b), bool(d)) for (p, _r), b, d in zip(bases, block[n:], detect[n:])}
-    per_place, blocked_values = {}, set()
-    for p in canaries.PLACES:
+    per_place, blocked_values, not_blocked = {}, set(), set()
+    for p in places:
         idx = [i for i, (_v, q, _r) in enumerate(reqs) if q == p]
         measured = not any(base[p])
         per_place[p] = {"requests": len(idx), "baseline_blocked": base[p][0], "baseline_detected": base[p][1],
@@ -369,11 +438,33 @@ def _canaries(cand, workers, log, t):
                         "detected": int(detect[idx].sum()) if measured else None}
         if measured:
             blocked_values |= {reqs[i][0] for i in idx if block[i]}
+            not_blocked |= {reqs[i][0] for i in idx if not block[i]}
     measured = [v for v in per_place.values() if v["measured"]]
-    return {"values": len(canaries.timezones()), "requests": n, "baseline": canaries.BASELINE,
-            "measured_requests": sum(v["requests"] for v in measured),
-            "blocked": sum(v["blocked"] for v in measured), "detected": sum(v["detected"] for v in measured),
-            "per_place": per_place, "blocked_values": sorted(blocked_values)}
+    out = {"values": values, "requests": n, "baseline": baseline,
+           "measured_requests": sum(v["requests"] for v in measured),
+           "blocked": sum(v["blocked"] for v in measured), "detected": sum(v["detected"] for v in measured),
+           "per_place": per_place, "blocked_values": sorted(blocked_values)}
+    if missed:
+        out["not_blocked_values"] = sorted(not_blocked)
+    return out
+
+
+def _canaries(cand, workers, log, t):
+    """Benign canaries (issue #125): per place, blocked and detected canaries, unless the baseline already is."""
+    return _probe_set(cand, workers, log, t, "benign-canaries", (canaries.requests(), canaries.baselines()),
+                      canaries.PLACES, len(canaries.timezones()), canaries.BASELINE)
+
+
+def _referer_probes(cand, workers, log, t):
+    """Referers on invented .com, .org and .net hosts (probes.py): a report, never a gate."""
+    return _probe_set(cand, workers, log, t, "referer-probes", probes.referer_probes(), probes.REFERER_PLACES,
+                      len(probes.referer_values()), f"no Referer; form value `{probes.REFERER_FORM_BASELINE}`")
+
+
+def _traversal_probes(cand, workers, log, t):
+    """Absolute-path traversal targets (probes.py): attacks, so the values not blocked are listed."""
+    return _probe_set(cand, workers, log, t, "traversal-probes", probes.traversal_probes(), probes.TRAVERSAL_PLACES,
+                      len(probes.TRAVERSAL_TARGETS), probes.TRAVERSAL_BASELINE, missed=True)
 
 
 def _ties(cal):
@@ -478,11 +569,24 @@ def _weaknesses(rep):
     if u and u["lost_at_block"]:
         names = ", ".join(f"`{h}`" for h in list(u["per_header"])[:3])
         out.append(f"Detection rests on header values training never saw: without the flagged headers whose value "
-                   f"no train or validation request holds (most often {names}), {u['lost_at_block']:,} detected test "
-                   f"attack requests are no longer blocked, and detection at block falls from "
-                   f"{_fmt(rep['attack']['detection_at_block'])} to {_fmt(u['detection_at_block_without'])}. Such a "
-                   "value is usually a property of the recording (a lab host in a `Referer`), not of the attack; "
-                   "check the values in the report.")
+                   f"no train or validation request holds (most often {names}; body headers kept), "
+                   f"{u['lost_at_block']:,} blocked test attack requests are no longer blocked and "
+                   f"{u['gained_at_block']:,} become blocked (net {u['net_at_block']:,}), and detection at block "
+                   f"goes from {_fmt(rep['attack']['detection_at_block'])} to "
+                   f"{_fmt(u['detection_at_block_without'])}. {u['lost_at_block_plain_url_only']:,} of the lost "
+                   "rest only on plain-URL values, the shape of a recording's `Referer` rather than of a payload; "
+                   "the others may carry the payload in the header.")
+    r = rep.get("referer_probes")
+    if r and r["blocked"]:
+        out.append(f"Referer probes: {r['blocked']} of {r['measured_requests']} measured requests carrying an "
+                   f"ordinary referer on an invented .com, .org or .net host are blocked ("
+                   + ", ".join(f"`{v}`" for v in r["blocked_values"][:5]) + "); the `referers` hard negatives, "
+                   "on reserved domains only, do not transfer to them.")
+    tr = rep.get("traversal_probes")
+    if tr and tr["measured_requests"] > tr["blocked"]:
+        out.append(f"Traversal probes: {tr['measured_requests'] - tr['blocked']} of {tr['measured_requests']} "
+                   "measured requests carrying an absolute-path traversal target are not blocked ("
+                   + ", ".join(f"`{v}`" for v in tr["not_blocked_values"][:5]) + ").")
     for name in ("attack", "validation_proxy"):
         for c, v in sorted(rep[name]["per_class"].items()):
             if v["rate"] is not None and v["rate"] < 0.8:
@@ -503,6 +607,11 @@ def _weaknesses(rep):
                "benign traffic comes from a few lab applications: false positives on other sites are likely higher "
                "than measured here.")
     return out
+
+
+def _cell(text):
+    """Text for a Markdown table cell: no pipe, backtick or line break can break the table."""
+    return text.replace("|", "\\|").replace("`", "'").replace("\n", " ").replace("\r", " ")
 
 
 def markdown(r):
@@ -574,19 +683,31 @@ def markdown(r):
     if u:
         lines += ["", "## Header values training never saw (shortcut report, not a gate)", "",
                   f"{u['requests']:,} recorded attack test requests carry a flagged header whose value no train or "
-                  f"validation request holds. Replayed without those headers: {u['blocked']:,} blocked become "
-                  f"{u['blocked_without']:,}, {u['detected']:,} detected become {u['detected_without']:,}. "
-                  f"Detection without them: {_fmt(u['detection_at_block_without'])} at block, "
-                  f"{_fmt(u['detection_at_detect_without'])} at detect. A header that carries the payload counts "
-                  "here too.", ""]
+                  "validation request holds. They are replayed without those headers; `Content-Type` and "
+                  f"`Content-Encoding` are kept, because the body is parsed by them "
+                  f"({u['body_header_kept_requests']:,} requests had an unseen one). A header that carries the "
+                  "payload counts here too.", "",
+                  "| | With the headers | Without | Lost (gross) | Gained (gross) | Net | Detection without |",
+                  "| --- | --- | --- | --- | --- | --- | --- |",
+                  f"| At block | {u['blocked']:,} | {u['blocked_without']:,} | {u['lost_at_block']:,} | "
+                  f"{u['gained_at_block']:,} | {u['net_at_block']:,} | {_fmt(u['detection_at_block_without'])} |",
+                  f"| At detect | {u['detected']:,} | {u['detected_without']:,} | {u['lost_at_detect']:,} | "
+                  f"{u['gained_at_detect']:,} | {u['net_at_detect']:,} | {_fmt(u['detection_at_detect_without'])} |",
+                  "", f"Lost at block on plain-URL values only: {u['lost_at_block_plain_url_only']:,}."]
         if u["per_header"]:
-            lines += ["| Header | Requests |", "| --- | --- |"]
-            lines += [f"| {h} | {k:,} |" for h, k in u["per_header"].items()]
-            lines += ["", "| Header | Value | Requests |", "| --- | --- | --- |"]
-            lines += [f"| {x['header']} | `{x['value'].replace('|', '/')}` | {x['requests']:,} |" for x in u["values"]]
-        if u["lost_at_block_per_tool_and_class"]:
-            lines += ["", "Blocked only with them, per tool and class: " + ", ".join(
-                f"{k} {v}" for k, v in u["lost_at_block_per_tool_and_class"].items()) + "."]
+            lines += ["", "| Header | Requests |", "| --- | --- |"]
+            lines += [f"| {_cell(h)} | {k:,} |" for h, k in u["per_header"].items()]
+            lines += ["", "| Header | Value or shape | Requests |", "| --- | --- | --- |"]
+            for x in u["values"]:
+                shown = _cell(x["value"]) if "value" in x else (
+                    f"{x['shape']['kind']}, {x['shape']['length']} bytes"
+                    + (", names a lab host" if x["shape"]["lab_host"] else ""))
+                lines.append(f"| {_cell(x['header'])} | {shown} | {x['requests']:,} |")
+        if u["per_tool_and_class"]:
+            lines += ["", "| Tool / class | Lost at block | Gained at block | Lost at detect | Gained at detect |",
+                      "| --- | --- | --- | --- | --- |"]
+            lines += [f"| {k} | {v['lost_at_block']} | {v['gained_at_block']} | {v['lost_at_detect']} | "
+                      f"{v['gained_at_detect']} |" for k, v in u["per_tool_and_class"].items()]
     c = s.get("benign_canaries")
     if c:
         lines += ["", "## Benign canaries (issue #125, not a gate)", "",
@@ -602,5 +723,28 @@ def markdown(r):
             lines.append(f"| {p} | {v['requests']} | {base} | {got} |")
         if c["blocked_values"]:
             lines += ["", "Blocked: " + ", ".join(f"`{v}`" for v in c["blocked_values"]) + "."]
+    for key, title, note in (
+            ("referer_probes", "Referer probes (not a gate)",
+             "ordinary referers to script and index pages on invented .com, .org and .net hosts, in a `Referer` "
+             "header and a form field; benign, so every block is a false positive."),
+            ("traversal_probes", "Absolute-path traversal probes (not a gate)",
+             "absolute-path traversal targets in a form field, a query parameter and a JSON body; attacks, so "
+             "every request not blocked is a miss.")):
+        pr = s.get(key)
+        if not pr:
+            continue
+        lines += ["", f"## {title}", "",
+                  f"{pr['values']} values, {pr['requests']} requests, {pr['measured_requests']} measured: "
+                  f"{pr['blocked']} at or above block, {pr['detected']} at or above detect. The probes: {note}", "",
+                  "| Place | Requests | Baseline | At or above block | At or above detect |",
+                  "| --- | --- | --- | --- | --- |"]
+        for p, v in pr["per_place"].items():
+            base = "blocked" if v["baseline_blocked"] else ("detected" if v["baseline_detected"] else "passes")
+            got = (f"{v['blocked']} | {v['detected']}" if v["measured"] else "not measured | not measured")
+            lines.append(f"| {p} | {v['requests']} | {base} | {got} |")
+        listed = pr.get("not_blocked_values", pr["blocked_values"])
+        if listed:
+            lines += ["", ("Not blocked: " if "not_blocked_values" in pr else "Blocked: ")
+                      + ", ".join(f"`{_cell(v)}`" for v in listed) + "."]
     lines += ["", "## Known weaknesses", ""] + [f"- {w}" for w in r["weaknesses"]] + [""]
     return "\n".join(lines)

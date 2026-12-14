@@ -41,22 +41,27 @@ templates and a seeded generator, never from captured traffic:
   for 0.3.0, 2,479 for 0.4.0), and 0.4.0 blocked the Nextcloud form value
   `/Uploads` in all 98 test requests that carried it.
 - `referers` (generator version 3): `Referer` and `Origin` headers, and a
-  few URL values in form and JSON bodies (`return_url`, `source_url`),
+  few URL values in form and JSON bodies (`source_url`, `page_url`),
   that end in common script and index pages (`/index.php`,
   `/default.aspx`, `/login.php`) on invented hosts under the reserved
-  top-level domains `.test`, `.example` and `.invalid`. Model 0.3.0 scored
-  a referer to `…/index.php` as an attack (it had learned plain `.php`
-  paths from prefilter v1), and 0.4.0 still scores
-  `https://shop.example.com/index.php` at 0.96. No value is a lab host
-  (`*.lab.test`), an IP address or `localhost`. Parameter names that
-  redirect (`next`, `redirect`, `url`) are left out, so the family cannot
-  teach open-redirect payloads as benign.
+  top-level domains `.test` and `.invalid` (not `.example`: the bytes of
+  `example` pull 0.4.0's score of commix payloads down, #133). Model 0.3.0
+  scored a referer to `…/index.php` as an attack, and 0.4.0 still scores
+  `https://shop.example.com/index.php` at 0.96. Parameter names are not
+  model input (a field's kind and value are), so they protect nothing
+  against teaching open-redirect or SSRF values as benign; the value shape
+  does, and a test enforces it: an absolute `http(s)` URL on an invented
+  host, no lab host (`*.lab.test`), IP address, `localhost`, port,
+  userinfo, `//` host-relative form, backslash, `%`, `@`, `file:` or
+  `data:`, and a query of one `word=alnum` pair at most.
 
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
-Nextcloud persona's `Uploads`, `Photos` and the rest) never occur as a
-segment of an `identifiers`, `folders` or `referers` value, so that set
-still measures a folder name the model has not seen; a test checks the
-list against the persona.
+Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
+occur in an `identifiers`, `folders` or `referers` value, nor any stem or
+singular of them (`HELD_OUT_STEMS`: `upload`, `photo`, ...), so that set
+still measures folder names the model has not seen; a test checks the
+lists against the persona and the seed, and every value for the stems as
+substrings in any case.
 
 No XML document here has a DOCTYPE, an entity declaration or an external
 reference: those are what XXE payloads carry, and the model has to learn
@@ -92,12 +97,21 @@ GROUP_SIZE = 25
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
          "archive", "music", "backup", "minutes", "plan", "roadmap", "design", "contract", "receipt", "travel",
          "garden", "recipe", "family", "team", "shared", "public", "personal", "work", "school", "scan")
-# Folder names the benign test set's Nextcloud persona sends (labs/benign/personas/lab_traffic.py, cloud_dav).
-# They stay out of every identifier, folder and referer value, so the test set still measures unseen names;
-# a test checks this list against the persona.
-HELD_OUT_NAMES = ("Projects", "Receipts", "Photos", "Notes", "Uploads", "Reisen")
-_HELD_OUT = {n.lower() for n in HELD_OUT_NAMES}
-NAME_WORDS = tuple(w for w in WORDS if w not in _HELD_OUT)
+# Folder names of the benign test set's Nextcloud traffic: the persona's (labs/benign/personas/lab_traffic.py,
+# cloud_dav) and the seed's (seed.py, seed_nextcloud). No identifier, folder or referer value holds one, nor a
+# stem or singular of one (`Receipt_Contract` is as close to `/Receipts` as a byte-level model needs), so the
+# test set still measures folder names the model has not seen; a test checks both lists and every value.
+HELD_OUT_NAMES = ("Projects", "Receipts", "Photos", "Notes", "Uploads", "Reisen", "Účty")
+HELD_OUT_STEMS = ("project", "receipt", "photo", "note", "upload", "reise", "účt", "ucty")
+
+
+def held_out(word):
+    """Whether a word holds a held-out stem anywhere, in any case."""
+    low = word.lower()
+    return any(stem in low for stem in HELD_OUT_STEMS)
+
+
+NAME_WORDS = tuple(w for w in WORDS if not held_out(w))
 USERS = ("alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi", "ivan", "judy", "mallory", "oscar",
          "peggy", "trent", "victor", "walter", "anna.novak", "j.smith", "m-garcia", "li_wei")
 EXTENSIONS = ("pdf", "docx", "odt", "txt", "md", "jpg", "png", "xlsx", "ods", "csv", "mp3", "zip")
@@ -430,7 +444,7 @@ def _invented(rng):
     """An invented word that is not a held-out name."""
     while True:
         w = _place_word(rng)
-        if w.lower() not in _HELD_OUT:
+        if not held_out(w):
             return w
 
 
@@ -492,11 +506,12 @@ def _send(rng, path, values, headers):
 
 # ---------------------------------------------------------------------- folders
 
-FOLDER_NAMES = TOP_FOLDERS + ("Videos", "Pictures", "Invoices", "Backups", "Scans", "Clients", "Exports", "Media",
-                              "Inbox", "Drafts", "Reports", "Screenshots", "Desktop", "Books", "Contracts", "Taxes",
-                              "Travel", "Family", "Recordings", "Assets", "Designs", "Slides", "Courses", "Letters",
-                              "Images", "Movies", "Podcasts", "Wallpapers", "Camera", "Imports", "Misc", "Personal",
-                              "Team", "Finance", "Marketing", "Sales", "Support", "Legal", "Meetings", "Archive 2024")
+FOLDER_NAMES = tuple(n for n in TOP_FOLDERS + (
+    "Videos", "Pictures", "Invoices", "Backups", "Scans", "Clients", "Exports", "Media", "Inbox", "Drafts", "Reports",
+    "Screenshots", "Desktop", "Books", "Contracts", "Taxes", "Travel", "Family", "Recordings", "Assets", "Designs",
+    "Slides", "Courses", "Letters", "Images", "Movies", "Podcasts", "Wallpapers", "Camera", "Imports", "Misc",
+    "Personal", "Team", "Finance", "Marketing", "Sales", "Support", "Legal", "Meetings", "Archive 2024")
+    if not held_out(n))
 FOLDER_PARAMS = ("dir", "path", "folder", "parent", "target", "destination", "location", "file_target", "cwd",
                  "album", "collection")
 
@@ -529,13 +544,15 @@ def folders(i):
 
 # --------------------------------------------------------------------- referers
 
-RESERVED_TLDS = ("test", "example", "invalid")
+# RFC 6761 reserved names. Not `.example`: 0.4.0 misses commix payloads because `example` bytes pull its
+# score down (#133), and more benign values holding them would add weight in that direction.
+RESERVED_TLDS = ("test", "invalid")
 SUBDOMAINS = ("", "", "www.", "shop.", "blog.", "app.", "portal.", "intranet.", "news.", "forum.")
 SCRIPT_PAGES = ("/", "/index.php", "/index.html", "/index.htm", "/index.asp", "/index.aspx", "/index.jsp",
                 "/index.cfm", "/default.asp", "/default.aspx", "/default.htm", "/home.php", "/home.aspx", "/login.php",
                 "/login.aspx", "/main.php", "/search.php", "/view.php", "/page.php", "/products.php", "/cart.php",
                 "/account.php", "/profile.php", "/show.asp", "/list.jsp")
-URL_PARAMS = ("return_url", "source_url", "page_url", "referrer", "canonical_url", "origin_page")
+URL_PARAMS = ("source_url", "page_url", "referrer", "canonical_url", "origin_page")
 
 
 def _host(rng):
