@@ -118,7 +118,8 @@ def _class_probabilities(labels, benign_share):
     return p / p.sum(), {c: float(share[i]) for i, c in enumerate(data.CLASSES)}
 
 
-def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print):
+def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print, seed=None):
+    """seed: None for SEED, the default every release uses; another value only for experiments (noise floor)."""
     import torch
 
     aug = read_stage(work, "augment", manifest)
@@ -142,9 +143,10 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
     dev = torch.device(device)
-    torch.manual_seed(SEED)
-    np_rng = np.random.default_rng(SEED)
-    bag_rng = np.random.default_rng([SEED, 1])  # bags draw apart, so the window draws never depend on them
+    seed = SEED if seed is None else int(seed)
+    torch.manual_seed(seed)
+    np_rng = np.random.default_rng(seed)
+    bag_rng = np.random.default_rng([seed, 1])  # bags draw apart, so the window draws never depend on them
     if dev.type == "cpu":
         torch.use_deterministic_algorithms(True)
         torch.set_num_threads(min(8, os.cpu_count() or 1))
@@ -239,7 +241,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
             f.write(json.dumps(e, sort_keys=True) + "\n")
 
     report = {
-        "seed": SEED,
+        "seed": seed,
         "hyperparameters": hp,
         "architecture": M.config(),
         "parameters": n_params,
