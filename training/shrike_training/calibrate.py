@@ -10,6 +10,23 @@ threshold and never one at a block threshold, as in the engine. The stage
 fails when a threshold cannot reach its rate (more such requests, or more
 scores of 1, than the rate allows), rather than write a threshold of 1.
 
+Ties and drift (issue #124): many benign requests can share one score (all
+of 0.3.0's 622 requests whose top window was the path `/`), and another
+architecture or ONNX Runtime build scores them a little differently. A
+threshold placed one rounding step above such a tie would let a drift
+carry the whole tie across it. So each threshold is placed more than
+`data.TIE_MARGIN` above the benign score it was fitted above
+(`data.with_margin`): a raise of at most the margin, which can only lower
+its false positive count, and after which a drift of up to the margin
+adds none. The margin is a policy tied to the bundle check (the
+golden-vector tolerance of C6), not a measured bound (`data.TIE_MARGIN`).
+A threshold that the margin would take above 1 is capped at 1.0 with a
+smaller margin (`margin_reduced`), and evaluate reports it as a warning;
+the stage does not fail for it. The report's `how` records, per
+threshold, the fitted value, the requests at the top score below it,
+those within the margin, and the final margin (`ties`); `tie_margin` is
+the margin used. Which precision the comparison uses is #132 (C6).
+
 Only the benign half of validation is used: thresholds are set by false
 positive rates. Test data is never read (spec 10.4).
 
@@ -118,6 +135,7 @@ def run(manifest, work, workers=None, log=print):
         "how": how,
         "benign_requests": n,
         "resolution": 1.0 / n,
+        "tie_margin": data.TIE_MARGIN,
         "partial_requests": int(partial.sum()),
         "engine_vs_pipeline_max_difference": diff,
         "engine_vs_pipeline_windows_equal": True,
@@ -126,7 +144,10 @@ def run(manifest, work, workers=None, log=print):
         "candidate_sha256": sha256_file(cand),
         "note": ("rates below the resolution (1 / benign requests) cannot be measured on this set: their "
                  "thresholds sit just above the highest benign score that the allowed count excludes; "
-                 "upper_bound_95 is the 95% Clopper-Pearson upper bound of each threshold's rate"),
+                 "upper_bound_95 is the 95% Clopper-Pearson upper bound of each threshold's rate; each threshold "
+                 "is placed more than tie_margin above the benign score it was fitted above, capped at 1 with a "
+                 "reduced margin (how.ties.margin_reduced; issue #124), and how.ties says how far and what was "
+                 "tied"),
     }
     inputs = {s + "/stage.json": sha256_file(work / s / "stage.json") for s in ("split", "export", "ingest")}
     write_stage(work, "calibrate", manifest, inputs, report)

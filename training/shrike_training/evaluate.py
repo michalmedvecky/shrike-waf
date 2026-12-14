@@ -58,6 +58,8 @@ The Core Rule Set comparison of spec 11.3 needs the ModSecurity engine
 (M3) and is listed as not measured.
 """
 
+import collections
+
 import numpy as np
 
 from . import canaries, data, records, replay, split
@@ -256,7 +258,7 @@ def run(manifest, work, workers=None, log=print):
         },
         "crs_comparison": None,
     }
-    report = {"thresholds": t, "sets": rep, "gates": gates, "gaps": gaps,
+    report = {"thresholds": t, "calibration_ties": _ties(cal["report"]), "sets": rep, "gates": gates, "gaps": gaps,
               "weaknesses": _weaknesses(rep), "evaluation": evaluation,
               "line": sp["report"]["line"], "augment_seed": aug["report"]["seed"]}
     out = fresh_dir(work, "evaluate")
@@ -294,6 +296,24 @@ def _canaries(cand, workers, log, t):
             "measured_requests": sum(v["requests"] for v in measured),
             "blocked": sum(v["blocked"] for v in measured), "detected": sum(v["detected"] for v in measured),
             "per_place": per_place, "blocked_values": sorted(blocked_values)}
+
+
+def _ties(cal):
+    """Per threshold, the margin calibrate placed it at (issue #124), and warnings; None for an older calibrate.
+
+    A threshold capped at 1.0 with a reduced margin is a warning, never a gate.
+    """
+    if "tie_margin" not in cal:
+        return None
+    th = {sens: {kind: {"threshold": cal["thresholds"][sens][kind], **h["ties"],
+                        "at_or_above": h["at_or_above"], "requests": h["requests"]}
+                 for kind, h in pair.items()}
+          for sens, pair in cal["how"].items()}
+    warnings = [f"{sens} {kind}: capped at 1.0, so its margin to the benign score below it is "
+                f"{x['margin_below']:.6f}, less than the {cal['tie_margin']} required; a score drift of that size "
+                "can carry that benign request across it (issue #124)."
+                for sens, pair in th.items() for kind, x in pair.items() if x["margin_reduced"]]
+    return {"tie_margin": cal["tie_margin"], "thresholds": th, "warnings": warnings}
 
 
 def _fmt(x):
@@ -402,7 +422,35 @@ def markdown(r):
     lines = ["# Evaluation report", "", f"Medium thresholds: detect {t['detect']:.6f}, block {t['block']:.6f}.", "",
              "## Gates (spec 11.3)", "", "| Gate | Threshold | Measured | Result |", "| --- | --- | --- | --- |"]
     lines += [f"| {g['gate']} | {g['threshold']} | {g['measured']} | {g['result']} |" for g in r["gates"]]
-    lines += ["", f"Gates passed: **{r['evaluation']['gates_passed']}**", "", "## Gaps", ""]
+    lines += ["", f"Gates passed: **{r['evaluation']['gates_passed']}**", ""]
+    ties = r.get("calibration_ties")
+    if ties:
+        lines += ["## Threshold margins (calibrate, issue #124)", "",
+                  f"Each threshold sits more than {ties['tie_margin']} above the benign calibration score it was "
+                  "fitted above, so a score drift up to the golden-vector tolerance cannot carry benign requests "
+                  "across it. A policy tied to the bundle check, not a measured bound. Equal thresholds of "
+                  "different sensitivities or kinds are expected: they were fitted above the same benign score "
+                  "(for example the top score, when the data cannot resolve the lower rates).", "",
+                  "| Sensitivity | Kind | Fitted | Threshold | At top score below fitted | Within margin of fitted | "
+                  "Top score below fitted | Margin to it | Calibration requests at or above |",
+                  "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"]
+        for sens in ("low", "medium", "high"):
+            for kind in ("detect", "block"):
+                x = ties["thresholds"][sens][kind]
+                near = "none" if x["top_below_fitted"] is None else f"{x['top_below_fitted']:.6f}"
+                gap = "n/a" if x["margin_below"] is None else f"{x['margin_below']:.6f}"
+                lines.append(f"| {sens} | {kind} | {x['fitted']:.6f} | {x['threshold']:.6f} | {x['top_below_fitted_count']} "
+                             f"| {x['within_margin_of_fitted']} | {near} | {gap} | {x['at_or_above']} of "
+                             f"{x['requests']:,} |")
+        same = collections.defaultdict(list)
+        for sens in ("low", "medium", "high"):
+            for kind in ("detect", "block"):
+                same[ties["thresholds"][sens][kind]["threshold"]].append(f"{sens} {kind}")
+        groups = [names for names in same.values() if len(names) > 1]
+        if groups:
+            lines += ["", "Equal thresholds: " + "; ".join(" = ".join(g) for g in groups) + "."]
+        lines += [""] + [f"**Warning:** {w}" for w in ties.get("warnings", [])] + ([""] if ties.get("warnings") else [])
+    lines += ["## Gaps", ""]
     lines += [f"- {g}" for g in r["gaps"]]
     b = s["benign"]
     lines += ["", "## Benign test set", "",
