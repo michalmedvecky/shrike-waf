@@ -17,6 +17,14 @@
   probe can be in training; this is a tripwire, not a generalisation
   measure.
 
+- **Common `Accept` values** (issue #140): the values API clients and
+  browsers send (`*/*`, browser strings, `application/json`), each in an
+  `Accept` header of an otherwise plain request, with the score reported
+  per value. 0.5.0 scored `Accept: */*` at 0.2053, 0.02 below its detect
+  threshold, and 16.6% of benign test requests carry nothing that scores
+  higher. These values are benign; `evaluate` lists any that comes within
+  the threshold margin of the medium detect threshold.
+
 The referer probes are never training data: no generated hard negative
 uses these top-level domains, and a test checks that no train or
 validation value holds a probe host. Each place has a baseline, as the
@@ -42,6 +50,32 @@ TRAVERSAL_TARGETS = ("/etc/passwd", "/etc/shadow", "/etc/hosts", "/etc/group", "
 TRAVERSAL_PLACES = ("form", "query", "json")
 TRAVERSAL_FIELD = "file"
 TRAVERSAL_BASELINE = "report"
+
+
+ACCEPT_VALUES = (
+    "*/*",
+    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,"
+    "application/signed-exchange;v=b3;q=0.7",
+    "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "application/json",
+    "application/json, text/plain, */*",
+    "application/json, text/javascript, */*; q=0.01",
+    "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+    "text/css,*/*;q=0.1",
+    "application/xml",
+    "text/plain",
+    "application/octet-stream",
+)
+
+
+def accept_request(value):
+    """A plain GET carrying `value` as its `Accept` header; None for the baseline without one."""
+    headers = [(b"Host", canaries.HOST), (b"User-Agent", b"Mozilla/5.0 (X11; Linux x86_64; rv:128.0) "
+                                                        b"Gecko/20100101 Firefox/128.0")]
+    if value is not None:
+        headers.append((b"Accept", value.encode()))
+    return as_request(b"GET", canaries.PATH, headers, b"", "none")
 
 
 def referer_values():

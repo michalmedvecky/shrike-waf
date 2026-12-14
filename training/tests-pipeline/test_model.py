@@ -174,6 +174,29 @@ class Tiny(unittest.TestCase):
             self.assertIn(("header" if place == "header" else "form", value.encode()), kinds)
         fields, _p = shrike_core.normalise(*records.request_parts({"request": dict(bases)["header"]}))
         self.assertFalse([f for f in fields if f[0] == "header" and f[1].lower() == b"referer"])
+        # Benign mass near each threshold, and common Accept values (issue #140): reports, never gates.
+        from shrike_training import evaluate
+
+        nt = rep["sets"]["near_thresholds"]
+        cal = self.stage("calibrate")["report"]
+        self.assertEqual(nt["margin"], cal["tie_margin"])
+        self.assertEqual(set(nt["thresholds"]), {f"{s} {k}" for s in cal["thresholds"] for k in ("detect", "block")})
+        for key, e in nt["thresholds"].items():
+            self.assertEqual(e["calibration"]["requests"] <= cal["benign_requests"], True)
+            self.assertLessEqual(e["benign_test"]["largest_tie"], e["benign_test"]["requests"])
+        self.assertEqual(any(w.startswith("Benign scores near a threshold") for w in rep["weaknesses"]),
+                         bool(nt["flagged"]))
+        av = rep["sets"]["accept_values"]
+        self.assertEqual(set(av["values"]), set(probes.ACCEPT_VALUES))
+        for v, x in av["values"].items():
+            self.assertEqual(v in av["near_detect"],
+                             x["score"] >= rep["thresholds"]["detect"] - av["margin"] - evaluate.NEAR_THRESHOLD_TOLERANCE)
+        self.assertEqual(any(w.startswith("Common Accept values") for w in rep["weaknesses"]), bool(av["near_detect"]))
+        self.assertIn("## Benign scores near a threshold", md)
+        self.assertIn("## Common Accept values", md)
+        self.assertNotIn("accept", " ".join(g["gate"].lower() for g in rep["gates"]))
+        fields, _p = shrike_core.normalise(*records.request_parts({"request": probes.accept_request("*/*")}))
+        self.assertIn(("header", b"accept", b"*/*"), {(k, n.lower(), d) for k, n, _r, d in fields})
 
     def test_no_training_or_validation_record_holds_a_canary(self):
         # Issue #125: the canaries measure only while no train or validation value holds one.
@@ -261,6 +284,18 @@ class Tiny(unittest.TestCase):
                 self.assertTrue(any(w.startswith(prefix) for w in weak), (name, v))
             card = good + "".join(f"- {w}\n" for w in weak)
             self.assertEqual(bundle.card_errors(card, host="buildhost"), [], group[:3])
+        # Common Accept values near detect, and a flagged benign mass near a threshold (issue #140).
+        for near in [[v] for v in probes.ACCEPT_VALUES] + [list(probes.ACCEPT_VALUES)]:
+            sets = copy.deepcopy(base)
+            sets["accept_values"]["near_detect"] = near
+            sets["near_thresholds"]["flagged"] = [{"sensitivity": "medium", "kind": "detect", "set": "benign_test",
+                                                   "requests": 2795, "share": 0.1659, "largest_tie": 2795,
+                                                   "largest_tie_score": 0.205302}]
+            weak = evaluate._weaknesses(sets)
+            self.assertTrue(any(w.startswith("Common Accept values") for w in weak))
+            self.assertTrue(any(w.startswith("Benign scores near a threshold") for w in weak))
+            card = good + "".join(f"- {w}\n" for w in weak)
+            self.assertEqual(bundle.card_errors(card, host="buildhost"), [], near[:2])
 
     def test_bundle_needs_both_architectures(self):
         with self.assertRaises(StageError):
@@ -798,6 +833,53 @@ class Units(unittest.TestCase):
         self.assertEqual(report["attack_requests_bagged"], 1)
         self.assertEqual(report["attack_requests_no_candidates"], 1)
         self.assertEqual(report["bag_rows"], 2)
+
+    def test_browser_standard_headers_are_not_bag_candidates(self):
+        # Issue #140: a browser Accept value is the client's shape, never attack evidence; a payload in the
+        # same header (outside the standard grammar) stays a candidate.
+        def hdr(name, start, value):
+            return {"kind": "header", "name": name, "decoded": value, "windows": [start, 1]}
+
+        req = {"id": "r", "label": "xss", "source": "payloads", "group": "p", "payload_fields": None,
+               "fields": [hdr("Accept", 0, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+                          hdr("Accept-Language", 1, "en-US,en;q=0.5"), hdr("Accept-Encoding", 2, "gzip, deflate"),
+                          hdr("Accept", 3, "../../../../etc/passwd"), hdr("Accept-Language", 4, "en'; --"),
+                          {"kind": "query", "name": "q", "decoded": "<script>", "windows": [5, 1]}]}
+        only = {"id": "o", "label": "xss", "source": "payloads", "group": "p", "payload_fields": None,
+                "fields": [hdr("Accept", 0, "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")]}
+        _table, _labels, report, bags = _load([req, only], 6, bags=True)
+        self.assertEqual([(r.tolist(), k) for r, _c, k in bags],
+                         [([3, 4, 5], ["header:accept", "header:accept-language", "query"])])
+        self.assertEqual(report["bag_candidates_browser_headers"], 4)
+        self.assertEqual(report["attack_requests_no_candidates"], 1)
+        for name, value in (("Accept", "*/*"), ("Accept", "application/json, text/plain, */*"),
+                            ("accept-charset", "utf-8, iso-8859-1;q=0.5")):
+            self.assertTrue(data.browser_standard({"kind": "header", "name": name, "decoded": value}), value)
+        for name, value in (("Accept", "() { :; }; echo x"), ("Accept", "*/*' OR '1'='1"), ("User-Agent", "*/*"),
+                            ("Accept", ""), ("Accept", "text/html," * 100)):
+            self.assertFalse(data.browser_standard({"kind": "header", "name": name, "decoded": value}), value)
+        self.assertFalse(data.browser_standard({"kind": "query", "name": "Accept", "decoded": "*/*"}))
+
+    def test_near_thresholds_counts_the_band_below_each_threshold(self):
+        from shrike_training import evaluate
+
+        cal = np.array([0.0] * 90 + [0.2053] * 9 + [0.3])
+        test = np.array([0.0] * 995 + [0.2053] * 4 + [0.25])
+        th = {"medium": {"detect": 0.2253, "block": 0.2656}}
+        got = evaluate.near_thresholds(th, 0.02, {"calibration": cal, "benign_test": test})
+        d = got["thresholds"]["medium detect"]
+        self.assertEqual((d["calibration"]["requests"], d["calibration"]["largest_tie"]), (9, 9))
+        self.assertAlmostEqual(d["calibration"]["largest_tie_score"], 0.2053)
+        self.assertEqual(d["benign_test"]["requests"], 4)
+        self.assertEqual(got["thresholds"]["medium block"]["benign_test"]["requests"], 1)  # 0.25 in [0.2456, 0.2656)
+        self.assertEqual(got["thresholds"]["medium block"]["calibration"]["requests"], 0)
+        # 9 of 100 calibration requests (>= 1%) flag medium detect; 4 of 1,000 test requests (< 1%) do not.
+        self.assertEqual([(f["kind"], f["set"]) for f in got["flagged"]], [("detect", "calibration")])
+        # 0.5.0's numbers: detect = fitted + 0.02 lands 2e-17 above tie + 0.02 in floating point; the tie counts.
+        tie, detect = 0.20530164241790771, 0.22530164241790773
+        self.assertLess(tie, detect - 0.02)
+        got = evaluate.near_thresholds({"medium": {"detect": detect}}, 0.02, {"calibration": np.array([tie] * 3)})
+        self.assertEqual(got["thresholds"]["medium detect"]["calibration"]["requests"], 3)
 
     def test_engine_rows_apply_the_budget_in_field_order(self):
         fields = [_field(0, 2), _field(5, 0), _field(0, 2), _field(2, 3)]
