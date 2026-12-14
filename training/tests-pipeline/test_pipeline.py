@@ -1317,7 +1317,16 @@ class HardNegatives(Base):
                     values += [v for _k, v in urllib.parse.parse_qsl(target.split("?", 1)[1])]
                 ctype = dict(hdrs).get("Content-Type", "")
                 if ctype.startswith("application/json"):
-                    values += [v for v in json.loads(body).values() if isinstance(v, str)]
+                    def walk(x):  # every string, however deeply nested
+                        if isinstance(x, str):
+                            yield x
+                        elif isinstance(x, dict):
+                            for y in x.values():
+                                yield from walk(y)
+                        elif isinstance(x, list):
+                            for y in x:
+                                yield from walk(y)
+                    values += list(walk(json.loads(body)))
                 elif ctype.startswith("application/x-www-form-urlencoded"):
                     values += [v for _k, v in urllib.parse.parse_qsl(body.decode())]
                 for v in values:
