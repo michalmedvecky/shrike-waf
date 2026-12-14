@@ -549,7 +549,10 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   - **Sampling:** each epoch draws as many windows as there are labelled
     rows: half benign, half attacks, the attack half shared between the
     classes by the square root of their sizes.
-  - **Reproducibility:** one seed (`train.SEED`); on CPU
+  - **Reproducibility:** one seed (`train.SEED`), recorded as `seed` in
+    the train report. `train --seed N` (or `make model TRAIN_ARGS="--seed
+    N"`) trains with another seed, for experiments only, such as measuring
+    how much two runs differ by seed alone; releases use the default. On CPU
     `torch.use_deterministic_algorithms(True)` makes two runs give the same
     weights (a test checks it). On a GPU some kernels are not
     bit-reproducible, which is why C6 promises identical bytes only from
