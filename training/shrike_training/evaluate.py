@@ -584,9 +584,11 @@ def _weaknesses(rep):
                    "on reserved domains only, do not transfer to them.")
     tr = rep.get("traversal_probes")
     if tr and tr["measured_requests"] > tr["blocked"]:
+        # The targets are not named here: weaknesses go into the model card, and C6 refuses a card holding a
+        # local path (`/root/`, `/var/`, ...). report.json and report.md list them.
         out.append(f"Traversal probes: {tr['measured_requests'] - tr['blocked']} of {tr['measured_requests']} "
-                   "measured requests carrying an absolute-path traversal target are not blocked ("
-                   + ", ".join(f"`{v}`" for v in tr["not_blocked_values"][:5]) + ").")
+                   "measured requests carrying an absolute-path traversal target are not blocked "
+                   f"({len(tr['not_blocked_values'])} of {tr['values']} targets; the evaluation report lists them).")
     for name in ("attack", "validation_proxy"):
         for c, v in sorted(rep[name]["per_class"].items()):
             if v["rate"] is not None and v["rate"] < 0.8:

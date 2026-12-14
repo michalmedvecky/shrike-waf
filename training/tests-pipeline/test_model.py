@@ -231,6 +231,37 @@ class Tiny(unittest.TestCase):
         self.assertTrue(bundle.card_errors(good + "from /home/me/work\n", host="buildhost"))
         self.assertTrue(bundle.card_errors(good + "on buildhost\n", host="buildhost"))
 
+    def test_card_holds_every_probe_outcome(self):
+        # The weaknesses go into the model card. Whatever the probes and canaries return, the card must still
+        # pass C6: the general 0.5.0 run left only `/root/.ssh/id_rsa` unblocked, and naming it failed the
+        # bundle. So each value is tried alone as the outcome, and all of them together.
+        import copy
+
+        from shrike_training import canaries, evaluate, probes
+
+        base = self.stage("evaluate")["report"]["sets"]
+        good = "# x 1.0.0\n\n" + "\n\n".join(h + "\n\ntext" for h in bundle.CARD_HEADINGS) + "\n"
+        cases = [("benign_canaries", "blocked_values", v) for v in canaries.timezones()]
+        cases += [("referer_probes", "blocked_values", v) for v in probes.referer_values()]
+        cases += [("traversal_probes", "not_blocked_values", v) for v in probes.TRAVERSAL_TARGETS]
+        groups = [[c] for c in cases] + [cases]
+        for group in groups:
+            sets = copy.deepcopy(base)
+            for name, key, _v in group:
+                pr = sets[name]
+                pr["measured_requests"] = pr["requests"]
+                pr["blocked"] = pr["requests"] - 1 if key == "not_blocked_values" else 1
+                pr[key] = []
+            for name, key, v in group:
+                sets[name][key].append(v)
+            weak = evaluate._weaknesses(sets)
+            for name, key, v in group:
+                prefix = {"benign_canaries": "Benign canaries:", "referer_probes": "Referer probes:",
+                          "traversal_probes": "Traversal probes:"}[name]
+                self.assertTrue(any(w.startswith(prefix) for w in weak), (name, v))
+            card = good + "".join(f"- {w}\n" for w in weak)
+            self.assertEqual(bundle.card_errors(card, host="buildhost"), [], group[:3])
+
     def test_bundle_needs_both_architectures(self):
         with self.assertRaises(StageError):
             bundle.run(self.manifest, self.work, allow_dirty=True)
