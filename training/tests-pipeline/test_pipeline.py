@@ -1262,6 +1262,10 @@ class HardNegatives(Base):
                    "upload", "uploads"}
         for v in folders:
             self.assertRegex(v, rf"^(/{names})+/?$")
+            # Issue #142: lower-case absolute paths are the shape of real traversal targets (`/root/.ssh/id_rsa`);
+            # 0.5.0 learned them as benign from version 3's lower-case folders.
+            for seg in v.strip("/").split("/"):
+                self.assertTrue(seg[0].isupper(), v)
             self.assertNotIn("//", v)
             for seg in v.strip("/").split("/"):
                 self.assertNotIn(seg.lower(), targets, v)
