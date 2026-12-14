@@ -17,6 +17,17 @@ templates and a seeded generator, never from captured traffic:
   standard and URL-safe base64, hexadecimal, UUIDs, `a:b` pairs, dotted
   tokens, percent-encoded base64. POST bodies also carry content types the
   training applications never send (`text/plain`, `application/octet-stream`).
+- `identifiers` (generator version 2, issue #125): slash-separated
+  identifiers as values, not paths: zone-style `Area/Place_Name` names
+  (the tz database's area names with invented places), media types,
+  `owner/repository` names, relative file paths and settings keys, in
+  form fields, query parameters, JSON bodies, cookies and headers. Model
+  0.3.0 scored such values as nikto's discovery probes (`/8ZoqTpgg.tcl`,
+  `/Web_Store/web_store.cgi`): through the engine at 0.3.0's medium
+  thresholds, 67 of 483 tz database names are blocked in a form field,
+  query parameter or JSON body, `America/Mexico_City` among them. The place names are
+  invented, so no real tz name is trained and evaluate's canaries
+  (`canaries.py`) stay unseen; a test checks it.
 
 No XML document here has a DOCTYPE, an entity declaration or an external
 reference: those are what XXE payloads carry, and the model has to learn
@@ -44,9 +55,9 @@ import urllib.parse
 
 from . import records
 
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
 SEED = 20261211
-COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000}
+COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -341,7 +352,92 @@ def tokens(i):
     return "POST", target, headers, body, "complete"
 
 
-FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens}
+# ------------------------------------------------------------------ identifiers
+
+AREAS = ("Africa", "America", "Antarctica", "Arctic", "Asia", "Atlantic", "Australia", "Europe", "Indian", "Pacific")
+PLACE_PREFIXES = ("Port", "San", "Santa", "New", "Saint", "El", "La", "Fort", "Lake", "Cape", "North", "South",
+                  "Upper", "Grand")
+SYLLABLES = ("ka", "lo", "mar", "ten", "vi", "sa", "ber", "do", "ri", "an", "tor", "el", "mon", "pa", "gu", "ra",
+             "nes", "ul", "ko", "bri", "sel", "dar", "ost", "fen", "li", "qua", "zor", "hal", "wen", "tix", "cy",
+             "jo", "xa", "ve", "mu", "ny")
+MEDIA_TYPES = ("application/json", "application/pdf", "application/zip", "application/vnd.ms-excel",
+               "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+               "application/vnd.oasis.opendocument.text", "application/octet-stream", "image/png", "image/jpeg",
+               "image/svg+xml", "image/webp", "text/plain", "text/csv", "text/markdown", "text/x-python",
+               "audio/mpeg", "video/mp4", "font/woff2", "multipart/form-data")
+TOP_FOLDERS = ("Documents", "Photos", "Music", "Shared", "Projects", "Templates", "Downloads", "Notes", "Archive",
+               "Work", "Private", "Public")
+OWNERS = tuple(u for u in USERS if "." not in u)
+IDENTIFIER_NAMES = ("timezone", "tz", "zone", "type", "mimetype", "format", "repo", "repository", "path", "folder",
+                    "file", "key", "setting", "view", "sort", "category", "source", "target", "dir", "location")
+
+
+def _place_word(rng):
+    return "".join(rng.choice(SYLLABLES) for _ in range(rng.randrange(2, 5))).capitalize()
+
+
+def _place(rng):
+    words = [_place_word(rng) for _ in range(rng.choice((1, 1, 1, 2, 2, 3)))]
+    if rng.random() < 0.3:
+        words.insert(0, rng.choice(PLACE_PREFIXES))
+    return rng.choice(("_", "_", "_", "-")).join(words)
+
+
+def _zone(rng):
+    parts = [rng.choice(AREAS)] + ([_place_word(rng)] if rng.random() < 0.15 else []) + [_place(rng)]
+    return "/".join(parts)
+
+
+def _title(rng):
+    return rng.choice(WORDS).capitalize()
+
+
+def identifier(rng):
+    """One slash-separated identifier as an application puts it into a value (never a path or traversal)."""
+    kind = rng.randrange(6)
+    if kind <= 1:
+        return _zone(rng)
+    if kind == 2:
+        return rng.choice(MEDIA_TYPES)
+    if kind == 3:
+        project = rng.choice(("_", "-", "")).join(_title(rng) for _ in range(rng.randrange(1, 4)))
+        # Forge logins have no dots: `j.smith/team` would look like a host and path (SSRF, redirects).
+        return f"{rng.choice(OWNERS)}/{project if rng.random() < 0.5 else project.lower()}"
+    if kind == 4:
+        parts = [rng.choice(TOP_FOLDERS)] + [_title(rng) for _ in range(rng.randrange(0, 3))]
+        name = rng.choice(("_", "-", " ")).join(_title(rng) for _ in range(rng.randrange(1, 4)))
+        return "/".join(parts) + f"/{name}{rng.choice(('', '_' + str(rng.randrange(2010, 2027))))}" \
+            f".{rng.choice(EXTENSIONS)}"
+    return "/".join(rng.choice(("_", "")).join(_title(rng) for _ in range(rng.randrange(1, 3)))
+                    for _ in range(rng.randrange(2, 4)))
+
+
+def identifiers(i):
+    rng = _rng("identifiers", i)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
+    values = [(rng.choice(IDENTIFIER_NAMES), identifier(rng)) for _ in range(rng.randrange(1, 4))]
+    if rng.random() < 0.2:
+        headers.append(("Cookie", f"{rng.choice(('tz', 'timezone', 'last_view', 'prefs_folder'))}="
+                                  f"{urllib.parse.quote(identifier(rng), safe='/')}"))
+    if rng.random() < 0.1:
+        headers.append((rng.choice(("X-Timezone", "X-Time-Zone", "X-Client-Zone")), _zone(rng)))
+    path = rng.choice(("/settings", "/api/v1/preferences", "/profile", "/search", "/files", "/app/view"))
+    style = rng.randrange(3)
+    if style == 0:
+        safe = rng.choice(("", "/"))
+        query = "&".join(f"{k}={urllib.parse.quote(v, safe=safe)}" for k, v in values)
+        return "GET", f"{path}?{query}", headers, b"", "none"
+    if style == 1:
+        body = urllib.parse.urlencode(values + [("csrf_token", token(rng))]).encode()
+        ctype = "application/x-www-form-urlencoded"
+    else:
+        body = json.dumps(dict(values)).encode()
+        ctype = rng.choice(("application/json", "application/json; charset=utf-8"))
+    headers += [("Content-Type", ctype), ("Content-Length", str(len(body)))]
+    return rng.choice(("POST", "PUT", "PATCH")), path, headers, body, "complete"
+
+
+FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers}
 
 
 class HardNegatives:

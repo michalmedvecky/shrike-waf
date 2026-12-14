@@ -11,10 +11,12 @@ import hashlib
 import io
 import json
 import pathlib
+import re
 import shutil
 import sys
 import tempfile
 import unittest
+import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -1148,7 +1150,64 @@ class HardNegatives(Base):
         self.assertGreater(rep["written"], 1000)
         kinds = {f["kind"] for r in read(self.work / "extract" / "hard-negatives.jsonl.gz") for f in r["fields"]
                  if f["windows"][1]}
-        self.assertTrue({"body_raw", "cookie", "header", "query"} <= kinds, kinds)
+        self.assertTrue({"body_raw", "cookie", "header", "query", "form", "json"} <= kinds, kinds)
+
+    def test_identifiers_never_hold_a_canary(self):
+        # Issue #125: the family teaches slash-separated identifiers as values; evaluate's canaries
+        # (real tz database names) must stay unseen, so no generated value may be one.
+        import random
+
+        from shrike_training import canaries, hardneg
+
+        names = set(canaries.timezones())
+        self.assertIn("America/Mexico_City", names)
+        self.assertGreater(len(names), 400)
+        values = [hardneg.identifier(random.Random(i)) for i in range(20_000)]
+        self.assertEqual(names & set(values), set())
+        self.assertTrue(all("/" in v and not v.startswith("/") for v in values))
+        # Nothing a traversal or injection payload carries, so the family cannot teach the model to clear one.
+        markers = ("..", "\\", ":", "%", "~", "//", ";", "|", "'", '"', "`", "$", "<", ">", "&", "=", "{", "}",
+                   "etc/", "passwd", "win.ini", "web-inf", "proc/", "bin/", ".php", ".cgi", ".asp", ".jsp", ".conf",
+                   ".xml", ".ini", "http")
+        for v in values:
+            low = v.lower()
+            for m in markers:
+                self.assertNotIn(m, low, v)
+        # Owners of `owner/repo` have no dots (no host-and-path shape).
+        self.assertFalse([v for v in values if re.match(r"^[a-z0-9_-]+\.[a-z0-9_.-]+/", v)])
+        for i in range(hardneg.COUNTS["identifiers"]):
+            _method, target, headers, body, _state = hardneg.identifiers(i)
+            blob = urllib.parse.unquote(" ".join([target, body.decode()] + [v for _k, v in headers]))
+            for name in names:
+                self.assertNotIn(name, blob, i)
+
+    def test_only_test_applications_send_canary_names(self):
+        # Issue #125: the benign lab personas send real tz names only to Nextcloud, whose captures are
+        # test only. A persona of a training application that sent one would make the canaries seen.
+        import ast
+
+        import yaml
+
+        from shrike_training import canaries
+
+        names = set(canaries.timezones())
+        with open(fixtures.REAL_MANIFEST, encoding="utf-8") as f:
+            sources = yaml.safe_load(f)["sources"]
+        cloud = [s for s in sources if "cloud.lab.test" in (s.get("hosts") or [])]
+        self.assertTrue(cloud)
+        self.assertEqual({s["split"] for s in cloud}, {"test"})
+        persona = fixtures.TRAINING.parent / "labs" / "benign" / "personas" / "lab_traffic.py"
+        tree = ast.parse(persona.read_text(encoding="utf-8"))
+        found = []
+        for fn in ast.walk(tree):
+            if not isinstance(fn, ast.FunctionDef):
+                continue
+            for node in ast.walk(fn):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    if any(n in node.value for n in names):
+                        found.append(fn.name)
+                        self.assertTrue(fn.name.startswith("cloud_"), (fn.name, node.value))
+        self.assertTrue(found, "the Nextcloud persona sends tz names; this test should see them")
 
 
 class Units(unittest.TestCase):

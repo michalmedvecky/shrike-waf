@@ -33,6 +33,11 @@ What is measured, all at `medium` sensitivity:
   is neither benign nor attack. It is left out of detection and reported
   as a count of its own, per source and per tool
   (`unflagged_requests`);
+- **benign canaries** (issue #125, `canaries.py`): every time zone name
+  of the tz database in a form field, a query parameter and a JSON body,
+  replayed like the test set; blocked and detected counts, per place, and
+  the blocked values. A report and a known weakness when any is blocked,
+  never a gate;
 - **gates** of spec 11.3, each `pass`, `fail`, `not measured` or `not
   applicable`. A gate without test data does not pass. The false positive
   gate on fewer benign requests than the one million of spec 10.3 is `not
@@ -55,7 +60,7 @@ The Core Rule Set comparison of spec 11.3 needs the ModSecurity engine
 
 import numpy as np
 
-from . import data, records, replay, split
+from . import canaries, data, records, replay, split
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 from .transforms import EVASION
 
@@ -222,6 +227,9 @@ def run(manifest, work, workers=None, log=print):
     vev = _proxy_evasion(raw, vpath)
     rep["validation_proxy_evasion"] = _detection(vev, *_score(cand, vev, workers, log, t))
 
+    # Benign canaries (issue #125): report only, never a gate.
+    rep["benign_canaries"] = _canaries(cand, workers, log, t)
+
     quant = ex["report"]["quantisation"]["loss"]
     gates, gaps = _gates(rep, n_benign)
     passed = all(g["result"] == "pass" for g in gates if g["result"] != "not applicable")
@@ -258,6 +266,34 @@ def run(manifest, work, workers=None, log=print):
               for s in ("split", "augment", "export", "calibrate", "ingest")}
     write_stage(work, "evaluate", manifest, inputs, report)
     return report
+
+
+def _canaries(cand, workers, log, t):
+    """Benign canaries (issue #125): per place, blocked and detected canaries, unless the baseline already is."""
+    reqs, bases = canaries.requests(), canaries.baselines()
+    s = Set("benign-canaries")
+    for _value, place, req in reqs:
+        s.add(req, "benign", place)
+    for place, req in bases:
+        s.add(req, "benign", place)
+    block, detect = _score(cand, s, workers, log, t)
+    n = len(reqs)
+    base = {p: (bool(b), bool(d)) for (p, _r), b, d in zip(bases, block[n:], detect[n:])}
+    per_place, blocked_values = {}, set()
+    for p in canaries.PLACES:
+        idx = [i for i, (_v, q, _r) in enumerate(reqs) if q == p]
+        measured = not any(base[p])
+        per_place[p] = {"requests": len(idx), "baseline_blocked": base[p][0], "baseline_detected": base[p][1],
+                        "measured": measured,
+                        "blocked": int(block[idx].sum()) if measured else None,
+                        "detected": int(detect[idx].sum()) if measured else None}
+        if measured:
+            blocked_values |= {reqs[i][0] for i in idx if block[i]}
+    measured = [v for v in per_place.values() if v["measured"]]
+    return {"values": len(canaries.timezones()), "requests": n, "baseline": canaries.BASELINE,
+            "measured_requests": sum(v["requests"] for v in measured),
+            "blocked": sum(v["blocked"] for v in measured), "detected": sum(v["detected"] for v in measured),
+            "per_place": per_place, "blocked_values": sorted(blocked_values)}
 
 
 def _fmt(x):
@@ -329,6 +365,17 @@ def _weaknesses(rep):
                    f"requests ({', '.join(b['sources'])}) reach the medium block threshold, far above the 0.02% "
                    "target: the thresholds come from benign validation traffic of the training applications, "
                    "and traffic of an application the model has not seen scores higher.")
+    c = rep.get("benign_canaries")
+    if c and c["blocked"]:
+        shown = ", ".join(f"`{v}`" for v in c["blocked_values"][:10])
+        out.append(f"Benign canaries: {c['blocked']} of {c['measured_requests']} measured requests carrying a time "
+                   f"zone name of the tz database are blocked ({len(c['blocked_values'])} of {c['values']} names, "
+                   f"for example {shown}; issue #125).")
+    if c and c["measured_requests"] < c["requests"]:
+        unmeasured = ", ".join(p for p, v in c["per_place"].items() if not v["measured"])
+        out.append(f"Benign canaries not measured in: {unmeasured}. The baseline request (time zone "
+                   f"`{c['baseline']}`, which the prefilter clears) is already detected or blocked there, so the "
+                   "request around the value scores too high (issue #125).")
     for name in ("attack", "validation_proxy"):
         for c, v in sorted(rep[name]["per_class"].items()):
             if v["rate"] is not None and v["rate"] < 0.8:
@@ -342,7 +389,8 @@ def _weaknesses(rep):
     for g, v in sorted(rep["validation_proxy"]["per_group"].items()):
         if v["rate"] is not None and v["rate"] < 0.8:
             out.append(f"Placement `{g}`: {_fmt(v['rate'])} detection on {v['samples']} validation proxy requests.")
-    out.append("Hard negatives cover only WebDAV and other XML bodies and opaque tokens (4,500 generated requests "
+    out.append("Hard negatives cover only WebDAV and other XML bodies, opaque tokens and slash-separated identifiers "
+               "as values (6,000 generated requests "
                "of the 500,000 the manifest expects; no prose about SQL or shell, no code in forum posts), and the "
                "benign traffic comes from a few lab applications: false positives on other sites are likely higher "
                "than measured here.")
@@ -386,5 +434,20 @@ def markdown(r):
         if d.get("per_tool_and_class"):
             lines += ["", "| Tool / class (recorded) | Requests | Detection at block |", "| --- | --- | --- |"]
             lines += [f"| {g} | {v['samples']} | {_fmt(v['rate'])} |" for g, v in d["per_tool_and_class"].items()]
+    c = s.get("benign_canaries")
+    if c:
+        lines += ["", "## Benign canaries (issue #125, not a gate)", "",
+                  f"{c['values']} time zone names of the tz database, {c['requests']} requests, "
+                  f"{c['measured_requests']} measured: {c['blocked']} at or above block, {c['detected']} at or above "
+                  f"detect. A place is not measured when its baseline (time zone `{c['baseline']}`) is already "
+                  "detected or blocked.", "",
+                  "| Place | Requests | Baseline | At or above block | At or above detect |",
+                  "| --- | --- | --- | --- | --- |"]
+        for p, v in c["per_place"].items():
+            base = "blocked" if v["baseline_blocked"] else ("detected" if v["baseline_detected"] else "passes")
+            got = (f"{v['blocked']} | {v['detected']}" if v["measured"] else "not measured | not measured")
+            lines.append(f"| {p} | {v['requests']} | {base} | {got} |")
+        if c["blocked_values"]:
+            lines += ["", "Blocked: " + ", ".join(f"`{v}`" for v in c["blocked_values"]) + "."]
     lines += ["", "## Known weaknesses", ""] + [f"- {w}" for w in r["weaknesses"]] + [""]
     return "\n".join(lines)

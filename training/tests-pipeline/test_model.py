@@ -105,6 +105,41 @@ class Tiny(unittest.TestCase):
         self.assertIn("# Evaluation report", (self.work / "evaluate" / "report.md").read_text())
         results = {g["gate"]: g["result"] for g in rep["gates"]}
         self.assertEqual(results["Regression against the previous released model"], "not applicable")
+        # Benign canaries (issue #125): every tz name in every place, reported, never a gate.
+        from shrike_training import canaries
+
+        c = rep["sets"]["benign_canaries"]
+        self.assertEqual(c["values"], len(canaries.timezones()))
+        self.assertEqual(c["requests"], c["values"] * len(canaries.PLACES))
+        self.assertEqual(sum(v["requests"] for v in c["per_place"].values()), c["requests"])
+        measured = [v for v in c["per_place"].values() if v["measured"]]
+        self.assertEqual(sum(v["requests"] for v in measured), c["measured_requests"])
+        self.assertEqual(sum(v["blocked"] for v in measured), c["blocked"])
+        for v in c["per_place"].values():
+            # A place whose baseline is detected or blocked measures nothing about the value.
+            self.assertEqual(v["measured"], not (v["baseline_blocked"] or v["baseline_detected"]))
+            self.assertEqual(v["blocked"] is None, not v["measured"])
+        self.assertLessEqual(c["blocked"], c["detected"])  # detect <= block
+        self.assertLessEqual(len(c["blocked_values"]), c["blocked"])
+        self.assertEqual(any(w.startswith("Benign canaries not measured") for w in rep["weaknesses"]),
+                         c["measured_requests"] < c["requests"])
+        self.assertNotIn("canar", " ".join(g["gate"].lower() for g in rep["gates"]))
+        self.assertIn("## Benign canaries", (self.work / "evaluate" / "report.md").read_text())
+        self.assertEqual(any(w.startswith("Benign canaries:") for w in rep["weaknesses"]), c["blocked"] > 0)
+
+    def test_no_training_or_validation_record_holds_a_canary(self):
+        # Issue #125: the canaries measure only while no train or validation value holds one.
+        from shrike_training import canaries
+
+        names = [n.encode() for n in canaries.timezones()]
+        files = [self.work / "split" / "train.jsonl.gz", self.work / "split" / "validation.jsonl.gz",
+                 self.work / "augment" / "train.jsonl.gz"]
+        for path in files:
+            for rec in records.read_jsonl_gz(path):
+                for f in rec["fields"]:
+                    value = records.get_bytes(f, "decoded")
+                    if b"/" in value:
+                        self.assertFalse([n for n in names if n in value], (path.name, rec["id"]))
 
     def test_bundle_passes_every_check_and_is_canonical(self):
         b = self.bundle_bytes()
@@ -232,13 +267,45 @@ class Tiny(unittest.TestCase):
         self.assertLessEqual(rep["quantisation"]["loss"], 0.005)
 
     def test_vectors_cover_c6_and_pass_the_golden_check(self):
+        import numpy as np
+
         vectors = (self.work / "export" / "vectors.jsonl").read_bytes()
         parsed = bundlecheck.parse_vectors(vectors)
         recs = [json.loads(line) for line in vectors.splitlines()]
         kinds = list(shrike_core.LOCATION_KINDS)
         self.assertEqual(export.coverage_errors(recs, kinds, shrike_core.PREFILTER_VERSION), [])
         model = (self.work / "export" / "model.onnx").read_bytes()
-        self.assertLessEqual(bundlecheck.golden(model, parsed), 1e-4)
+        # 1. The vectors are ONNX Runtime's own output, one window per call (C6, "What the export stage
+        # writes"): recomputing them the same way on this machine gives the same numbers (float32 printed
+        # in shortest round-trip form, so within float32 rounding).
+        s = bundlecheck.session(model)
+        rows, expected, where = [], [], []
+        for v in parsed:
+            if not v["windows"]:
+                continue
+            for w, seq in enumerate(shrike_core.tokens(v["kind"], v["value"])):
+                rows.append(seq)
+                expected.append(v["windows"][w])
+                where.append((v["id"], w, len(seq)))
+        rows, expected = np.array(rows, dtype=np.int64), np.array(expected)
+        single = np.array([s.run(["probabilities"], {"tokens": r[None]})[0][0] for r in rows], dtype=np.float64)
+        self.assertLessEqual(float(np.abs(single - expected).max()), 1e-6)
+        # 2. The C6 check itself: batches of 32 windows, records mixed, within its 0.02 tolerance
+        # (bundlecheck.golden raises past it). Batched and one-window kernels are different code in ONNX
+        # Runtime's CPU provider and differ by more than float rounding on some x86-64 CPUs: the Tiny model
+        # gave 1.2e-7 on a Cascade Lake VM (AVX-512 VNNI) and 1.5e-4 on a GitHub-hosted x86-64 runner
+        # (PR #131, same fixtures, same code path). That drift is what C6's tolerance is for, so this test
+        # bounds it at 1e-4 (kept while the x86 runner drift is investigated), and names the window that drifts most.
+        worst = bundlecheck.golden(model, parsed)
+        batched = np.concatenate([s.run(["probabilities"], {"tokens": rows[i:i + bundlecheck.GOLDEN_BATCH]})[0]
+                                  for i in range(0, len(rows), bundlecheck.GOLDEN_BATCH)]).astype(np.float64)
+        drift = np.abs(batched - single).max(axis=1)
+        i = int(drift.argmax())
+        note = (f"batched against one-window drift {drift[i]:.3g} at vector {where[i][0]!r} window {where[i][1]} "
+                f"({where[i][2]} tokens, batch row {i % bundlecheck.GOLDEN_BATCH}); golden worst {worst:.3g}; "
+                f"cpu {export.cpu_flags()}")
+        print(f"golden check: {note}")
+        self.assertLessEqual(worst, 1e-4, note)
         # Expected probabilities are ONNX Runtime's on one window per call.
         for r in recs[:3]:
             seqs = shrike_core.tokens(r["kind"], base64.b64decode(r["value_base64"]))
