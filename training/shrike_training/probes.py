@@ -6,7 +6,9 @@
   header and in a form field. The `referers` hard-negative family teaches
   such values only on the reserved `.test` and `.invalid`, so these probes
   show whether that transfers to the top-level domains real referers use,
-  or only teaches that a reserved domain is benign. 0.4.0 scores
+  or only teaches that a reserved domain is benign. From generator
+  version 4 (#139) the family has no URL in a form value, so the form
+  place measures what carries over from the headers. 0.4.0 scores
   `https://shop.example.com/index.php` at 0.96. The host names are made
   up from syllables; they are meant to name no real site or brand.
 - **Absolute-path traversal probes** (#136 review): targets such as

@@ -1301,6 +1301,39 @@ class HardNegatives(Base):
         self.assertGreater(len(seen), 20)
         self.assertEqual(set(hardneg.RESERVED_TLDS), {"test", "invalid"})
 
+    def test_no_family_puts_a_url_in_a_value(self):
+        # Issue #139: parameter names are not model input, so a benign absolute URL in a query, form or JSON
+        # value teaches every URL there as benign, open-redirect and SSRF targets included (0.5.0 lost 111
+        # nuclei probes such as `next=https://…`). URLs stay in the Referer and Origin headers only.
+        from shrike_training import hardneg
+
+        url = re.compile(r"^\s*(?:[a-z][a-z0-9+.-]*:)?(?://|/\\|\\\\)|^\s*[a-z][a-z0-9+.-]*://", re.I)
+        headers = 0
+        for family, count in hardneg.COUNTS.items():
+            for i in range(count):
+                _method, target, hdrs, body, _state = hardneg.FAMILIES[family](i)
+                values = []
+                if "?" in target:
+                    values += [v for _k, v in urllib.parse.parse_qsl(target.split("?", 1)[1])]
+                ctype = dict(hdrs).get("Content-Type", "")
+                if ctype.startswith("application/json"):
+                    def walk(x):  # every string, however deeply nested
+                        if isinstance(x, str):
+                            yield x
+                        elif isinstance(x, dict):
+                            for y in x.values():
+                                yield from walk(y)
+                        elif isinstance(x, list):
+                            for y in x:
+                                yield from walk(y)
+                    values += list(walk(json.loads(body)))
+                elif ctype.startswith("application/x-www-form-urlencoded"):
+                    values += [v for _k, v in urllib.parse.parse_qsl(body.decode())]
+                for v in values:
+                    self.assertNotRegex(v, url, (family, i))
+                headers += sum(1 for k, v in hdrs if k in ("Referer", "Origin") and "://" in v)
+        self.assertGreater(headers, hardneg.COUNTS["referers"])  # every referers request keeps its Referer
+
     def test_etc_zones_are_invented(self):
         # 0.4.0 read `Etc/…` canaries as the traversal target `/etc`; the family teaches the area with invented
         # names only, because every real `Etc` name is a canary.
