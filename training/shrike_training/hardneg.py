@@ -40,20 +40,27 @@ templates and a seeded generator, never from captured traffic:
   path-shaped example from training (87,969 scored benign `path` fields
   for 0.3.0, 2,479 for 0.4.0), and 0.4.0 blocked the Nextcloud form value
   `/Uploads` in all 98 test requests that carried it.
-- `referers` (generator version 3): `Referer` and `Origin` headers, and a
-  few URL values in form and JSON bodies (`source_url`, `page_url`),
-  that end in common script and index pages (`/index.php`,
-  `/default.aspx`, `/login.php`) on invented hosts under the reserved
-  top-level domains `.test` and `.invalid` (not `.example`: the bytes of
-  `example` pull 0.4.0's score of commix payloads down, #133). Model 0.3.0
-  scored a referer to `…/index.php` as an attack, and 0.4.0 still scores
-  `https://shop.example.com/index.php` at 0.96. Parameter names are not
-  model input (a field's kind and value are), so they protect nothing
-  against teaching open-redirect or SSRF values as benign; the value shape
-  does, and a test enforces it: an absolute `http(s)` URL on an invented
-  host, no lab host (`*.lab.test`), IP address, `localhost`, port,
-  userinfo, `//` host-relative form, backslash, `%`, `@`, `file:` or
-  `data:`, and a query of one `word=alnum` pair at most.
+- `referers` (generator version 3; headers only from version 4, issue
+  #139): `Referer` and `Origin` headers that end in common script and
+  index pages (`/index.php`, `/default.aspx`, `/login.php`) on invented
+  hosts under the reserved top-level domains `.test` and `.invalid` (not
+  `.example`: the bytes of `example` pull 0.4.0's score of commix
+  payloads down, #133). Model 0.3.0 scored a referer to `…/index.php` as
+  an attack, and 0.4.0 still scores `https://shop.example.com/index.php`
+  at 0.96. Version 3 also put such URLs in form and JSON fields
+  (`source_url`, `page_url`); version 4 does not, and no family carries
+  a URL in a parameter, form or JSON value (a test checks it). Parameter
+  names are not model input (a field's kind and value are), so a benign
+  absolute URL in a value can teach every absolute URL in a value:
+  0.5.0, the first model trained on version 3, lost 111 nuclei
+  open-redirect and SSRF probes (`next=https://…`, `redirect_uri=…`,
+  `url=…`) that 0.4.0 blocked. A real redirect or
+  callback parameter needs real benign traffic, not generated values.
+  The header values keep the shape a test enforces: an absolute
+  `http(s)` URL on an invented host, no lab host (`*.lab.test`), IP
+  address, `localhost`, port, userinfo, `//` host-relative form,
+  backslash, `%`, `@`, `file:` or `data:`, and a query of one
+  `word=alnum` pair at most.
 
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
@@ -91,7 +98,7 @@ import urllib.parse
 
 from . import records
 
-GENERATOR_VERSION = 3
+GENERATOR_VERSION = 4
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000}
 GROUP_SIZE = 25
@@ -556,7 +563,6 @@ SCRIPT_PAGES = ("/", "/index.php", "/index.html", "/index.htm", "/index.asp", "/
                 "/index.cfm", "/default.asp", "/default.aspx", "/default.htm", "/home.php", "/home.aspx", "/login.php",
                 "/login.aspx", "/main.php", "/search.php", "/view.php", "/page.php", "/products.php", "/cart.php",
                 "/account.php", "/profile.php", "/show.asp", "/list.jsp")
-URL_PARAMS = ("source_url", "page_url", "referrer", "canonical_url", "origin_page")
 
 
 def _host(rng):
@@ -588,10 +594,8 @@ def referers(i):
                        "/login"))
     if rng.random() < 0.6:
         return "GET", f"{path}?{rng.choice(('page', 'ref', 'id'))}={rng.randrange(1, 1000)}", headers, b"", "none"
-    values = [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS))]
-    if rng.random() < 0.5:
-        values.append((rng.choice(URL_PARAMS), page_url(rng)))
-    return _send(rng, path, values, headers)
+    # No URL in a value from version 4 (#139): the headers above are the family.
+    return _send(rng, path, [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS))], headers)
 
 
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,

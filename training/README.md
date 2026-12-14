@@ -353,7 +353,7 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
 ### The hard negatives
 
 `hard-negatives` (split `auto`) is generated, not read from RAW
-(`shrike_training/hardneg.py`, generator version 3, one fixed seed): 8,000
+(`shrike_training/hardneg.py`, generator version 4, one fixed seed): 8,000
 benign requests in six families, `webdav` (WebDAV, CalDAV and CardDAV
 methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
 documents), `tokens` (opaque values in cookies, bearer and CSRF
@@ -363,11 +363,13 @@ headers, query and form fields; `text/plain` and octet-stream bodies) and
 `owner/repository` names, relative file paths and settings keys, and from
 version 3 `Etc/` zones with invented names; issue #125), `folders`
 (leading-slash folder names as values, `/Invoices/2026`, version 3) and
-`referers` (`Referer`, `Origin` and URL values ending in script and index
+`referers` (`Referer` and `Origin` headers ending in script and index
 pages, `…/index.php`, on invented hosts under `.test` and `.invalid`,
-version 3). What keeps open-redirect and SSRF values out of `referers` is
-the value shape, which a test enforces (parameter names are not model
-input). The benign test set's folder names (`HELD_OUT_NAMES`), and their
+version 3). No family puts a URL in a parameter, form or JSON value
+(from version 4, issue #139): parameter names are not model input, so a
+benign URL there teaches every URL there, open-redirect and SSRF
+targets included; a test checks it. The header values keep a shape a
+test enforces (no IP address, `localhost`, port or userinfo). The benign test set's folder names (`HELD_OUT_NAMES`), and their
 stems and singulars (`HELD_OUT_STEMS`), never occur in any request of
 any family, from version 3 in `webdav`, `xml` and `tokens` too; a test
 checks the lists against the Nextcloud persona and seed and scans every
