@@ -525,8 +525,12 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
       (`data.browser_standard`) is left out of every bag and counted
       (`bag_candidates_browser_headers`). 0.5.0's bags picked XSStrike's
       browser `Accept` as attack evidence; the model then scored that
-      browser string at 1.0 and `*/*` at 0.2053. A payload in one of these
-      headers does not follow the grammar and stays a candidate.
+      browser string at 1.0 and `*/*` at 0.2053. The grammar allows only
+      names that start with a letter (or `*`) made of letters, digits and
+      `.+_-`, language tags, `q` and a few token-valued parameters (`v`,
+      `charset`, `level`, `version`, `type`), no quoted strings, up to 512
+      bytes; a payload in one of these headers does not fit it and stays a
+      candidate.
     - **Watching the picks:** after the last epoch, `bag_picks` in the train
       report counts, for train and validation bags, the field each pick
       comes from: its kind, and for headers and cookies the lowercased

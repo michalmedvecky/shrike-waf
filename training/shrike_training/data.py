@@ -32,11 +32,18 @@ field it belongs to:
   an `Accept`, `Accept-Language`, `Accept-Encoding` or `Accept-Charset`
   header whose whole value follows that header's standard list grammar
   (`text/html,application/xhtml+xml,*/*;q=0.8`, `en-US,en;q=0.5`,
-  `gzip, deflate, br`) is the client's shape, not an attack. 0.5.0's bags
+  `gzip, deflate, br`) is the client's shape, not an attack. The grammar
+  is narrower than RFC 9110: every type, subtype, coding and charset
+  starts with a letter (or is `*` alone) and holds only letters, digits
+  and `.+_-`; language tags are letters and digits in `-`-separated
+  parts; the only parameters are `q` and token values of `v`, `charset`,
+  `level`, `version` and `type`, never a quoted string; and the value is
+  at most 512 bytes. 0.5.0's bags
   picked XSStrike's browser `Accept` as attack evidence and the model
   then scored `Accept: */*` at 0.2053, tying 7.9% of benign calibration
-  0.02 below detect. A value outside the grammar (a payload in one of
-  these headers) stays a candidate. Candidates left out this way are
+  0.02 below detect. A value outside that grammar stays a candidate,
+  so a payload in one of these headers (shell, quote, path or template
+  characters, a quoted parameter) is still attack evidence. Candidates left out this way are
   counted (`bag_candidates_browser_headers`). Each
   candidate carries its field's kind (and, for headers and cookies, its
   name) so `train` can report which fields the loss picks. The
@@ -141,11 +148,13 @@ def _value_label(f):
     return raw, hashlib.sha256(raw).hexdigest()
 
 
-_MEDIA = rb"(?:\*|[A-Za-z0-9!#$&^_.+-]+)/(?:\*|[A-Za-z0-9!#$&^_.+-]+)"
-_PARAM = rb"(?:[ \t]*;[ \t]*[A-Za-z0-9!#$&^_.+-]+=(?:[A-Za-z0-9!#$&^_.+-]+|\"[^\"\\]*\"))"
+# Names start with a letter (or are `*` alone); no shell, quote or path characters anywhere. Parameters are
+# `q` and a few token-valued ones only: a quoted parameter value could hold anything (#143 review).
+_NAME = rb"(?:\*|[A-Za-z][A-Za-z0-9.+_-]*)"
 _QUALITY = rb"(?:[ \t]*;[ \t]*q=[01](?:\.[0-9]{0,3})?)"
+_PARAM = rb"(?:" + _QUALITY + rb"|[ \t]*;[ \t]*(?:v|charset|level|version|type)=[A-Za-z0-9][A-Za-z0-9.+_-]*)"
+_MEDIA = _NAME + rb"/" + _NAME
 _LANGUAGE = rb"(?:\*|[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)"
-_TOKEN = rb"(?:\*|[A-Za-z0-9!#$&^_.+-]+)"
 
 
 def _list(item):
@@ -156,8 +165,8 @@ def _list(item):
 BROWSER_HEADERS = {
     b"accept": _list(_MEDIA + _PARAM + rb"*"),
     b"accept-language": _list(_LANGUAGE + _QUALITY + rb"?"),
-    b"accept-encoding": _list(_TOKEN + _QUALITY + rb"?"),
-    b"accept-charset": _list(_TOKEN + _QUALITY + rb"?"),
+    b"accept-encoding": _list(_NAME + _QUALITY + rb"?"),
+    b"accept-charset": _list(_NAME + _QUALITY + rb"?"),
 }
 BROWSER_VALUE_MAX = 512
 

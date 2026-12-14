@@ -288,6 +288,7 @@ class Tiny(unittest.TestCase):
         for near in [[v] for v in probes.ACCEPT_VALUES] + [list(probes.ACCEPT_VALUES)]:
             sets = copy.deepcopy(base)
             sets["accept_values"]["near_detect"] = near
+            sets["accept_values"]["values"] = {v: {"score": 0.5} for v in probes.ACCEPT_VALUES}
             sets["near_thresholds"]["flagged"] = [{"sensitivity": "medium", "kind": "detect", "set": "benign_test",
                                                    "requests": 2795, "share": 0.1659, "largest_tie": 2795,
                                                    "largest_tie_score": 0.205302}]
@@ -837,6 +838,8 @@ class Units(unittest.TestCase):
     def test_browser_standard_headers_are_not_bag_candidates(self):
         # Issue #140: a browser Accept value is the client's shape, never attack evidence; a payload in the
         # same header (outside the standard grammar) stays a candidate.
+        from shrike_training import probes
+
         def hdr(name, start, value):
             return {"kind": "header", "name": name, "decoded": value, "windows": [start, 1]}
 
@@ -855,8 +858,17 @@ class Units(unittest.TestCase):
         for name, value in (("Accept", "*/*"), ("Accept", "application/json, text/plain, */*"),
                             ("accept-charset", "utf-8, iso-8859-1;q=0.5")):
             self.assertTrue(data.browser_standard({"kind": "header", "name": name, "decoded": value}), value)
-        for name, value in (("Accept", "() { :; }; echo x"), ("Accept", "*/*' OR '1'='1"), ("User-Agent", "*/*"),
-                            ("Accept", ""), ("Accept", "text/html," * 100)):
+        for v in probes.ACCEPT_VALUES:  # every common value fits the grammar
+            self.assertTrue(data.browser_standard({"kind": "header", "name": "Accept", "decoded": v}), v)
+        # Crafted values from the #143 review: quoted parameters, and names that start with or hold shell,
+        # path or template characters.
+        crafted = [("Accept", v) for v in (
+            'text/html;a="<script>alert(1)</script>"', '*/*;x="$(id)"', "text/html;q=\"' OR 1=1-- \"",
+            'a/b;x="; cat /etc/passwd #"', 'text/html;x="../../../etc/passwd"', 'x/y;a="{{7*7}}"',
+            'x/y;a="${jndi:ldap://x}"', "../passwd", "$HOME/.ssh", "&&id/x", "text/html;x=1", "a/b;charset=..")]
+        crafted += [("Accept-Encoding", v) for v in ("&&id", "$IFS", "..")] + [("Accept-Charset", "&&whoami")]
+        for name, value in crafted + [("Accept", "() { :; }; echo x"), ("Accept", "*/*' OR '1'='1"),
+                                      ("User-Agent", "*/*"), ("Accept", ""), ("Accept", "text/html," * 100)]:
             self.assertFalse(data.browser_standard({"kind": "header", "name": name, "decoded": value}), value)
         self.assertFalse(data.browser_standard({"kind": "query", "name": "Accept", "decoded": "*/*"}))
 

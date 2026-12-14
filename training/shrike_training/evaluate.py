@@ -63,7 +63,8 @@ What is measured, all at `medium` sensitivity:
   the medium detect threshold is a known weakness;
 - **benign mass near a threshold** (issue #140): for every sensitivity
   and kind, how many benign calibration and benign test requests score
-  within the tie margin below the threshold, and the largest exact tie
+  within the tie margin below the threshold (benign test requests the
+  engine already detects as partial left out), and the largest exact tie
   among them. A drift of that margin, in the scores or in the threshold,
   flags all of them. When either set has at least NEAR_THRESHOLD_SHARE of
   its requests there, it is a known weakness (0.5.0: 992 calibration and
@@ -325,8 +326,9 @@ def _accept_values(cand, workers, log, t, margin):
                   "detected": o["score"] >= t["detect"] or o["partial"]}
               for v, o in zip(probes.ACCEPT_VALUES, out)}
     return {"values": values, "baseline_score": out[-1]["score"], "margin": margin,
-            "near_detect": sorted(v for v, x in values.items()
-                                  if x["score"] >= t["detect"] - margin - NEAR_THRESHOLD_TOLERANCE)}
+            "near_detect": sorted((v for v, x in values.items()
+                                   if x["score"] >= t["detect"] - margin - NEAR_THRESHOLD_TOLERANCE),
+                                  key=lambda v: (-values[v]["score"], v))}
 
 
 def _per_source(s, block, detect):
@@ -433,7 +435,9 @@ def run(manifest, work, workers=None, log=print):
                            (work / "calibrate" / "scores.jsonl").read_text().splitlines() if line.strip()],
                           dtype=np.float64)
     rep["near_thresholds"] = near_thresholds(cal["report"]["thresholds"], margin,
-                                             {"calibration": cal_scores, "benign_test": b_scores})
+                                             # A partial request is detected whatever its score: not near.
+                                             {"calibration": cal_scores,
+                                              "benign_test": b_scores[~(b_detect & (b_scores < t["detect"]))]})
     rep["accept_values"] = _accept_values(cand, workers, log, t, margin)
 
     quant = ex["report"]["quantisation"]["loss"]
