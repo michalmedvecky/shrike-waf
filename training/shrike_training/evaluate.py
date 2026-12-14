@@ -57,6 +57,18 @@ What is measured, all at `medium` sensitivity:
   referers on invented `.com`, `.org` and `.net` hosts (do the reserved
   domain `referers` hard negatives transfer?), and absolute-path
   traversal targets (a tripwire for the `folders` family);
+- **common `Accept` values** (`probes.py`, issue #140): each value's
+  score in an `Accept` header of a plain request, against the baseline
+  without one; a value that comes within the tie margin (issue #124) of
+  the medium detect threshold is a known weakness;
+- **benign mass near a threshold** (issue #140): for every sensitivity
+  and kind, how many benign calibration and benign test requests score
+  within the tie margin below the threshold (benign test requests the
+  engine already detects as partial left out), and the largest exact tie
+  among them. A drift of that margin, in the scores or in the threshold,
+  flags all of them. When either set has at least NEAR_THRESHOLD_SHARE of
+  its requests there, it is a known weakness (0.5.0: 992 calibration and
+  2,795 test requests at `Accept: */*`, 0.02 below detect);
 - **gates** of spec 11.3, each `pass`, `fail`, `not measured` or `not
   applicable`. A gate without test data does not pass. The false positive
   gate on fewer benign requests than the one million of spec 10.3 is `not
@@ -89,6 +101,8 @@ from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 from .transforms import EVASION
 
 MILLION = 1_000_000
+NEAR_THRESHOLD_SHARE = 0.01
+NEAR_THRESHOLD_TOLERANCE = 1e-9
 GATES = {"fpr": 0.0002, "detection": 0.90, "per_class": 0.80, "per_class_min_samples": 500, "evasion": 0.70,
          "prefilter": 0.001, "regression": 0.01}
 
@@ -266,14 +280,55 @@ def _proxy_evasion(raw, path):
     return s
 
 
-def _score(cand, s, workers, log, t):
-    """(blocked, detected) per request, from the engine's verdicts at the thresholds t."""
+def _score(cand, s, workers, log, t, scores=False):
+    """(blocked, detected[, scores]) per request, from the engine's verdicts at the thresholds t."""
     if s.requests:
         log(f"evaluate: replaying {len(s.requests)} requests of {s.name}")
     out = replay.score(cand, s.requests, workers, thresholds=t)
     blocked = np.array([o["verdict"] == "block" for o in out], dtype=bool)
     detected = np.array([o["score"] >= t["detect"] or o["partial"] for o in out], dtype=bool)
+    if scores:
+        return blocked, detected, np.array([o["score"] for o in out], dtype=np.float64)
     return blocked, detected
+
+
+def near_thresholds(thresholds, margin, sets):
+    """Per sensitivity and kind, the benign requests of each set scoring in [threshold - margin, threshold).
+
+    sets: {name: array of request scores}. A drift of `margin` flags all of them (issue #140). `flagged`
+    lists the thresholds where a set has at least NEAR_THRESHOLD_SHARE of its requests in that band.
+    """
+    out, flagged = {}, []
+    for sens, pair in sorted(thresholds.items()):
+        for kind, t in sorted(pair.items()):
+            entry = {"threshold": t}
+            for name, v in sets.items():
+                # calibrate sets a threshold at fitted + margin, so a tie at the fitted score sits at t - margin
+                # up to float rounding (0.5.0: 2e-17 below it); the tolerance keeps it in the band.
+                band = v[(v >= t - margin - NEAR_THRESHOLD_TOLERANCE) & (v < t)]
+                values, counts = np.unique(band, return_counts=True)
+                top = int(counts.argmax()) if counts.size else None
+                entry[name] = {"requests": int(band.size), "share": _rate(band.size, v.size),
+                               "largest_tie": int(counts[top]) if top is not None else 0,
+                               "largest_tie_score": float(values[top]) if top is not None else None}
+                if v.size and band.size >= NEAR_THRESHOLD_SHARE * v.size:
+                    flagged.append({"sensitivity": sens, "kind": kind, "set": name, **entry[name]})
+            out[f"{sens} {kind}"] = entry
+    return {"margin": margin, "share": NEAR_THRESHOLD_SHARE, "thresholds": out, "flagged": flagged}
+
+
+def _accept_values(cand, workers, log, t, margin):
+    """Each common Accept value's score (probes.py), and the values within the margin of medium detect."""
+    reqs = [probes.accept_request(v) for v in probes.ACCEPT_VALUES] + [probes.accept_request(None)]
+    log(f"evaluate: replaying {len(reqs)} requests of accept-values")
+    out = replay.score(cand, reqs, workers, thresholds=t)
+    values = {v: {"score": o["score"], "blocked": o["verdict"] == "block",
+                  "detected": o["score"] >= t["detect"] or o["partial"]}
+              for v, o in zip(probes.ACCEPT_VALUES, out)}
+    return {"values": values, "baseline_score": out[-1]["score"], "margin": margin,
+            "near_detect": sorted((v for v, x in values.items()
+                                   if x["score"] >= t["detect"] - margin - NEAR_THRESHOLD_TOLERANCE),
+                                  key=lambda v: (-values[v]["score"], v))}
 
 
 def _per_source(s, block, detect):
@@ -321,7 +376,7 @@ def run(manifest, work, workers=None, log=print):
     for rec in records.read_jsonl_gz(work / "split" / "test.jsonl.gz"):
         if rec["label"] == "benign":
             benign.add(raw.request(rec), "benign", rec["source"])
-    b_block, b_detect = _score(cand, benign, workers, log, t)
+    b_block, b_detect, b_scores = _score(cand, benign, workers, log, t, scores=True)
     n_benign = len(b_block)
     fp_block = int(b_block.sum())
     fp_detect = int(b_detect.sum())
@@ -374,6 +429,16 @@ def run(manifest, work, workers=None, log=print):
     # Score-only probes (probes.py): reports, never gates.
     rep["referer_probes"] = _referer_probes(cand, workers, log, t)
     rep["traversal_probes"] = _traversal_probes(cand, workers, log, t)
+    # Benign mass near a threshold, and common Accept values (issue #140): reports, never gates.
+    margin = cal["report"].get("tie_margin", 0.02)
+    cal_scores = np.array([json.loads(line)["score"] for line in
+                           (work / "calibrate" / "scores.jsonl").read_text().splitlines() if line.strip()],
+                          dtype=np.float64)
+    rep["near_thresholds"] = near_thresholds(cal["report"]["thresholds"], margin,
+                                             # A partial request is detected whatever its score: not near.
+                                             {"calibration": cal_scores,
+                                              "benign_test": b_scores[~(b_detect & (b_scores < t["detect"]))]})
+    rep["accept_values"] = _accept_values(cand, workers, log, t, margin)
 
     quant = ex["report"]["quantisation"]["loss"]
     gates, gaps = _gates(rep, n_benign)
@@ -589,6 +654,22 @@ def _weaknesses(rep):
         out.append(f"Traversal probes: {tr['measured_requests'] - tr['blocked']} of {tr['measured_requests']} "
                    "measured requests carrying an absolute-path traversal target are not blocked "
                    f"({len(tr['not_blocked_values'])} of {tr['values']} targets; the evaluation report lists them).")
+    nt = rep.get("near_thresholds")
+    if nt and nt["flagged"]:
+        by_set = {}
+        for f in nt["flagged"]:
+            by_set.setdefault((f["set"], f["requests"], f["share"], f["largest_tie"], f["largest_tie_score"]),
+                              []).append(f"{f['sensitivity']} {f['kind']}")
+        for (name, n, share, tie, score), where in by_set.items():
+            out.append(f"Benign scores near a threshold: {n:,} {name.replace('_', ' ')} requests ({_fmt(share)}) "
+                       f"score within {nt['margin']} below the {', '.join(where)} threshold"
+                       f"{'s' if len(where) > 1 else ''}, {tie:,} of them tied at {score:.6f}; a drift of "
+                       f"{nt['margin']} in the scores or the threshold would flag them all (issue #140).")
+    av = rep.get("accept_values")
+    if av and av["near_detect"]:
+        out.append(f"Common Accept values within {av['margin']} of the medium detect threshold or above it: "
+                   + ", ".join(f"`{v}` ({av['values'][v]['score']:.4f})" for v in av["near_detect"][:5])
+                   + " (issue #140).")
     for name in ("attack", "validation_proxy"):
         for c, v in sorted(rep[name]["per_class"].items()):
             if v["rate"] is not None and v["rate"] < 0.8:
@@ -748,5 +829,29 @@ def markdown(r):
         if listed:
             lines += ["", ("Not blocked: " if "not_blocked_values" in pr else "Blocked: ")
                       + ", ".join(f"`{_cell(v)}`" for v in listed) + "."]
+    nt = s.get("near_thresholds")
+    if nt:
+        names = ("calibration", "benign_test")
+        lines += ["", "## Benign scores near a threshold (issue #140, not a gate)", "",
+                  f"Benign requests scoring within {nt['margin']} below each threshold, the largest exact tie "
+                  f"among them, and whether a set has at least {_fmt(nt['share'])} of its requests there.", "",
+                  "| Threshold | Value | Calibration requests | Largest tie | Benign test requests | Largest tie |",
+                  "| --- | --- | --- | --- | --- | --- |"]
+        for key, e in nt["thresholds"].items():
+            cells = []
+            for n in names:
+                x = e[n]
+                cells += [f"{x['requests']:,} ({_fmt(x['share'])})",
+                          f"{x['largest_tie']:,} at {x['largest_tie_score']:.6f}" if x["largest_tie"] else "none"]
+            lines.append(f"| {key} | {e['threshold']:.6f} | " + " | ".join(cells) + " |")
+    av = s.get("accept_values")
+    if av:
+        lines += ["", "## Common Accept values (issue #140, not a gate)", "",
+                  f"Each value in the `Accept` header of a plain request; the baseline without one scores "
+                  f"{av['baseline_score']:.6f}. Benign, so every block is a false positive.", "",
+                  "| Value | Score | At or above block | At or above detect |", "| --- | --- | --- | --- |"]
+        for v, x in av["values"].items():
+            lines.append(f"| `{_cell(v)}` | {x['score']:.6f} | {'yes' if x['blocked'] else 'no'} "
+                         f"| {'yes' if x['detected'] else 'no'} |")
     lines += ["", "## Known weaknesses", ""] + [f"- {w}" for w in r["weaknesses"]] + [""]
     return "\n".join(lines)

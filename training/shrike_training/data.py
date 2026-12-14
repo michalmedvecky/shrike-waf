@@ -27,7 +27,24 @@ field it belongs to:
   inside a tool's window is therefore still trained, as one attack window:
   this filter does not detect requests without an attack, and the label
   noise this leaves is not measured. A request with no candidate left is
-  not trained and counted (`attack_requests_no_candidates`). Each
+  not trained and counted (`attack_requests_no_candidates`).
+  **Browser-standard header values are never candidates** (issue #140):
+  an `Accept`, `Accept-Language`, `Accept-Encoding` or `Accept-Charset`
+  header whose whole value follows that header's standard list grammar
+  (`text/html,application/xhtml+xml,*/*;q=0.8`, `en-US,en;q=0.5`,
+  `gzip, deflate, br`) is the client's shape, not an attack. The grammar
+  is narrower than RFC 9110: every type, subtype, coding and charset
+  starts with a letter (or is `*` alone) and holds only letters, digits
+  and `.+_-`; language tags are letters and digits in `-`-separated
+  parts; the only parameters are `q` and token values of `v`, `charset`,
+  `level`, `version` and `type`, never a quoted string; and the value is
+  at most 512 bytes. 0.5.0's bags
+  picked XSStrike's browser `Accept` as attack evidence and the model
+  then scored `Accept: */*` at 0.2053, tying 7.9% of benign calibration
+  0.02 below detect. A value outside that grammar stays a candidate,
+  so a payload in one of these headers (shell, quote, path or template
+  characters, a quoted parameter) is still attack evidence. Candidates left out this way are
+  counted (`bag_candidates_browser_headers`). Each
   candidate carries its field's kind (and, for headers and cookies, its
   name) so `train` can report which fields the loss picks. The
   request-level stages (calibrate, evaluate) still score attack requests
@@ -63,6 +80,7 @@ holds where data is consumed, not only where it was split.
 
 import gzip
 import json
+import re
 
 import numpy as np
 
@@ -128,6 +146,38 @@ def _value_label(f):
 
     raw = records.get_bytes(f, "decoded")
     return raw, hashlib.sha256(raw).hexdigest()
+
+
+# Names start with a letter (or are `*` alone); no shell, quote or path characters anywhere. Parameters are
+# `q` and a few token-valued ones only: a quoted parameter value could hold anything (#143 review).
+_NAME = rb"(?:\*|[A-Za-z][A-Za-z0-9.+_-]*)"
+_QUALITY = rb"(?:[ \t]*;[ \t]*q=[01](?:\.[0-9]{0,3})?)"
+_PARAM = rb"(?:" + _QUALITY + rb"|[ \t]*;[ \t]*(?:v|charset|level|version|type)=[A-Za-z0-9][A-Za-z0-9.+_-]*)"
+_MEDIA = _NAME + rb"/" + _NAME
+_LANGUAGE = rb"(?:\*|[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*)"
+
+
+def _list(item):
+    return re.compile(rb"[ \t]*" + item + rb"(?:[ \t]*,[ \t]*" + item + rb")*[ \t]*")
+
+
+# Standard list grammars of the browser content-negotiation headers (RFC 9110, 12.5).
+BROWSER_HEADERS = {
+    b"accept": _list(_MEDIA + _PARAM + rb"*"),
+    b"accept-language": _list(_LANGUAGE + _QUALITY + rb"?"),
+    b"accept-encoding": _list(_NAME + _QUALITY + rb"?"),
+    b"accept-charset": _list(_NAME + _QUALITY + rb"?"),
+}
+BROWSER_VALUE_MAX = 512
+
+
+def browser_standard(f):
+    """Whether a field is a browser content-negotiation header whose whole value follows its standard grammar."""
+    if f["kind"] != "header":
+        return False
+    grammar = BROWSER_HEADERS.get(records.get_bytes(f, "name").lower())
+    value = records.get_bytes(f, "decoded")
+    return grammar is not None and 0 < len(value) <= BROWSER_VALUE_MAX and grammar.fullmatch(value) is not None
 
 
 def engine_rows(fields, max_windows=32, with_fields=False):
@@ -237,13 +287,16 @@ def load(records_path, width, manifest, requests=False, allow_test=False, bags=F
     if requests:
         out += (reqs,)
     if bags:
-        made = []
+        made, browser = [], 0
         for rows_, cls in pending_bags:
             kept = [(r, f) for r, f in rows_ if not curated_benign[r]]
+            browser += sum(1 for _r, f in kept if browser_standard(f))
+            kept = [(r, f) for r, f in kept if not browser_standard(f)]
             if kept:
                 made.append((np.array([r for r, _f in kept], dtype=np.int64), cls, [field_key(f) for _r, f in kept]))
         report["attack_requests_bagged"] = len(made)
         report["attack_requests_no_candidates"] = len(pending_bags) - len(made)
+        report["bag_candidates_browser_headers"] = browser
         report["bags_per_class"] = {c: sum(1 for _r, k, _f in made if k == i) for i, c in enumerate(CLASSES) if i}
         report["bag_rows"] = int(len(set().union(*(set(r.tolist()) for r, _k, _f in made)))) if made else 0
         out += (made,)

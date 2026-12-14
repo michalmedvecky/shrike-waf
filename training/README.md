@@ -521,6 +521,18 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
       path; version 2 clears plain paths, so it catches more of them.
       A request with no candidate left is not trained
       (`attack_requests_no_candidates`; 2 of 1,068 in the 0.2.0 run).
+    - **Browser-standard headers are never candidates** (issue #140): an
+      `Accept`, `Accept-Language`, `Accept-Encoding` or `Accept-Charset`
+      value that follows its header's standard list grammar
+      (`data.browser_standard`) is left out of every bag and counted
+      (`bag_candidates_browser_headers`). 0.5.0's bags picked XSStrike's
+      browser `Accept` as attack evidence; the model then scored that
+      browser string at 1.0 and `*/*` at 0.2053. The grammar allows only
+      names that start with a letter (or `*`) made of letters, digits and
+      `.+_-`, language tags, `q` and a few token-valued parameters (`v`,
+      `charset`, `level`, `version`, `type`), no quoted strings, up to 512
+      bytes; a payload in one of these headers does not fit it and stays a
+      candidate.
     - **Watching the picks:** after the last epoch, `bag_picks` in the train
       report counts, for train and validation bags, the field each pick
       comes from: its kind, and for headers and cookies the lowercased
@@ -666,7 +678,12 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   through the attack lab's `Referer` alone. Two score-only probe sets
   (`probes.py`) are replayed beside the canaries: ordinary referers on
   invented `.com`, `.org` and `.net` hosts, and absolute-path traversal
-  targets. Each spec 11.3 gate is `pass`,
+  targets. Issue #140 adds two more reports: the score of common `Accept`
+  values in an otherwise plain request (`accept_values`), and, for every
+  threshold, the benign calibration and test requests scoring within the
+  tie margin below it, with the largest exact tie (`near_thresholds`; a
+  known weakness when either set has 1% or more there). Each spec 11.3
+  gate is `pass`,
   `fail`, `not measured` or `not applicable`: a gate without test data does
   not pass; the false positive gate on fewer than 1,000,000 benign requests
   (spec 10.3) is `not measured`, or `fail` once its false blocks exceed
