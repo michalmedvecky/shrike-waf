@@ -39,7 +39,15 @@ templates and a seeded generator, never from captured traffic:
   clears plain request paths, which removed nearly every benign
   path-shaped example from training (87,969 scored benign `path` fields
   for 0.3.0, 2,479 for 0.4.0), and 0.4.0 blocked the Nextcloud form value
-  `/Uploads` in all 98 test requests that carried it.
+  `/Uploads` in all 98 test requests that carried it. From version 5
+  (issue #142) every segment starts with a capital letter. Version 3 also
+  wrote 15% of the values in lower case (`/ostvelotix/team/`), the shape
+  of the traversal targets real attacks name (`/root/.ssh/id_rsa`,
+  `/home/user/.bashrc`). 0.5.0, the first model trained on version 3,
+  scores `/root/.ssh/id_rsa` 0.05 to 0.20 (0.4.0: 1.00) but
+  `/Root/.ssh/Id_Rsa` about 0.9, and `/home/admin/.ssh/id_rsa` fell from
+  0.98 to 0.001. The folder names file applications show (`/Uploads`,
+  `/Photos`) are capitalised, so the family still covers them.
 - `referers` (generator version 3; headers only from version 4, issue
   #139): `Referer` and `Origin` headers that end in common script and
   index pages (`/index.php`, `/default.aspx`, `/login.php`) on invented
@@ -98,7 +106,7 @@ import urllib.parse
 
 from . import records
 
-GENERATOR_VERSION = 4
+GENERATOR_VERSION = 5
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000}
 GROUP_SIZE = 25
@@ -537,8 +545,7 @@ def folder(rng):
             return _invented(rng)
         return rng.choice(("_", "-", " ", "")).join(_title(rng) for _ in range(rng.randrange(1, 3)))
     parts = [segment() for _ in range(rng.choice((1, 1, 1, 2, 2, 3)))]
-    if rng.random() < 0.15:
-        parts = [p.lower() for p in parts]
+    rng.random()  # version 3's lower-case draw, kept so the other draws stay as they were (#142)
     return "/" + "/".join(parts) + ("/" if rng.random() < 0.2 else "")
 
 
