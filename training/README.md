@@ -368,8 +368,10 @@ pages, `…/index.php`, on invented hosts under `.test` and `.invalid`,
 version 3). What keeps open-redirect and SSRF values out of `referers` is
 the value shape, which a test enforces (parameter names are not model
 input). The benign test set's folder names (`HELD_OUT_NAMES`), and their
-stems and singulars (`HELD_OUT_STEMS`), never occur in these values; a
-test checks the lists against the Nextcloud persona and seed.
+stems and singulars (`HELD_OUT_STEMS`), never occur in any request of
+any family, from version 3 in `webdav`, `xml` and `tokens` too; a test
+checks the lists against the Nextcloud persona and seed and scans every
+whole request.
 Groups are 25 consecutive requests of one family. No document has a
 DOCTYPE, an entity or an external reference. The families came from the
 false positives of model 0.1.0 on Nextcloud, so Nextcloud is a development

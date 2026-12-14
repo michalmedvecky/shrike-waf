@@ -57,11 +57,13 @@ templates and a seeded generator, never from captured traffic:
 
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
-occur in an `identifiers`, `folders` or `referers` value, nor any stem or
-singular of them (`HELD_OUT_STEMS`: `upload`, `photo`, ...), so that set
-still measures folder names the model has not seen; a test checks the
-lists against the persona and the seed, and every value for the stems as
-substrings in any case.
+occur anywhere in a request of any family (target, body, header names and
+values), nor any stem or singular of them (`HELD_OUT_STEMS`: `upload`,
+`photo`, ...), so that set still measures folder names the model has not
+seen. Every family draws its words from `NAME_WORDS`, and random base64 is
+drawn again when it spells a stem. A test checks the lists against the
+persona and the seed, and every whole request for the stems as substrings
+in any case, raw and percent-decoded.
 
 No XML document here has a DOCTYPE, an entity declaration or an external
 reference: those are what XXE payloads carry, and the model has to learn
@@ -131,9 +133,11 @@ def _rng(family, i):
 
 
 def _b64(rng, n, urlsafe=False, pad=True):
-    raw = bytes(rng.getrandbits(8) for _ in range(n))
-    s = (base64.urlsafe_b64encode(raw) if urlsafe else base64.b64encode(raw)).decode()
-    return s if pad else s.rstrip("=")
+    while True:  # random bytes can spell a held-out stem (`knote`); draw again so no family carries one
+        raw = bytes(rng.getrandbits(8) for _ in range(n))
+        s = (base64.urlsafe_b64encode(raw) if urlsafe else base64.b64encode(raw)).decode()
+        if not held_out(s):
+            return s if pad else s.rstrip("=")
 
 
 def _hex(rng, n):
@@ -219,7 +223,7 @@ def _propfind(rng):
 def _proppatch(rng):
     p, u = rng.choice(VENDOR_NS)
     names = rng.sample(VENDOR_PROPS, rng.randrange(1, 3))
-    sets = "".join(f"<{p}:{n}>{rng.choice(('1', '0', rng.choice(WORDS)))}</{p}:{n}>" for n in names)
+    sets = "".join(f"<{p}:{n}>{rng.choice(('1', '0', rng.choice(NAME_WORDS)))}</{p}:{n}>" for n in names)
     body = f"<d:set><d:prop>{sets}</d:prop></d:set>"
     if rng.random() < 0.3:
         body += f"<d:remove><d:prop><{p}:{rng.choice(VENDOR_PROPS)}/></d:prop></d:remove>"
@@ -258,7 +262,7 @@ def _dav_path(rng, user):
         return f"/caldav/{user}/{rng.choice(('calendar', 'personal', 'work', 'tasks'))}/"
     if kind == 1:
         return f"/carddav/{user}/{rng.choice(('contacts', 'addressbook'))}/"
-    parts = [user] + [rng.choice(WORDS) for _ in range(rng.randrange(0, 3))]
+    parts = [user] + [rng.choice(NAME_WORDS) for _ in range(rng.randrange(0, 3))]
     if rng.random() < 0.5:
         parts.append(_file(rng))
     return f"{root}/{_quote_path(*parts)}" + ("/" if rng.random() < 0.3 else "")
@@ -297,10 +301,10 @@ def webdav(i):
 
 def _soap(rng):
     op = rng.choice(("GetOrder", "UpdateCustomer", "ListInvoices", "CheckStock", "SubmitTimesheet"))
-    ns = f"http://example.org/{rng.choice(WORDS)}/v{rng.randrange(1, 4)}"
+    ns = f"http://example.org/{rng.choice(NAME_WORDS)}/v{rng.randrange(1, 4)}"
     fields = "".join(f"<m:{k}>{v}</m:{k}>" for k, v in rng.sample(
         [("Id", rng.randrange(10 ** 6)), ("Name", rng.choice(USERS)), ("Quantity", rng.randrange(1, 50)),
-         ("Date", f"2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}"), ("Note", rng.choice(WORDS)),
+         ("Date", f"2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}"), ("Memo", rng.choice(NAME_WORDS)),
          ("Currency", rng.choice(("EUR", "USD", "CZK")))], rng.randrange(1, 5)))
     if rng.random() < 0.5:
         env, ctype = "http://schemas.xmlsoap.org/soap/envelope/", "text/xml; charset=utf-8"
@@ -312,7 +316,7 @@ def _soap(rng):
     doc = (f'{rng.choice(XML_DECL)}<soap:Envelope xmlns:soap="{env}" xmlns:m="{ns}">{header}<soap:Body>'
            f"<m:{op}>{fields}</m:{op}></soap:Body></soap:Envelope>")
     extra = [("SOAPAction", f'"{ns}/{op}"')] if "xmlsoap" in env else []
-    return f"/services/{rng.choice(WORDS)}", doc, ctype, extra
+    return f"/services/{rng.choice(NAME_WORDS)}", doc, ctype, extra
 
 
 def _xmlrpc(rng):
@@ -328,21 +332,21 @@ def _xmlrpc(rng):
 
 
 def _atom(rng):
-    title = " ".join(rng.choice(WORDS) for _ in range(rng.randrange(2, 6)))
+    title = " ".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(2, 6)))
     doc = (f'{rng.choice(XML_DECL)}<entry xmlns="http://www.w3.org/2005/Atom"><title type="text">{title}</title>'
            f"<id>urn:uuid:{_uuid(rng)}</id><updated>2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}T10:00:00Z"
            f"</updated><author><name>{rng.choice(USERS)}</name></author><content type=\"html\">&lt;p&gt;{title}"
            f"&lt;/p&gt;</content></entry>")
-    return f"/feeds/{rng.choice(WORDS)}/entries", doc, "application/atom+xml;type=entry", []
+    return f"/feeds/{rng.choice(NAME_WORDS)}/entries", doc, "application/atom+xml;type=entry", []
 
 
 def _data(rng):
-    items = "".join(f'<item sku="{_hex(rng, 8)}" qty="{rng.randrange(1, 9)}"><name>{rng.choice(WORDS)}</name>'
+    items = "".join(f'<item sku="{_hex(rng, 8)}" qty="{rng.randrange(1, 9)}"><name>{rng.choice(NAME_WORDS)}</name>'
                     f"<price currency=\"EUR\">{rng.randrange(1, 500)}.{rng.randrange(100):02d}</price></item>"
                     for _ in range(rng.randrange(1, 5)))
     root = rng.choice(("order", "invoice", "shipment", "basket"))
     doc = (f'{rng.choice(XML_DECL)}<{root} id="{rng.randrange(10 ** 6)}" created="2026-{rng.randrange(1, 13):02d}-01">'
-           f"<customer>{rng.choice(USERS)}</customer>{items}<!-- {rng.choice(WORDS)} --></{root}>")
+           f"<customer>{rng.choice(USERS)}</customer>{items}<!-- {rng.choice(NAME_WORDS)} --></{root}>")
     return f"/api/{root}s", doc, rng.choice(("application/xml", "text/xml", "application/xml; charset=UTF-8")), []
 
 
@@ -376,7 +380,7 @@ def tokens(i):
     if rng.random() < 0.5:
         headers.append((rng.choice(CSRF_HEADERS), token(rng)))
     base = rng.choice(("/api/v1/", "/app/", "/auth/", "/oauth/", "/s/", "/download/"))
-    path = base + "/".join(rng.choice(WORDS) for _ in range(rng.randrange(1, 3)))
+    path = base + "/".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(1, 3)))
     if rng.random() < 0.3:
         path += "/" + rng.choice((token(rng), _uuid(rng), _hex(rng, 40)))
     query = []
@@ -388,11 +392,11 @@ def tokens(i):
         return "GET", target, headers, b"", "none"
     style = rng.randrange(3)
     if style == 0:
-        form = {"csrf_token": token(rng), rng.choice(("name", "title", "q")): rng.choice(WORDS)}
+        form = {"csrf_token": token(rng), rng.choice(("name", "title", "q")): rng.choice(NAME_WORDS)}
         body = urllib.parse.urlencode(form).encode()
         ctype = "application/x-www-form-urlencoded"
     elif style == 1:
-        body = " ".join(rng.choice(WORDS) for _ in range(rng.randrange(3, 30))).encode()
+        body = " ".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(3, 30))).encode()
         ctype = rng.choice(("text/plain", "text/plain;charset=UTF-8", "text/plain; charset=utf-8"))
     else:
         body = json.dumps({"token": token(rng), "device": _uuid(rng), "ts": rng.randrange(10 ** 9)}).encode()
@@ -537,7 +541,7 @@ def folders(i):
     values = [(rng.choice(FOLDER_PARAMS), folder(rng))]
     if rng.random() < 0.3:
         values.append((rng.choice(("name", "file", "title")), _file(rng)))
-    path = rng.choice(("/files", "/api/v1/files", "/api/v1/move", "/share", "/app/upload", "/photos/album",
+    path = rng.choice(("/files", "/api/v1/files", "/api/v1/move", "/share", "/app/files", "/gallery/album",
                        "/drive/list", "/sync"))
     return _send(rng, path, values, headers)
 

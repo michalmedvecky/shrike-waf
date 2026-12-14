@@ -1200,8 +1200,8 @@ class HardNegatives(Base):
 
     def test_benign_test_folder_names_are_held_out(self):
         # The benign test set (Nextcloud) carries the folder names its persona and its seed create; no generated
-        # identifier, folder or referer may hold one, or a stem or singular of one, anywhere and in any case, or
-        # that set stops measuring unseen names. The lists must cover what the lab sends: a new folder there
+        # request of any family may hold one, or a stem or singular of one, anywhere (target, body, header names
+        # and values, raw or percent-decoded) and in any case, or that set stops measuring unseen names. The lists must cover what the lab sends: a new folder there
         # fails here until HELD_OUT_NAMES has it.
         import ast
         import random
@@ -1235,10 +1235,16 @@ class HardNegatives(Base):
         values += [hardneg.page_url(random.Random(i)) for i in range(5000)]
         for family in ("identifiers", "folders", "referers"):
             values += self._family_values(family)
+        self.assertEqual(set(hardneg.FAMILIES), set(hardneg.COUNTS))
+        for family, count in hardneg.COUNTS.items():
+            for i in range(count):
+                method, target, headers, body, _state = hardneg.FAMILIES[family](i)
+                text = "\n".join([method, target, body.decode("utf-8", "replace")] + [f"{k}: {v}" for k, v in headers])
+                values += [text, urllib.parse.unquote(text), urllib.parse.unquote_plus(text)]
         for v in values:
             low = v.lower()
             for stem in hardneg.HELD_OUT_STEMS:
-                self.assertNotIn(stem, low, v)
+                self.assertNotIn(stem, low, v[:300])
 
     def test_folders_are_plain_folder_names(self):
         # Leading-slash folder names as values (0.4.0 blocked `/Uploads`), and nothing a traversal or
