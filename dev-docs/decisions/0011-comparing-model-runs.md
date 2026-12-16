@@ -61,9 +61,9 @@ Words used here:
    - **Basis:** whatever the merged evaluator defines at the time of the
      comparison, named by its report version: the commit recorded in the
      evaluate stage's `stage.json`, from a clean tree (the report has no
-     version field of its own). It is applied on the gate basis with every lab-host `Referer` and
-     `Origin` ignored (until #135). The "without browser-header probes"
-     basis is reported beside it. Both arms are evaluated with the same
+     version field of its own). It is applied on the gate basis with
+     every lab-host `Referer` and `Origin` ignored (until #135). The
+     "without browser-header probes" basis is reported beside it. Both arms are evaluated with the same
      evaluator; a run evaluated earlier is evaluated again. The rule does
      not depend on any one change to the evaluator.
    - Detection at each run's own calibrated threshold is not a
