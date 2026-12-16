@@ -82,9 +82,13 @@ Words used here:
      mean of those per-seed differences.
    - **Unmatched points:** if any run of either arm is unmatched at any
      primary point, the comparison is **not comparable**. The point is not
-     dropped and no value is imputed. The report says which run and point,
-     and the comparison is repeated once the cause (often a calibration or
-     tie problem of one seed) is understood.
+     dropped and no value is imputed. The report says which run and point.
+     - The usual cause is a score tie in one seed, which makes the
+       achieved FPR jump past the target. That seed is repeated once in
+       both arms with a new seed.
+     - If ties persist after that repeat, the arm is judged on its
+       comparable seeds only, paired as in rule 3. At least 4 comparable
+       seeds are required; with fewer, the arm stays not comparable.
    - **Secondary:** 4.27%, 5.82% and 0.10% are reported, not used for the
      decision. At 0.10% the FPR rests on 8 to 17 benign requests.
    - **Exception:** a fix shown by a probe, canary or contract check (the
