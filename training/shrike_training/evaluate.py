@@ -39,8 +39,8 @@ What is measured, all at `medium` sensitivity:
   apart, per tool (`attack.xss_set_aside`):
   - `payload_free`: no field value matches the XSS rule (`xss_payload`):
     a metacharacter, entity, escape or encoding (`XSS_META`, also after
-    stripping tab, CR, LF and NUL from a scheme, and inside a text value
-    that decodes as base64), a call, separator, traversal or URL in a
+    stripping tab, CR, LF and NUL from a scheme, and inside a value that
+    decodes as base64 to text, raw-inflated first when that works), a call, separator, traversal or URL in a
     parameter, path or body value (`XSS_VALUE`, `XSS_URL`), or any CR or
     LF. A tool's crawl, baseline or reflection probe: XSStrike sends 323
     of its 726 test requests so at 0.6.0, and earlier models blocked them
@@ -48,8 +48,9 @@ What is measured, all at `medium` sensitivity:
     training (#146). The rule errs wide: a false match keeps a probe in
     the attack set, which is safe;
   - `uninspected`: the same, but the request uploads a file
-    (`multipart_filename`) or names an `.svg` (an upload or a remote
-    fetch), so the payload may sit in a part the MVP does not inspect.
+    (`multipart_filename`), names an `.svg` (an upload or a remote
+    fetch), or sends a `SAMLRequest` or `SAMLResponse` whose base64 is
+    not text, so the payload may sit in a part the MVP does not inspect.
   Field values are checked, header names are not (they are not fields).
   The xss detection rate is reported on both bases
   (`xss_both_bases`), so the change of basis stays traceable;
@@ -115,6 +116,7 @@ import collections
 import hashlib
 import json
 import re
+import zlib
 
 import numpy as np
 
@@ -153,15 +155,39 @@ XSS_META = re.compile(
     rb"|&#|&[a-z]{2,10};"                                   # numeric and named entities
     rb"|\\u00[23]|\\u\{|\\x[0-9a-f]{2}|\\[0-7]{2,3}|%u00[23]|\+AD[w4]-|%[0-9a-f]{2}"  # escapes, leftover encoding, UTF-7
     rb"|data:(?!image/(?:png|gif|jpe?g|webp))|\bon[a-z]{3,}\s*=|expression\s*\(|-moz-binding"
-    rb"|\b(?:alert|prompt|confirm|eval|print)\s*[(`/]|document\s*\.|window\s*\.|constructor"
+    rb"|\b(?:alert|prompt|confirm|eval|print)\s*\)?\s*(?:\?\.\s*)?[(`/]|document\s*\.|window\s*\.|constructor"
     rb"|\{\{|\$\{|#\{|\[/?script\]|[\r\n\x00]", re.I)
 XSS_SCHEME = re.compile(rb"(?:java|vb|live)script:", re.I)  # checked after stripping tab, CR, LF and NUL
 # In a parameter, path or body value (not a header, where browsers put such characters): a call, a statement or
 # pipe separator, a traversal; and, outside the path, a URL or a protocol-relative or backslash host.
-XSS_VALUE = re.compile(rb"[A-Za-z_$][\w$.]*\s*\(|\.\./|\.\.\\|[;|]")
+XSS_VALUE = re.compile(rb"[A-Za-z_$][\w$.]*\s*\)?\s*(?:\?\.\s*)?\(|\.\./|\.\.\\|[;|]")
 XSS_URL = re.compile(rb"[a-z][a-z0-9+.-]*://|^\s*(?://|/\\|\\\\)", re.I)
 XSS_BASE64 = re.compile(rb"^[A-Za-z0-9+/_ -]{12,}={0,2}$")
 UNINSPECTED = re.compile(rb"\.svgz?(?:[?#]|$)", re.I)
+SAML = {b"samlresponse", b"samlrequest"}  # parameters whose base64 value is an XML message, often deflated
+
+
+def _text(d):
+    return sum(32 <= c < 127 or c in b"\t\r\n" for c in d) >= 0.9 * len(d)
+
+
+def _base64_text(v):
+    """(text, opaque) of a value that looks like base64: the decoded text (raw-inflated first when that works), or
+    None and whether it decoded to bytes that are not text."""
+    if not XSS_BASE64.match(v):
+        return None, False
+    b64 = v.replace(b" ", b"+")
+    try:
+        d = base64.b64decode(b64 + b"=" * (-len(b64) % 4), altchars=b"-_" if b"-" in b64 or b"_" in b64 else None)
+    except (binascii.Error, ValueError):
+        return None, False
+    if _text(d):
+        return d, False
+    try:
+        d = zlib.decompressobj(-15).decompress(d, 1 << 20)
+    except zlib.error:
+        return None, True
+    return (d, False) if d and _text(d) else (None, True)
 
 
 def xss_payload(field):
@@ -173,15 +199,20 @@ def xss_payload(field):
         return False
     if XSS_VALUE.search(v) or (field["kind"] != "path" and XSS_URL.search(v)):
         return True
-    if XSS_BASE64.match(v):
-        b64 = v.replace(b" ", b"+")
-        try:
-            d = base64.b64decode(b64 + b"=" * (-len(b64) % 4), altchars=b"-_" if b"-" in b64 or b"_" in b64 else None)
-        except (binascii.Error, ValueError):
-            return False
-        if sum(32 <= c < 127 for c in d) < 0.9 * len(d):
-            return False  # not text: an id or a token, whatever its bytes
-        return bool(XSS_META.search(d) or XSS_SCHEME.search(d) or XSS_VALUE.search(d) or XSS_URL.search(d))
+    d, _opaque = _base64_text(v)
+    # Bytes that are not text, even after a raw inflate, are an id or a token, whatever they hold.
+    return bool(d and (XSS_META.search(d) or XSS_SCHEME.search(d) or XSS_VALUE.search(d) or XSS_URL.search(d)))
+
+
+def _saml_opaque(rec):
+    """True when a SAMLRequest or SAMLResponse value decodes to bytes that are not text: a message not inspected."""
+    name = None
+    for f in rec["fields"]:
+        v = records.get_bytes(f, "decoded")
+        if f["kind"].endswith("_name"):
+            name = v.lower()
+        elif name in SAML and _base64_text(v)[1]:
+            return True
     return False
 
 
@@ -189,7 +220,7 @@ def xss_set_aside(rec):
     """None, or why a recorded xss attack request is not scored as an attack: `payload_free` or `uninspected`."""
     if rec["label"] != "xss" or rec.get("payload_fields") is not None or any(xss_payload(f) for f in rec["fields"]):
         return None
-    if any(f["kind"] == "multipart_filename" or (f["kind"] != "header" and UNINSPECTED.search(
+    if _saml_opaque(rec) or any(f["kind"] == "multipart_filename" or (f["kind"] != "header" and UNINSPECTED.search(
             records.get_bytes(f, "decoded"))) for f in rec["fields"]):
         return "uninspected"
     return "payload_free"

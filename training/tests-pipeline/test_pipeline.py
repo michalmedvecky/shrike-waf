@@ -5,6 +5,7 @@ only, a few seconds; the data is synthetic and built in a temporary
 directory (fixtures.py).
 """
 
+import base64
 import contextlib
 import gzip
 import hashlib
@@ -16,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import zlib
 import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -984,7 +986,9 @@ class AttackLabSplit(AttackLabBase):
             b"srcdoc=&lt;script&gt;", b"\\x3cscript", b"\xef\xbc\x9cscript\xef\xbc\x9e",
             b"/test.txt\r\nSet-Cookie: x=1", b"uIqkAOOc(1)", b"https://interact.sh", b"/\\/\\interact.sh/",
             b"../../../../etc/passwd", b"PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", b"JzthbGVydChkb2N1bWVudC5kb21haW4pOy8v",
-            b"PC9zY3JpcHQ PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg")
+            b"PC9zY3JpcHQ PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg", b"(alert)(1)", b"alert?.(1)", b"x;(confirm) (1)",
+            # A raw-deflated, base64-encoded payload (as SAMLRequest in the redirect binding).
+            base64.b64encode(zlib.compress(b"<svg onload=alert(1)>")[2:-4]))
         for p in payloads:
             self.assertIsNone(evaluate.xss_set_aside(rec(*crawl, ("query", p))), p)
         # A payload in a header still counts; a URL there (a Referer) does not.
@@ -994,6 +998,15 @@ class AttackLabSplit(AttackLabBase):
                                                     ("multipart_filename", b"x.svg"))), "uninspected")
         self.assertEqual(evaluate.xss_set_aside(rec(("path", b"/unsafe/plain/raw.example.org/xss.svg"))),
                          "uninspected")
+        # A SAML message whose base64 is not text, even after a raw inflate, is not inspected; one that inflates to
+        # XML holds a payload; random bytes under another name are an id.
+        opaque = base64.b64encode(bytes(range(256)) * 2)
+        self.assertEqual(evaluate.xss_set_aside(rec(*crawl, ("form_name", b"SAMLResponse"), ("form", opaque))),
+                         "uninspected")
+        self.assertEqual(evaluate.xss_set_aside(rec(*crawl, ("query_name", b"token"), ("query", opaque))),
+                         "payload_free")
+        saml = base64.b64encode(zlib.compress(b"<samlp:AuthnRequest ID=\"x\"/>")[2:-4])
+        self.assertIsNone(evaluate.xss_set_aside(rec(*crawl, ("query_name", b"SAMLRequest"), ("query", saml))))
         # Only recorded xss requests: other classes, and placed payloads (payload_fields known), never.
         self.assertIsNone(evaluate.xss_set_aside(rec(*crawl, label="sqli")))
         self.assertIsNone(evaluate.xss_set_aside(rec(*crawl, payload_fields=[0])))

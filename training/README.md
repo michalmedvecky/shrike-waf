@@ -676,7 +676,8 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   any of these) are a tool's crawl, baseline or reflection probes; they
   are left out of detection too and scored on their own, per tool and per
   reason (`xss_set_aside`: `payload_free`, or `uninspected` when the
-  request uploads a file or names an `.svg`), and xss detection is given
+  request uploads a file, names an `.svg`, or sends a SAML message
+  whose base64 is not text), and xss detection is given
   with and without them (`xss_both_bases`, issue #153). The rule errs
   wide and reads the request, never a
   score. The false positive rate is also
