@@ -50,15 +50,22 @@ Words used here:
      existing runs and needs no new seeds.
 2. **Matched FPR.** Arms are compared at matched benign false positive
    rates on the test split (Table B of the model reports).
-   - **Fixed points:** 3.10%, 3.38%, 4.27% and 5.82%, about 1%, and about
-     0.09%. They were past models' operating points and are fixed from now
-     on, so later reports stay comparable.
-   - **Matched** means the highest achieved FPR at or below the target. An
-     arm that cannot reach a target within 0.5 pp counts as unmatched at
-     that point.
-   - **Basis:** the gate basis with every lab-host `Referer` and `Origin`
-     ignored (until #135), with the "without browser-header probes" basis
-     reported beside it.
+   - **Fixed points:** exactly 3.10%, 3.38% and 1.00% (primary), and
+     4.27%, 5.82% and 0.10% (secondary). Most were past models' operating
+     points. They are fixed from now on, so later reports stay comparable.
+   - **Matched:** a run's value at a point is its detection at the
+     threshold that gives the highest achieved FPR at or below the target.
+     The point is unmatched for that run if the achieved FPR is below 80%
+     of the target (2.48% for 3.10%, 0.80% for 1.00%). The tolerance is
+     relative, so it means the same at the low points as at the high ones.
+   - **Basis:** whatever the merged evaluator defines at the time of the
+     comparison, named by its report version: the commit recorded in the
+     evaluate stage's `stage.json`, from a clean tree (the report has no
+     version field of its own). It is applied on the gate basis with every lab-host `Referer` and
+     `Origin` ignored (until #135). The "without browser-header probes"
+     basis is reported beside it. Both arms are evaluated with the same
+     evaluator; a run evaluated earlier is evaluated again. The rule does
+     not depend on any one change to the evaluator.
    - Detection at each run's own calibrated threshold is not a
      comparison: that threshold moves with the seed.
 3. **Pairing.** Arms are paired by seed. The report gives each arm's mean
@@ -68,17 +75,25 @@ Words used here:
    released only if it **improves** on the current release's arm by at
    least 3.0 pp on the primary metric, measured as in rules 1 to 3 with at
    least 4 seeds per arm.
-   - **Primary metric:** the mean, over the fixed points 3.10%, 3.38% and
-     about 1%, of the mean per-seed paired difference, on the basis of
-     rule 2.
-   - **Secondary:** 4.27%, 5.82% and about 0.09% are reported, not used for
-     the decision. At about 0.09% the FPR rests on 8 to 15 benign
-     requests.
+   - **Primary metric:** computed per seed, then across seeds. For each
+     seed, the run's primary value is the mean of its detection at 3.10%,
+     3.38% and 1.00% (rule 2). The arm difference for that seed is the
+     candidate's value minus the release's. The primary metric is the
+     mean of those per-seed differences.
+   - **Unmatched points:** if any run of either arm is unmatched at any
+     primary point, the comparison is **not comparable**. The point is not
+     dropped and no value is imputed. The report says which run and point,
+     and the comparison is repeated once the cause (often a calibration or
+     tie problem of one seed) is understood.
+   - **Secondary:** 4.27%, 5.82% and 0.10% are reported, not used for the
+     decision. At 0.10% the FPR rests on 8 to 17 benign requests.
    - **Exception:** a fix shown by a probe, canary or contract check (the
      traversal or Referer probes, the benign canaries, a C6 check) may be
      released without the 3.0 pp improvement. It counts only if the fix
      holds in every seed of the arm, against the current release's seeds,
-     and the primary metric does not drop by more than 1 pp.
+     and the primary metric does not drop by more than 1 pp. That bound is
+     a point estimate on a metric whose standard error is itself about
+     1 pp with 4 seeds, so it stops clear regressions, not small ones.
 5. **Spec 11.3 is unchanged.** Rule 4 is an extra condition on top of every
    11.3 gate and never replaces one. A model that fails 11.3 is not
    shipped as passing, whatever Table B shows (spec 14 covers shipping in
