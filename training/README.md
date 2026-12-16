@@ -567,7 +567,14 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   - **Reproducibility:** one seed (`train.SEED`), recorded as `seed` in
     the train report. `train --seed N` (or `make model TRAIN_ARGS="--seed
     N"`) trains with another seed, for experiments only, such as measuring
-    how much two runs differ by seed alone; releases use the default. On CPU
+    how much two runs differ by seed alone; releases use the default.
+    `train --weights` chooses the exported weights: `last` (the default,
+    the last epoch's), `best-val` (the epoch with the lowest validation
+    loss) or `average-N` (the mean of the last N epochs' parameters, with
+    batch normalisation re-estimated on training windows). The report's
+    `exported` records the choice, the epochs used and, for the
+    non-default ones, the validation figures of the exported weights. The
+    non-default values are experiments until evaluated (#151). On CPU
     `torch.use_deterministic_algorithms(True)` makes two runs give the same
     weights (a test checks it). On a GPU some kernels are not
     bit-reproducible, which is why C6 promises identical bytes only from

@@ -118,15 +118,39 @@ def _class_probabilities(labels, benign_share):
     return p / p.sum(), {c: float(share[i]) for i, c in enumerate(data.CLASSES)}
 
 
-def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print, seed=None):
-    """seed: None for SEED, the default every release uses; another value only for experiments (noise floor)."""
+WEIGHTS = "last"  # the exported weights: the last epoch's, as every release so far
+BN_BATCHES = 100  # batches of training windows that re-estimate batch normalisation after averaging
+
+
+def parse_weights(text):
+    """`last`, `best-val` or `average-N` (N >= 2): which weights the stage exports. Returns (mode, N)."""
+    if text in ("last", "best-val"):
+        return text, None
+    if text.startswith("average-") and text[8:].isdigit() and int(text[8:]) >= 2:
+        return "average", int(text[8:])
+    raise ValueError(f"weights must be last, best-val or average-N with N >= 2, not {text!r}")
+
+
+def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print, seed=None,
+        weights=None):
+    """seed: None for SEED, the default every release uses; another value only for experiments (noise floor).
+
+    weights: None for WEIGHTS (`last`). `best-val` exports the epoch with the lowest validation loss;
+    `average-N` the mean of the last N epochs' weights, with batch normalisation re-estimated on training
+    windows. Both are experiments until evaluated (issue #151).
+    """
     import torch
+
+    weights = WEIGHTS if weights is None else weights
+    mode, n_avg = parse_weights(weights)
 
     aug = read_stage(work, "augment", manifest)
     sp = read_stage(work, "split", manifest)
     width = data.sequence_length(aug)
     hp = dict(DEFAULTS)
     hp.update({k: v for k, v in {"epochs": epochs, "batch_size": batch_size, "lr": lr}.items() if v is not None})
+    if mode == "average" and n_avg > hp["epochs"]:
+        raise ValueError(f"average-{n_avg} needs at least {n_avg} epochs, not {hp['epochs']}")
 
     t0 = time.monotonic()
     table, labels, train_rep, bags = data.load(work / "augment" / "train.jsonl.gz", width, manifest, bags=True)
@@ -179,6 +203,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
 
     out = fresh_dir(work, "train")
     log_lines = []
+    best = avg = None  # (validation loss, epoch, state) for best-val; summed parameters for average-N
     t1 = time.monotonic()
     for epoch in range(hp["epochs"]):
         net.train()
@@ -219,8 +244,28 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         if vbag is not None:
             entry["val_attack_requests_at_0.5"] = _validate_bags(net, vbag, torch)
         log_lines.append(entry)
+        if mode == "best-val" and (best is None or entry.get("val_loss", float("inf")) < best[0]):
+            best = (entry.get("val_loss", float("inf")), epoch + 1,
+                    {k: v.detach().clone() for k, v in net.state_dict().items()})
+        if mode == "average" and epoch >= hp["epochs"] - n_avg:
+            state = {k: v.detach().double() for k, v in net.state_dict().items() if _averaged(k)}
+            avg = state if avg is None else {k: avg[k] + state[k] for k in avg}
         log(f"train: epoch {entry['epoch']}/{hp['epochs']} loss {entry['loss']:.4f} "
             f"val_loss {entry.get('val_loss', float('nan')):.4f}")
+    selected = {"weights": weights, "epochs": [hp["epochs"]]}
+    if mode == "best-val":
+        net.load_state_dict(best[2])
+        selected["epochs"] = [best[1]]
+    elif mode == "average":
+        current = net.state_dict()
+        net.load_state_dict({k: (avg[k] / n_avg).to(current[k].dtype) if k in avg else current[k] for k in current})
+        _reestimate_bn(net, x_all, bx_all if bags else None, b_idx if bags else None, b_mask if bags else None,
+                       np.random.default_rng([seed, 2]), probs, bag_probs if bags else None, hp, steps, torch)
+        selected["epochs"] = list(range(hp["epochs"] - n_avg + 1, hp["epochs"] + 1))
+    if mode != "last":
+        selected["validation"] = _validate(net, vx, vy, loss_fn, torch)
+        if vbag is not None:
+            selected["validation"]["val_attack_requests_at_0.5"] = _validate_bags(net, vbag, torch)
     train_seconds = time.monotonic() - t1
 
     net.eval()
@@ -252,6 +297,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         "train_data": train_rep,
         "validation_data": val_rep,
         "final": log_lines[-1],
+        "exported": selected,
         "device": device,
         "device_name": torch.cuda.get_device_name(dev) if dev.type == "cuda" else platform.processor() or platform.machine(),
         "versions": {"torch": torch.__version__, "numpy": np.__version__, "python": platform.python_version()},
@@ -262,6 +308,37 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
               "split/stage.json": sha256_file(work / "split" / "stage.json")}
     write_stage(work, "train", manifest, inputs, report)
     return report
+
+
+def _averaged(key):
+    """State entries that average-N averages: the parameters; batch normalisation statistics are re-estimated."""
+    return not key.endswith(("running_mean", "running_var", "num_batches_tracked"))
+
+
+def _reestimate_bn(net, x_all, bx_all, b_idx, b_mask, rng, probs, bag_probs, hp, steps, torch):
+    """Batch normalisation statistics of averaged weights, from BN_BATCHES training batches shaped as in training
+    (windows plus bag candidates), with a cumulative average. Its own generator, so the training draws are unchanged."""
+    bns = [m for m in net.modules() if isinstance(m, torch.nn.modules.batchnorm._BatchNorm)]
+    saved = [m.momentum for m in bns]
+    for m in bns:
+        m.reset_running_stats()
+        m.momentum = None
+    net.train()
+    with torch.no_grad():
+        for _ in range(min(BN_BATCHES, steps)):
+            idx = torch.from_numpy(rng.choice(len(probs), size=hp["batch_size"], replace=True, p=probs)).to(x_all.device)
+            x = x_all[idx]
+            if bx_all is not None:
+                bsel = torch.from_numpy(rng.choice(len(bag_probs), size=hp["bag_batch"], replace=True,
+                                                   p=bag_probs)).to(x_all.device)
+                m = b_mask[bsel]
+                width_b = int(m.sum(dim=1).max())
+                m = m[:, :width_b]
+                x = torch.cat([x, bx_all[b_idx[bsel][:, :width_b][m]]])
+            net.logits(x)
+    for m, mom in zip(bns, saved):
+        m.momentum = mom
+    net.eval()
 
 
 def _validate(net, vx, vy, loss_fn, torch):

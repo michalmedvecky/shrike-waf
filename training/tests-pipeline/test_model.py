@@ -574,6 +574,46 @@ class TinyBags(unittest.TestCase):
         b = dict(np.load(other / "train" / "weights.npz"))
         self.assertTrue(any((a[k] != b[k]).any() for k in a))  # another seed, other weights
 
+    def test_weights_last_best_val_and_average(self):
+        import numpy as np
+
+        got, reps, logs = {}, {}, {}
+        for weights in (None, "best-val", "average-2"):
+            other = self.tmp / f"weights-{weights}"
+            shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify"))
+            args = ["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs", "2",
+                    "--device", "cpu"] + (["--weights", weights] if weights else [])
+            self.assertEqual(cli.main(args), 0)
+            reps[weights] = json.loads((other / "train" / "stage.json").read_text())["report"]
+            logs[weights] = [json.loads(x) for x in (other / "train" / "log.jsonl").read_text().splitlines()]
+            got[weights] = dict(np.load(other / "train" / "weights.npz"))
+            for k, v in got[weights].items():
+                self.assertTrue(np.isfinite(v).all(), (weights, k))
+        self.assertEqual(reps[None]["exported"], {"weights": "last", "epochs": [2]})  # the default, unchanged
+        # The same seed on CPU: the same training run, only the exported weights differ.
+        def strip(log):
+            return [{k: v for k, v in e.items() if k != "seconds"} for e in log]
+        self.assertEqual(strip(logs["best-val"]), strip(logs[None]))
+        self.assertEqual(strip(logs["average-2"]), strip(logs[None]))
+        best = min(logs["best-val"], key=lambda e: e["val_loss"])
+        rep = reps["best-val"]["exported"]
+        self.assertEqual(rep["epochs"], [best["epoch"]])
+        self.assertAlmostEqual(rep["validation"]["val_loss"], best["val_loss"], places=5)
+        if best["epoch"] == 2:
+            for k in got[None]:
+                self.assertTrue((got["best-val"][k] == got[None][k]).all(), k)
+        rep = reps["average-2"]["exported"]
+        self.assertEqual(rep["epochs"], [1, 2])
+        self.assertIn("val_loss", rep["validation"])
+        self.assertTrue(any((got["average-2"][k] != got[None][k]).any() for k in got[None]))
+
+    def test_weights_option_is_checked(self):
+        for bad in ("average-1", "average-x", "first"):
+            with self.assertRaises(ValueError):
+                train.parse_weights(bad)
+        self.assertEqual(train.parse_weights("average-5"), ("average", 5))
+        self.assertEqual(train.WEIGHTS, "last")
+
 
 def _diagnose():
     """training/scripts/diagnose.py as a module."""

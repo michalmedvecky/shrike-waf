@@ -73,6 +73,8 @@ def _parser():
     c.add_argument("--device", default="auto", help="auto (CUDA if available, else CPU), cpu or cuda")
     c.add_argument("--seed", type=int, help="training seed, for experiments only (default train.SEED, recorded "
                                             "in stage.json)")
+    c.add_argument("--weights", help="exported weights: last (default), best-val (lowest validation loss) or "
+                                     "average-N (mean of the last N epochs); for experiments until evaluated")
     cmd("export", "ONNX export, int8 quantisation and its check, golden vectors")
     cmd("verify-vectors", "run the golden check of the exported model on this machine (C6, both architectures)")
     for name, help in (("calibrate", "fit the six thresholds on benign validation requests through the engine"),
@@ -114,7 +116,8 @@ def main(argv=None):
             from . import train
 
             rep = train.run(manifest, work, args.epochs, getattr(args, "batch_size", None), getattr(args, "lr", None),
-                            args.device, seed=getattr(args, "seed", None))
+                            args.device, seed=getattr(args, "seed", None),
+                            weights=getattr(args, "weights", None))
             _summary("train", {"parameters": rep["parameters"], "device": rep["device"],
                                "seconds": rep["seconds"]["train"], "final": rep["final"]})
         if args.command in ("export", "model"):
