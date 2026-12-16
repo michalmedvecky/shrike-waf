@@ -108,7 +108,7 @@ from . import records
 
 GENERATOR_VERSION = 5
 SEED = 20261211
-COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000}
+COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 0}  # experiment #139 variant B
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
