@@ -16,9 +16,11 @@ how far that can mislead:
   ranges from 0.5% to 5.6% between seeds of the same commit.
 - Small classes swing more. cmdi at 3.1% FPR ranges from 23% to 65%.
 
-The spread includes GPU nondeterminism: the same seed does not give the
-same weights twice on the GPU, so this spread is what any retrain shows.
-The 1.7 pp gap between the 0.5.0 and 0.6.0 releases was inside it.
+The spread is the seed's alone. On the training host, a GPU run with
+the same seed and the same data reproduces the training log exactly
+(#151). So a retrain with the release seed cannot show this spread, and
+only other seeds reveal it. The 1.7 pp gap between the 0.5.0 and 0.6.0
+releases was inside it.
 
 ## Decision
 
