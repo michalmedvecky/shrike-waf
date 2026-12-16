@@ -597,6 +597,9 @@ def referers(i):
                ("Referer", page_url(rng, host if rng.random() < 0.5 else None))]
     if rng.random() < 0.5:
         headers.append(("Origin", f"{rng.choice(('https', 'http'))}://{host}"))
+    # Experiment #139 variant A: the family without its URL-valued Referer and Origin headers (the draws above
+    # are kept, so every other value is unchanged).
+    headers = [h for h in headers if h[0] not in ("Referer", "Origin")]
     path = rng.choice(("/api/v1/stats", "/comments", "/track", "/cart/add", "/newsletter", "/feedback", "/search",
                        "/login"))
     if rng.random() < 0.6:
