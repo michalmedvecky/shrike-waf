@@ -871,14 +871,16 @@ def markdown(r):
             src = ", ".join(f"{k} {v}" for k, v in sorted(u["per_source"].items()))
             lines += ["", f"Left out: {u['requests']:,} attack requests with no prefilter-flagged field "
                       f"(issue #110), per source: {src}; per tool: {per}."]
-        why = {"payload_free": "payload-free (no field value holds anything an XSS payload needs)",
-               "uninspected": "with no payload in an inspected field (a file upload or an `.svg`)"}
+        why = {"payload_free": "payload-free xss requests (issue #153: no field value holds anything an XSS payload "
+                               "needs)",
+               "uninspected": "xss requests with no payload in an inspected field (issue #153: a file upload or an "
+                              "`.svg`, a part the MVP does not inspect)"}
         for reason, f in (d.get("xss_set_aside") or d.get("xss_set_aside_requests") or {}).items():
             if not f["requests"]:
                 continue
             per = ", ".join(f"{k} {v['requests']} ({v['blocked']} blocked, {v['detected']} detected)"
                             if isinstance(v, dict) else f"{k} {v}" for k, v in f["per_tool"].items())
-            lines += ["", f"Left out: {f['requests']:,} xss requests {why[reason]} (issue #153), per tool: {per}."]
+            lines += ["", f"Left out: {f['requests']:,} {why[reason]}, per tool: {per}."]
         both = d.get("xss_both_bases")
         if both:
             o, i = both["set_aside_out"], both["set_aside_in"]
