@@ -33,6 +33,17 @@ What is measured, all at `medium` sensitivity:
   is neither benign nor attack. It is left out of detection and reported
   as a count of its own, per source and per tool
   (`unflagged_requests`);
+- **payload-free xss requests** (issue #153): a recorded attack request
+  labelled `xss` none of whose field values (every kind, headers
+  included) holds an XSS metacharacter or keyword (`XSS_META`: `<`, `>`,
+  quotes, a backtick, `javascript:`, an `on...=` handler, their percent
+  or entity forms) is a tool's crawl, baseline or reflection probe, not
+  an attack. XSStrike sends hundreds (325 of its 726 test requests at
+  0.6.0); earlier models blocked them only on the browser `Accept` string
+  that only XSStrike sends in training (#146). The rule reads the
+  request, never a score. They are left out of detection and scored on
+  their own, per tool (`attack.payload_free_xss`), like the nikto
+  probe set of the model reports;
 - **header values training never saw** (a shortcut report, not a gate):
   a recorded attack request whose flagged header (`Referer`, `Origin`,
   ...) holds a value that no train or validation request holds is
@@ -124,12 +135,28 @@ class Set:
         self.tool.append(tool)
 
 
-def _attack_sets(raw, path, name, report):
-    """(requests set, cleared count, attack fields) of the attack records of a split file."""
+# What an XSS payload needs at least one of, in raw, percent-encoded or entity form (issue #153).
+XSS_META = re.compile(rb"[<>\"'`]|javascript:|vbscript:|data:text/html|\bon[a-z]{3,}\s*=|&#|\\u00[23]|%3[ce]|%2[27]",
+                      re.I)
+
+
+def payload_free_xss(rec):
+    """True for a recorded xss attack request whose field values carry nothing an XSS payload needs (issue #153)."""
+    return (rec["label"] == "xss" and rec.get("payload_fields") is None
+            and not any(XSS_META.search(records.get_bytes(f, "decoded")) for f in rec["fields"]))
+
+
+def _attack_sets(raw, path, name, report, payload_free=None):
+    """(requests set, cleared count, attack fields) of the attack records of a split file.
+
+    Payload-free xss requests are counted in report and added to the Set payload_free when one is given.
+    """
     s = Set(name)
     cleared = fields = 0
     unflagged = {"requests": 0, "per_source": {}, "per_tool": {}}
     report["unflagged_requests"] = unflagged
+    free = {"requests": 0, "per_tool": {}}
+    report["payload_free_xss_requests"] = free
     for rec in records.read_jsonl_gz(path):
         if rec["label"] == "benign":
             continue
@@ -139,6 +166,14 @@ def _attack_sets(raw, path, name, report):
             unflagged["requests"] += 1
             unflagged["per_source"][rec["source"]] = unflagged["per_source"].get(rec["source"], 0) + 1
             unflagged["per_tool"][tool] = unflagged["per_tool"].get(tool, 0) + 1
+            continue
+        if payload_free_xss(rec):
+            # Not an attack (issue #153): counted, and scored apart when asked.
+            tool = split.tool_of(rec) or "(none)"
+            free["requests"] += 1
+            free["per_tool"][tool] = free["per_tool"].get(tool, 0) + 1
+            if payload_free is not None:
+                payload_free.add(raw.request(rec), rec["label"], "recorded", tool)
             continue
         if rec.get("payload_fields") is None:
             # Which field holds the attack is unknown: not part of the prefilter count.
@@ -215,7 +250,8 @@ def _unseen_header_sets(raw, path, seen, manifest):
     s, w = Set("attack-test-unseen-headers"), Set("attack-test-without-unseen-headers")
     plain_only, per_header, per_value, kept = [], collections.Counter(), collections.Counter(), 0
     for rec in records.read_jsonl_gz(path):
-        if rec["label"] == "benign" or split.unflagged(rec) or rec.get("payload_fields") is not None:
+        if rec["label"] == "benign" or split.unflagged(rec) or rec.get("payload_fields") is not None \
+                or payload_free_xss(rec):
             continue
         names, unseen = unseen_header_names(rec, seen)
         kept += any(n in BODY_HEADERS for n, _v in unseen)
@@ -331,6 +367,19 @@ def _accept_values(cand, workers, log, t, margin):
                                   key=lambda v: (-values[v]["score"], v))}
 
 
+def _payload_free_report(s, block, detect):
+    """Payload-free xss requests (issue #153): blocked and detected, in all and per tool. Never part of a gate."""
+    per = {}
+    for tool, b, d in zip(s.tool, block, detect):
+        x = per.setdefault(tool, {"requests": 0, "blocked": 0, "detected": 0})
+        x["requests"] += 1
+        x["blocked"] += int(b)
+        x["detected"] += int(d)
+    return {"rule": "label xss, recorded, no field value matches XSS_META", "requests": len(s.requests),
+            "blocked": int(sum(int(b) for b in block)), "detected": int(sum(int(d) for d in detect)),
+            "per_tool": dict(sorted(per.items()))}
+
+
 def _per_source(s, block, detect):
     """False positives at block and at detect, per benign test source."""
     src = np.array(s.group, dtype=object)
@@ -389,10 +438,13 @@ def run(manifest, work, workers=None, log=print):
 
     # Attack test requests, and the prefilter count.
     side = {}
-    attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", side)
+    free = Set("attack-test-payload-free-xss")
+    attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", side, free)
     a_block, a_detect = _score(cand, attacks, workers, log, t)
     rep["attack"] = _detection(attacks, a_block, a_detect)
     rep["attack"].update(side)
+    rep["attack"]["payload_free_xss"] = _payload_free_report(free, *(_score(cand, free, workers, log, t)
+                                                                     if free.requests else ([], [])))
     # Shortcut report: detection that rests on header values training never saw.
     seen = _seen_headers([work / "split" / "train.jsonl.gz", work / "split" / "validation.jsonl.gz"])
     s, w, plain_only, per_header, per_value, kept = _unseen_header_sets(
@@ -753,6 +805,12 @@ def markdown(r):
             src = ", ".join(f"{k} {v}" for k, v in sorted(u["per_source"].items()))
             lines += ["", f"Left out: {u['requests']:,} attack requests with no prefilter-flagged field "
                       f"(issue #110), per source: {src}; per tool: {per}."]
+        f = d.get("payload_free_xss") or d.get("payload_free_xss_requests")
+        if f and f["requests"]:
+            per = ", ".join(f"{k} {v['blocked']}/{v['requests']} blocked" if isinstance(v, dict) else f"{k} {v}"
+                            for k, v in f["per_tool"].items())
+            lines += ["", f"Left out: {f['requests']:,} payload-free xss requests (issue #153: no field value "
+                      f"holds an XSS metacharacter or keyword), per tool: {per}."]
         if d["per_class"]:
             lines += ["", "| Class | Requests | Detection at block |", "| --- | --- | --- |"]
             lines += [f"| {c} | {v['samples']} | {_fmt(v['rate'])} |" for c, v in d["per_class"].items()]

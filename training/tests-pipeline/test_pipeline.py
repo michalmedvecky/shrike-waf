@@ -935,6 +935,43 @@ class AttackLabSplit(AttackLabBase):
         self.assertEqual(attacks.label, ["sqli"])
         self.assertEqual(attacks.group, ["recorded"])
         self.assertEqual(attacks.tool, ["sqlmap"])
+        self.assertEqual(side["payload_free_xss_requests"], {"requests": 0, "per_tool": {}})
+        # Issue #153: the same request labelled xss, with no XSS metacharacter in any field, is payload-free:
+        # counted and set apart, not scored with the attacks. One `<` anywhere makes it an attack again.
+        for r in test:
+            if r["id"].endswith("sqlmap/s0"):
+                r["label"] = "xss"
+                r["fields"] = [records.put_bytes({k: v for k, v in f.items() if not k.startswith("decoded")},
+                                                 "decoded", b"Lookup DNS") for f in r["fields"]]
+        records.write_jsonl_gz(copy, test)
+        side, free = {}, evaluate.Set("payload-free")
+        attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side, free)
+        self.assertEqual(attacks.requests, [])
+        self.assertEqual(side["payload_free_xss_requests"], {"requests": 1, "per_tool": {"sqlmap": 1}})
+        self.assertEqual((free.label, free.tool), (["xss"], ["sqlmap"]))
+        for r in test:
+            if r["id"].endswith("sqlmap/s0"):
+                records.put_bytes(r["fields"][-1], "decoded", b"Lookup <DNS")
+        records.write_jsonl_gz(copy, test)
+        side = {}
+        attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side)
+        self.assertEqual((attacks.label, side["payload_free_xss_requests"]["requests"]), (["xss"], 0))
+
+    def test_payload_free_xss_rule(self):
+        def rec(*values, label="xss", payload_fields=None):
+            return {"label": label, "payload_fields": payload_fields,
+                    "fields": [records.put_bytes({"kind": "query"}, "decoded", v) for v in values]}
+        # XSStrike's crawl and reflection probes, and browser headers: no payload.
+        self.assertTrue(evaluate.payload_free_xss(rec(b"Lookup DNS", b"v3dm0s",
+                                                      b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                                      b"Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101")))
+        for payload in (b"<svg/onload=alert(1)>", b'" autofocus onfocus=alert(1) x="', b"javascript:alert(1)",
+                        b"%3Cscript%3E", b"&#60;script&#62;", b"'-alert(1)-'", b"`${alert(1)}`",
+                        b"x onmouseover = alert(1)", b"\\u003cimg src=x\\u003e"):
+            self.assertFalse(evaluate.payload_free_xss(rec(b"Lookup DNS", payload)), payload)
+        # Only recorded xss requests: other classes, and placed payloads (payload_fields known), never.
+        self.assertFalse(evaluate.payload_free_xss(rec(b"Lookup DNS", label="sqli")))
+        self.assertFalse(evaluate.payload_free_xss(rec(b"Lookup DNS", payload_fields=[0])))
 
     def test_unflagged_record_claims_no_key(self):
         # The unflagged crawl (attack-lab) is read before the baseline's
