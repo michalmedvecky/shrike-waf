@@ -17,7 +17,7 @@ use shrike_events::{
     StoreError, StoredEvent, time,
 };
 
-use crate::backend::{Backend, LabelChange, LabelWritten};
+use crate::backend::{Backend, LabelChange, LabelWritten, ValidationError, WriteError};
 use crate::handlers::{
     IfMatch, Query, Resp, Result, allow, blocking, if_match, invalid, is_name, read_json, response,
     with_etag, write_error, write_result,
@@ -449,7 +449,7 @@ fn label_blocking(
         return Err(precondition_failed(id));
     }
     let (outcome, derived) = if create {
-        derive(&stored)
+        derive(&stored)?
     } else {
         (Outcome::NotRequested, Vec::new())
     };
@@ -591,9 +591,17 @@ fn match_method(method: &[u8]) -> Option<&str> {
 /// derivable kind named by a finding (header names folded to lower case),
 /// scoped to the configs whose findings named it, on the event's method
 /// and exact decoded path.
-pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
+///
+/// An event whose only derivable findings name fields stored as a
+/// redaction placeholder (a withheld body, issue #166) is a `422`: no
+/// exception can name such a field, and the only scope left without a
+/// field, `skip_engine` on the path, is far broader than the operator
+/// asked for. The problem says what to write by hand instead.
+pub(crate) fn derive(stored: &StoredEvent) -> Result<(Outcome, Vec<Value>)> {
     let e = &stored.event;
     let mut fields: BTreeMap<(LocationKind, Vec<u8>), BTreeSet<String>> = BTreeMap::new();
+    // Placeholder-named fields of derivable kinds: the configs per kind.
+    let mut unnamed: BTreeMap<LocationKind, BTreeSet<String>> = BTreeMap::new();
     for d in &e.decisions {
         let Some(decision) = &d.decision else {
             continue;
@@ -601,6 +609,10 @@ pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
         for f in &decision.findings {
             let name = f.field.name();
             let kind = f.field.kind();
+            if f.class != Finding::BUDGET_CLASS && is_placeholder(name) && DERIVABLE.contains(&kind)
+            {
+                unnamed.entry(kind).or_default().insert(d.config.clone());
+            }
             if f.class == Finding::BUDGET_CLASS
                 || is_placeholder(name)
                 || unchecked(name)
@@ -619,11 +631,16 @@ pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
                 .insert(d.config.clone());
         }
     }
+    let path = matchable_path(&stored.decoded_path);
     if fields.is_empty() {
-        return (Outcome::NoFindings, Vec::new());
+        // An unmatchable path keeps `no_findings`: no exact path to offer.
+        return match path {
+            Some(path) if !unnamed.is_empty() => Err(names_not_stored(stored, &unnamed, path)),
+            _ => Ok((Outcome::NoFindings, Vec::new())),
+        };
     }
-    let Some(path) = matchable_path(&stored.decoded_path) else {
-        return (Outcome::PathNotMatchable, Vec::new());
+    let Some(path) = path else {
+        return Ok((Outcome::PathNotMatchable, Vec::new()));
     };
     let id = e.id.to_string();
     let lower = id.to_ascii_lowercase();
@@ -653,7 +670,67 @@ pub(crate) fn derive(stored: &StoredEvent) -> (Outcome, Vec<Value>) {
             }))
         })
         .collect();
-    (Outcome::Created, derived)
+    Ok((Outcome::Created, derived))
+}
+
+/// The `422` for an event whose findings name only fields stored as a
+/// redaction placeholder (issue #166). The first error says why and what
+/// to do; one more per field kind gives the exception to write by hand,
+/// which needs the field's real name.
+fn names_not_stored(
+    stored: &StoredEvent,
+    unnamed: &BTreeMap<LocationKind, BTreeSet<String>>,
+    path: &str,
+) -> Problem {
+    let e = &stored.event;
+    let id = e.id.to_string();
+    let lower = id.to_ascii_lowercase();
+    let method = match_method(&e.method);
+    let kinds: Vec<&str> = unnamed.keys().map(|k| k.as_str()).collect();
+    let mut errors = vec![ValidationError::new(
+        "/create_exception",
+        format!(
+            "no exception can be derived from event {id}: the flagged {kinds} fields' \
+             names are not stored (withheld body, or a name too long to check). Nothing \
+             was changed. Label it without one (shrikectl events label {id} legit \
+             --create-exception=false), then write each exception that follows to a \
+             file, replace <the field's name> with the field's real name, and run \
+             shrikectl apply -f FILE (or PUT /v1/exceptions/<name>).",
+            kinds = kinds.join(", "),
+        ),
+    )];
+    for (kind, configs) in unnamed {
+        let mut matches = json!({
+            "path": {"kind": "exact", "value": path},
+            "field": {"kind": kind.as_str(), "name": "<the field's name>"},
+        });
+        if let Some(m) = method {
+            matches["method"] = json!(m);
+        }
+        let name = if unnamed.len() == 1 {
+            format!("event-{lower}")
+        } else {
+            format!("event-{lower}-{}", kind.as_str().replace('_', "-"))
+        };
+        let example = json!({
+            "kind": "Exception",
+            "name": name,
+            "site": e.site,
+            "configs": configs,
+            "match": matches,
+            "action": "exclude_field",
+            "source_event": id,
+        });
+        errors.push(ValidationError::new(
+            "/create_exception",
+            format!(
+                "exception {name}: write it to a file, replace <the field's name> with the \
+                 field's real name, then shrikectl apply -f FILE (or PUT \
+                 /v1/exceptions/{name}): {example}"
+            ),
+        ));
+    }
+    write_error(WriteError::Invalid(errors))
 }
 
 #[cfg(test)]
@@ -760,7 +837,7 @@ mod tests {
             json!({"config": "ml-c", "engine": "ml", "mode": "detect", "phase": "log",
                    "duration_ms": 0.0, "failure_reason": "deadline", "decision": null}),
         ]);
-        let (outcome, derived) = derive(&stored(decisions.clone(), b"/search"));
+        let (outcome, derived) = derive(&stored(decisions.clone(), b"/search")).unwrap();
         assert_eq!(outcome, Outcome::Created);
         let hash = |n: &[u8]| -> String {
             Sha256::digest(n)[..4]
@@ -794,7 +871,7 @@ mod tests {
             "ml-a",
             json!([finding("multipart_filename", "f", "xss")])
         )]);
-        let (_, derived) = derive(&stored(d, b"/up"));
+        let (_, derived) = derive(&stored(d, b"/up")).unwrap();
         assert!(
             derived[0]["name"]
                 .as_str()
@@ -803,12 +880,12 @@ mod tests {
         );
         assert!(derived[0]["name"].as_str().unwrap().len() <= 63);
 
-        let (outcome, derived) = derive(&stored(decisions, b"/a/../search"));
+        let (outcome, derived) = derive(&stored(decisions, b"/a/../search")).unwrap();
         assert_eq!((outcome, derived.len()), (Outcome::PathNotMatchable, 0));
         let only_budget = json!([decision("ml-a", json!([finding("query", "q", "budget")]))]);
-        let (outcome, derived) = derive(&stored(only_budget, b"/search"));
+        let (outcome, derived) = derive(&stored(only_budget, b"/search")).unwrap();
         assert_eq!((outcome, derived.len()), (Outcome::NoFindings, 0));
-        let (outcome, _) = derive(&stored(json!([]), b"/a/../search"));
+        let (outcome, _) = derive(&stored(json!([]), b"/a/../search")).unwrap();
         assert_eq!(outcome, Outcome::NoFindings, "no findings comes first");
     }
 
@@ -817,7 +894,7 @@ mod tests {
         // `body_raw` is also where another media type, a broken body or the
         // overflow past the field limit goes: never excluded by a label.
         let only_raw = json!([decision("ml-a", json!([finding("body_raw", "", "sqli")]))]);
-        let (outcome, derived) = derive(&stored(only_raw, b"/search"));
+        let (outcome, derived) = derive(&stored(only_raw, b"/search")).unwrap();
         assert_eq!((outcome, derived.len()), (Outcome::NoFindings, 0));
         let mixed = json!([decision(
             "ml-a",
@@ -826,7 +903,7 @@ mod tests {
                 finding("cookie", "s", "xss")
             ])
         )]);
-        let (outcome, derived) = derive(&stored(mixed, b"/search"));
+        let (outcome, derived) = derive(&stored(mixed, b"/search")).unwrap();
         assert_eq!((outcome, derived.len()), (Outcome::Created, 1));
         assert_eq!(
             derived[0]["match"]["field"],
@@ -852,11 +929,113 @@ mod tests {
                 finding("query", &"m".repeat(1020), "sqli")
             ])
         )]);
-        let (outcome, derived) = derive(&stored(d, b"/search"));
+        let (outcome, derived) = derive(&stored(d, b"/search")).unwrap();
         assert_eq!((outcome, derived.len()), (Outcome::Created, 1));
         assert_eq!(derived[0]["match"]["field"]["kind"], "query");
         let only = json!([decision("ml-a", json!([finding("json", &cut, "sqli")]))]);
-        assert_eq!(derive(&stored(only, b"/search")).0, Outcome::NoFindings);
+        assert_eq!(
+            derive(&stored(only, b"/search")).unwrap().0,
+            Outcome::NoFindings
+        );
+    }
+
+    /// Issue #166: findings only on fields of a withheld body are a `422`
+    /// that says what to write by hand; never a broad derived exception.
+    #[test]
+    fn withheld_fields_only_are_a_problem() {
+        let only = json!([
+            decision(
+                "ml-a",
+                json!([finding("form_name", "__redacted_3__", "sqli")])
+            ),
+            decision(
+                "ml-b",
+                json!([finding("form_name", "__redacted_3__", "xss")])
+            ),
+        ]);
+        let p = derive(&stored(only.clone(), b"/login")).unwrap_err();
+        assert_eq!(p.kind, crate::problem::ProblemType::ValidationFailed);
+        let errors = p.extra["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(errors.iter().all(|e| e["path"] == "/create_exception"));
+        let msg = errors[0]["message"].as_str().unwrap();
+        for part in [
+            "the flagged form_name fields' names are not stored",
+            "Nothing was changed",
+            "shrikectl events label 01JDZ3K7Q4R8S6T2V9W5X1Y0AB legit --create-exception=false",
+            "replace <the field's name> with the field's real name",
+            "shrikectl apply -f FILE (or PUT /v1/exceptions/<name>)",
+        ] {
+            assert!(msg.contains(part), "{part}: {msg}");
+        }
+        // The broad `skip_engine` fallback is in docs/false-positives.md,
+        // with its warning, not in the message.
+        assert!(!msg.contains("skip_engine"), "{msg}");
+        let example = errors[1]["message"].as_str().unwrap();
+        for part in [
+            "exception event-01jdz3k7q4r8s6t2v9w5x1y0ab: write it to a file",
+            "shrikectl apply -f FILE (or PUT /v1/exceptions/event-01jdz3k7q4r8s6t2v9w5x1y0ab)",
+            r#""configs":["ml-a","ml-b"]"#,
+            r#""path":{"kind":"exact","value":"/login"}"#,
+            r#""method":"GET""#,
+            r#""field":{"kind":"form_name","name":"<the field's name>"}"#,
+            r#""action":"exclude_field""#,
+        ] {
+            assert!(example.contains(part), "{part}: {example}");
+        }
+        // Every kind gets its own example, with the configs that flagged
+        // that kind; the hint names them all.
+        let kinds = json!([
+            decision(
+                "ml-a",
+                json!([
+                    finding("form_name", "__redacted_3__", "sqli"),
+                    finding("json", "__redacted_40__", "sqli")
+                ])
+            ),
+            decision(
+                "ml-b",
+                json!([finding("form_name", "__redacted_9__", "xss")])
+            ),
+        ]);
+        let p = derive(&stored(kinds, b"/login")).unwrap_err();
+        let errors = p.extra["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 3, "{errors:?}");
+        let msg = errors[0]["message"].as_str().unwrap();
+        assert!(msg.contains("the flagged form_name, json fields'"), "{msg}");
+        let lower = "event-01jdz3k7q4r8s6t2v9w5x1y0ab";
+        for (e, kind, configs) in [
+            (&errors[1], "form_name", r#"["ml-a","ml-b"]"#),
+            (&errors[2], "json", r#"["ml-a"]"#),
+        ] {
+            let m = e["message"].as_str().unwrap();
+            let name = format!("{lower}-{}", kind.replace('_', "-"));
+            assert!(
+                m.contains(&format!("(or PUT /v1/exceptions/{name}):")),
+                "{m}"
+            );
+            assert!(m.contains(&format!(r#""configs":{configs}"#)), "{m}");
+            assert!(m.contains(&format!(r#""field":{{"kind":"{kind}""#)), "{m}");
+        }
+        // Budget and `body_raw` findings do not count as withheld fields.
+        let other = json!([decision(
+            "ml-a",
+            json!([
+                finding("form", "__redacted_3__", "budget"),
+                finding("body_raw", "", "sqli")
+            ])
+        )]);
+        assert_eq!(
+            derive(&stored(other, b"/login")).unwrap().0,
+            Outcome::NoFindings
+        );
+        // An unmatchable path still gets `no_findings`, without this
+        // guidance: there is no exact path to offer. The operator can only
+        // write a pattern or prefix exception by hand (docs/false-positives.md).
+        assert_eq!(
+            derive(&stored(only, b"/a/../login")).unwrap().0,
+            Outcome::NoFindings
+        );
     }
 
     #[test]

@@ -3105,7 +3105,10 @@ type ClientInterface interface {
 	// bytes of the 1024-byte limit names are cut to (C5): the full name
 	// was longer, so the exception would match every name with that
 	// prefix. An event with only such findings has
-	// `exception_outcome: no_findings`. If the
+	// `exception_outcome: no_findings`, except that when a placeholder
+	// field of a derivable kind is among them and the path is matchable
+	// the call is a `422` at `/create_exception` that changes nothing and
+	// gives the exception to write by hand. If the
 	// decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 	// no `match.path` could ever match it (see `PathMatch`), so no
 	// exception is created and `exception_outcome` is
@@ -3178,7 +3181,10 @@ type ClientInterface interface {
 	// bytes of the 1024-byte limit names are cut to (C5): the full name
 	// was longer, so the exception would match every name with that
 	// prefix. An event with only such findings has
-	// `exception_outcome: no_findings`. If the
+	// `exception_outcome: no_findings`, except that when a placeholder
+	// field of a derivable kind is among them and the path is matchable
+	// the call is a `422` at `/create_exception` that changes nothing and
+	// gives the exception to write by hand. If the
 	// decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 	// no `match.path` could ever match it (see `PathMatch`), so no
 	// exception is created and `exception_outcome` is
@@ -3815,7 +3821,10 @@ func (c *Client) GetEvent(ctx context.Context, id EventIdPath, reqEditors ...Req
 // bytes of the 1024-byte limit names are cut to (C5): the full name
 // was longer, so the exception would match every name with that
 // prefix. An event with only such findings has
-// `exception_outcome: no_findings`. If the
+// `exception_outcome: no_findings`, except that when a placeholder
+// field of a derivable kind is among them and the path is matchable
+// the call is a `422` at `/create_exception` that changes nothing and
+// gives the exception to write by hand. If the
 // decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 // no `match.path` could ever match it (see `PathMatch`), so no
 // exception is created and `exception_outcome` is
@@ -3898,7 +3907,10 @@ func (c *Client) LabelEventWithBody(ctx context.Context, id EventIdPath, params 
 // bytes of the 1024-byte limit names are cut to (C5): the full name
 // was longer, so the exception would match every name with that
 // prefix. An event with only such findings has
-// `exception_outcome: no_findings`. If the
+// `exception_outcome: no_findings`, except that when a placeholder
+// field of a derivable kind is among them and the path is matchable
+// the call is a `422` at `/create_exception` that changes nothing and
+// gives the exception to write by hand. If the
 // decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 // no `match.path` could ever match it (see `PathMatch`), so no
 // exception is created and `exception_outcome` is
@@ -6971,7 +6983,10 @@ type ClientWithResponsesInterface interface {
 	// bytes of the 1024-byte limit names are cut to (C5): the full name
 	// was longer, so the exception would match every name with that
 	// prefix. An event with only such findings has
-	// `exception_outcome: no_findings`. If the
+	// `exception_outcome: no_findings`, except that when a placeholder
+	// field of a derivable kind is among them and the path is matchable
+	// the call is a `422` at `/create_exception` that changes nothing and
+	// gives the exception to write by hand. If the
 	// decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 	// no `match.path` could ever match it (see `PathMatch`), so no
 	// exception is created and `exception_outcome` is
@@ -7044,7 +7059,10 @@ type ClientWithResponsesInterface interface {
 	// bytes of the 1024-byte limit names are cut to (C5): the full name
 	// was longer, so the exception would match every name with that
 	// prefix. An event with only such findings has
-	// `exception_outcome: no_findings`. If the
+	// `exception_outcome: no_findings`, except that when a placeholder
+	// field of a derivable kind is among them and the path is matchable
+	// the call is a `422` at `/create_exception` that changes nothing and
+	// gives the exception to write by hand. If the
 	// decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 	// no `match.path` could ever match it (see `PathMatch`), so no
 	// exception is created and `exception_outcome` is
@@ -11338,7 +11356,10 @@ func (c *ClientWithResponses) GetEventWithResponse(ctx context.Context, id Event
 // bytes of the 1024-byte limit names are cut to (C5): the full name
 // was longer, so the exception would match every name with that
 // prefix. An event with only such findings has
-// `exception_outcome: no_findings`. If the
+// `exception_outcome: no_findings`, except that when a placeholder
+// field of a derivable kind is among them and the path is matchable
+// the call is a `422` at `/create_exception` that changes nothing and
+// gives the exception to write by hand. If the
 // decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 // no `match.path` could ever match it (see `PathMatch`), so no
 // exception is created and `exception_outcome` is
@@ -11417,7 +11438,10 @@ func (c *ClientWithResponses) LabelEventWithBodyWithResponse(ctx context.Context
 // bytes of the 1024-byte limit names are cut to (C5): the full name
 // was longer, so the exception would match every name with that
 // prefix. An event with only such findings has
-// `exception_outcome: no_findings`. If the
+// `exception_outcome: no_findings`, except that when a placeholder
+// field of a derivable kind is among them and the path is matchable
+// the call is a `422` at `/create_exception` that changes nothing and
+// gives the exception to write by hand. If the
 // decoded path contains a `.` or `..` segment, or is not valid UTF-8,
 // no `match.path` could ever match it (see `PathMatch`), so no
 // exception is created and `exception_outcome` is
