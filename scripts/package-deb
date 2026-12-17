@@ -5,6 +5,7 @@
 #
 # Usage: scripts/package-deb --model BUNDLE [--version VERSION] [--out DIR]
 #        scripts/package-deb --capture [--version VERSION] [--out DIR]
+#        scripts/package-deb --print-version
 #
 # The default is the release build: shriked with the ML engine and without
 # the no-op engine, ONNX Runtime 1.31.0, and BUNDLE (a .swm model bundle,
@@ -17,35 +18,67 @@
 # runs it in a container of each. Needs the pinned Rust toolchain (rustup),
 # a C toolchain, clang and libclang-dev (nginx bindings), libpcre2-dev,
 # zlib1g-dev, libssl-dev (nginx configure), curl, binutils and dpkg-dev.
-# Writes the .deb files to DIR (default target/deb). VERSION defaults to
-# <workspace version>~git<commit time>.<commit>, which sorts in commit order,
-# with +dirty appended when tracked files have uncommitted changes. Cargo's
-# CARGO_TARGET_DIR is honoured (default target/).
+# Writes the .deb files to DIR (default target/deb). VERSION defaults to X
+# when HEAD is exactly at the tag vX, else to
+# <workspace version>~git<commit time>.<commit> (see below); --print-version
+# prints it and exits. The release build prints the model bundle's name,
+# version and digest and records them in /usr/share/doc/shrike/MODEL; it
+# refuses a test fixture bundle unless VERSION is a ~git development
+# version. Cargo's CARGO_TARGET_DIR is honoured (default target/).
 #
 # Built with dpkg-deb from a staged tree, not debhelper: there is no
 # debian/ directory to keep, the Rust and nginx builds stay what
 # scripts/check runs, and the maintainer scripts in packaging/deb are the
 # whole install behaviour, readable in one place.
 set -eu
-cd "$(dirname "$0")/.."
+umask 022
 
 usage() {
     echo "usage: scripts/package-deb --model BUNDLE | --capture [--version VERSION] [--out DIR]" >&2
+    echo "       scripts/package-deb --print-version" >&2
     exit 2
 }
+# Paths given relative to the caller's directory, before the cd below.
+abs() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 version=""
-out="$PWD/target/deb"
+out=""
 model=""
 capture=no
+print_version=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
-        --model) model="${2:?--model needs a bundle file}"; shift 2 ;;
+        --model) model="$(abs "${2:?--model needs a bundle file}")"; shift 2 ;;
         --capture) capture=yes; shift ;;
         --version) version="${2:?--version needs a value}"; shift 2 ;;
-        --out) out="${2:?--out needs a directory}"; shift 2 ;;
+        --out) out="$(abs "${2:?--out needs a directory}")"; shift 2 ;;
+        --print-version) print_version=yes; shift ;;
         *) usage ;;
     esac
 done
+cd "$(dirname "$0")/.."
+out="${out:-$PWD/target/deb}"
+
+# The default version: X when HEAD is exactly at the tag vX and the tracked
+# files are unchanged; otherwise <workspace version>~git<commit time>.<commit>,
+# which sorts in commit order and below the release of that workspace
+# version, with +dirty when tracked files have uncommitted changes (a build
+# from them must not pass for the commit's).
+if [ -z "$version" ]; then
+    dirty=""
+    [ -z "$(git status --porcelain --untracked-files=no)" ] || dirty="+dirty"
+    tag="$(git describe --tags --exact-match --match 'v[0-9]*' HEAD 2>/dev/null)" || tag=""
+    if [ -n "$tag" ] && [ -z "$dirty" ]; then
+        version="${tag#v}"
+    else
+        base="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+        stamp="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd)"
+        version="$base~git$stamp.$(git rev-parse --short=10 HEAD)$dirty"
+    fi
+fi
+if [ "$print_version" = yes ]; then
+    echo "$version"
+    exit 0
+fi
 if [ "$capture" = yes ] && [ -n "$model" ]; then
     echo "scripts/package-deb: --capture ships no model; leave out --model" >&2
     exit 2
@@ -107,18 +140,10 @@ ORT_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0
 
 arch="$(dpkg --print-architecture)"
 target="${CARGO_TARGET_DIR:-$PWD/target}"
-if [ -z "$version" ]; then
-    base="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
-    stamp="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd)"
-    version="$base~git$stamp.$(git rev-parse --short=10 HEAD)"
-    # A build from uncommitted changes must not pass for the commit's.
-    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-        version="$version+dirty"
-    fi
-fi
-
 # The model bundle: a plain tar of the four files of C6, nothing else. The
 # engine checks the rest when it loads it; this catches a wrong file early.
+# The manifest is canonical JSON (C6: sorted keys, two-space indent), so its
+# top-level keys are the lines indented by two spaces.
 if [ -n "$model" ]; then
     [ -f "$model" ] || { echo "scripts/package-deb: $model is not a file" >&2; exit 1; }
     entries="$(tar -tf "$model" 2>/dev/null | tr '\n' ' ')" || entries=""
@@ -126,6 +151,30 @@ if [ -n "$model" ]; then
         echo "scripts/package-deb: $model is not a model bundle (contract C6)" >&2
         exit 1
     fi
+    manifest="$(tar -xOf "$model" manifest.json)"
+    field() { printf '%s\n' "$manifest" | sed -n "s/^  \"$1\": \"\([^\"]*\)\",\{0,1\}\$/\1/p"; }
+    model_name="$(field name)"
+    model_version="$(field version)"
+    model_commit="$(field source_commit)"
+    model_digest="$(sha256sum "$model" | cut -d' ' -f1)"
+    if [ -z "$model_name" ] || [ -z "$model_version" ]; then
+        echo "scripts/package-deb: $model: no name or version in its manifest" >&2
+        exit 1
+    fi
+    echo "model: $model_name $model_version sha256:$model_digest"
+    # The test fixtures of testdata/model-bundle are named "fixture" and
+    # have no source commit (all zeros); a release must not ship one.
+    case "$model_name:$model_commit" in
+        fixture:* | *:0000000000000000000000000000000000000000)
+            case "$version" in
+                *~git*) echo "model: a test fixture, accepted for the development version $version" ;;
+                *)
+                    echo "scripts/package-deb: $model is a test fixture, not a trained model; version $version is not a ~git development version" >&2
+                    exit 1
+                    ;;
+            esac
+            ;;
+    esac
 fi
 
 # 1. The daemon. ONNX Runtime's path is fixed at build time
@@ -137,7 +186,14 @@ if [ "$capture" = yes ]; then
 else
     SHRIKE_ONNXRUNTIME_LIB="$ORT_LIB" cargo build --release --locked -p shriked --no-default-features
 fi
-shriked="$target/release/shriked"
+# A staging directory of this run only: a concurrent build (another
+# release, or the same one) never removes or overwrites what this run
+# checks and packages. The binary is copied out of Cargo's directory first,
+# and checked and packaged from the copy.
+stage="$(mktemp -d "$target/deb-stage.XXXXXX")"
+trap 'rm -rf "$stage"' EXIT
+shriked="$stage/shriked"
+cp "$target/release/shriked" "$shriked"
 # Checked on the unstripped binary: its symbols name the crates linked in.
 symbols="$(nm "$shriked")"
 case "$symbols" in *engine_ml*) ;; *) echo "shriked has no ml engine" >&2; exit 1 ;; esac
@@ -172,7 +228,8 @@ if [ "$(cat "$tree_base/$VERSION_CODENAME/flags" 2>/dev/null)" != "$flags" ] || 
 fi
 NGINX_BUILD_DIR="$tree/objs" cargo build --release --locked \
     --manifest-path connectors/nginx/Cargo.toml --target-dir "$tree_base/module"
-module="$tree_base/module/release/libngx_http_shrike_module.so"
+module="$stage/ngx_http_shrike_module.so"
+cp "$tree_base/module/release/libngx_http_shrike_module.so" "$module"
 # nginx refuses a module whose signature differs from its own; check it here
 # rather than on the target.
 signature="$(grep -a -o '8,4,8,[01]*' "$module" | head -1)"
@@ -181,16 +238,19 @@ if [ "$signature" != "$NGINX_SIGNATURE" ]; then
     exit 1
 fi
 
-stage="$target/deb-stage"
-rm -rf "$stage"
-mkdir -p "$out" "$stage"
+mkdir -p "$out"
 
 # The shared libraries a staged tree needs, as a Depends list
 # (dpkg-shlibdeps wants a debian/control to read, so it gets a stub).
 shlibdeps() {
     mkdir -p "$stage/shlibs/debian"
     printf 'Source: shrike\n\nPackage: shrike\nArchitecture: any\n' >"$stage/shlibs/debian/control"
-    (cd "$stage/shlibs" && dpkg-shlibdeps --warnings=0 -O "$@") | sed -n 's/^shlibs:Depends=//p'
+    d="$(cd "$stage/shlibs" && dpkg-shlibdeps --warnings=0 -O "$@" | sed -n 's/^shlibs:Depends=//p')"
+    if [ -z "$d" ]; then
+        echo "scripts/package-deb: dpkg-shlibdeps found no shared library dependencies of $*" >&2
+        exit 1
+    fi
+    echo "$d"
 }
 
 # Writes DEBIAN/control and builds the package from $1 (staged root).
@@ -270,6 +330,8 @@ else
     # The built-in model, `builtin:general`, and the list of built-in
     # digests (C9, "Built-in artifacts").
     install -D -m 0644 "$model" "$r/usr/share/shrike/artifacts/general"
+    printf 'builtin:general is the model %s %s, bundle sha256:%s\n' \
+        "$model_name" "$model_version" "$model_digest" >"$r/usr/share/doc/shrike/MODEL"
     (cd "$r/usr/share/shrike/artifacts" && sha256sum general) >"$r/usr/share/shrike/builtin-artifacts.sha256"
     chmod 0644 "$r/usr/share/shrike/builtin-artifacts.sha256"
     depends="$(shlibdeps "$r/usr/sbin/shriked" "$r$ORT_LIB")"
@@ -292,10 +354,9 @@ install -D -m 0644 packaging/nginx/mod-http-shrike.conf "$r/usr/share/nginx/modu
 install -D -m 0644 LICENSE "$r/usr/share/doc/shrike-nginx-$NGINX_VERSION/copyright"
 install -d "$r/DEBIAN"
 for s in postinst postrm; do cp "packaging/deb/shrike-nginx.$s" "$r/DEBIAN/$s"; done
-build_deb "$r" "shrike-nginx-$NGINX_VERSION" \
-    "$(shlibdeps "$r/usr/lib/nginx/modules/ngx_http_shrike_module.so"), shrike, $NGINX_ABI" \
+depends="$(shlibdeps "$r/usr/lib/nginx/modules/ngx_http_shrike_module.so")"
+build_deb "$r" "shrike-nginx-$NGINX_VERSION" "$depends, shrike, $NGINX_ABI" \
     "Shrike connector for nginx $NGINX_VERSION
  The dynamic module ngx_http_shrike_module for $DIST's nginx $NGINX_VERSION.
  It sends requests to shriked and fails open when the daemon is down."
 
-rm -rf "$stage"
