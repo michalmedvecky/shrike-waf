@@ -271,6 +271,7 @@ a WAF breaks a site.
 | `set-mode block` | can block real users; shows the preflight of section 3 |
 | `revisions rollback` | reduces protection (spec); shows what changes |
 | `apply` that sets a mode lower, adds `skip_engine`, or removes an engine entry | reduces protection (spec) |
+| `apply` that sets an engine entry to `block` (a new entry or policy included) | can block real users, as `set-mode block` |
 | `delete` of a policy entry's config or of a site | reduces protection |
 | `events label ... legit` | **no**: the derived exceptions are `exclude_field`, one exact path and field; the output shows them and the undo |
 
@@ -368,6 +369,38 @@ Shared flows:
   request data in full. If it ever gets an assistant backed by a cloud
   model, that assistant uses the redacted view of
   [ai-skill.md](ai-skill.md#3-privacy-what-the-model-may-see).
+
+## 11a. As built (M2)
+
+The resource and write commands follow sections 3 to 7, with these
+differences; details in [crates/shrikectl/README.md](../../crates/shrikectl/README.md):
+
+- **Preflight of `set-mode block`** shows allowed events with a detection,
+  by reason, over 7 days, and says it is an upper bound, until the
+  would-block filter, `path,field` grouping and `clients` count of
+  section 9 exist (issue #176).
+- **`apply` and `revisions rollback` have no `If-Match`** in the API, so
+  for them "what you saw is what is changed" is not enforced; `set-mode`
+  and `delete` send it.
+- **What asks** for `apply`: a lower mode, a removed engine entry, a new
+  or changed `skip_engine` exception, and an engine entry that becomes
+  `block` (from a lower mode, or new), like `set-mode block`, but without
+  its preflight. A site moved to a weaker policy or a less sensitive
+  engine config does not ask. To decide, `apply` reads each policy and
+  `skip_engine` exception of the file; only a 404 means "new". Any other
+  error (401, 500, no answer) stops `apply` before it writes, so a failed
+  read never skips the question.
+- **Undo after `apply` and `revisions rollback`** says that the rollback
+  also undoes any other write made since the preview, since without
+  `If-Match` such a write is not detected.
+- **Derived exception names** (`event-<id>-<kind>-<8 hex>`, the hash of
+  the field name) show the hash as `{h}` in every redacted view (events,
+  writes, revisions, resources, problems; one rule, `redact::Rule::Name`):
+  a dictionary attack on 8 hex digits recovers common field names.
+- **Redacted problems** keep only `type`, `title`, `status` and the
+  structure of `errors[]`; `detail` and messages become placeholders,
+  because a reload or rollback error can quote an exception derived from
+  an event.
 
 ## 12. Open questions for the product owner
 

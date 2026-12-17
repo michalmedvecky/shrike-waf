@@ -240,7 +240,7 @@ static SUMMARY: Rule = Rule::Object(&[
 /// `{h}`. Dropped: `match.method`, `reason`.
 static EXCEPTION: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
-    ("name", Rule::Map(derived_name)),
+    ("name", Rule::Name),
     ("origin", Rule::Scalar),
     ("site", Rule::Scalar),
     ("configs", Rule::Array(&Rule::Scalar)),
@@ -276,32 +276,14 @@ pub static LABEL_RESULT: Rule = Rule::Object(&[
         "changes",
         Rule::Array(&Rule::Object(&[
             ("kind", Rule::Scalar),
-            ("name", Rule::Map(derived_name)),
+            ("name", Rule::Name),
             ("operation", Rule::Scalar),
         ])),
     ),
     ("exception_outcome", Rule::Scalar),
     ("exceptions", Rule::Array(&EXCEPTION)),
-    ("kept_exceptions", Rule::Array(&Rule::Map(derived_name))),
+    ("kept_exceptions", Rule::Array(&Rule::Name)),
 ]);
-
-/// A resource name, with the field hash of a derived exception name
-/// (`event-<id>-<kind>-<8 hex>`, a hash of the field name) replaced by
-/// `{h}`: a short name could be found from its hash.
-fn derived_name(v: &Value) -> Option<Value> {
-    let s = v.as_str()?;
-    let shown = match s.rsplit_once('-') {
-        Some((head, hash))
-            if s.starts_with("event-")
-                && hash.len() == 8
-                && hash.bytes().all(|b| b.is_ascii_hexdigit()) =>
-        {
-            format!("{head}-{{h}}")
-        }
-        _ => s.to_owned(),
-    };
-    Some(Value::String(shown))
-}
 
 /// A field name: `{name}`, or empty for kinds without a name.
 fn field_name(v: &Value) -> Option<Value> {
@@ -1078,11 +1060,8 @@ mod tests {
             json!(["event-01jdz3k7q4r8s6t2v9w5x1y0ab-cookie-{h}"])
         );
         // An operator's own name is a config name, shown as is.
-        assert_eq!(
-            derived_name(&json!("allow-search")),
-            Some(json!("allow-search"))
-        );
-        assert_eq!(derived_name(&json!("event-x-y")), Some(json!("event-x-y")));
+        assert_eq!(redact::resource_name("allow-search"), "allow-search");
+        assert_eq!(redact::resource_name("event-x-y"), "event-x-y");
     }
 
     #[test]
