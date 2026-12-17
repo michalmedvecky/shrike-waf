@@ -164,13 +164,15 @@ impl<'de> Deserialize<'de> for WorkerThreads {
         enum Raw {
             N(u64),
             S(String),
+            // Anything else (-1, 1.5, a list) gets the message below, not
+            // serde's "did not match any variant".
+            #[allow(dead_code)]
+            Other(serde::de::IgnoredAny),
         }
         match Raw::deserialize(d)? {
             Raw::S(s) if s == "auto" => Ok(WorkerThreads::Auto),
             Raw::N(n) if (1..=1024).contains(&n) => Ok(WorkerThreads::Fixed(n as usize)),
-            _ => Err(serde::de::Error::custom(
-                "expected auto or a number of threads from 1 to 1024",
-            )),
+            _ => Err(serde::de::Error::custom("must be auto or from 1 to 1024")),
         }
     }
 }
@@ -238,7 +240,15 @@ where
     T::Err: fmt::Display,
 {
     let s = String::deserialize(d)?;
-    s.parse().map_err(serde::de::Error::custom)
+    s.parse().map_err(|_| addr_error(&s))
+}
+
+/// The error for an address that does not parse, with the value.
+fn addr_error<E: serde::de::Error>(s: &str) -> E {
+    E::custom(format!(
+        "{} must be an address and port, such as 127.0.0.1:7480",
+        crate::parse_error::show_value(s, true)
+    ))
 }
 
 fn opt_from_str<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
@@ -249,7 +259,7 @@ where
 {
     match Option::<String>::deserialize(d)? {
         None => Ok(None),
-        Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
+        Some(s) => s.parse().map(Some).map_err(|_| addr_error(&s)),
     }
 }
 
@@ -315,9 +325,13 @@ impl DaemonConfig {
                 Some(line) => ConfigError(format!(
                     "invalid config {} line {line}: {}",
                     path.display(),
-                    e.message
+                    e.config_message()
                 )),
-                None => ConfigError(format!("invalid config {}: {}", path.display(), e.message)),
+                None => ConfigError(format!(
+                    "invalid config {}: {}",
+                    path.display(),
+                    e.config_message()
+                )),
             })?
         };
         cfg.validate()
@@ -329,7 +343,7 @@ impl DaemonConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !is_label(&self.instance.name) {
             return Err(format!(
-                "instance.name {:?} is not an RFC 1123 label (lowercase letters, digits and -, at most 63)",
+                "instance.name: {:?} must be an RFC 1123 label (lowercase letters, digits and -, at most 63)",
                 self.instance.name
             ));
         }
@@ -340,11 +354,11 @@ impl DaemonConfig {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
             if !key_ok {
                 return Err(format!(
-                    "instance.labels key {k:?} must be snake_case, at most 63 characters"
+                    "instance.labels: key {k:?} must be snake_case, at most 63 characters"
                 ));
             }
             if v.len() > 256 {
-                return Err(format!("instance.labels.{k} is longer than 256 bytes"));
+                return Err(format!("instance.labels.{k}: must be at most 256 bytes"));
             }
         }
         for (key, p) in [
@@ -354,79 +368,97 @@ impl DaemonConfig {
             ("state_dir", &self.state_dir),
         ] {
             if !p.is_absolute() {
-                return Err(format!("{key} must be an absolute path"));
+                return Err(format!(
+                    "{key}: {:?} must be an absolute path",
+                    p.display().to_string()
+                ));
             }
         }
         // sockaddr_un holds at most 108 bytes (104 on macOS), with the NUL.
         if self.connector.socket.as_os_str().len() > 100 {
-            return Err("connector.socket is longer than 100 bytes".into());
+            return Err("connector.socket: must be at most 100 bytes".into());
         }
         if let Some(addr) = self.connector.tcp_listen
             && !addr.ip().is_loopback()
         {
             return Err(format!(
-                "connector.tcp_listen {addr} is not a loopback address (use 127.0.0.1 or [::1])"
+                "connector.tcp_listen: {addr} must be a loopback address (127.0.0.1 or [::1])"
             ));
         }
         let streams = self.connector.max_streams_per_connection;
         if !(1..=65_536).contains(&streams) {
             return Err(format!(
-                "connector.max_streams_per_connection {streams} must be from 1 to 65536"
+                "connector.max_streams_per_connection: {streams} must be from 1 to 65536"
             ));
         }
+        // The admin API has no TLS in this build, and spec 6.2 refuses a
+        // non-loopback listen without it, so both are refused here, where
+        // `shriked --check` sees them, not only when the API starts.
+        if self.api.tls.is_some() {
+            return Err(
+                "api.tls: is not supported in this build; remove it and keep api.listen on a loopback address"
+                    .into(),
+            );
+        }
         if !self.api.listen.ip().is_loopback() {
-            if self.api.auth == ApiAuth::None {
-                return Err(format!(
-                    "api.listen {} is not a loopback address, so api.auth must be token",
-                    self.api.listen
-                ));
-            }
-            if self.api.tls.is_none() {
-                return Err(format!(
-                    "api.listen {} is not a loopback address, so api.tls must be set",
-                    self.api.listen
-                ));
-            }
+            return Err(format!(
+                "api.listen: {} must be a loopback address (127.0.0.1 or [::1]); this build does not serve the admin API over TLS",
+                self.api.listen
+            ));
         }
         if !(1..=3650).contains(&self.events.max_age_days) {
-            return Err("events.max_age_days must be from 1 to 3650".into());
+            return Err(format!(
+                "events.max_age_days: {} must be from 1 to 3650",
+                self.events.max_age_days
+            ));
         }
         if self.events.max_bytes < 1 << 20 {
-            return Err("events.max_bytes must be at least 1048576 (1 MiB)".into());
+            return Err(format!(
+                "events.max_bytes: {} must be at least 1048576 (1 MiB)",
+                self.events.max_bytes
+            ));
         }
         if self.events.capture_body_bytes > 1 << 20 {
-            return Err("events.capture_body_bytes must be at most 1048576 (1 MiB)".into());
+            return Err(format!(
+                "events.capture_body_bytes: {} must be at most 1048576 (1 MiB)",
+                self.events.capture_body_bytes
+            ));
         }
         let r = self.events.clean_sample_ratio;
         if !(0.0..=1.0).contains(&r) {
-            return Err("events.clean_sample_ratio must be from 0 to 1".into());
+            return Err(format!(
+                "events.clean_sample_ratio: {r} must be from 0 to 1"
+            ));
         }
         if self.events.max_bytes < 64 * u64::from(self.events.capture_body_bytes) {
             return Err(format!(
-                "events.max_bytes {} must be at least 64 times events.capture_body_bytes ({}), so that one event always fits",
+                "events.max_bytes: {} must be at least 64 times events.capture_body_bytes ({}), so that one event always fits",
                 self.events.max_bytes,
                 64 * u64::from(self.events.capture_body_bytes)
             ));
         }
         if self.events.redact_names.len() > 64 {
-            return Err("events.redact_names holds at most 64 entries".into());
+            return Err(format!(
+                "events.redact_names: {} entries, at most 64 are allowed",
+                self.events.redact_names.len()
+            ));
         }
         for n in &self.events.redact_names {
             if n.is_empty() || n.len() > 64 || !n.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
             {
                 return Err(format!(
-                    "events.redact_names entry {n:?} must be 1 to 64 printable ASCII characters"
+                    "events.redact_names: {n:?} must be 1 to 64 printable ASCII characters"
                 ));
             }
             if n.bytes().all(|b| b == b'-' || b == b'_') {
                 return Err(format!(
-                    "events.redact_names entry {n:?} is empty once - and _ are removed"
+                    "events.redact_names: {n:?} must hold a character other than - and _"
                 ));
             }
         }
         if !matches!(self.events.redaction.as_str(), "default" | "none") {
             return Err(format!(
-                "events.redaction {:?} is unknown (use default, or none on a lab or honeypot instance)",
+                "events.redaction: {:?} is not one of: default, none",
                 self.events.redaction
             ));
         }
@@ -513,23 +545,139 @@ events:
         let e = parse("api:\n  listen: 127.0.0.1:7480\n  listn: x\n").unwrap_err();
         assert!(
             e.0.starts_with(
-                "invalid config /etc/shrike/shriked.yaml line 3: unknown key listn (did you mean listen?)"
+                "invalid config /etc/shrike/shriked.yaml line 3: api.listn: unknown key (did you mean api.listen?)"
             ),
             "{e}"
         );
     }
 
+    /// One message per error class, pinned (X7 M5, #60 T4-3): the full key
+    /// path, the value and what is allowed, without parser terms. The same
+    /// wording reaches API clients for resources.
+    #[test]
+    fn messages_name_path_value_and_rule() {
+        let cases = [
+            (
+                "api:\n  listn: x\n",
+                "line 2: api.listn: unknown key (did you mean api.listen?)",
+            ),
+            (
+                "api: {listn: x}\n",
+                "line 1: api.listn: unknown key (did you mean api.listen?)",
+            ),
+            (
+                "events:\n  redaction: detct\n",
+                "events.redaction: \"detct\" is not one of: default, none",
+            ),
+            (
+                "api:\n  auth: tokn\n",
+                "line 2: api.auth: \"tokn\" is not one of: token, none (did you mean token?)",
+            ),
+            (
+                "connector:\n  max_streams_per_connection: \"lots\"\n",
+                "line 2: connector.max_streams_per_connection: \"lots\" must be a whole number",
+            ),
+            (
+                "connector:\n  max_streams_per_connection: 0\n",
+                "connector.max_streams_per_connection: 0 must be from 1 to 65536",
+            ),
+            (
+                "api:\n  metrics_public: yes\n",
+                "line 2: api.metrics_public: \"yes\" must be true or false",
+            ),
+            (
+                "runtime:\n  worker_threads: 0\n",
+                "line 2: runtime.worker_threads: 0 must be auto or from 1 to 1024",
+            ),
+            (
+                "runtime:\n  worker_threads: -1\n",
+                "line 2: runtime.worker_threads: -1 must be auto or from 1 to 1024",
+            ),
+            (
+                "runtime:\n  worker_threads: 1.5\n",
+                "line 2: runtime.worker_threads: 1.5 must be auto or from 1 to 1024",
+            ),
+            (
+                "runtime:\n  worker_threads: many\n",
+                "line 2: runtime.worker_threads: \"many\" must be auto or from 1 to 1024",
+            ),
+            (
+                "api:\n  listen: nope\n",
+                "line 2: api.listen: \"nope\" must be an address and port, such as 127.0.0.1:7480",
+            ),
+            (
+                "api:\n  tls: {cert_file: /c}\n",
+                "line 2: api.tls.key_file: missing key",
+            ),
+            (
+                "events:\n  clean_sample_ratio: half\n",
+                "line 2: events.clean_sample_ratio: \"half\" must be a number",
+            ),
+            (
+                "events:\n  clean_sample_ratio: 2\n",
+                "events.clean_sample_ratio: 2 must be from 0 to 1",
+            ),
+            (
+                "api: [\n",
+                "line 1: api: must be a mapping of keys to values",
+            ),
+            ("foo: 1\n", "line 1: foo: unknown key (known keys: "),
+        ];
+        for (text, want) in cases {
+            let e = parse(text).unwrap_err();
+            let prefix = "invalid config /etc/shrike/shriked.yaml";
+            let rest = e.0.strip_prefix(prefix).unwrap_or(&e.0);
+            let rest = rest
+                .strip_prefix(' ')
+                .or(rest.strip_prefix(": "))
+                .unwrap_or(rest);
+            assert!(rest.starts_with(want), "{text:?}: {e}");
+            for jargon in [
+                "`",
+                "variant",
+                "strict mode",
+                "mapping start",
+                "u32",
+                "field",
+            ] {
+                assert!(!e.0.contains(jargon), "{text:?}: {e}");
+            }
+        }
+    }
+
     #[test]
     fn start_up_rules() {
-        let e = parse("api: {listen: '0.0.0.0:7480', auth: none}\n").unwrap_err();
-        assert!(e.0.contains("api.auth must be token"), "{e}");
-        let e = parse("api: {listen: '0.0.0.0:7480'}\n").unwrap_err();
-        assert!(e.0.contains("api.tls must be set"), "{e}");
-        parse("api: {listen: '0.0.0.0:7480', tls: {cert_file: /c, key_file: /k}}\n").unwrap();
+        for text in [
+            "api: {listen: '0.0.0.0:7480', auth: none}\n",
+            "api: {listen: '0.0.0.0:7480'}\n",
+            "api: {listen: '[2001:db8::1]:7480', auth: token}\n",
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(
+                e.0.contains("api.listen: ") && e.0.contains("must be a loopback address"),
+                "{text:?}: {e}"
+            );
+        }
+        parse("api: {listen: '[::1]:7480', auth: none}\n").unwrap();
+        // TLS is not in this build: refused by validate, so that
+        // `shriked --check` says so, not only the start.
+        for text in [
+            "api: {tls: {cert_file: /c, key_file: /k}}\n",
+            "api: {listen: '0.0.0.0:7480', tls: {cert_file: /c, key_file: /k}}\n",
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(
+                e.0.contains("api.tls: is not supported in this build"),
+                "{text:?}: {e}"
+            );
+        }
         let e = parse("connector: {tcp_listen: '0.0.0.0:7481'}\n").unwrap_err();
-        assert!(e.0.contains("not a loopback"), "{e}");
+        assert!(e.0.contains("must be a loopback address"), "{e}");
         let e = parse("state_dir: relative\n").unwrap_err();
-        assert!(e.0.contains("state_dir must be an absolute path"), "{e}");
+        assert!(
+            e.0.contains("state_dir: \"relative\" must be an absolute path"),
+            "{e}"
+        );
         let e = parse("instance: {name: Web_01}\n").unwrap_err();
         assert!(e.0.contains("instance.name"), "{e}");
         let e = parse("runtime: {worker_threads: 0}\n").unwrap_err();

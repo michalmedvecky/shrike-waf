@@ -331,3 +331,230 @@ fn bad_arguments_and_bad_config_fail_fast() {
     assert_eq!(out.status.code(), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `shriked --check` (#60 T5-3): exit 0 with a summary on stdout, or exit 1
+/// with one error per line on stderr. It binds no socket and creates no
+/// state directory.
+#[test]
+fn check_validates_without_starting() {
+    let dir = testdir();
+    let resources = dir.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let socket = dir.join("s.sock");
+    let state = dir.join("state");
+    let config = dir.join("shriked.yaml");
+    let token_file = dir.join("api-token");
+    let config_text = format!(
+        "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\napi:\n  token_file: {}\n",
+        socket.display(),
+        resources.display(),
+        state.display(),
+        token_file.display(),
+    );
+    std::fs::write(&config, &config_text).unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_shriked"))
+            .arg("--check")
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: block}") + &policy_yaml("  - {config: e, mode: block}\n", ""),
+    )
+    .unwrap();
+    let out = check();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.starts_with("shriked: configuration ok"), "{stdout}");
+    assert!(!socket.exists(), "check bound the socket");
+    assert!(!state.exists(), "check created the state directory");
+
+    // An engine spec the engine refuses, and a typo in a mode.
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: bogus}") + &policy_yaml("  - {config: e, mode: blok}\n", ""),
+    )
+    .unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "/engines/0/mode: \"blok\" is not one of: off, detect, block (did you mean block?)"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.ends_with("shriked: configuration invalid: 1 error\n"),
+        "{err}"
+    );
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: bogus}") + &policy_yaml("  - {config: e, mode: block}\n", ""),
+    )
+    .unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("EngineConfig \"e\" /spec/verdict"), "{err}");
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: block}") + &policy_yaml("  - {config: e, mode: block}\n", ""),
+    )
+    .unwrap();
+
+    // A token file the admin API would refuse at start: an error here too,
+    // and the check does not create a missing one.
+    std::fs::write(&token_file, "\n").unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot read api.token_file"), "{err}");
+    std::fs::remove_file(&token_file).unwrap();
+    assert!(check().status.success());
+    assert!(!token_file.exists(), "check created the token file");
+
+    // A start-up rule of the admin API: TLS is not in this build.
+    std::fs::write(
+        &config,
+        config_text.clone() + "  tls: {cert_file: /c, key_file: /k}\n",
+    )
+    .unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("api.tls: is not supported in this build"),
+        "{err}"
+    );
+
+    // An invalid shriked.yaml fails the same way.
+    std::fs::write(&config, "api:\n  listn: x\n").unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("line 2: api.listn: unknown key (did you mean api.listen?)"),
+        "{err}"
+    );
+    assert!(!socket.exists() && !state.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After a rejected reload the systemd status names the first error, and
+/// a successful reload clears it (#60 T5-1), whether `SIGHUP` or
+/// `POST /v1/reload` asked for it (#172). The test plays systemd's
+/// notification socket.
+#[test]
+fn rejected_reload_shows_in_the_systemd_status() {
+    use std::os::unix::net::UnixDatagram;
+    let dir = testdir();
+    let resources = dir.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let config = dir.join("shriked.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\napi:\n  listen: 127.0.0.1:0\n  auth: none\n",
+            dir.join("s.sock").display(),
+            resources.display(),
+            dir.join("state").display(),
+        ),
+    )
+    .unwrap();
+    let good =
+        noop_yaml("e", "{verdict: allow}") + &policy_yaml("  - {config: e, mode: block}\n", "");
+    let bad = "kind: Site\nname: default\npolicy: nowhere\n";
+    std::fs::write(resources.join("a.yaml"), &good).unwrap();
+    let notify_path = dir.join("notify.sock");
+    let systemd = UnixDatagram::bind(&notify_path).unwrap();
+    systemd
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shriked"))
+        .arg("--config")
+        .arg(&config)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines() {
+            if tx.send(l.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let recv = || {
+        let mut buf = [0u8; 4096];
+        let n = systemd
+            .recv(&mut buf)
+            .expect("no notification from shriked");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+    assert_eq!(recv(), "READY=1");
+    let mut seen = Vec::new();
+    wait_for(&lines, &mut seen, "shriked started");
+    let listen = seen
+        .iter()
+        .find(|l| l.contains("admin API listening"))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v["listen"].as_str().map(str::to_owned))
+        .unwrap();
+    let reload = || {
+        let mut s = std::net::TcpStream::connect(&listen).unwrap();
+        write!(
+            s,
+            "POST /v1/reload HTTP/1.1\r\nHost: {listen}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let rejected = format!(
+        "STATUS=reload rejected: {} line 1: Site \"default\" /policy: Policy \"nowhere\" does not exist",
+        resources.join("a.yaml").display()
+    );
+
+    // SIGHUP: rejected, then cleared.
+    std::fs::write(resources.join("a.yaml"), bad).unwrap();
+    signal(&child, "HUP");
+    assert_eq!(recv(), "RELOADING=1");
+    assert_eq!(recv(), rejected);
+    assert_eq!(recv(), "READY=1");
+    std::fs::write(resources.join("a.yaml"), &good).unwrap();
+    signal(&child, "HUP");
+    assert_eq!(recv(), "RELOADING=1");
+    assert_eq!(recv(), "STATUS=");
+    assert_eq!(recv(), "READY=1");
+
+    // Rejected by SIGHUP, fixed through the API: the status is cleared.
+    std::fs::write(resources.join("a.yaml"), bad).unwrap();
+    signal(&child, "HUP");
+    assert_eq!(recv(), "RELOADING=1");
+    assert_eq!(recv(), rejected);
+    assert_eq!(recv(), "READY=1");
+    std::fs::write(resources.join("a.yaml"), &good).unwrap();
+    let r = reload();
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert_eq!(recv(), "STATUS=");
+
+    // Rejected through the API: the status says so.
+    std::fs::write(resources.join("a.yaml"), bad).unwrap();
+    let r = reload();
+    assert!(r.starts_with("HTTP/1.1 422"), "{r}");
+    assert_eq!(recv(), rejected);
+
+    signal(&child, "TERM");
+    assert_eq!(recv(), "STOPPING=1");
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}

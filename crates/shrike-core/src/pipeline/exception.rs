@@ -8,6 +8,17 @@ use bytes::Bytes;
 
 use crate::normalised::{FieldRef, LocationKind, NormalisedView};
 
+/// The rule broken by a `skip_engine` exception with a field condition,
+/// without the key: the daemon prints it after the key path
+/// (`/match/field: <rule>`), [`Exception::new`] after `match.field`.
+macro_rules! skip_engine_with_field {
+    () => {
+        "is not allowed with action skip_engine (a client could send the field \
+         to skip inspection): use action exclude_field to ignore this field, \
+         or remove match.field and skip by path or method"
+    };
+}
+
 /// The longest path value of a [`PathMatch`], in bytes (C3 `maxLength`).
 pub const MAX_PATH_MATCH_BYTES: usize = 2048;
 
@@ -261,7 +272,10 @@ impl Exception {
             ));
         }
         if matcher.field.is_some() && action == ExceptionAction::SkipEngine {
-            return Err(InvalidException(SKIP_ENGINE_WITH_FIELD));
+            return Err(InvalidException(concat!(
+                "match.field ",
+                skip_engine_with_field!()
+            )));
         }
         Ok(Exception {
             name: name.into(),
@@ -292,11 +306,10 @@ impl Exception {
     }
 }
 
-/// The message for a `skip_engine` exception with a field condition.
-/// Shared with the daemon's resource validation so the two cannot drift.
-pub const SKIP_ENGINE_WITH_FIELD: &str = "match.field cannot be used with action skip_engine \
-     (a client could send the field to skip inspection): use action exclude_field \
-     to ignore this field, or remove match.field and skip by path or method";
+/// The message for a `skip_engine` exception with a field condition, to
+/// print after the key path. Shared with the daemon's resource validation
+/// so the two cannot drift.
+pub const SKIP_ENGINE_WITH_FIELD: &str = skip_engine_with_field!();
 
 /// The error returned for an exception that breaks a rule of spec 6.4 or
 /// C3. The message names the offending key.
@@ -480,9 +493,13 @@ mod tests {
         ] {
             let err = Exception::new("a", configs.clone(), matcher, ExceptionAction::SkipEngine)
                 .unwrap_err();
-            let msg = err.to_string();
-            assert!(msg.contains("match.field"), "{msg}");
-            assert!(msg.contains("exclude_field"), "{msg}");
+            assert_eq!(
+                err.to_string(),
+                format!("invalid exception: match.field {SKIP_ENGINE_WITH_FIELD}")
+            );
+            assert!(SKIP_ENGINE_WITH_FIELD.starts_with("is not allowed"));
+            assert!(SKIP_ENGINE_WITH_FIELD.contains("exclude_field"));
+            assert!(SKIP_ENGINE_WITH_FIELD.contains("skip by path or method"));
         }
         // Still valid: skip_engine on path or method, exclude_field on a field.
         for matcher in [

@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
@@ -117,11 +117,9 @@ impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WriteError::Invalid(errors) => {
-                write!(
-                    f,
-                    "{} error(s) in the change set; nothing was changed: ",
-                    errors.len()
-                )?;
+                let n = errors.len();
+                let s = if n == 1 { "" } else { "s" };
+                write!(f, "{n} error{s} in the change set; nothing was changed: ")?;
                 for (i, e) in errors.iter().enumerate() {
                     if i > 0 {
                         f.write_str("; ")?;
@@ -220,7 +218,12 @@ pub struct ConfigManager {
     active: Arc<ArcSwap<Sites>>,
     registry: Registry,
     resources_dir: PathBuf,
+    /// Called with the result of every reload that is not a dry run.
+    on_reload: OnceLock<ReloadHook>,
 }
+
+/// See [`ConfigManager::on_reload`].
+type ReloadHook = Box<dyn Fn(&Result<WriteResult, WriteError>) + Send + Sync>;
 
 impl fmt::Debug for ConfigManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -262,6 +265,7 @@ impl ConfigManager {
             active: Arc::new(ArcSwap::from_pointee(Sites::default())),
             registry,
             resources_dir: resources_dir.to_owned(),
+            on_reload: OnceLock::new(),
         };
         let mut inner = mgr.lock();
         let files = match read_files(resources_dir) {
@@ -382,6 +386,72 @@ impl ConfigManager {
         Ok(mgr)
     }
 
+    /// `shriked --check`: validates and builds what [`open`](Self::open)
+    /// would activate (the resource files with the api-origin resources of
+    /// the newest revision, or with the defaults when there is none),
+    /// without creating or writing anything. Returns the number of
+    /// resources, or every error as one line each.
+    ///
+    /// As at start, defaults that cannot be built are left out rather than
+    /// failing the check (the daemon starts without them and logs an
+    /// error); the first such error is printed to stderr as a warning.
+    pub fn check(
+        state_dir: &Path,
+        resources_dir: &Path,
+        registry: Registry,
+        defaults: Vec<Resource>,
+    ) -> Result<usize, Vec<String>> {
+        let lines = |errors: Vec<ValidationError>| errors.iter().map(ToString::to_string).collect();
+        let files = read_files(resources_dir).map_err(lines)?;
+        let latest = RevisionStore::read_latest(state_dir).map_err(|e| vec![e])?;
+        let api: Vec<Stored> = match &latest {
+            Some(rev) => rev
+                .snapshot()
+                .map_err(|e| vec![format!("revision {}: {e}", rev.revision)])?
+                .into_iter()
+                .filter(|(_, o)| *o == Origin::Api)
+                .map(|(resource, origin)| Stored {
+                    resource,
+                    origin,
+                    source: None,
+                })
+                .collect(),
+            None => defaults
+                .into_iter()
+                .map(|resource| Stored {
+                    resource,
+                    origin: Origin::Api,
+                    source: None,
+                })
+                .collect(),
+        };
+        let mgr = ConfigManager {
+            inner: Mutex::new(Inner {
+                set: Set::new(),
+                engines: HashMap::new(),
+                revisions: RevisionStore::detached(state_dir),
+                revision: 0,
+            }),
+            active: Arc::new(ArcSwap::from_pointee(Sites::default())),
+            registry,
+            resources_dir: resources_dir.to_owned(),
+            on_reload: OnceLock::new(),
+        };
+        let set = merge(api, files.clone());
+        match mgr.build(&set, &HashMap::new()) {
+            Ok(_) => Ok(set.len()),
+            Err(errors) if latest.is_none() && errors.iter().any(|e| e.file.is_none()) => {
+                if let Some(e) = errors.iter().find(|e| e.file.is_none()) {
+                    eprintln!("shriked: warning: default resources left out: {e}");
+                }
+                let set = merge(Vec::new(), files);
+                mgr.build(&set, &HashMap::new()).map_err(lines)?;
+                Ok(set.len())
+            }
+            Err(errors) => Err(lines(errors)),
+        }
+    }
+
     fn start_with(&self, inner: &mut Inner, set: Set) -> Result<(), String> {
         match self.commit(inner, set, Cause::Start, None, false, true) {
             Ok(_) => Ok(()),
@@ -425,10 +495,32 @@ impl ConfigManager {
     /// Re-reads `resources_dir` (`SIGHUP`, `POST /v1/reload`).
     pub fn reload(&self, dry_run: bool) -> Result<WriteResult, WriteError> {
         let mut inner = self.lock();
-        let files = read_files(&self.resources_dir).map_err(WriteError::Invalid)?;
-        let api = api_resources(&inner.set);
-        let set = merge(api, files);
-        self.commit(&mut inner, set, Cause::Reload, None, dry_run, false)
+        let result = read_files(&self.resources_dir)
+            .map_err(WriteError::Invalid)
+            .and_then(|files| {
+                let set = merge(api_resources(&inner.set), files);
+                self.commit(&mut inner, set, Cause::Reload, None, dry_run, false)
+            });
+        // Under the lock, so that concurrent reloads report in order.
+        if !dry_run && let Some(hook) = self.on_reload.get() {
+            hook(&result);
+        }
+        result
+    }
+
+    /// Sets `hook` to be called with the result of every reload that is
+    /// not a dry run, whether `SIGHUP` or `POST /v1/reload` asked for it
+    /// (the daemon sets the systemd status line from it, #172). It runs
+    /// under the configuration lock and must be quick. Only the first hook
+    /// set is kept; returns `false` for a later one.
+    ///
+    /// Other writes do not call it: they do not re-read the files, so they
+    /// change nothing about why a reload was rejected.
+    pub fn on_reload(
+        &self,
+        hook: impl Fn(&Result<WriteResult, WriteError>) + Send + Sync + 'static,
+    ) -> bool {
+        self.on_reload.set(Box::new(hook)).is_ok()
     }
 
     /// Creates or replaces one api-origin resource (`PUT`, `PATCH`).

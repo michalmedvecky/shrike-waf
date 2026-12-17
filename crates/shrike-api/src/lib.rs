@@ -22,7 +22,7 @@ mod problem;
 mod process;
 mod server;
 
-pub use auth::load_or_create_token;
+pub use auth::{check_token_file, load_or_create_token};
 pub use backend::{
     Backend, Change, Engine, Kind, LabelChange, LabelWritten, Operation, Precondition, Stored,
     ValidationError, WriteError, WriteResult,

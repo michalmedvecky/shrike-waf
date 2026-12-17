@@ -71,6 +71,16 @@ fn hash_file(path: &Path) -> io::Result<String> {
 }
 
 impl Artifacts {
+    /// Uses `uploads` and `builtin` for reading only; either may be
+    /// missing. Nothing is created (`shriked --check`).
+    pub fn read_only(uploads: &Path, builtin: &Path) -> Self {
+        Artifacts {
+            uploads: uploads.to_owned(),
+            builtin: builtin.to_owned(),
+            digests: Mutex::new(HashMap::new()),
+        }
+    }
+
     /// Uses `uploads` (created with mode 0700 if missing) and `builtin`
     /// (read only; may be missing).
     pub fn open(uploads: &Path, builtin: &Path) -> Result<Self, String> {

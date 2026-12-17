@@ -38,9 +38,9 @@ pub const COMMIT: &str = match option_env!("SHRIKE_COMMIT") {
 
 /// Starts the admin API for `daemon` as `config.api` says (spec 6.2):
 /// reads or generates the token, listens on `api.listen`. TLS for the API
-/// is not in this build, so `api.tls` is refused (and with it any
-/// non-loopback `api.listen`, which needs TLS). `events` is the event
-/// store, when the daemon runs one.
+/// is not in this build, so [`DaemonConfig::validate`] refuses `api.tls`
+/// and any non-loopback `api.listen`. `events` is the event store, when
+/// the daemon runs one.
 pub async fn start(
     config: &DaemonConfig,
     daemon: &Daemon,
@@ -57,12 +57,10 @@ pub async fn start_with(
     events: Option<Events>,
     builtin_artifacts_dir: PathBuf,
 ) -> Result<shrike_api::Server, String> {
-    if config.api.tls.is_some() {
-        return Err(
-            "api.tls is set, but this build does not serve the admin API over TLS; remove api.tls and keep api.listen on a loopback address"
-                .into(),
-        );
-    }
+    // `DaemonConfig::load` already validated; a config built in code may
+    // not have been, and the start-up rules (no TLS, loopback only) must
+    // hold before anything listens.
+    config.validate()?;
     let auth = match config.api.auth {
         ApiAuth::None => Auth::None,
         ApiAuth::Token => {

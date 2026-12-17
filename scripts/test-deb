@@ -6,9 +6,10 @@
 # Usage: sudo scripts/test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 #
 # Install, health, hardening score, a request through nginx to an upstream
-# recorded as an event, fail open with the daemon stopped, reinstall over
-# itself, upgrade (with the newer pair), remove and install again, a new
-# token through dpkg-reconfigure, purge, install again, purge. The host
+# recorded as an event, fail open with the daemon stopped, a reload refused
+# by the check, reinstall over itself, upgrade (with the newer pair), remove
+# and install again, a new token through dpkg-reconfigure, purge, install
+# again, purge. The host
 # must have no login account named shrike: the package refuses to use one.
 # Leaves the host as it found it, except the shrike user and group, which
 # purge keeps (Debian policy).
@@ -137,6 +138,18 @@ body="$(curl -s -m 2 "http://127.0.0.1:8081/fail-open")" || true
 systemctl start shriked
 check_installed
 request_recorded
+
+step "reload checks the files first, as the shrike user in the sandbox"
+res=/etc/shrike/resources/capture.yaml
+cp -p "$res" "$res.test-backup"
+sed -i 's/^policy: capture$/policy: nowhere/' "$res"
+! systemctl reload shriked 2>/dev/null || fail "systemctl reload succeeded with an invalid file"
+journalctl -u shriked --since "1 min ago" | grep -q 'Policy "nowhere" does not exist' ||
+    fail "the journal does not show the check's error"
+systemctl is-active --quiet shriked || fail "shriked stopped after a refused reload"
+mv "$res.test-backup" "$res"
+systemctl reload shriked || fail "systemctl reload failed with valid files"
+check_installed
 
 step "reinstall over itself"
 dpkg -i "$deb" "$mod" >/dev/null

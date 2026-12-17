@@ -109,6 +109,51 @@ fn file_name(n: u64) -> String {
     format!("{n:020}.json")
 }
 
+/// Reads every revision file in `dir`, oldest first. A file that cannot
+/// be read or parsed is an error.
+fn read_all(dir: &Path) -> Result<Vec<Revision>, String> {
+    let mut numbers = Vec::new();
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(n) = name
+            .strip_suffix(".json")
+            .and_then(|s| s.parse::<u64>().ok())
+        {
+            numbers.push(n);
+        }
+    }
+    numbers.sort_unstable();
+    let mut revisions = Vec::with_capacity(numbers.len());
+    for n in numbers {
+        let path = dir.join(file_name(n));
+        let text = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        let rev: Revision = serde_json::from_slice(&text).map_err(|e| {
+            format!(
+                "revision file {} is corrupt: {e}; move it out of the way to start",
+                path.display()
+            )
+        })?;
+        if rev.revision != n {
+            return Err(format!(
+                "revision file {} holds revision {}",
+                path.display(),
+                rev.revision
+            ));
+        }
+        rev.snapshot().map_err(|e| {
+            format!(
+                "revision file {} is corrupt: {e}; move it out of the way to start",
+                path.display()
+            )
+        })?;
+        revisions.push(rev);
+    }
+    Ok(revisions)
+}
+
 impl RevisionStore {
     /// Opens `state_dir/revisions`, creating it if needed, and reads every
     /// kept revision. A revision file that cannot be read is an error: the
@@ -117,50 +162,34 @@ impl RevisionStore {
     pub fn open(state_dir: &Path) -> Result<Self, String> {
         let dir = state_dir.join("revisions");
         state_fs::create_dir(&dir)?;
-        let mut numbers = Vec::new();
-        let entries =
-            fs::read_dir(&dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        for entry in entries {
-            let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if let Some(n) = name
-                .strip_suffix(".json")
-                .and_then(|s| s.parse::<u64>().ok())
-            {
-                numbers.push(n);
-            }
-        }
-        numbers.sort_unstable();
-        let mut revisions = Vec::with_capacity(numbers.len());
-        for n in numbers {
-            let path = dir.join(file_name(n));
-            let text =
-                fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-            let rev: Revision = serde_json::from_slice(&text).map_err(|e| {
-                format!(
-                    "revision file {} is corrupt: {e}; move it out of the way to start",
-                    path.display()
-                )
-            })?;
-            if rev.revision != n {
-                return Err(format!(
-                    "revision file {} holds revision {}",
-                    path.display(),
-                    rev.revision
-                ));
-            }
-            rev.snapshot().map_err(|e| {
-                format!(
-                    "revision file {} is corrupt: {e}; move it out of the way to start",
-                    path.display()
-                )
-            })?;
-            revisions.push(rev);
-        }
+        let revisions = read_all(&dir)?;
         let mut store = RevisionStore { dir, revisions };
         store.prune();
         Ok(store)
+    }
+
+    /// The newest revision in `state_dir/revisions`, read with the same
+    /// checks as [`open`](Self::open) but without creating, pruning or
+    /// writing anything (`shriked --check`). No directory means none; a
+    /// directory that cannot be looked at (permissions) is an error, so
+    /// that a check never falls back to the defaults without saying so.
+    pub fn read_latest(state_dir: &Path) -> Result<Option<Revision>, String> {
+        let dir = state_dir.join("revisions");
+        match dir.try_exists() {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
+        }
+        Ok(read_all(&dir)?.pop())
+    }
+
+    /// A store that holds no revisions and is never written to, for
+    /// validating without a state directory (`shriked --check`).
+    pub(crate) fn detached(state_dir: &Path) -> Self {
+        RevisionStore {
+            dir: state_dir.join("revisions"),
+            revisions: Vec::new(),
+        }
     }
 
     /// The newest revision.
