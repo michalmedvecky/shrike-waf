@@ -326,7 +326,7 @@ func snippet(token, url string) string {
 	return `sudo install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf \
   /etc/systemd/system/shriked.service.d/control-plane-link.conf
 printf '%s\n' '` + token + `' | sudo install -m 0600 -o shrike -g shrike /dev/stdin /etc/shrike/enrolment-token
-grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: %s\n' '` + url + `' | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
+sudo grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: %s\n' '` + url + `' | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
 sudo systemctl daemon-reload && sudo systemctl restart shriked
 sudo shrikectl status --wait 60s
 `

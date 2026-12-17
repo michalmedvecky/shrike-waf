@@ -71,6 +71,10 @@ func (r *certReloader) get(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 		return r.cert, nil
 	}
 	r.cert = &cert
-	r.log.Info("certificate reloaded", "cert_file", r.certFile, "not_after", cert.Leaf.NotAfter.UTC().Format(time.RFC3339))
+	notAfter := ""
+	if cert.Leaf != nil {
+		notAfter = cert.Leaf.NotAfter.UTC().Format(time.RFC3339)
+	}
+	r.log.Info("certificate reloaded", "cert_file", r.certFile, "not_after", notAfter)
 	return r.cert, nil
 }

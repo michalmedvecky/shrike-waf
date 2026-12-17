@@ -6,6 +6,7 @@ package config
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -161,6 +162,11 @@ func (c *Config) CheckTLS() (tls.Certificate, error) {
 	if err != nil {
 		return cert, fmt.Errorf("tls.cert_file %s, tls.key_file %s: %w: both must be PEM, the certificate chain "+
 			"(server certificate first) and its unencrypted private key", c.TLS.CertFile, c.TLS.KeyFile, err)
+	}
+	if cert.Leaf == nil {
+		if cert.Leaf, err = x509.ParseCertificate(cert.Certificate[0]); err != nil {
+			return cert, fmt.Errorf("tls.cert_file %s: %w", c.TLS.CertFile, err)
+		}
 	}
 	if c.ExternalURL != "" {
 		return cert, nil

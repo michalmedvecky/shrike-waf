@@ -169,13 +169,20 @@ documented response.
 
 - **`docs/` page on installing the control plane.** The only run
   instructions are above and use `go run`; the user page comes with the
-  package.
+  package (#191).
 - **Fleet API, roles, single sign-on.** Who may administer a control plane
   is open (spec 16.2, C10 open point 1). Until the product owner decides,
   `token` and `instance` commands work on the local database, so only
   someone with a shell on the control plane host administers it. Agents use
   `--output json`; its shapes are the CLI's own for now and change to the
   fleet API's when it lands in C3.
+
+- **PostgreSQL.** Spec 15.5 wants it for larger setups; nothing needs it
+  yet. The `Store` interface is kept narrow for it.
+- **Events, link, delivery, gateway.** Later changes; `github.com/coder/websocket`
+  (ISC) arrives with the link.
+- **Metrics and a health endpoint.** Added with the link, when there is
+  something to report.
 
 ## Command line
 
@@ -190,12 +197,11 @@ usage:
 ```
 
 Any other failure prints `shrike-cp: <what failed>: <the fix>` and exits 1.
-- **PostgreSQL.** Spec 15.5 wants it for larger setups; nothing needs it
-  yet. The `Store` interface is kept narrow for it.
-- **Events, link, delivery, gateway.** Later changes; `github.com/coder/websocket`
-  (ISC) arrives with the link.
-- **Metrics and a health endpoint.** Added with the link, when there is
-  something to report.
+
+`token create --output json` prints one object: `id`, `token` (shown
+once), `snippet`, `state`, `uses`, `uses_allowed`, `instance_id`,
+`created_at`, `expires_at` (RFC 3339). Agents read `token` and `snippet`
+only; the shape changes to the fleet API's when it lands.
 
 ## Choices
 

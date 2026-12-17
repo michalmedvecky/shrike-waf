@@ -83,7 +83,7 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    sudo install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf \
      /etc/systemd/system/shriked.service.d/control-plane-link.conf
    printf '%s\n' 'shrk_enrol_...' | sudo install -m 0600 -o shrike -g shrike /dev/stdin /etc/shrike/enrolment-token
-   grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: %s\n' 'https://cp.example' | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
+   sudo grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: %s\n' 'https://cp.example' | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
    sudo systemctl daemon-reload && sudo systemctl restart shriked
    sudo shrikectl status --wait 60s
    ```
@@ -92,9 +92,11 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    so the token is not in `ps`, but it is in shell history; the token
    expires and has limited uses. The token and url are single-quoted
    `printf` arguments, never part of a format, and the control plane
-   allows only characters that are inert there (base64url; a url host of
-   letters, digits, `.`, `-` or a bracketed IPv6 literal), because the
-   snippet runs as root. `shrikectl` runs with `sudo` because
+   allows only characters that are inert there (base64url; the whole url
+   is `https://`, a host of letters, digits, `.`, `-` or a bracketed IPv6
+   literal, and an optional numeric port), because the snippet runs as
+   root. `grep` runs with `sudo` because `shriked.yaml` is `root:shrike`
+   0640 (C9); without it a second run would append a second block. `shrikectl` runs with `sudo` because
    the local API token is readable by root and `shrike` only.
 3. **Token file** `control_plane.enrolment_token_file`: `shrike:shrike`
    0600 (C9). One readable by group or others, or unreadable, is refused
