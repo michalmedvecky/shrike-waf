@@ -38,6 +38,11 @@ pub enum Cause {
     Rollback,
     /// Exceptions created by labelling an event.
     Label,
+    /// At start, the newest revision held api-origin resources that no
+    /// longer validate or whose engine could not be built: they and what
+    /// depends on them were left out (#170). `source_revision` is the
+    /// revision repaired, which keeps them.
+    StartRepair,
 }
 
 /// What a write did to one resource (C3 `Change.operation`).
@@ -72,7 +77,8 @@ pub struct Revision {
     pub time: String,
     /// What created it.
     pub cause: Cause,
-    /// For `rollback`, the revision rolled back to.
+    /// For `rollback`, the revision rolled back to; for `start_repair`,
+    /// the revision repaired.
     pub source_revision: Option<u64>,
     /// What changed against the previous revision.
     pub changes: Vec<Change>,
@@ -222,28 +228,20 @@ impl RevisionStore {
         Ok(store)
     }
 
-    /// The newest revision in `state_dir/revisions`, read with the same
-    /// checks as [`open`](Self::open) but without creating, pruning or
-    /// writing anything (`shriked --check`). No directory means none; a
-    /// directory that cannot be looked at (permissions) is an error, so
-    /// that a check never falls back to the defaults without saying so.
-    pub fn read_latest(state_dir: &Path) -> Result<Option<Record>, String> {
+    /// The revisions in `state_dir/revisions`, read with the same checks
+    /// as [`open`](Self::open) but without creating, pruning or writing
+    /// anything (`shriked --check`); the store must not be written to. No
+    /// directory means none; a directory that cannot be looked at
+    /// (permissions) is an error, so that a check never falls back to the
+    /// defaults without saying so.
+    pub fn read_only(state_dir: &Path) -> Result<Self, String> {
         let dir = state_dir.join("revisions");
-        match dir.try_exists() {
-            Ok(true) => {}
-            Ok(false) => return Ok(None),
+        let revisions = match dir.try_exists() {
+            Ok(true) => read_all(&dir)?,
+            Ok(false) => Vec::new(),
             Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
-        }
-        Ok(read_all(&dir)?.pop())
-    }
-
-    /// A store that holds no revisions and is never written to, for
-    /// validating without a state directory (`shriked --check`).
-    pub(crate) fn detached(state_dir: &Path) -> Self {
-        RevisionStore {
-            dir: state_dir.join("revisions"),
-            revisions: Vec::new(),
-        }
+        };
+        Ok(RevisionStore { dir, revisions })
     }
 
     /// The newest revision.

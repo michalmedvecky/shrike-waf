@@ -126,7 +126,14 @@ the same decision as at start. Defaults that cannot be built, or that
 make the set invalid, are left out as at start; the first such error is
 printed as `shriked: warning: default resources left out: ...` (for
 defaults that cannot be built only when no Site `default` exists), and
-the exit code stays 0. Every engine is built, so a bad
+the exit code stays 0. When the revision a start works from does not
+build (see "Repair at start" below), the check runs the same repair and
+fails, listing what a start would leave out, one line each (the invalid
+resources with their errors, then each dependent as `Site "shop": depends
+on Policy "strict", which is left out`), after a warning naming the
+revision: the operator sees it before restarting. If the newest revision
+is already that repair, nothing would change: the lines are warnings and
+the check passes. Every engine is built, so a bad
 `EngineConfig.spec` or a missing model fails the check. An existing
 `api.token_file` that the admin API would refuse (empty, unreadable) fails
 it too; a missing one does not, since the start generates it.
@@ -139,7 +146,7 @@ for a config the daemon refuses. The admin API's start-up rules (no
 
 It creates and writes nothing: no state directory, no revision, no
 socket, no event store. Revisions are read with
-`RevisionStore::read_latest`, which does not create or prune the
+`RevisionStore::read_only`, which does not create or prune the
 directory, and artifacts with `Artifacts::read_only`. Run it as a user
 that can read `state_dir` (usually `sudo -u shrike shriked --check`, the service account): a revisions
 directory it cannot look into is an error (`cannot read
@@ -212,9 +219,60 @@ stops the start: it is never silently replaced.
 - **Later starts**: the API resources come from the newest revision (plus
   the shadowed ones), the file resources from disk, plus any seeds. A
   difference becomes a new revision with cause `start`. If that set is
-  invalid, the newest revision runs unchanged and the errors are logged;
-  if even that cannot be built, the daemon starts with no sites and allows
-  everything (fail open).
+  invalid, the newest revision runs unchanged and the errors are logged.
+- **Repair at start** (#170): if the revision a start works from cannot
+  be built (an upgrade tightened a rule, dropped an engine kind, or an
+  engine's `build` fails, for example a missing model), `repair_start`
+  leaves out what fails and, transitively, every resource that references
+  it (a Policy using a left out EngineConfig, every Site using that
+  Policy, their Exceptions; file resources too), and the rest becomes a
+  new revision with cause `start_repair` whose `source_revision` is the
+  revision repaired (C3). A shared Policy or EngineConfig left out can
+  take many Sites with it; their requests go to Site `default`, or pass
+  uninspected if that is left out too, and the log line of each Site says
+  which.
+  - What to leave out is found in the revision's own snapshot
+    (`repair`), never in the files on disk; it is then applied to the
+    start set (the revision's api-origin resources with the files on
+    disk), so that the files apply. If that set does not build (a file
+    changed or disappeared), the snapshot repaired as it is becomes
+    active: a file change never makes an api-origin resource left out.
+    Errors in a file-origin resource of the snapshot are not repaired:
+    files keep their own rule. Only when the snapshot cannot be repaired
+    does the daemon start with no sites and allow everything (fail open).
+  - Errors are classified: validation and reference errors are
+    deterministic (`no longer validates; ... fix it and write it again`);
+    errors from `EngineFactory::build` (an `Err` or a panic) are possibly
+    transient (`its engine could not be built; retried at the next start
+    or reload`). Both are left out the same way.
+  - **Recovery.** While the newest revision is a `start_repair`, a start
+    works from its `source_revision` instead (`base_of`): what builds again
+    comes back, all of it as a revision with cause `start`, part of it as
+    a new `start_repair` against the same source; if nothing changes,
+    the repair revision stays active and no revision is written. A reload
+    tries the source's api-origin resources with the files first and,
+    if they build, commits them with cause `reload`; else it goes on as
+    usual. Once anything else writes a revision, the newest is no longer a
+    repair and what was left out stays only in the source revision: the
+    operator writes it again (or rolls back to it).
+  - Each resource left out is logged at `error` with its errors (or what
+    it depends on) and the revision that keeps it. A file resource left
+    out takes the api-origin resource it shadowed with it; that one is
+    logged too (`revision N keeps it`). A file resource left out comes
+    back with a reload once what it needs exists. Seeding is unchanged:
+    the repaired revision carries `seeded_defaults` forward, so a default
+    left out is not seeded again, and seeds that would be new wait for
+    the next start. A parse error in a revision file (as opposed to a
+    validation error) is still a corrupt revision and stops the start.
+  - `shriked --check` (and so `ExecReload`) runs the same repair only
+    when the revision itself does not build. When the revision builds,
+    errors come from the files on disk and the check fails, as a reload
+    refuses them.
+  - **Downgrade.** A `shriked` older than C3 1.4.0 reads a newest
+    revision with cause `start_repair` as corrupt (as C10 versioning rule
+    4 says for unknown causes) and does not start. Before downgrading,
+    write any change (the newest revision then has another cause) or move
+    that revision file out of the way.
 
 ## Seams for later work packages
 

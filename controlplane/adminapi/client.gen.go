@@ -484,12 +484,13 @@ func (e ResourceKind) Valid() bool {
 
 // Defines values for RevisionCause.
 const (
-	RevisionCauseApply    RevisionCause = "apply"
-	RevisionCauseLabel    RevisionCause = "label"
-	RevisionCauseReload   RevisionCause = "reload"
-	RevisionCauseRollback RevisionCause = "rollback"
-	RevisionCauseStart    RevisionCause = "start"
-	RevisionCauseWrite    RevisionCause = "write"
+	RevisionCauseApply       RevisionCause = "apply"
+	RevisionCauseLabel       RevisionCause = "label"
+	RevisionCauseReload      RevisionCause = "reload"
+	RevisionCauseRollback    RevisionCause = "rollback"
+	RevisionCauseStart       RevisionCause = "start"
+	RevisionCauseStartRepair RevisionCause = "start_repair"
+	RevisionCauseWrite       RevisionCause = "write"
 )
 
 // Valid indicates whether the value is a known member of the RevisionCause enum.
@@ -505,6 +506,8 @@ func (e RevisionCause) Valid() bool {
 		return true
 	case RevisionCauseStart:
 		return true
+	case RevisionCauseStartRepair:
+		return true
 	case RevisionCauseWrite:
 		return true
 	default:
@@ -514,12 +517,13 @@ func (e RevisionCause) Valid() bool {
 
 // Defines values for RevisionSummaryCause.
 const (
-	RevisionSummaryCauseApply    RevisionSummaryCause = "apply"
-	RevisionSummaryCauseLabel    RevisionSummaryCause = "label"
-	RevisionSummaryCauseReload   RevisionSummaryCause = "reload"
-	RevisionSummaryCauseRollback RevisionSummaryCause = "rollback"
-	RevisionSummaryCauseStart    RevisionSummaryCause = "start"
-	RevisionSummaryCauseWrite    RevisionSummaryCause = "write"
+	RevisionSummaryCauseApply       RevisionSummaryCause = "apply"
+	RevisionSummaryCauseLabel       RevisionSummaryCause = "label"
+	RevisionSummaryCauseReload      RevisionSummaryCause = "reload"
+	RevisionSummaryCauseRollback    RevisionSummaryCause = "rollback"
+	RevisionSummaryCauseStart       RevisionSummaryCause = "start"
+	RevisionSummaryCauseStartRepair RevisionSummaryCause = "start_repair"
+	RevisionSummaryCauseWrite       RevisionSummaryCause = "write"
 )
 
 // Valid indicates whether the value is a known member of the RevisionSummaryCause enum.
@@ -534,6 +538,8 @@ func (e RevisionSummaryCause) Valid() bool {
 	case RevisionSummaryCauseRollback:
 		return true
 	case RevisionSummaryCauseStart:
+		return true
+	case RevisionSummaryCauseStartRepair:
 		return true
 	case RevisionSummaryCauseWrite:
 		return true
@@ -1719,8 +1725,11 @@ type ResourceKind string
 type Revision struct {
 	// Cause What created it: `start` (the configuration loaded at start
 	// differed from the last revision), `reload`, `write` (`PUT`,
-	// `PATCH` or `DELETE` of one resource), `apply`, `rollback` or
-	// `label` (exceptions created by labelling).
+	// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
+	// `label` (exceptions created by labelling) or `start_repair`
+	// (at start, the resources of the newest revision that no longer
+	// validate or whose engine could not be built, and those that
+	// depend on them, were left out; `source_revision` keeps them).
 	Cause RevisionCause `json:"cause"`
 
 	// Changes What changed against the previous revision.
@@ -1734,7 +1743,7 @@ type Revision struct {
 	// Examples: 7
 	Revision RevisionNumber `json:"revision"`
 
-	// SourceRevision For `rollback`, the revision that was rolled back to; otherwise `null`.
+	// SourceRevision For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`.
 	SourceRevision *RevisionNumber `json:"source_revision"`
 
 	// Time When the revision was activated.
@@ -1745,8 +1754,11 @@ type Revision struct {
 
 // RevisionCause What created it: `start` (the configuration loaded at start
 // differed from the last revision), `reload`, `write` (`PUT`,
-// `PATCH` or `DELETE` of one resource), `apply`, `rollback` or
-// `label` (exceptions created by labelling).
+// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
+// `label` (exceptions created by labelling) or `start_repair`
+// (at start, the resources of the newest revision that no longer
+// validate or whose engine could not be built, and those that
+// depend on them, were left out; `source_revision` keeps them).
 type RevisionCause string
 
 // RevisionList A page of revisions, without snapshots.
@@ -1768,8 +1780,11 @@ type RevisionNumber = int64
 type RevisionSummary struct {
 	// Cause What created it: `start` (the configuration loaded at start
 	// differed from the last revision), `reload`, `write` (`PUT`,
-	// `PATCH` or `DELETE` of one resource), `apply`, `rollback` or
-	// `label` (exceptions created by labelling).
+	// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
+	// `label` (exceptions created by labelling) or `start_repair`
+	// (at start, the resources of the newest revision that no longer
+	// validate or whose engine could not be built, and those that
+	// depend on them, were left out; `source_revision` keeps them).
 	Cause RevisionSummaryCause `json:"cause"`
 
 	// Changes What changed against the previous revision.
@@ -1780,7 +1795,7 @@ type RevisionSummary struct {
 	// Examples: 7
 	Revision RevisionNumber `json:"revision"`
 
-	// SourceRevision For `rollback`, the revision that was rolled back to; otherwise `null`.
+	// SourceRevision For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`.
 	SourceRevision *RevisionNumber `json:"source_revision"`
 
 	// Time When the revision was activated.
@@ -1791,8 +1806,11 @@ type RevisionSummary struct {
 
 // RevisionSummaryCause What created it: `start` (the configuration loaded at start
 // differed from the last revision), `reload`, `write` (`PUT`,
-// `PATCH` or `DELETE` of one resource), `apply`, `rollback` or
-// `label` (exceptions created by labelling).
+// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
+// `label` (exceptions created by labelling) or `start_repair`
+// (at start, the resources of the newest revision that no longer
+// validate or whose engine could not be built, and those that
+// depend on them, were left out; `source_revision` keeps them).
 type RevisionSummaryCause string
 
 // Score A score from 0 to 1; higher means more likely an attack.

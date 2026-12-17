@@ -221,7 +221,10 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/v1/revisions/2/rollback
 {"changes":[{"kind":"Policy","name":"default","operation":"updated"}],"dry_run":false,"revision":4}
 ```
 
-A rollback is itself a new revision, so you can roll it back too. It
+A rollback is itself a new revision, so you can roll it back too.
+Revisions with cause `start_repair` are written at start when resources no
+longer validate after an upgrade, or their engine cannot be built
+([Troubleshoot](troubleshoot.md#resources-left-out-at-start)). It
 restores everything created through the API, exceptions included: rolling
 back to a revision older than an exception removes that exception. It does
 not touch resources defined in files.

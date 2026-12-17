@@ -80,6 +80,46 @@ answer `ok`.
 | `curl -s $API/metrics \| grep connector_connections` shows `kind="unix"} 0` | nginx is not connected. Check `shrike on;` is in the `http` block, the module is loaded (`nginx -T \| grep shrike`), and the error log as above. |
 | nginx sends a `shrike_site` name that has no Site | The request uses site `default`. If there is no Site `default` either, it passes uninspected and `shrike_unknown_site_requests_total` grows. Create the Site, or fix `shrike_site`. |
 
+## Resources left out at start
+
+At start, a resource can fail that ran before: after an upgrade a rule can
+reject a resource that the previous version accepted, or an engine cannot
+be built right now (for example its model file is missing). The daemon
+then leaves out that resource and every resource that depends on it, and
+activates the rest as a new revision with cause `start_repair`. The other
+sites stay protected.
+
+Dependents can be many: an EngineConfig or Policy left out takes with it
+every Site that uses it, and their Exceptions. Requests for a Site left
+out are inspected by Site `default`; if Site `default` is left out too,
+they pass uninspected. `journalctl -u shriked` has one error per resource
+left out, and says this for each Site:
+
+```json
+{"level":"error","msg":"resource left out at start: it no longer validates; revision 7 keeps it (GET /v1/revisions/7); fix it and write it again","kind":"Exception","name":"debug-skip","errors":"Exception \"debug-skip\" /match/field: is not allowed with action skip_engine (a client could send the field to skip inspection): use action exclude_field to ignore this field, or remove match.field and skip by path or method","revision":7}
+```
+
+**If the engine could not be built** (the log says `its engine could not
+be built; retried at the next start or reload`), fix the cause, for
+example restore the model file, then run `sudo systemctl reload shriked`
+(or restart). Everything left out comes back as it was, as long as you
+have not changed the configuration through the API in between. Until
+then, every start and reload tries again.
+
+**If it no longer validates**, read it from the revision the log names,
+fix what the error says, and write it again with `PUT`. Then write again
+the resources that depended on it, in dependency order: EngineConfig,
+Policy, Site, Exception.
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" $API/v1/revisions/7 | jq '.resources[] | select(.name == "debug-skip")'
+```
+
+A resource file that depended on it comes back with `sudo systemctl reload
+shriked` once the resource it needs exists again. Run `sudo -u shrike
+shriked --check` before a restart: it fails and lists the resources a start
+would leave out.
+
 ## A change is rejected with 422
 
 Shrike checks every change as a whole. If anything is wrong, nothing
