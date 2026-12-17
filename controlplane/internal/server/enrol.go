@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/creds"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/peertext"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
 )
 
@@ -76,17 +77,9 @@ func (s *Server) enrol(w http.ResponseWriter, r *http.Request) {
 // logged.
 const maxPeerText = 64
 
-// clip cuts s to maxPeerText bytes, on a rune boundary, marking the cut.
-func clip(s string) string {
-	if len(s) <= maxPeerText {
-		return s
-	}
-	i := maxPeerText
-	for i > 0 && !utf8.RuneStart(s[i]) {
-		i--
-	}
-	return s[:i] + "..."
-}
+// clip cuts s to maxPeerText bytes, on a rune boundary, marking the cut,
+// and replaces control characters (the link and the store use the same).
+func clip(s string) string { return peertext.Clip(s, maxPeerText) }
 
 // tryEnrol answers 201 itself, or returns the problem to send.
 func (s *Server) tryEnrol(w http.ResponseWriter, r *http.Request, source string, now time.Time) (int, string, string, string) {
@@ -130,8 +123,8 @@ func (s *Server) tryEnrol(w http.ResponseWriter, r *http.Request, source string,
 	if !res.Repeated {
 		s.log.Info("enrolled", "instance", res.InstanceID, "name", *req.Name, "source", source, "reenrolled", res.Reenrolled)
 	}
-	// Re-enrolment must also close the instance's open link with 4001
-	// (C10, enrolment rule 8); the link comes in the next change.
+	// A re-enrolled instance's open link is closed with 4001 (C10,
+	// enrolment rule 8) by the link hub's next re-check.
 	writeJSON(w, http.StatusCreated, "application/json", map[string]string{"instance_id": res.InstanceID})
 	return http.StatusCreated, "", "", ""
 }

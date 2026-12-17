@@ -17,6 +17,9 @@ import (
 	"time"
 
 	"modernc.org/sqlite" // the "sqlite" driver, pure Go
+
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/peertext"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/ulid"
 )
 
 //go:embed migrations/*.sql
@@ -184,7 +187,7 @@ func fromNullMS(v sql.NullInt64) *time.Time {
 
 // CreateToken implements Store.
 func (s *SQLite) CreateToken(ctx context.Context, t NewToken) (Token, error) {
-	id := newID(t.CreatedAt)
+	id := ulid.New(t.CreatedAt)
 	var inst any
 	if t.InstanceID != "" {
 		inst = t.InstanceID
@@ -290,7 +293,10 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT i.id, i.name, i.labels, i.version, i.build_commit,
 		i.created_at, i.enrolled_at, i.revoked_at,
 		COALESCE((SELECT u.source FROM token_uses u WHERE u.instance_id = i.id
-			ORDER BY u.used_at DESC LIMIT 1), '')
+			ORDER BY u.used_at DESC LIMIT 1), ''),
+		i.link_opened_at, COALESCE(i.link_source, ''), i.last_contact_at, i.last_status_at, i.clock_offset_ms,
+		i.conflict_at, COALESCE(i.conflict_source_a, ''), COALESCE(i.conflict_source_b, ''),
+		COALESCE(i.conflict_name_a, ''), COALESCE(i.conflict_name_b, '')
 		FROM instances i ORDER BY i.created_at, i.id`)
 	if err != nil {
 		return nil, err
@@ -301,10 +307,21 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 		var in Instance
 		var labels string
 		var created, enrolled int64
-		var revoked sql.NullInt64
+		var revoked, opened, contact, status, offset, conflict sql.NullInt64
+		var sources, names [2]string
 		if err := rows.Scan(&in.ID, &in.Name, &labels, &in.Version, &in.Commit,
-			&created, &enrolled, &revoked, &in.LastSource); err != nil {
+			&created, &enrolled, &revoked, &in.LastSource,
+			&opened, &in.LinkSource, &contact, &status, &offset, &conflict, &sources[0], &sources[1],
+			&names[0], &names[1]); err != nil {
 			return nil, err
+		}
+		in.LinkOpenedAt, in.LastContactAt, in.LastStatusAt = fromNullMS(opened), fromNullMS(contact), fromNullMS(status)
+		if offset.Valid {
+			d := time.Duration(offset.Int64) * time.Millisecond
+			in.ClockOffset = &d
+		}
+		if conflict.Valid {
+			in.Conflict = &Conflict{At: fromMS(conflict.Int64), Sources: sources, Names: names}
 		}
 		if err := json.Unmarshal([]byte(labels), &in.Labels); err != nil {
 			return nil, fmt.Errorf("instance %s: labels: %w", in.ID, err)
@@ -315,7 +332,8 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 	return out, rows.Err()
 }
 
-// Enrol implements Store. In order: an unknown or revoked token is
+// Enrol implements Store. Re-enrolment also clears a conflict (C10
+// enrolment rule 12). In order: an unknown or revoked token is
 // invalid; the same token and secret again answer the instance they
 // enrolled (if its credential is still that secret); then expiry; then
 // uses. A token for an existing instance replaces its credential.
@@ -324,6 +342,8 @@ func (s *SQLite) Enrol(ctx context.Context, e Enrolment) (Enrolled, error) {
 	if err != nil {
 		return Enrolled{}, err
 	}
+	// Shown by instance list: control characters replaced, as from hello.
+	e.Version, e.Commit = peertext.Clip(e.Version, maxHelloText), peertext.Clip(e.Commit, maxHelloText)
 	var out Enrolled
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		var tokenID string
@@ -373,10 +393,12 @@ func (s *SQLite) Enrol(ctx context.Context, e Enrolment) (Enrolled, error) {
 		if target.Valid {
 			out = Enrolled{InstanceID: target.String, Reenrolled: true}
 			_, err = tx.ExecContext(ctx, `UPDATE instances SET name = ?, labels = ?, version = ?,
-				build_commit = ?, secret_sha256 = ?, enrolled_at = ?, revoked_at = NULL WHERE id = ?`,
+				build_commit = ?, secret_sha256 = ?, enrolled_at = ?, revoked_at = NULL,
+				conflict_at = NULL, conflict_source_a = NULL, conflict_source_b = NULL,
+				conflict_name_a = NULL, conflict_name_b = NULL WHERE id = ?`,
 				e.Name, string(labels), e.Version, e.Commit, e.SecretHash, ms(e.Now), target.String)
 		} else {
-			out = Enrolled{InstanceID: newID(e.Now)}
+			out = Enrolled{InstanceID: ulid.New(e.Now)}
 			_, err = tx.ExecContext(ctx, `INSERT INTO instances (id, name, labels, version, build_commit,
 				secret_sha256, created_at, enrolled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
 				out.InstanceID, e.Name, string(labels), e.Version, e.Commit, e.SecretHash, ms(e.Now), ms(e.Now))

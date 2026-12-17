@@ -22,20 +22,22 @@ import (
 var t0 = time.Date(2026, 12, 17, 9, 0, 0, 0, time.UTC)
 
 type fixture struct {
-	t     *testing.T
+	t     testing.TB
 	st    *store.SQLite
+	db    string // the database file
 	srv   *Server
 	c     *contract
 	clock time.Time
 }
 
-func newFixture(t *testing.T) *fixture {
-	st, err := store.Open(t.TempDir() + "/cp.db")
+func newFixture(t testing.TB) *fixture {
+	db := t.TempDir() + "/cp.db"
+	st, err := store.Open(db)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	f := &fixture{t: t, st: st, c: loadContract(t), clock: t0}
+	f := &fixture{t: t, st: st, db: db, c: loadContract(t), clock: t0}
 	f.srv = New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	f.srv.now = func() time.Time { return f.clock }
 	return f
@@ -93,8 +95,8 @@ func (f *fixture) post(source, token, ctype, b string) answer {
 func (f *fixture) authenticates(id, sec string) bool {
 	r := httptest.NewRequest(http.MethodGet, "/v1/link", nil)
 	r.Header.Set("Authorization", "Bearer "+id+"."+sec)
-	got, ok := f.srv.Authenticate(r)
-	return ok && got == id
+	got, _, res := f.srv.authenticate(r)
+	return res == authValid && got == id
 }
 
 const src = "192.0.2.10"
@@ -308,8 +310,8 @@ func TestAuthenticate(t *testing.T) {
 	} {
 		r := httptest.NewRequest(http.MethodGet, "/v1/link", nil)
 		r.Header.Set("Authorization", header)
-		if _, ok := f.srv.Authenticate(r); ok != want {
-			t.Errorf("%q: got %v", header, ok)
+		if _, _, res := f.srv.authenticate(r); (res == authValid) != want {
+			t.Errorf("%q: got %v", header, res)
 		}
 	}
 	if err := f.st.RevokeInstance(context.Background(), a.InstanceID, f.clock); err != nil {

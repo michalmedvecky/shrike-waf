@@ -6,7 +6,6 @@ package store
 
 import (
 	"context"
-	"crypto/rand"
 	"errors"
 	"time"
 )
@@ -34,7 +33,96 @@ type Store interface {
 	// CredentialHash is the SHA-256 of an active instance's secret, or
 	// ErrNotFound for an unknown or revoked instance.
 	CredentialHash(ctx context.Context, instanceID string) ([]byte, error)
+	// ClearConflict clears an instance's conflict (C10 enrolment rule
+	// 12). It reports whether there was one; ErrNotFound for an unknown
+	// instance. Re-enrolment clears it too.
+	ClearConflict(ctx context.Context, instanceID string) (bool, error)
+	LinkStore
 	Close() error
+}
+
+// LinkStore is the state of the WebSocket links (internal/link). Every
+// write about a link names it by LinkID and changes nothing once another
+// link of the instance has opened. Link ids only grow within a serving
+// process (ResetLinks clears them at start).
+//
+// Hello is the only write per message; the rest of a link's state (last
+// status, last contact, its end) is written by LinkFlush every 10 s, so
+// the store's load does not grow with the messages instances send.
+type LinkStore interface {
+	// LinkChecks reads, in one query, what open links depend on: per
+	// instance id, the credential hash (nil once revoked) and the
+	// conflict. Unknown ids are absent from the map.
+	LinkChecks(ctx context.Context, instanceIDs []string) (map[string]LinkCheck, error)
+	// LinkOpened records a link after a valid hello: it is the instance's
+	// open link from now on, and the hello's version and commit replace
+	// the enrolment's. It fails with ErrNotFound, changing nothing, when
+	// the instance's open link is newer (a greater LinkID), or the
+	// instance is unknown, revoked, re-enrolled (its credential hash is
+	// not SecretHash) or in conflict.
+	LinkOpened(ctx context.Context, o LinkOpen) error
+	// LinkFlush writes, in one transaction, the last status of links
+	// that sent one, the last contact of open links, and the end of
+	// links that closed.
+	LinkFlush(ctx context.Context, f LinkFlush) error
+	// SetConflict marks an instance in conflict and records that it has
+	// no open link.
+	SetConflict(ctx context.Context, instanceID string, c Conflict) error
+	// ResetLinks records that no link is open: at start, so that a
+	// process that ended without closing its links shows none online.
+	ResetLinks(ctx context.Context) error
+}
+
+// LinkCheck is what LinkChecks reads for one instance.
+type LinkCheck struct {
+	SecretHash []byte // nil once revoked
+	Conflict   bool
+}
+
+// LinkOpen is a link that completed hello. Version and commit are stored
+// cut to 64 bytes, control characters replaced.
+type LinkOpen struct {
+	InstanceID, LinkID string
+	SecretHash         []byte // the credential the link authenticated with
+	Source             string
+	Version, Commit    string
+	At                 time.Time
+}
+
+// LinkStatus is a link's last status message.
+type LinkStatus struct {
+	InstanceID, LinkID string
+	Status             []byte // the C3 Status, JSON
+	ClockOffset        time.Duration
+	At                 time.Time
+}
+
+// LinkContact is a link's last contact.
+type LinkContact struct {
+	InstanceID, LinkID string
+	At                 time.Time
+}
+
+// LinkFlush is what LinkFlush writes.
+type LinkFlush struct {
+	Statuses []LinkStatus
+	Contacts []LinkContact // links still open
+	Closed   []LinkContact // links that ended, at their last contact
+}
+
+// OnlineWithin bounds how old an open link's last contact may be for the
+// instance to count as online. The server writes the last contact of
+// open links, and the end of closed ones, every 10 s and drops a link
+// silent for 45 s (C10), so only a server that stopped without closing
+// its links, or whose writes failed, leaves an older one.
+const OnlineWithin = 60 * time.Second
+
+// Conflict is an instance's sticky conflict (C10 enrolment rule 12): the
+// source addresses and hello names of the two links that made it.
+type Conflict struct {
+	At      time.Time
+	Sources [2]string
+	Names   [2]string
 }
 
 // ErrNotFound is returned for an unknown token or instance.
@@ -73,6 +161,20 @@ type Instance struct {
 	RevokedAt  *time.Time
 	// LastSource is the source address of the latest enrolment.
 	LastSource string
+	// LinkOpenedAt is set while a link is open (LinkSource its address).
+	LinkOpenedAt  *time.Time
+	LinkSource    string
+	LastContactAt *time.Time
+	LastStatusAt  *time.Time
+	// ClockOffset is the daemon's clock minus the control plane's at the
+	// last status.
+	ClockOffset *time.Duration
+	Conflict    *Conflict
+}
+
+// Online reports whether the instance has an open link at now.
+func (i Instance) Online(now time.Time) bool {
+	return i.LinkOpenedAt != nil && i.LastContactAt != nil && now.Sub(*i.LastContactAt) <= OnlineWithin
 }
 
 // Enrolment is one call of POST /v1/enrol, with hashes only.
@@ -112,29 +214,3 @@ type Rejected struct {
 }
 
 func (r *Rejected) Error() string { return "enrolment rejected: " + r.Reason }
-
-// newID returns a ULID: 48 bits of milliseconds, 80 random bits, in
-// Crockford base32.
-func newID(now time.Time) string {
-	const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
-	var b [16]byte
-	ms := uint64(now.UnixMilli())
-	for i := 0; i < 6; i++ {
-		b[i] = byte(ms >> (40 - 8*i))
-	}
-	_, _ = rand.Read(b[6:])
-	out := make([]byte, 26)
-	// 26 characters of 5 bits hold 130 bits: the first holds the top 3.
-	for i := 25; i >= 0; i-- {
-		bit := (25 - i) * 5
-		var v byte
-		for j := 0; j < 5; j++ {
-			pos := bit + j // bit position from the least significant end
-			if pos < 128 && b[15-pos/8]>>(pos%8)&1 == 1 {
-				v |= 1 << j
-			}
-		}
-		out[i] = alphabet[v]
-	}
-	return string(out)
-}

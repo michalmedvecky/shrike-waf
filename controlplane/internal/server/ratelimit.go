@@ -7,8 +7,9 @@ import (
 	"time"
 )
 
-// Failed enrolments per source address (C10, "Limits"): a bucket of 10,
-// refilled at 1 per 6 s.
+// Failed enrolments, and rejected link credentials, per source address
+// (C10, "Limits" and Transport rule 6): a bucket of 10, refilled at 1 per
+// 6 s, shared by both.
 const (
 	failBurst  = 10
 	failRefill = 6 * time.Second
@@ -78,6 +79,27 @@ func (l *limiter) take(source string, now time.Time) (string, time.Duration) {
 	}
 	b.tokens--
 	return key, 0
+}
+
+// wait reports how long source must wait before its next failure may be
+// tried (0: not limited), without taking a token. take charges a failure.
+func (l *limiter) wait(source string, now time.Time) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	b, ok := l.buckets[source]
+	if !ok {
+		if len(l.buckets) < maxSources-1 {
+			return 0
+		}
+		if b, ok = l.buckets[overflow]; !ok {
+			return 0
+		}
+	}
+	refill(b, now)
+	if b.tokens < 1 {
+		return time.Duration((1 - b.tokens) * float64(failRefill))
+	}
+	return 0
 }
 
 // refund returns the token take reserved under key, for a request that

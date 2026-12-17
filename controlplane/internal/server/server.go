@@ -1,7 +1,7 @@
 // Package server is the HTTPS side of shrike-cp: the link endpoints of
 // contract C10 (dev-docs/contracts/control-plane-link.md). So far it serves
-// POST /v1/enrol and holds the instance credential check the link
-// endpoints will use.
+// POST /v1/enrol and the WebSocket upgrade GET /v1/link, whose links
+// internal/link runs.
 package server
 
 import (
@@ -13,7 +13,10 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
+
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/link"
 )
 
 // Server serves the link API.
@@ -22,6 +25,9 @@ type Server struct {
 	log   *slog.Logger
 	now   func() time.Time
 	fails *limiter
+	links *link.Hub
+	// authLog limits the error lines of failed credential reads.
+	authLog authLog
 	// onShutdown runs when ServeTLS starts shutting down (OnShutdown).
 	onShutdown []func()
 }
@@ -30,17 +36,23 @@ type Server struct {
 type Store interface {
 	enrolStore
 	CredentialHash(ctx context.Context, instanceID string) ([]byte, error)
+	link.Store
 }
 
 // New returns a server over st, logging to log.
-func New(st Store, log *slog.Logger) *Server {
-	return &Server{store: st, log: log, now: time.Now, fails: newLimiter()}
+func New(st Store, log *slog.Logger) *Server { return newServer(st, log, link.Options{}) }
+
+func newServer(st Store, log *slog.Logger, opt link.Options) *Server {
+	s := &Server{store: st, log: log, now: time.Now, fails: newLimiter(), links: link.New(st, log, opt)}
+	s.OnShutdown(s.links.Shutdown)
+	return s
 }
 
 // OnShutdown registers f to run, in its own goroutine, when ServeTLS
-// starts shutting down. http.Server.Shutdown does not close hijacked
-// connections: the WebSocket link registers here to close each open link
-// with 1001 (C10). Call it before ServeTLS.
+// starts shutting down; ServeTLS returns once every f has returned.
+// http.Server.Shutdown does not close hijacked connections: the link hub
+// registers here to close each open link with 1001 (C10). Call it before
+// ServeTLS.
 func (s *Server) OnShutdown(f func()) { s.onShutdown = append(s.onShutdown, f) }
 
 // Handler routes every request. Tests serve it over plain HTTP with
@@ -48,36 +60,34 @@ func (s *Server) OnShutdown(f func()) { s.onShutdown = append(s.onShutdown, f) }
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/enrol", s.enrol)
+	mux.HandleFunc("/v1/link", s.link)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		s.problem(w, http.StatusNotFound, "not-found", "no operation at "+r.URL.Path, "")
 	})
 	return mux
 }
 
-// ServeTLS serves on addr with the certificate and key files until ctx
-// ends, then shuts down gracefully. TLS 1.3 only (C10, Transport rule 2).
-// There is deliberately no plain-HTTP variant. A renewed certificate is
-// picked up without a restart (certReloader).
-func (s *Server) ServeTLS(ctx context.Context, addr, certFile, keyFile string) error {
+// ServeTLS serves on ln with the certificate and key files until ctx
+// ends, then shuts down gracefully, and closes ln. TLS 1.3 only (C10,
+// Transport rule 2) and HTTP/1.1 only (rule 5: no h2 in ALPN, since a
+// WebSocket upgrade needs HTTP/1.1). There is deliberately no plain-HTTP
+// variant. A renewed certificate is picked up without a restart
+// (certReloader).
+func (s *Server) ServeTLS(ctx context.Context, ln net.Listener, certFile, keyFile string) error {
 	certs, err := newCertReloader(certFile, keyFile, s.log)
 	if err != nil {
+		ln.Close()
 		return err
 	}
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           s.Handler(),
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: certs.get},
+		Handler:   s.Handler(),
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: certs.get},
+		// Not nil: net/http then does not add h2.
+		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelDebug),
-	}
-	for _, f := range s.onShutdown {
-		srv.RegisterOnShutdown(f)
-	}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
 	}
 	s.log.Info("listening", "listen", ln.Addr().String())
 	done := make(chan error, 1)
@@ -87,9 +97,16 @@ func (s *Server) ServeTLS(ctx context.Context, addr, certFile, keyFile string) e
 		return err
 	case <-ctx.Done():
 	}
+	// The hooks run beside Shutdown, which neither closes hijacked
+	// connections nor waits for RegisterOnShutdown functions.
+	var hooks sync.WaitGroup
+	for _, f := range s.onShutdown {
+		hooks.Go(f)
+	}
 	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	err = srv.Shutdown(shutdown)
+	hooks.Wait()
 	if e := <-done; !errors.Is(e, http.ErrServerClosed) {
 		return e
 	}
@@ -106,6 +123,11 @@ var titles = map[string]string{
 	"rate-limited":           "Too many failed authentication attempts",
 	"internal-error":         "Internal error",
 	"enrolment-rejected":     "The enrolment token was rejected",
+	"forbidden-origin":       "Cross-origin requests are refused",
+	// C10 LinkProblem.
+	"unsupported-link-version":  "The link version is not supported",
+	"control-plane-unavailable": "The control plane cannot serve this now",
+	"slow-down":                 "Send fewer requests",
 }
 
 // problem writes an RFC 9457 problem. reason is set for enrolment-rejected.
