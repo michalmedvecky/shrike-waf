@@ -1,0 +1,47 @@
+#!/bin/sh
+# Runs scripts/test-deb in a container of one distribution release booted
+# with systemd (packaging/docker/Dockerfile.test), so that the install test
+# runs from any host with Docker, without a VM.
+#
+# Usage: scripts/test-deb-docker bookworm|trixie|noble SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
+#
+# The container is privileged (systemd needs to manage cgroups) and is
+# removed afterwards. Prints the test's output and exits with its status.
+# The image build needs the distribution's package mirror.
+set -eu
+cd "$(dirname "$0")/.."
+
+case "${1:-}" in
+    bookworm | trixie) base="debian:$1" ;;
+    noble) base="ubuntu:$1" ;;
+    *) echo "usage: scripts/test-deb-docker bookworm|trixie|noble SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]" >&2; exit 2 ;;
+esac
+release="$1"
+shift
+[ "$#" -eq 2 ] || [ "$#" -eq 4 ] || { echo "scripts/test-deb-docker: give two or four packages" >&2; exit 2; }
+for f in "$@"; do [ -f "$f" ] || { echo "scripts/test-deb-docker: $f is not a file" >&2; exit 2; }; done
+
+image="shrike-deb-test:$release"
+docker build -q -t "$image" --build-arg BASE="$base" -f packaging/docker/Dockerfile.test packaging/docker >/dev/null
+c="$(docker run -d --privileged --cgroupns=host -v /sys/fs/cgroup:/sys/fs/cgroup:rw \
+    --tmpfs /run --tmpfs /run/lock "$image")"
+trap 'docker rm -f "$c" >/dev/null' EXIT
+
+# Wait for the boot to finish (degraded counts: some units fail in containers).
+i=0
+until state="$(docker exec "$c" systemctl is-system-running 2>/dev/null)" ||
+    [ "$state" = degraded ]; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || { echo "scripts/test-deb-docker: the container did not boot ($state)" >&2; exit 1; }
+    sleep 1
+done
+
+docker exec "$c" mkdir /root/t
+docker cp scripts/test-deb "$c:/root/t/test-deb"
+names=""
+for f in "$@"; do
+    docker cp "$f" "$c:/root/t/"
+    names="$names $(basename "$f")"
+done
+# shellcheck disable=SC2086 # file names without spaces
+docker exec -w /root/t "$c" sh test-deb $names
