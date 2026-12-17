@@ -1976,14 +1976,14 @@ async fn labels_on_a_withheld_form_field_say_what_to_write() {
     let hint = errors[0]["message"].as_str().unwrap();
     for part in [
         format!("shrikectl events label {id} legit --create-exception=false"),
-        "replacing <the field's name> with the field's real name".to_owned(),
-        "any POST /login request".to_owned(),
+        "replace <the field's name> with the field's real name".to_owned(),
+        "shrikectl apply -f FILE".to_owned(),
     ] {
         assert!(hint.contains(&part), "{part}: {hint}");
     }
     let msg = errors[1]["message"].as_str().unwrap();
     for part in [
-        format!("PUT /v1/exceptions/event-{lower},"),
+        format!("(or PUT /v1/exceptions/event-{lower}):"),
         r#""path":{"kind":"exact","value":"/login"}"#.to_owned(),
         r#""method":"POST""#.to_owned(),
         format!(r#""field":{{"kind":"{kind}","name":"<the field's name>"}}"#),
@@ -2000,8 +2000,8 @@ async fn labels_on_a_withheld_form_field_say_what_to_write() {
     assert_eq!(after.header("etag"), before.header("etag"));
     assert_eq!(api.get("/v1/exceptions").await.json()["items"], json!([]));
 
-    // What the message says: label without create_exception, then PUT the
-    // exception with the real name. The same request is then not flagged.
+    // What the message says: label without create_exception, then apply
+    // (here: PUT) the exception with the real name. The same request is then not flagged.
     let r = api
         .send(
             "POST",

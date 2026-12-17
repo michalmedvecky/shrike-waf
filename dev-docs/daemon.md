@@ -288,10 +288,12 @@ itself:
   real name is not stored, and the only field-less scope, `skip_engine` on
   the path, is far broader than the label asked for. When such fields are
   all a label could use, `create_exception: true` is a `422` at
-  `/create_exception` that changes nothing; `errors[0]` carries the
-  `skip_engine` fallback and the `shrikectl` equivalent, and one entry per
-  field kind the exception to `PUT` by hand with the real name (`derive`
-  in `shrike-api/src/events.rs`, issue #166). An unmatchable path still
+  `/create_exception` that changes nothing; `errors[0]` says why and the
+  next step (label with `--create-exception=false`, then
+  `shrikectl apply -f FILE` or `PUT /v1/exceptions/<name>`), and one entry
+  per field kind gives the exception to write by hand with the real name.
+  The `skip_engine` fallback is only in `docs/false-positives.md`, with its
+  warning (`derive` in `shrike-api/src/events.rs`, issue #166). An unmatchable path still
   gets `no_findings` without this guidance. Labelling `none` later does not
   remove the hand-written exception: it is not the label's.
 

@@ -90,9 +90,50 @@ still inspected, and so is `name` on every other path.
 | Value | Meaning |
 | --- | --- |
 | `created` | Exceptions were created, one per flagged field. |
-| `no_findings` | Nothing to derive: the event has no findings Shrike can turn into an exception. The label is still set. When the only flagged field names show as `__redacted_<n>__`, the call fails with `422` instead and changes nothing: the first entry of `errors` says what to do, and one more entry per field kind gives the exception to write by hand (below); replace `<the field's name>` with the field's real name. If the path also contains `.` or `..` segments, you get `no_findings` without this help, as no `match.path` can match such a path. |
+| `no_findings` | Nothing to derive: the event has no findings Shrike can turn into an exception. The label is still set. |
 | `not_requested` | The call had no `create_exception: true`. |
 | `path_not_matchable` | The path contains `.` or `..` segments, so no exception could match it. Write one by hand (below). |
+
+### When the flagged field's name is not stored
+
+A finding can show the field's name as `__redacted_<n>__`: the body was
+withheld (it could not be read as its type), or the name was too long to
+check. Shrike does not know the real name, so it cannot write the
+exception. If such fields are all the event has, the label call fails
+with `422` and changes nothing. Example, for a contact form whose body
+Shrike withheld:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/$ID/label" \
+  --json '{"label": "legit", "create_exception": true}' | jq -r '.errors[].message'
+```
+
+```text
+no exception can be derived from event 01MA20VJ2RSYNZM2Q3FJ84Z7EP: the flagged form fields' names are not stored (withheld body, or a name too long to check). Nothing was changed. Label it without one (shrikectl events label 01MA20VJ2RSYNZM2Q3FJ84Z7EP legit --create-exception=false), then write each exception that follows to a file, replace <the field's name> with the field's real name, and run shrikectl apply -f FILE (or PUT /v1/exceptions/<name>).
+exception event-01ma20vj2rsynzm2q3fj84z7ep: write it to a file, replace <the field's name> with the field's real name, then shrikectl apply -f FILE (or PUT /v1/exceptions/event-01ma20vj2rsynzm2q3fj84z7ep): {"action":"exclude_field","configs":["ml-default"],"kind":"Exception","match":{"field":{"kind":"form","name":"<the field's name>"},"method":"POST","path":{"kind":"exact","value":"/contact"}},"name":"event-01ma20vj2rsynzm2q3fj84z7ep","site":"default","source_event":"01MA20VJ2RSYNZM2Q3FJ84Z7EP"}
+```
+
+Find the real name in your application, here the contact form's field
+`name`. Then label the event and apply the exception with that name:
+
+```sh
+sudo shrikectl events label $ID legit --create-exception=false
+cat > contact-name.yaml <<'END'
+{"action":"exclude_field","configs":["ml-default"],"kind":"Exception","match":{"field":{"kind":"form","name":"name"},"method":"POST","path":{"kind":"exact","value":"/contact"}},"name":"event-01ma20vj2rsynzm2q3fj84z7ep","site":"default","source_event":"01MA20VJ2RSYNZM2Q3FJ84Z7EP"}
+END
+sudo shrikectl apply -f contact-name.yaml
+```
+
+The example is JSON, which `apply -f` reads as YAML. If the field's name
+changes from request to request, you cannot name it. The only exception
+left is one without `match.field` and with `action: skip_engine`: the
+engines in `configs` then inspect nothing of any `POST /contact` request,
+attacks included. Use it only if you accept that, and keep its path as
+exact as you can.
+
+If the path also contains `.` or `..` segments, you get `no_findings`
+instead of the `422`: no `match.path` can match such a path. Write the
+exception by hand with a `prefix` or `pattern` path (below).
 
 ## 3. Check
 
@@ -150,8 +191,8 @@ Label the event again with anything other than `legit` and
 `create_exception`, for example `{"label": "none"}`. This removes the
 exceptions the label created, unless you edited them since. An exception
 you wrote by hand, for example after the `422` above, is not the label's
-and stays: delete it with `DELETE $API/v1/exceptions/<name>` (for
-example `event-<id>`). Or delete the exceptions the label created, or roll
+and stays: delete it with `sudo shrikectl exceptions delete event-<id>`
+or `DELETE $API/v1/exceptions/event-<id>`. Or delete the exceptions the label created, or roll
 back to an earlier revision ([Configure](configure.md#revisions-and-rollback)).
 
 ## Next

@@ -687,21 +687,16 @@ fn names_not_stored(
     let lower = id.to_ascii_lowercase();
     let method = match_method(&e.method);
     let kinds: Vec<&str> = unnamed.keys().map(|k| k.as_str()).collect();
-    let all: BTreeSet<&String> = unnamed.values().flatten().collect();
-    let target = method.map_or_else(|| path.to_owned(), |m| format!("{m} {path}"));
     let mut errors = vec![ValidationError::new(
         "/create_exception",
         format!(
-            "no exception can be derived from event {id}: its findings name only {kinds} \
-             fields whose names are not stored (__redacted_<n>__: a body that could not \
-             be read as its type, or a name too long to check). Nothing was changed. Label \
-             the event without create_exception (shrikectl events label {id} legit \
-             --create-exception=false), then PUT each exception that follows, replacing \
-             <the field's name> with the field's real name. If that name differs from \
-             request to request, leave out match.field and use action skip_engine, which \
-             stops {configs} inspecting any {target} request.",
+            "no exception can be derived from event {id}: the flagged {kinds} fields' \
+             names are not stored (withheld body, or a name too long to check). Nothing \
+             was changed. Label it without one (shrikectl events label {id} legit \
+             --create-exception=false), then write each exception that follows to a \
+             file, replace <the field's name> with the field's real name, and run \
+             shrikectl apply -f FILE (or PUT /v1/exceptions/<name>).",
             kinds = kinds.join(", "),
-            configs = all.into_iter().cloned().collect::<Vec<_>>().join(", "),
         ),
     )];
     for (kind, configs) in unnamed {
@@ -729,8 +724,9 @@ fn names_not_stored(
         errors.push(ValidationError::new(
             "/create_exception",
             format!(
-                "PUT /v1/exceptions/{name}, replacing <the field's name> with the field's \
-                 real name: {example}"
+                "exception {name}: write it to a file, replace <the field's name> with the \
+                 field's real name, then shrikectl apply -f FILE (or PUT \
+                 /v1/exceptions/{name}): {example}"
             ),
         ));
     }
@@ -964,19 +960,21 @@ mod tests {
         assert!(errors.iter().all(|e| e["path"] == "/create_exception"));
         let msg = errors[0]["message"].as_str().unwrap();
         for part in [
-            "only form_name fields",
-            "are not stored",
+            "the flagged form_name fields' names are not stored",
             "Nothing was changed",
             "shrikectl events label 01JDZ3K7Q4R8S6T2V9W5X1Y0AB legit --create-exception=false",
-            "replacing <the field's name> with the field's real name",
-            "skip_engine",
-            "stops ml-a, ml-b inspecting any GET /login request",
+            "replace <the field's name> with the field's real name",
+            "shrikectl apply -f FILE (or PUT /v1/exceptions/<name>)",
         ] {
             assert!(msg.contains(part), "{part}: {msg}");
         }
+        // The broad `skip_engine` fallback is in docs/false-positives.md,
+        // with its warning, not in the message.
+        assert!(!msg.contains("skip_engine"), "{msg}");
         let example = errors[1]["message"].as_str().unwrap();
         for part in [
-            "PUT /v1/exceptions/event-01jdz3k7q4r8s6t2v9w5x1y0ab,",
+            "exception event-01jdz3k7q4r8s6t2v9w5x1y0ab: write it to a file",
+            "shrikectl apply -f FILE (or PUT /v1/exceptions/event-01jdz3k7q4r8s6t2v9w5x1y0ab)",
             r#""configs":["ml-a","ml-b"]"#,
             r#""path":{"kind":"exact","value":"/login"}"#,
             r#""method":"GET""#,
@@ -1004,7 +1002,7 @@ mod tests {
         let errors = p.extra["errors"].as_array().unwrap();
         assert_eq!(errors.len(), 3, "{errors:?}");
         let msg = errors[0]["message"].as_str().unwrap();
-        assert!(msg.contains("only form_name, json fields"), "{msg}");
+        assert!(msg.contains("the flagged form_name, json fields'"), "{msg}");
         let lower = "event-01jdz3k7q4r8s6t2v9w5x1y0ab";
         for (e, kind, configs) in [
             (&errors[1], "form_name", r#"["ml-a","ml-b"]"#),
@@ -1012,7 +1010,10 @@ mod tests {
         ] {
             let m = e["message"].as_str().unwrap();
             let name = format!("{lower}-{}", kind.replace('_', "-"));
-            assert!(m.contains(&format!("PUT /v1/exceptions/{name},")), "{m}");
+            assert!(
+                m.contains(&format!("(or PUT /v1/exceptions/{name}):")),
+                "{m}"
+            );
             assert!(m.contains(&format!(r#""configs":{configs}"#)), "{m}");
             assert!(m.contains(&format!(r#""field":{{"kind":"{kind}""#)), "{m}");
         }
