@@ -31,6 +31,18 @@ const DEFAULTS: [&str; 3] = [
     "kind: Site\nname: default\npolicy: default\n",
 ];
 
+/// SHA-256 of `testdata/model-bundle/valid/tiny.swm`, packaged in the tests
+/// as `builtin:general`.
+const TINY: &str = "9455ae1fe494b61cbd613b6dbd42a8229328e23b1021d925449f10197c73b629";
+
+fn tiny_bundle() -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/model-bundle/valid/tiny.swm"),
+    )
+    .unwrap()
+}
+
 struct Env {
     daemon: Option<Daemon>,
     server: Option<shrike_api::Server>,
@@ -60,10 +72,21 @@ impl Env {
         .unwrap();
         let builtin = dir.join("builtin");
         std::fs::create_dir_all(&builtin).unwrap();
-        std::fs::write(builtin.join("general"), b"packaged model").unwrap();
+        // Packaged as the release does (C9): the bundle and its digest in
+        // the list next to the directory.
+        std::fs::write(builtin.join("general"), tiny_bundle()).unwrap();
+        std::fs::write(
+            dir.join("builtin-artifacts.sha256"),
+            format!("{TINY}  general\n"),
+        )
+        .unwrap();
+        // The engines read the same packaged directory as the API.
+        let store =
+            shrike_api::artifacts::Artifacts::open(&config.state_dir.join("artifacts"), &builtin)
+                .unwrap();
         let events = Events::start(&config);
         let options = Options {
-            registry: Registry::builtin(),
+            registry: Registry::builtin().with_artifacts(Arc::new(store)),
             defaults: DEFAULTS
                 .iter()
                 .map(|t| Resource::from_yaml(t, 1).unwrap())
@@ -1978,11 +2001,7 @@ async fn unredacted_events_are_flagged() {
 async fn ml_engine_from_an_uploaded_bundle() {
     let env = Env::start(|_| {}).await;
     let api = env.api.clone();
-    let bundle = std::fs::read(
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../testdata/model-bundle/valid/tiny.swm"),
-    )
-    .unwrap();
+    let bundle = tiny_bundle();
     let r = api
         .req(
             "POST",
@@ -1994,25 +2013,54 @@ async fn ml_engine_from_an_uploaded_bundle() {
     assert_eq!(r.status, 201, "{}", r.text());
     let model = r.json()["ref"].as_str().unwrap().to_owned();
 
-    // No model is packaged yet (W13): builtin:general is a clear error.
-    let r = api
-        .send(
+    assert_eq!(model, format!("sha256:{TINY}"));
+
+    // builtin:general is served only when the digest list names it with
+    // its digest (C6 check 1, C9).
+    let list = env.dir.join("builtin-artifacts.sha256");
+    let put_builtin = async || {
+        api.send(
             "PUT",
-            "/v1/engine-configs/m",
-            &json!({"kind": "EngineConfig", "name": "m", "engine": "ml",
-                    "spec": {"model": "builtin:general"}}),
+            "/v1/engine-configs/b",
+            &json!({"kind": "EngineConfig", "name": "b", "engine": "ml",
+                    "spec": {"model": "builtin:general", "runtime": {"workers": 1}}}),
         )
-        .await;
+        .await
+    };
+    for (contents, want) in [
+        (
+            format!("{}  general\n", "0".repeat(64)),
+            "does not match the built-in digest list",
+        ),
+        (format!("{TINY}  other\n"), "it is not listed in"),
+        ("not a digest list\n".to_owned(), "line 1 of"),
+    ] {
+        std::fs::write(&list, contents).unwrap();
+        let r = put_builtin().await;
+        assert_eq!(r.status, 422, "{}", r.text());
+        assert_eq!(r.json()["errors"][0]["path"], "/spec/model");
+        let message = r.json()["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            message.starts_with("bundle.artifact: artifact builtin:general ")
+                && message.contains(want),
+            "{message}"
+        );
+    }
+    std::fs::remove_file(&list).unwrap();
+    let r = put_builtin().await;
     assert_eq!(r.status, 422, "{}", r.text());
-    assert_eq!(r.json()["errors"][0]["path"], "/spec/model");
-    let message = r.json()["errors"][0]["message"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    assert!(
-        message.starts_with("bundle.artifact: builtin:general: no built-in model"),
-        "{message}"
-    );
+    assert!(r.text().contains("is missing"), "{}", r.text());
+    std::fs::write(&list, format!("{TINY}  general\n")).unwrap();
+    let r = put_builtin().await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let r = api.get("/v1/artifacts/builtin:general").await;
+    assert_eq!(r.json()["digest"], model);
+    let r = api.req("DELETE", "/v1/engine-configs/b", &[], None).await;
+    assert_eq!(r.status, 200, "{}", r.text());
+
     // An artifact that is not a bundle fails the C6 load checks.
     let r = api
         .req(

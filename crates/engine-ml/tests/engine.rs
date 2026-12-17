@@ -54,12 +54,18 @@ impl ArtifactStore for Store {
         if matches!(r, ArtifactRef::Sha256(d) if d.to_string() == HUGE) {
             panic!("a bundle over 64 MiB was read");
         }
-        let ArtifactRef::Sha256(d) = r else {
-            return Err(StoreError::new(format!("artifact {r} not found")));
+        // The store verified `builtin:general` against its digest list:
+        // the fixture bundle.
+        let d: Sha256Digest = match r {
+            ArtifactRef::Sha256(d) => *d,
+            ArtifactRef::Builtin(n) if n == "general" => DIGEST.parse().unwrap(),
+            ArtifactRef::Builtin(_) => {
+                return Err(StoreError::new(format!("artifact {r} not found")));
+            }
         };
         match self.0.get(&d.to_string()) {
             Some(b) => Ok(Artifact {
-                digest: *d,
+                digest: d,
                 contents: Arc::clone(b),
             }),
             None => Err(StoreError::new(format!("artifact {r} not found"))),
@@ -273,6 +279,15 @@ fn fields(m: &Recorder, outcome: &str) -> u64 {
 
 fn finding_classes(d: &Decision) -> Vec<&str> {
     d.findings.iter().map(Finding::class).collect()
+}
+
+/// `builtin:` loads through the store like `sha256:` (C6 check 1 is the
+/// store's).
+#[tokio::test]
+async fn builds_from_a_builtin_reference() {
+    let env = env();
+    let e = build(&env, json!({"model": "builtin:general"}));
+    assert_eq!(e.health(), Health::Ready);
 }
 
 #[tokio::test]
@@ -823,12 +838,13 @@ fn a_full_pool_is_overloaded() {
 #[tokio::test]
 async fn bundle_failures_are_config_errors_at_model() {
     let env = env();
-    let e = build_err(&env, json!({"model": "builtin:general"}));
+    // A built-in reference goes through the store like a digest: its
+    // error is the store's.
+    let e = build_err(&env, json!({"model": "builtin:nope"}));
     assert_eq!(e.issues()[0].path, "/model");
-    assert!(
-        e.issues()[0]
-            .message
-            .starts_with("bundle.artifact: builtin:general: no built-in model"),
+    assert_eq!(
+        e.issues()[0].message,
+        "bundle.artifact: artifact builtin:nope not found",
         "{e}"
     );
     let missing = format!("sha256:{}", "f".repeat(64));

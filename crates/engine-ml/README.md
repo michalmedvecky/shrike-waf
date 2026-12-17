@@ -7,7 +7,8 @@ ML engine runtime. Owner: team 2. Specified in section 9 of the
 - `src/engine.rs`: `MlFactory` (kind `ml`) and its instances: the scoring
   path of spec 9.1 and the decision. Registered in `shriked`'s
   `Registry::builtin()`; model bundles come from the daemon's artifact
-  store (`shrike-api` `Artifacts`, digest checked on read).
+  store (`shrike-api` `Artifacts`, digest checked on read; a `builtin:`
+  bundle against the packaged digest list, C9).
 - `src/config.rs`: the engine config `spec` (spec 9.5), its validation and
   JSON Schema. Operator documentation: [docs/ml-engine.md](../../docs/ml-engine.md).
 - `src/pool.rs`: the inference worker pool (spec 9.2).

@@ -46,7 +46,15 @@ need `Conflicts:` with each other or per-version file names.
 | `/usr/share/nginx/modules-available/mod-http-shrike.conf` | root, 0644 | module package; one `load_module` line |
 
 `/usr/share/shrike/artifacts/` (spec 13.1) appears with the built-in model
-(W12).
+(W12): each bundle as `/usr/share/shrike/artifacts/<name>` (root, 0644),
+referenced as `builtin:<name>`, with its digest in
+`/usr/share/shrike/builtin-artifacts.sha256` (root, 0644). The list is in
+`sha256sum` format, one line per bundle: 64 lowercase hex digits, two
+spaces (or a space and `*`), the name, a newline; for example
+`9455ae1f...b629  general`. The daemon finds the list in the parent of the
+artifact directory and serves a packaged file only when its SHA-256 equals
+the listed digest (C6 "Digest", check 1); anything else is an error. The
+list is at most 64 KiB.
 
 **ONNX Runtime (note from W12, for W15).** The ML engine loads ONNX
 Runtime 1.31.0 at run time from a path fixed when `shriked` is built. The

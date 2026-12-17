@@ -74,7 +74,7 @@ owner):
 ([metrics.md](metrics.md)) adds the label `gates_passed` to
 `shrike_ml_model_info`, and spec 9.6 gains it too (to be applied to the
 spec with the next spec update, as after P1). C9
-([packaging.md](packaging.md)) owes the list of built-in bundle digests
+([packaging.md](packaging.md)) defines the list of built-in bundle digests
 ([Digest](#digest)).
 
 ## Digest
@@ -84,11 +84,15 @@ A bundle is an artifact (spec 6.6). Its digest is the **SHA-256 of the whole
 is the value an engine config names (`model: sha256:<digest>`, spec 9.5),
 the `digest` of the admin API's `Artifact`, and the `digest` label of
 `shrike_ml_model_info` (spec 9.6). For a `builtin:` bundle the expected
-digest comes from the list installed with the packages (C1
-`ArtifactStore`). **C9 owes that list** (its path and format; packaging.md
-only says the directory appears with the built-in model). Release bundles
-are not committed to git: the package build fetches them from the bucket
-and pins each digest in that list.
+digest comes from the list installed with the packages,
+`/usr/share/shrike/builtin-artifacts.sha256` (C9 gives its format). The
+artifact store (C1 `ArtifactStore`, `shrike-api` `Artifacts`) serves a
+`builtin:<name>` only when the file's SHA-256 equals the listed digest; a
+missing list, a missing entry, a malformed line or a different digest fails
+check 1 (`bundle.artifact`) with a message naming the problem. The engine
+never trusts a packaged file on its own. Release bundles are not committed
+to git: the package build fetches them from the bucket and pins each digest
+in that list.
 
 The artifact store verifies the digest before the engine sees the bytes, so
 the engine does not hash the bundle again. The bundle does not contain its
