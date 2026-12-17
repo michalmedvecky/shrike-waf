@@ -10,6 +10,11 @@ After=network.target
 Type=notify
 NotifyAccess=main
 ExecStart=/usr/sbin/shriked
+# Check the files first, so that `systemctl reload` fails, with the errors
+# in the journal, when they are invalid (as nginx's reload does). It runs
+# as User=shrike under the sandbox below; it only reads /etc/shrike,
+# /var/lib/shrike and /usr/share/shrike.
+ExecReload=/usr/sbin/shriked --check
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=1s

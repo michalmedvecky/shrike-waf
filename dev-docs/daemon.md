@@ -193,16 +193,19 @@ itself:
   socket file;
 - reads no environment variables except `NOTIFY_SOCKET` (systemd
   readiness). It sends `READY=1`, `RELOADING=1` around a `SIGHUP`,
-  `STOPPING=1`, and after a `SIGHUP` reload a `STATUS=`: `reload
-  rejected: <first error>` when the reload was refused, empty (clearing
-  it) when it succeeded, so `systemctl status shriked` shows a refused
-  reload (#60 T5-1). Any local user can read that status, and the error
+  `STOPPING=1`, and after every reload that is not a dry run (`SIGHUP` or
+  `POST /v1/reload`, through `ConfigManager::on_reload`) a `STATUS=`:
+  `reload rejected: <first error>` when the reload was refused, empty
+  (clearing it) when it succeeded, so `systemctl status shriked` shows a
+  refused reload and does not keep showing it after a good one (#60 T5-1,
+  #172). Other API writes leave it alone: they do not re-read the files. Any local user can read that status, and the error
   carries a file path and may quote a value from it (cut at 64
   characters). So never put secrets in values that a message could echo:
   the API token is a separate file and never appears in one, and resource
   and config values must stay non-secret. The unit is `Type=notify`, not
-  `Type=notify-reload`: the reload is driven by `ExecReload` sending
-  `SIGHUP`, so the daemon does not send `MONOTONIC_USEC=` with
+  `Type=notify-reload`: the reload is driven by `ExecReload` (first
+  `shriked --check`, so `systemctl reload` fails on an invalid file, then
+  `SIGHUP`), so the daemon does not send `MONOTONIC_USEC=` with
   `RELOADING=1`, on purpose;
 - refuses to start on x86-64 without AVX2 (spec 2.4);
 - caps every file it reads at 4 MiB and every frame at the C2 limit.

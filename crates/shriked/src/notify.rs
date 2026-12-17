@@ -41,10 +41,11 @@ fn send_abstract(_: &UnixDatagram, _: &[u8], _: &str) -> bool {
     false
 }
 
-/// The systemd status line after a `SIGHUP` reload (#60 T5-1), so that
-/// `systemctl status` shows why a reload was refused: `reload rejected:`
-/// and the first error, on one line of at most 256 bytes. After a reload
-/// that succeeded it is empty, which clears an earlier one.
+/// The systemd status line after a reload, by `SIGHUP` or the admin API
+/// (#60 T5-1, #172), so that `systemctl status` shows why a reload was
+/// refused: `reload rejected:` and the first error, on one line of at most
+/// 256 bytes. After a reload that succeeded it is empty, which clears an
+/// earlier one.
 pub fn reload_status(result: &Result<WriteResult, WriteError>) -> String {
     let error = match result {
         Ok(_) => return "STATUS=".into(),

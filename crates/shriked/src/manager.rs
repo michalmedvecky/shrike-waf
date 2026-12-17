@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use arc_swap::ArcSwap;
@@ -117,11 +117,9 @@ impl fmt::Display for WriteError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             WriteError::Invalid(errors) => {
-                write!(
-                    f,
-                    "{} error(s) in the change set; nothing was changed: ",
-                    errors.len()
-                )?;
+                let n = errors.len();
+                let s = if n == 1 { "" } else { "s" };
+                write!(f, "{n} error{s} in the change set; nothing was changed: ")?;
                 for (i, e) in errors.iter().enumerate() {
                     if i > 0 {
                         f.write_str("; ")?;
@@ -220,7 +218,12 @@ pub struct ConfigManager {
     active: Arc<ArcSwap<Sites>>,
     registry: Registry,
     resources_dir: PathBuf,
+    /// Called with the result of every reload that is not a dry run.
+    on_reload: OnceLock<ReloadHook>,
 }
+
+/// See [`ConfigManager::on_reload`].
+type ReloadHook = Box<dyn Fn(&Result<WriteResult, WriteError>) + Send + Sync>;
 
 impl fmt::Debug for ConfigManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -262,6 +265,7 @@ impl ConfigManager {
             active: Arc::new(ArcSwap::from_pointee(Sites::default())),
             registry,
             resources_dir: resources_dir.to_owned(),
+            on_reload: OnceLock::new(),
         };
         let mut inner = mgr.lock();
         let files = match read_files(resources_dir) {
@@ -431,6 +435,7 @@ impl ConfigManager {
             active: Arc::new(ArcSwap::from_pointee(Sites::default())),
             registry,
             resources_dir: resources_dir.to_owned(),
+            on_reload: OnceLock::new(),
         };
         let set = merge(api, files.clone());
         match mgr.build(&set, &HashMap::new()) {
@@ -490,10 +495,32 @@ impl ConfigManager {
     /// Re-reads `resources_dir` (`SIGHUP`, `POST /v1/reload`).
     pub fn reload(&self, dry_run: bool) -> Result<WriteResult, WriteError> {
         let mut inner = self.lock();
-        let files = read_files(&self.resources_dir).map_err(WriteError::Invalid)?;
-        let api = api_resources(&inner.set);
-        let set = merge(api, files);
-        self.commit(&mut inner, set, Cause::Reload, None, dry_run, false)
+        let result = read_files(&self.resources_dir)
+            .map_err(WriteError::Invalid)
+            .and_then(|files| {
+                let set = merge(api_resources(&inner.set), files);
+                self.commit(&mut inner, set, Cause::Reload, None, dry_run, false)
+            });
+        // Under the lock, so that concurrent reloads report in order.
+        if !dry_run && let Some(hook) = self.on_reload.get() {
+            hook(&result);
+        }
+        result
+    }
+
+    /// Sets `hook` to be called with the result of every reload that is
+    /// not a dry run, whether `SIGHUP` or `POST /v1/reload` asked for it
+    /// (the daemon sets the systemd status line from it, #172). It runs
+    /// under the configuration lock and must be quick. Only the first hook
+    /// set is kept; returns `false` for a later one.
+    ///
+    /// Other writes do not call it: they do not re-read the files, so they
+    /// change nothing about why a reload was rejected.
+    pub fn on_reload(
+        &self,
+        hook: impl Fn(&Result<WriteResult, WriteError>) + Send + Sync + 'static,
+    ) -> bool {
+        self.on_reload.set(Box::new(hook)).is_ok()
     }
 
     /// Creates or replaces one api-origin resource (`PUT`, `PATCH`).

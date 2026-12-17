@@ -444,8 +444,9 @@ fn check_validates_without_starting() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// After a rejected `SIGHUP` the systemd status names the first error, and
-/// a successful reload clears it (#60 T5-1). The test plays systemd's
+/// After a rejected reload the systemd status names the first error, and
+/// a successful reload clears it (#60 T5-1), whether `SIGHUP` or
+/// `POST /v1/reload` asked for it (#172). The test plays systemd's
 /// notification socket.
 #[test]
 fn rejected_reload_shows_in_the_systemd_status() {
@@ -466,6 +467,7 @@ fn rejected_reload_shows_in_the_systemd_status() {
     .unwrap();
     let good =
         noop_yaml("e", "{verdict: allow}") + &policy_yaml("  - {config: e, mode: block}\n", "");
+    let bad = "kind: Site\nname: default\npolicy: nowhere\n";
     std::fs::write(resources.join("a.yaml"), &good).unwrap();
     let notify_path = dir.join("notify.sock");
     let systemd = UnixDatagram::bind(&notify_path).unwrap();
@@ -476,10 +478,19 @@ fn rejected_reload_shows_in_the_systemd_status() {
         .arg("--config")
         .arg(&config)
         .env("NOTIFY_SOCKET", &notify_path)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()
         .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines() {
+            if tx.send(l.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
     let recv = || {
         let mut buf = [0u8; 4096];
         let n = systemd
@@ -488,30 +499,62 @@ fn rejected_reload_shows_in_the_systemd_status() {
         String::from_utf8_lossy(&buf[..n]).into_owned()
     };
     assert_eq!(recv(), "READY=1");
-
-    std::fs::write(
-        resources.join("a.yaml"),
-        "kind: Site\nname: default\npolicy: nowhere\n",
-    )
-    .unwrap();
-    signal(&child, "HUP");
-    assert_eq!(recv(), "RELOADING=1");
-    let status = recv();
-    assert_eq!(
-        status,
-        format!(
-            "READY=1\nSTATUS=reload rejected: {} line 1: Site \"default\" /policy: Policy \"nowhere\" does not exist",
-            resources.join("a.yaml").display()
+    let mut seen = Vec::new();
+    wait_for(&lines, &mut seen, "shriked started");
+    let listen = seen
+        .iter()
+        .find(|l| l.contains("admin API listening"))
+        .and_then(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .and_then(|v| v["listen"].as_str().map(str::to_owned))
+        .unwrap();
+    let reload = || {
+        let mut s = std::net::TcpStream::connect(&listen).unwrap();
+        write!(
+            s,
+            "POST /v1/reload HTTP/1.1\r\nHost: {listen}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
         )
+        .unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        out
+    };
+    let rejected = format!(
+        "STATUS=reload rejected: {} line 1: Site \"default\" /policy: Policy \"nowhere\" does not exist",
+        resources.join("a.yaml").display()
     );
 
+    // SIGHUP: rejected, then cleared.
+    std::fs::write(resources.join("a.yaml"), bad).unwrap();
+    signal(&child, "HUP");
+    assert_eq!(recv(), "RELOADING=1");
+    assert_eq!(recv(), rejected);
+    assert_eq!(recv(), "READY=1");
     std::fs::write(resources.join("a.yaml"), &good).unwrap();
     signal(&child, "HUP");
     assert_eq!(recv(), "RELOADING=1");
-    assert_eq!(recv(), "READY=1\nSTATUS=");
+    assert_eq!(recv(), "STATUS=");
+    assert_eq!(recv(), "READY=1");
+
+    // Rejected by SIGHUP, fixed through the API: the status is cleared.
+    std::fs::write(resources.join("a.yaml"), bad).unwrap();
+    signal(&child, "HUP");
+    assert_eq!(recv(), "RELOADING=1");
+    assert_eq!(recv(), rejected);
+    assert_eq!(recv(), "READY=1");
+    std::fs::write(resources.join("a.yaml"), &good).unwrap();
+    let r = reload();
+    assert!(r.starts_with("HTTP/1.1 200"), "{r}");
+    assert_eq!(recv(), "STATUS=");
+
+    // Rejected through the API: the status says so.
+    std::fs::write(resources.join("a.yaml"), bad).unwrap();
+    let r = reload();
+    assert!(r.starts_with("HTTP/1.1 422"), "{r}");
+    assert_eq!(recv(), rejected);
 
     signal(&child, "TERM");
     assert_eq!(recv(), "STOPPING=1");
     assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }

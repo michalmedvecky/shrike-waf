@@ -131,6 +131,12 @@ async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
         Ok(d) => d,
         Err(e) => return cannot_start(&e, None, None, events).await,
     };
+    // The status line shows why the last reload was refused, whether
+    // SIGHUP or POST /v1/reload asked for it, and is cleared by one that
+    // succeeds.
+    daemon
+        .manager()
+        .on_reload(|result| notify::notify(&notify::reload_status(result)));
     // The admin API and metrics (W6).
     let api = match api::start(&cfg, &daemon, Some(events.clone())).await {
         Ok(a) => a,
@@ -147,8 +153,8 @@ async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
             _ = hup.recv() => {
                 notify::notify("RELOADING=1");
                 events.warn_if_unredacted();
-                let result = daemon.reload().await;
-                notify::notify(&format!("READY=1\n{}", notify::reload_status(&result)));
+                let _ = daemon.reload().await;
+                notify::notify("READY=1");
             }
         }
     }

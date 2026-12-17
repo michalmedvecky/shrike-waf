@@ -767,7 +767,12 @@ mod tests {
             );
             let paths: Vec<&str> = i.iter().map(|i| i.path.as_str()).collect();
             assert_eq!(paths, ["/match/field"]);
-            assert!(i[0].message.contains("exclude_field"), "{}", i[0].message);
+            // The key is the path; the message does not repeat it.
+            assert_eq!(i[0].message, shrike_core::pipeline::SKIP_ENGINE_WITH_FIELD);
+            assert!(
+                i[0].message
+                    .starts_with("is not allowed with action skip_engine")
+            );
         }
         let ok = bad(
             json!({"kind": "Exception", "name": "x", "site": "s", "configs": ["c"],

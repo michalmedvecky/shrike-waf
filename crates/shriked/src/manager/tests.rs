@@ -576,3 +576,43 @@ fn check_fails_when_the_revisions_cannot_be_read() {
     let want = format!("cannot read {}: ", env.state.join("revisions").display());
     assert!(errors[0].starts_with(&want), "{errors:?}");
 }
+
+#[test]
+fn the_reload_hook_sees_every_reload_but_dry_runs_and_other_writes() {
+    let env = Env::new();
+    env.write("a.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    let m = env.open();
+    let seen = Arc::new(Mutex::new(Vec::<Result<u64, String>>::new()));
+    let log = Arc::clone(&seen);
+    assert!(m.on_reload(move |r| {
+        let r = r.as_ref().map(|w| w.revision).map_err(ToString::to_string);
+        log.lock().unwrap().push(r);
+    }));
+    assert!(!m.on_reload(|_| {}), "only the first hook is kept");
+    let take = || std::mem::take(&mut *seen.lock().unwrap());
+
+    env.write("a.yaml", "kind: Site\nname: shop\npolicy: missing\n");
+    assert!(m.reload(false).is_err());
+    assert!(m.reload(true).is_err());
+    assert_eq!(
+        take(),
+        [Err(format!(
+            "1 error in the change set; nothing was changed: {} line 1: Site \"shop\" /policy: Policy \"missing\" does not exist",
+            env.files.join("a.yaml").display()
+        ))]
+    );
+    // A file that does not parse is reported too.
+    env.write("a.yaml", "kind: Site\nname: [\n");
+    assert!(m.reload(false).is_err());
+    assert!(matches!(take().as_slice(), [Err(_)]));
+    // Other writes do not re-read the files and leave the status alone.
+    m.put(
+        res(json!({"kind": "Site", "name": "blog", "policy": "default"})),
+        false,
+    )
+    .unwrap();
+    assert!(take().is_empty());
+    env.write("a.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    let r = m.reload(false).unwrap();
+    assert_eq!(take(), [Ok(r.revision)]);
+}

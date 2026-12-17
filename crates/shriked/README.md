@@ -66,7 +66,8 @@ line on standard error. It writes nothing and binds no socket.
 
 Signals: `SIGHUP` re-reads the resource files (an invalid set is rejected
 and the running configuration stays, and under systemd the unit's status
-shows `reload rejected:` and the first error until a reload succeeds),
+shows `reload rejected:` and the first error until a reload, by signal
+or by `POST /v1/reload`, succeeds),
 `SIGTERM` or `SIGINT` stop gracefully.
 Logs are JSON lines on standard output. Exit codes: 0 after a clean stop,
 1 when it cannot start (the reason is on standard error or in the log),
