@@ -13,6 +13,7 @@
 
 use std::ffi::OsString;
 use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -58,6 +59,33 @@ const CANARIES: &[&str] = &[
     "192.0.2.99",
     "40099",
 ];
+
+/// Field names the seeded findings are on (header names folded), whose
+/// hashes end the derived exception names: the first 4 bytes of their
+/// SHA-256, as shriked derives them. A short name could be found from its
+/// hash, so the hashes are canaries too (see [`canaries`]).
+const SEEDED_FIELD_NAMES: &[&str] = &[
+    "cnryqname",
+    "x-cnryhdrname",
+    "cnrycookiename",
+    "cnryformname",
+];
+
+/// [`CANARIES`] and the hex hash of every [`SEEDED_FIELD_NAMES`] entry.
+fn canaries() -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    let hashes = SEEDED_FIELD_NAMES.iter().map(|n| {
+        Sha256::digest(n.as_bytes())[..4]
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    });
+    CANARIES
+        .iter()
+        .map(|c| (*c).to_owned())
+        .chain(hashes)
+        .collect()
+}
 
 /// Canaries the stored event may legitimately not hold at all (C7
 /// redacts the `Cookie` value before storing), so they are not required
@@ -128,6 +156,26 @@ impl Shriked {
             dir,
             endpoint,
         }
+    }
+
+    /// `PUT path` with a JSON body on the admin API; the status code.
+    fn put(&self, path: &str, body: &Value) -> u16 {
+        let addr = self.endpoint.trim_start_matches("http://");
+        let token = std::fs::read_to_string(&self.token_file).unwrap();
+        let body = body.to_string();
+        let mut s = TcpStream::connect(addr).unwrap();
+        write!(
+            s,
+            "PUT {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            token.trim(),
+            body.len()
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp[9..12].parse().unwrap()
     }
 
     /// A `shriked.yaml` that points at this daemon.
@@ -322,9 +370,9 @@ fn redacted(args: &[&str], config: &Path) -> Run {
     full.extend_from_slice(args);
     let r = run(&full, config);
     let seen = format!("{}\n{}", r.out, r.err).to_lowercase();
-    for canary in CANARIES {
+    for canary in canaries() {
         assert!(
-            !seen.contains(canary),
+            !seen.contains(&canary),
             "{args:?} leaked {canary}:\nstdout: {}\nstderr: {}",
             r.out,
             r.err
@@ -376,9 +424,9 @@ fn redacted_events_carry_no_canary() {
     let label = json(&["events", "label", &first, "legit", "--dry-run"], cfg);
     full.push_str(&label.to_string());
     let full = full.to_lowercase();
-    for canary in CANARIES {
+    for canary in canaries() {
         assert!(
-            full.contains(canary) || MAY_BE_STORED_REDACTED.contains(canary),
+            full.contains(&canary) || MAY_BE_STORED_REDACTED.contains(&canary.as_str()),
             "seeding failed: {canary} is not in the full view"
         );
     }
@@ -489,21 +537,37 @@ fn redacted_events_carry_no_canary() {
     assert_eq!(r.code, 0, "{}", r.err);
     let v: Value = serde_json::from_str(&r.out).unwrap();
     assert_eq!(v["exception_outcome"], "created", "{v}");
-    let e = &v["exceptions"][0];
-    assert_eq!(e["match"]["path"]["value"], "{path}", "{v}");
-    assert!(e["name"].as_str().unwrap().ends_with("-{h}"), "{v}");
-    assert!(e.get("reason").is_none() && e["match"].get("method").is_none());
+    let exceptions = v["exceptions"].as_array().unwrap();
+    assert_eq!(exceptions.len(), SEEDED_FIELD_NAMES.len() + 1, "{v}");
+    for e in exceptions {
+        assert_eq!(e["match"]["path"]["value"], "{path}", "{v}");
+        assert_eq!(e["match"]["field"]["name"], "{name}", "{v}");
+        assert!(e["name"].as_str().unwrap().ends_with("-{h}"), "{v}");
+        assert!(e.get("reason").is_none() && e["match"].get("method").is_none());
+    }
+    let changes = v["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), exceptions.len(), "{v}");
+    for c in changes {
+        assert!(c["name"].as_str().unwrap().ends_with("-{h}"), "{v}");
+    }
+    // The operator edits one exception; the undo keeps it (kept_exceptions)
+    // and deletes the others.
+    let mut own = label["exceptions"][0].clone();
+    own["reason"] = "edited by hand".into();
+    let path = format!("/v1/exceptions/{}", own["name"].as_str().unwrap());
+    assert_eq!(d.put(&path, &own), 200);
     let r = redacted(&["events", "label", &first, "none"], cfg);
     assert_eq!(r.code, 0, "{}", r.err);
     let v: Value = serde_json::from_str(&r.out).unwrap();
-    assert!(
-        v["changes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["operation"] == "deleted"),
-        "{v}"
-    );
+    let kept = v["kept_exceptions"].as_array().unwrap();
+    assert_eq!(kept.len(), 1, "{v}");
+    assert!(kept[0].as_str().unwrap().ends_with("-{h}"), "{v}");
+    let changes = v["changes"].as_array().unwrap();
+    assert_eq!(changes.len(), exceptions.len() - 1, "{v}");
+    for c in changes {
+        assert_eq!(c["operation"], "deleted", "{v}");
+        assert!(c["name"].as_str().unwrap().ends_with("-{h}"), "{v}");
+    }
     for args in [
         &["events", "label", &ids[1], "attack"][..],
         &[
@@ -524,6 +588,46 @@ fn redacted_events_carry_no_canary() {
     assert_eq!(r.code, 1);
     let r = redacted(&["events", "list", "--cursor", "bogus"], cfg);
     assert_eq!(r.code, 1);
+}
+
+/// A response `shrikectl` cannot decode quotes the response in the
+/// decoder's error; `--output redacted` must not print it.
+#[test]
+fn redacted_decode_error_carries_no_canary() {
+    let dir = testdir();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf).unwrap();
+        let body = r#"{"items": "cnryqname", "next_cursor": 1}"#;
+        write!(
+            s,
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let token = dir.join("api-token");
+    std::fs::write(&token, "t").unwrap();
+    let cfg = dir.join("shriked.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "instance: {{name: test}}\napi:\n  listen: '{addr}'\n  token_file: {}\n",
+            token.display()
+        ),
+    )
+    .unwrap();
+    let r = redacted(&["events", "list"], &cfg);
+    server.join().unwrap();
+    assert_eq!(r.code, 1, "{}", r.err);
+    let v: Value = serde_json::from_str(&r.err).unwrap();
+    assert_eq!(v["type"], "urn:shrike:problem:unexpected-response", "{v}");
+    assert_eq!(v["detail"], "{detail}", "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -609,8 +713,10 @@ fn human_views() {
         r.out
     );
     assert!(
-        r.out
-            .ends_with(&format!("undo: shrikectl events label {id} none\n")),
+        r.out.ends_with(&format!(
+            "undo: shrikectl events label {id} none\n  (none clears the label; it does not \
+                 restore an earlier attack label)\n"
+        )),
         "{}",
         r.out
     );

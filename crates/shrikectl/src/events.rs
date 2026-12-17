@@ -389,14 +389,12 @@ fn list(
         }
         text
     };
-    crate::emit(out, mode, &page.raw, &EVENT_LIST, human);
-    Ok(())
+    crate::emit(out, mode, &page.raw, &EVENT_LIST, human)
 }
 
 fn show(api: &Api, mode: Output, id: &str, out: &mut dyn Write) -> Result<(), Failure> {
     let event = api.call(|c| c.get_event(id))?;
-    crate::emit(out, mode, &event.raw, &EVENT, || render_event(&event.value));
-    Ok(())
+    crate::emit(out, mode, &event.raw, &EVENT, || render_event(&event.value))
 }
 
 fn summary(
@@ -422,14 +420,21 @@ fn summary(
     };
     let report = api.call(|c| c.get_event_summary(group_by, &params))?;
     if mode == Output::Redacted {
-        let value = serde_json::from_slice(&report.raw).unwrap_or(Value::Null);
+        // A body that is not JSON fails as in `emit`.
+        let value: Value = serde_json::from_slice(&report.raw).map_err(|_| {
+            Failure::client(
+                crate::problem::ClientProblem::UnexpectedResponse,
+                "shriked answered with a body that is not JSON; are shrikectl and shriked \
+                 the same version?"
+                    .into(),
+            )
+        })?;
         let _ = writeln!(out, "{}", redact_summary(&value));
         return Ok(());
     }
     crate::emit(out, mode, &report.raw, &SUMMARY, || {
         render_summary(&report.value)
-    });
-    Ok(())
+    })
 }
 
 fn label_event(
@@ -452,8 +457,7 @@ fn label_event(
     };
     let result = api.call(|c| c.label_event(id, &body, &params))?;
     let human = || render_label(id, &body.label.to_string(), &result.value);
-    crate::emit(out, mode, &result.raw, &LABEL_RESULT, human);
-    Ok(())
+    crate::emit(out, mode, &result.raw, &LABEL_RESULT, human)
 }
 
 /// One of the API's enums from a value clap already checked.
@@ -476,11 +480,12 @@ fn terminal_width() -> Option<usize> {
         .filter(|&c| c >= 40)
 }
 
-/// Request data made safe for a terminal: control characters escaped.
+/// Request data made safe for a terminal: control characters and
+/// invisible format characters escaped.
 fn clean(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
-            let v: Vec<char> = if c.is_control() {
+            let v: Vec<char> = if c.is_control() || is_invisible_format(c) {
                 c.escape_default().collect()
             } else {
                 vec![c]
@@ -488,6 +493,16 @@ fn clean(s: &str) -> String {
             v
         })
         .collect()
+}
+
+/// Unicode format characters that reorder or hide text on a terminal:
+/// bidi embeddings, overrides and isolates, zero-width characters, the
+/// LRM/RLM marks and the byte order mark.
+fn is_invisible_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+    )
 }
 
 /// Base64 (standard alphabet, padding optional) to bytes; `None` if it is
@@ -854,7 +869,10 @@ fn render_label(id: &str, label: &str, r: &LabelResult) -> String {
     }
     t.push_str(&format!("revision {}\n", *r.revision));
     if !r.dry_run && label != "none" {
-        t.push_str(&format!("undo: shrikectl events label {id} none\n"));
+        t.push_str(&format!(
+            "undo: shrikectl events label {id} none\n  \
+             (none clears the label; it does not restore an earlier attack label)\n"
+        ));
     }
     t
 }
@@ -1164,12 +1182,17 @@ mod tests {
              exception removed: event-01jdz3k7q4r8s6t2v9w5x1y0ab-json-0badf00d\n\
              exception kept: event-01jdz3k7q4r8s6t2v9w5x1y0ab-cookie-12345678 (edited since this event's label created it)\n\
              revision 9\n\
-             undo: shrikectl events label 01JDZ3K7Q4R8S6T2V9W5X1Y0AB none\n"
+             undo: shrikectl events label 01JDZ3K7Q4R8S6T2V9W5X1Y0AB none\n\
+             \x20 (none clears the label; it does not restore an earlier attack label)\n"
         );
     }
 
     #[test]
     fn helpers() {
+        assert_eq!(
+            clean("a\u{202E}b\u{200B}c\u{2066}d\u{FEFF}e\u{1b}f é"),
+            "a\\u{202e}b\\u{200b}c\\u{2066}d\\u{feff}e\\u{1b}f é"
+        );
         assert_eq!(unbase64("Q0FOQVJZLWtleQ==").unwrap(), b"CANARY-key");
         assert_eq!(unbase64("").unwrap(), b"");
         assert!(unbase64("not base64!").is_none());
