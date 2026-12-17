@@ -156,7 +156,10 @@ fails, saying so). `scripts/fetch-model` checks the shapes, that `tag` is
 - **Location.** `url=` is an asset of the GitHub release of the tag
   `model/general-X.Y.Z` in this repository
   (`https://github.com/michalmedvecky/shrike-waf/releases/download/<tag>/<file>.swm`),
-  published by team 2 with the same approval. `source_commit` is the
+  published (not a draft: `scripts/fetch-model` downloads without a
+  login) by team 2 with the same approval; making that release public is
+  the product owner's call. `name=` is always `general`, the built-in
+  model. `source_commit` is the
   commit that tag marks.
 - **Tested before it merges.** A pull request (or push to `main`) that
   changes the lock, when the lock names a bundle, builds and tests the six

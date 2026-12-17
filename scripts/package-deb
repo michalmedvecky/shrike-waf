@@ -252,6 +252,13 @@ if [ -n "$model" ]; then
     case "$version" in
         *~git*) model_lock="" ;;
         *)
+            # The lock's own format, for a build that did not run
+            # scripts/fetch-model first: the built-in model is general.
+            if ! grep -qx 'name=general' "$lock" ||
+                ! grep -Eqx 'source_commit=[0-9a-f]{40}' "$lock"; then
+                echo "scripts/package-deb: $lock must name the model general and a 40-digit source_commit for a release or ~rc version" >&2
+                exit 1
+            fi
             for key in sha256 name version source_commit tag; do
                 want="$(sed -n "s/^$key=//p" "$lock")"
                 case "$key" in
