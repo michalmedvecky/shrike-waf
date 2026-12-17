@@ -77,7 +77,7 @@ are synchronous, so call them from `spawn_blocking`.
 | --- | --- |
 | `GET /v1/events` | `list_page(&Filter, sent, cursor, limit, budget) -> EventPage` (newest first, `next_cursor`; `StoreError::BadCursor` for a cursor from other filters; `list` is the same with no `sent` and `PAGE_BUDGET`; a page also ends at `READ_BUDGET`, possibly empty, with a cursor) |
 | `GET /v1/events/{id}` | `get(id) -> Option<StoredEvent>` (event, `etag`, `label_exceptions`, `decoded_path`, `normaliser_version`) |
-| `GET /v1/events/summary` | `summary(GroupBy, &Filter, limit) -> Summary` (`StoreError::OverBudget` past `READ_BUDGET`) |
+| `GET /v1/events/summary` | `summary(GroupBy, &Filter, limit) -> Summary` (`StoreError::OverBudget` past `SUMMARY_BUDGET`) |
 | `POST /v1/events/{id}/label` | `labelling()` (a lock held for the whole label call), `set_label(id, Label, if_match, &[LabelException]) -> etag` (`LabelError::NotFound`, `PreconditionFailed`) |
 | label bookkeeping | `label_exceptions(id)` |
 

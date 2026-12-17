@@ -2982,7 +2982,8 @@ Example:
 ### QueryTooBroad
 
 `urn:shrike:problem:query-too-broad`: the event read did not finish
-within its time budget (10 s). Narrow `since` and `until`, or add
+within its time budget (10 s for a summary; a list page that could
+not read a single event within about 2.5 s). Narrow `since` and `until`, or add
 filters such as `site` or `config`, and send it again.
 
 Body: `application/problem+json`: [Problem](#schema-problem).

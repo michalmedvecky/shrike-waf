@@ -939,7 +939,8 @@ pub struct Summary {
 pub enum StoreError {
     /// A cursor that is malformed or was issued for other filters.
     BadCursor,
-    /// The read did not finish within [`READ_BUDGET`]: narrow the time
+    /// The read did not finish within its budget ([`SUMMARY_BUDGET`] for a
+    /// summary, [`READ_BUDGET`] for a list page that read no row): narrow the time
     /// range or add filters.
     OverBudget,
     /// The store failed.
@@ -1292,8 +1293,7 @@ impl EventStore {
     /// files, and a top-`limit` sort, so memory does not grow with the
     /// number of distinct keys or clients. It runs on its own read-only
     /// connection, so labels and list pages do not wait for it, and ends
-    /// with [`StoreError::OverBudget`] after the store's read budget
-    /// ([`READ_BUDGET`]). The total is a window sum over the groups, so
+    /// with [`StoreError::OverBudget`] after [`SUMMARY_BUDGET`]. The total is a window sum over the groups, so
     /// the filters are evaluated once. The field dimensions read each
     /// matching record's JSON once more.
     pub fn summary(
