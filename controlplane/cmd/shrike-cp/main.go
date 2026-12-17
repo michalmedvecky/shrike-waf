@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"os/signal"
 	"strconv"
@@ -233,21 +234,32 @@ func serve(args []string) error {
 	if _, err := c.cfg.CheckTLS(); err != nil {
 		return err
 	}
+	lock, err := lockDatabase(c.cfg.DatabaseFile)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
 	st, err := store.Open(c.cfg.DatabaseFile)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
+	ln, err := net.Listen("tcp", c.cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("listen %s: %w", c.cfg.Listen, err)
+	}
 	// No link survives a restart; a process that died left them marked.
+	// Cleared once the port is ours (so a second serve that fails to bind
+	// never clears the links of the first) and before any is accepted.
 	if err := st.ResetLinks(context.Background()); err != nil {
+		ln.Close()
 		return fmt.Errorf("database %s: %w", c.cfg.DatabaseFile, err)
 	}
 	log := newLogger()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	log.Info("starting", "external_url", c.cfg.ExternalURL, "database_file", c.cfg.DatabaseFile)
-	err = server.New(st, log).ServeTLS(ctx, c.cfg.Listen, c.cfg.TLS.CertFile, c.cfg.TLS.KeyFile)
-	if err != nil {
+	if err := server.New(st, log).ServeTLS(ctx, ln, c.cfg.TLS.CertFile, c.cfg.TLS.KeyFile); err != nil {
 		return fmt.Errorf("serve %s: %w", c.cfg.Listen, err)
 	}
 	log.Info("stopped")
@@ -412,7 +424,8 @@ func instanceList(args []string, out io.Writer) error {
 				v["clock_offset_ms"] = in.ClockOffset.Milliseconds()
 			}
 			if in.Conflict != nil {
-				v["conflict"] = map[string]any{"at": stamp(in.Conflict.At), "sources": in.Conflict.Sources[:]}
+				v["conflict"] = map[string]any{"at": stamp(in.Conflict.At), "sources": in.Conflict.Sources[:],
+					"names": in.Conflict.Names[:]}
 			}
 			list = append(list, v)
 		}
@@ -420,7 +433,7 @@ func instanceList(args []string, out io.Writer) error {
 	}
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tLINK\tLAST CONTACT\tVERSION\tSOURCE")
-	var conflicts []store.Instance
+	var conflicts, clocks []store.Instance
 	for _, in := range instances {
 		state, linked, source := "active", "offline", in.LastSource
 		switch {
@@ -435,7 +448,10 @@ func instanceList(args []string, out io.Writer) error {
 		}
 		contact := "-"
 		if in.LastContactAt != nil {
-			contact = stamp(*in.LastContactAt)
+			contact = ago(*in.LastContactAt, now)
+		}
+		if in.RevokedAt == nil && in.ClockOffset != nil && in.ClockOffset.Abs() > maxClockOffset {
+			clocks = append(clocks, in)
 		}
 		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, linked, contact, dash(in.Version), dash(source))
 	}
@@ -443,11 +459,40 @@ func instanceList(args []string, out io.Writer) error {
 		return err
 	}
 	for _, in := range conflicts {
-		fmt.Fprintf(out, "\n%s is in conflict since %s: two hosts use its credential (%s and %s). "+
-			"Enrol the copy as a new instance (shrike-cp token create), then: shrike-cp instance clear-conflict %s\n",
-			in.ID, stamp(in.Conflict.At), dash(in.Conflict.Sources[0]), dash(in.Conflict.Sources[1]), in.ID)
+		c := in.Conflict
+		fmt.Fprintf(out, "\n%s is in conflict since %s: two hosts use its credential: %s (%s) and %s (%s). "+
+			"Enrol one host as a new instance (shrike-cp token create, then the snippet on that host), "+
+			"run shrike-cp instance clear-conflict %s, then restart shriked on the other host "+
+			"(sudo systemctl restart shriked), or it reconnects only within an hour.\n",
+			in.ID, stamp(c.At), dash(c.Names[0]), dash(c.Sources[0]), dash(c.Names[1]), dash(c.Sources[1]), in.ID)
+	}
+	for _, in := range clocks {
+		dir, off := "ahead of", *in.ClockOffset
+		if off < 0 {
+			dir, off = "behind", -off
+		}
+		fmt.Fprintf(out, "\n%s (%s): its clock is %.1f s %s the control plane's (at its last status): "+
+			"check time synchronisation (NTP) on both hosts.\n", in.Name, in.ID, off.Seconds(), dir)
 	}
 	return nil
+}
+
+// maxClockOffset: instance list notes a larger clock offset. TLS and
+// token expiry tolerate it, but event times and logs no longer line up.
+const maxClockOffset = 5 * time.Second
+
+// ago is how long before now t was, for people: "12s ago", "5m ago".
+func ago(t, now time.Time) string {
+	d := max(now.Sub(t), 0)
+	switch {
+	case d < time.Minute:
+		return fmt.Sprintf("%ds ago", int(d.Seconds()))
+	case d < time.Hour:
+		return fmt.Sprintf("%dm ago", int(d.Minutes()))
+	case d < 48*time.Hour:
+		return fmt.Sprintf("%dh ago", int(d.Hours()))
+	}
+	return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 }
 
 func stampOrNil(t *time.Time) any {
@@ -476,7 +521,8 @@ func clearConflict(args []string, out io.Writer) error {
 		fmt.Fprintf(out, "instance %s is not in conflict\n", rest[0])
 		return nil
 	}
-	fmt.Fprintf(out, "cleared the conflict of instance %s\n", rest[0])
+	fmt.Fprintf(out, "cleared the conflict of instance %s. Restart shriked on the host that keeps this instance "+
+		"(sudo systemctl restart shriked): until then it retries only hourly.\n", rest[0])
 	return nil
 }
 

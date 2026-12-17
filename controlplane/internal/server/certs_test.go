@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -70,7 +71,11 @@ func TestServeTLSRunsShutdownHooks(t *testing.T) {
 	f.srv.OnShutdown(func() { close(called) })
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- f.srv.ServeTLS(ctx, "127.0.0.1:0", certFile, keyFile) }()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { done <- f.srv.ServeTLS(ctx, ln, certFile, keyFile) }()
 	time.Sleep(100 * time.Millisecond)
 	cancel()
 	if err := <-done; err != nil {

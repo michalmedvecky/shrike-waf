@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"strings"
 	"testing"
@@ -160,10 +161,16 @@ func TestInstanceListAndClearConflict(t *testing.T) {
 		}
 		ids = append(ids, e.InstanceID)
 	}
-	if err := st.LinkOpened(ctx, store.LinkOpen{InstanceID: ids[0], LinkID: "L", Source: "198.51.100.7", Version: "0.6.0", At: now}); err != nil {
+	if err := st.LinkOpened(ctx, store.LinkOpen{InstanceID: ids[0], LinkID: "L", Source: "198.51.100.7", Version: "0.6.0",
+		At: now.Add(-12 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.SetConflict(ctx, ids[1], [2]string{"192.0.2.1", "192.0.2.2"}, now); err != nil {
+	if err := st.LinkFlush(ctx, store.LinkFlush{Statuses: []store.LinkStatus{{InstanceID: ids[0], LinkID: "L",
+		Status: []byte(`{}`), ClockOffset: -7200 * time.Millisecond, At: now}}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetConflict(ctx, ids[1], store.Conflict{At: now, Sources: [2]string{"192.0.2.1", "192.0.2.2"},
+		Names: [2]string{"web-02", "web-02-copy"}}); err != nil {
 		t.Fatal(err)
 	}
 	st.Close()
@@ -172,8 +179,10 @@ func TestInstanceListAndClearConflict(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"LINK", "web-01  active    online", "0.6.0", "198.51.100.7", "web-02  conflict  offline",
-		"two hosts use its credential (192.0.2.1 and 192.0.2.2)", "shrike-cp instance clear-conflict " + ids[1]} {
+	for _, want := range []string{"LINK", "web-01  active    online", "12s ago", "0.6.0", "198.51.100.7", "web-02  conflict  offline",
+		"two hosts use its credential: web-02 (192.0.2.1) and web-02-copy (192.0.2.2)",
+		"Enrol one host as a new instance", "shrike-cp instance clear-conflict " + ids[1],
+		"restart shriked on the other host", "web-01 (" + ids[0] + "): its clock is 7.2 s behind"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("instance list lacks %q:\n%s", want, out)
 		}
@@ -189,11 +198,13 @@ func TestInstanceListAndClearConflict(t *testing.T) {
 	}
 	a, b := byName["web-01"], byName["web-02"]
 	if a["online"] != true || a["last_contact_at"] == nil || a["conflict"] != nil ||
-		b["online"] != false || b["conflict"].(map[string]any)["sources"].([]any)[1] != "192.0.2.2" {
+		b["online"] != false || b["conflict"].(map[string]any)["sources"].([]any)[1] != "192.0.2.2" ||
+		b["conflict"].(map[string]any)["names"].([]any)[1] != "web-02-copy" || a["clock_offset_ms"] != float64(-7200) {
 		t.Errorf("json: %s", out)
 	}
 
-	if out, err := cmd("instance", "clear-conflict", ids[1]); err != nil || !strings.Contains(out, "cleared the conflict") {
+	if out, err := cmd("instance", "clear-conflict", ids[1]); err != nil || !strings.Contains(out, "cleared the conflict") ||
+		!strings.Contains(out, "Restart shriked") {
 		t.Fatalf("clear-conflict: %q %v", out, err)
 	}
 	if out, err := cmd("instance", "clear-conflict", ids[1]); err != nil || !strings.Contains(out, "is not in conflict") {
@@ -205,5 +216,33 @@ func TestInstanceListAndClearConflict(t *testing.T) {
 	var ue *usageError
 	if _, err := cmd("instance", "clear-conflict"); !errors.As(err, &ue) || ue.Error() != "instance clear-conflict: missing the instance ID" {
 		t.Errorf("no id: %v", err)
+	}
+}
+
+func TestServeRefusesASecondProcess(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := testcert.Write(t, dir, "cp.example")
+	cfg := dir + "/shrike-cp.yaml"
+	if err := os.WriteFile(cfg, []byte("listen: 127.0.0.1:8443\ndatabase_file: "+dir+"/cp.db\ntls: {cert_file: "+cert+", key_file: "+key+"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	held, err := lockDatabase(dir + "/cp.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Close()
+	err = run([]string{"serve", "--config", cfg}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "another shrike-cp serve is running") {
+		t.Fatalf("serve with the lock held: %v", err)
+	}
+}
+
+func TestAgo(t *testing.T) {
+	now := time.Now()
+	for d, want := range map[time.Duration]string{-time.Second: "0s ago", 12 * time.Second: "12s ago",
+		5 * time.Minute: "5m ago", 3 * time.Hour: "3h ago", 72 * time.Hour: "3d ago"} {
+		if got := ago(now.Add(-d), now); got != want {
+			t.Errorf("%s: %s, want %s", d, got, want)
+		}
 	}
 }

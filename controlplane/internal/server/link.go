@@ -1,18 +1,22 @@
 package server
 
 import (
+	"encoding/base64"
+	"fmt"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/link"
 )
 
 // link serves GET /v1/link (C10 "Transport"). The refusals come before the
-// upgrade, cheapest first: method, Origin, not an upgrade, shutting down
-// or full (503), credential (401), link version (426). Then link.Hub
-// upgrades and runs the link.
+// upgrade, each a problem detail, cheapest first: method, Origin, not a
+// WebSocket upgrade over HTTP/1.1, too many failed credentials from the
+// source (429), credential (401), link version (426), shutting down or
+// full (503). Then link.Hub upgrades and runs the link.
 func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -26,8 +30,33 @@ func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 			"request has an Origin header: the link refuses browser cross-origin requests", "")
 		return
 	}
-	if !hasToken(r.Header, "Connection", "upgrade") || !hasToken(r.Header, "Upgrade", "websocket") {
-		s.problem(w, http.StatusBadRequest, "bad-request", "GET /v1/link is a WebSocket upgrade (C10)", "")
+	if msg := upgradeProblem(r); msg != "" {
+		s.problem(w, http.StatusBadRequest, "bad-request", msg, "")
+		return
+	}
+	// Repeated 401 from one source: 429, sharing the enrolment's failure
+	// buckets (C10 Transport rule 6). The bucket is only read here and
+	// charged on a 401, so concurrent valid upgrades from one address (a
+	// fleet behind NAT reconnecting) are never refused.
+	source := sourceAddr(r)
+	if wait := s.fails.wait(source, s.now()); wait > 0 {
+		secs := int((wait + time.Second - 1) / time.Second)
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		s.problem(w, http.StatusTooManyRequests, "slow-down",
+			fmt.Sprintf("too many rejected credentials from %s: retry in %d s", source, secs), "")
+		return
+	}
+	id, hash, ok := s.authenticate(r)
+	if !ok {
+		s.fails.take(source, s.now())
+		s.log.Info("link refused: credential rejected", "source", source)
+		s.problem(w, http.StatusUnauthorized, "unauthorized",
+			"This instance's credential is not valid on this control plane. Enrol the instance again.", "")
+		return
+	}
+	if !hasToken(r.Header, "Sec-WebSocket-Protocol", link.Subprotocol) {
+		s.problem(w, http.StatusUpgradeRequired, "unsupported-link-version",
+			"this control plane speaks "+link.Subprotocol+"; offered: "+clip(r.Header.Get("Sec-WebSocket-Protocol")), "")
 		return
 	}
 	release, wait := s.links.Reserve()
@@ -41,18 +70,27 @@ func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer release()
-	id, hash, ok := s.authenticate(r)
-	if !ok {
-		s.problem(w, http.StatusUnauthorized, "unauthorized",
-			"This instance's credential is not valid on this control plane. Enrol the instance again.", "")
-		return
-	}
-	if !hasToken(r.Header, "Sec-WebSocket-Protocol", link.Subprotocol) {
-		s.problem(w, http.StatusUpgradeRequired, "unsupported-link-version",
-			"this control plane speaks "+link.Subprotocol+"; offered: "+clip(r.Header.Get("Sec-WebSocket-Protocol")), "")
-		return
-	}
 	s.links.Serve(w, r, link.Peer{InstanceID: id, SecretHash: hash, Source: peerAddr(r)})
+}
+
+// upgradeProblem says what makes r not a WebSocket upgrade the link
+// accepts, or "" (RFC 6455 section 4.2.1, C10 Transport rule 5). Checked
+// here so that the refusal is a problem detail, not the library's text.
+func upgradeProblem(r *http.Request) string {
+	const what = "GET /v1/link is a WebSocket upgrade over HTTP/1.1 (C10): "
+	switch {
+	case r.ProtoMajor != 1 || r.ProtoMinor != 1:
+		return what + r.Proto + " is not HTTP/1.1"
+	case !hasToken(r.Header, "Connection", "upgrade") || !hasToken(r.Header, "Upgrade", "websocket"):
+		return what + "send Connection: Upgrade and Upgrade: websocket"
+	case r.Header.Get("Sec-WebSocket-Version") != "13":
+		return what + "send Sec-WebSocket-Version: 13"
+	}
+	key, err := base64.StdEncoding.DecodeString(r.Header.Get("Sec-WebSocket-Key"))
+	if err != nil || len(key) != 16 {
+		return what + "send a Sec-WebSocket-Key of 16 random bytes in base64"
+	}
+	return ""
 }
 
 // peerAddr is the TCP peer's address, whole (sourceAddr groups IPv6 per

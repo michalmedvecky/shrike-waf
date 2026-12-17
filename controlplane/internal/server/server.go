@@ -65,27 +65,27 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// ServeTLS serves on addr with the certificate and key files until ctx
-// ends, then shuts down gracefully. TLS 1.3 only (C10, Transport rule 2).
-// There is deliberately no plain-HTTP variant. A renewed certificate is
-// picked up without a restart (certReloader).
-func (s *Server) ServeTLS(ctx context.Context, addr, certFile, keyFile string) error {
+// ServeTLS serves on ln with the certificate and key files until ctx
+// ends, then shuts down gracefully, and closes ln. TLS 1.3 only (C10,
+// Transport rule 2) and HTTP/1.1 only (rule 5: no h2 in ALPN, since a
+// WebSocket upgrade needs HTTP/1.1). There is deliberately no plain-HTTP
+// variant. A renewed certificate is picked up without a restart
+// (certReloader).
+func (s *Server) ServeTLS(ctx context.Context, ln net.Listener, certFile, keyFile string) error {
 	certs, err := newCertReloader(certFile, keyFile, s.log)
 	if err != nil {
+		ln.Close()
 		return err
 	}
 	srv := &http.Server{
-		Addr:              addr,
-		Handler:           s.Handler(),
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: certs.get},
+		Handler:   s.Handler(),
+		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: certs.get},
+		// Not nil: net/http then does not add h2.
+		TLSNextProto:      map[string]func(*http.Server, *tls.Conn, http.Handler){},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelDebug),
-	}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		return err
 	}
 	s.log.Info("listening", "listen", ln.Addr().String())
 	done := make(chan error, 1)
@@ -125,6 +125,7 @@ var titles = map[string]string{
 	// C10 LinkProblem.
 	"unsupported-link-version":  "The link version is not supported",
 	"control-plane-unavailable": "The control plane cannot serve this now",
+	"slow-down":                 "Send fewer requests",
 }
 
 // problem writes an RFC 9457 problem. reason is set for enrolment-rejected.

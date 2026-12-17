@@ -3,83 +3,106 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
-	"time"
+
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/peertext"
 )
 
 // maxHelloText bounds the version and commit stored from a hello (the
 // C10 schema's maxLength, which a receiver does not enforce).
 const maxHelloText = 64
 
-func cut(s string) string {
-	if len(s) > maxHelloText {
-		return s[:maxHelloText]
+// LinkChecks implements LinkStore: one query, the ids passed as one JSON
+// array.
+func (s *SQLite) LinkChecks(ctx context.Context, instanceIDs []string) (map[string]LinkCheck, error) {
+	out := make(map[string]LinkCheck, len(instanceIDs))
+	if len(instanceIDs) == 0 {
+		return out, nil
 	}
-	return s
+	ids, err := json.Marshal(instanceIDs)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT id, secret_sha256, conflict_at IS NOT NULL FROM instances
+		WHERE id IN (SELECT value FROM json_each(?))`, string(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id string
+		var c LinkCheck
+		if err := rows.Scan(&id, &c.SecretHash, &c.Conflict); err != nil {
+			return nil, err
+		}
+		out[id] = c
+	}
+	return out, rows.Err()
 }
 
-// LinkCheck implements LinkStore: one read by primary key.
-func (s *SQLite) LinkCheck(ctx context.Context, instanceID string) (LinkCheck, error) {
-	var c LinkCheck
-	var conflict sql.NullInt64
-	err := s.db.QueryRowContext(ctx, "SELECT secret_sha256, conflict_at FROM instances WHERE id = ?",
-		instanceID).Scan(&c.SecretHash, &conflict)
-	if errors.Is(err, sql.ErrNoRows) {
-		return LinkCheck{}, ErrNotFound
-	}
-	c.Conflict = conflict.Valid
-	return c, err
-}
-
-// LinkOpened implements LinkStore.
+// LinkOpened implements LinkStore. Link ids compare as strings; the hub
+// makes them fixed-width so that this is their order.
 func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) error {
 	return s.exec(ctx, `UPDATE instances SET link_id = ?, link_source = ?, link_opened_at = ?, last_contact_at = ?,
-		version = ?, build_commit = ? WHERE id = ?`,
-		o.LinkID, o.Source, ms(o.At), ms(o.At), cut(o.Version), cut(o.Commit), o.InstanceID)
+		version = ?, build_commit = ? WHERE id = ? AND (link_id IS NULL OR link_id < ?)`,
+		o.LinkID, o.Source, ms(o.At), ms(o.At), peertext.Clip(o.Version, maxHelloText),
+		peertext.Clip(o.Commit, maxHelloText), o.InstanceID, o.LinkID)
 }
 
-// LinkStatus implements LinkStore. A status of a link that is no longer
-// the open one is not stored.
-func (s *SQLite) LinkStatus(ctx context.Context, st LinkStatus) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE instances SET last_status = ?, last_status_at = ?, clock_offset_ms = ?,
-		last_contact_at = ? WHERE id = ? AND link_id = ?`,
-		string(st.Status), ms(st.At), st.ClockOffset.Milliseconds(), ms(st.At), st.InstanceID, st.LinkID)
-	return err
-}
-
-// LinkContact implements LinkStore.
-func (s *SQLite) LinkContact(ctx context.Context, cs []LinkContact) error {
-	if len(cs) == 0 {
+// LinkFlush implements LinkStore. Statuses first, so that a link's last
+// status is kept when the same flush records its end.
+func (s *SQLite) LinkFlush(ctx context.Context, f LinkFlush) error {
+	if len(f.Statuses)+len(f.Contacts)+len(f.Closed) == 0 {
 		return nil
 	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		stmt, err := tx.PrepareContext(ctx, `UPDATE instances SET last_contact_at = MAX(COALESCE(last_contact_at, 0), ?)
-			WHERE id = ? AND link_id = ?`)
+		run := func(query string, n int, args func(i int) []any) error {
+			if n == 0 {
+				return nil
+			}
+			stmt, err := tx.PrepareContext(ctx, query)
+			if err != nil {
+				return err
+			}
+			defer stmt.Close()
+			for i := 0; i < n; i++ {
+				if _, err := stmt.ExecContext(ctx, args(i)...); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		err := run(`UPDATE instances SET last_status = ?, last_status_at = ?, clock_offset_ms = ?
+			WHERE id = ? AND link_id = ?`, len(f.Statuses), func(i int) []any {
+			st := f.Statuses[i]
+			return []any{string(st.Status), ms(st.At), st.ClockOffset.Milliseconds(), st.InstanceID, st.LinkID}
+		})
 		if err != nil {
 			return err
 		}
-		defer stmt.Close()
-		for _, c := range cs {
-			if _, err := stmt.ExecContext(ctx, ms(c.At), c.InstanceID, c.LinkID); err != nil {
-				return err
-			}
+		err = run(`UPDATE instances SET last_contact_at = MAX(COALESCE(last_contact_at, 0), ?)
+			WHERE id = ? AND link_id = ?`, len(f.Contacts), func(i int) []any {
+			c := f.Contacts[i]
+			return []any{ms(c.At), c.InstanceID, c.LinkID}
+		})
+		if err != nil {
+			return err
 		}
-		return nil
+		return run(`UPDATE instances SET link_id = NULL, link_opened_at = NULL,
+			last_contact_at = MAX(COALESCE(last_contact_at, 0), ?) WHERE id = ? AND link_id = ?`,
+			len(f.Closed), func(i int) []any {
+				c := f.Closed[i]
+				return []any{ms(c.At), c.InstanceID, c.LinkID}
+			})
 	})
 }
 
-// LinkClosed implements LinkStore.
-func (s *SQLite) LinkClosed(ctx context.Context, c LinkContact) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE instances SET link_id = NULL, link_opened_at = NULL,
-		last_contact_at = MAX(COALESCE(last_contact_at, 0), ?) WHERE id = ? AND link_id = ?`,
-		ms(c.At), c.InstanceID, c.LinkID)
-	return err
-}
-
 // SetConflict implements LinkStore.
-func (s *SQLite) SetConflict(ctx context.Context, instanceID string, sources [2]string, at time.Time) error {
+func (s *SQLite) SetConflict(ctx context.Context, instanceID string, c Conflict) error {
 	return s.exec(ctx, `UPDATE instances SET conflict_at = ?, conflict_source_a = ?, conflict_source_b = ?,
-		link_id = NULL, link_opened_at = NULL WHERE id = ?`, ms(at), sources[0], sources[1], instanceID)
+		conflict_name_a = ?, conflict_name_b = ?, link_id = NULL, link_opened_at = NULL WHERE id = ?`,
+		ms(c.At), c.Sources[0], c.Sources[1], c.Names[0], c.Names[1], instanceID)
 }
 
 // ResetLinks implements LinkStore.
@@ -101,23 +124,8 @@ func (s *SQLite) ClearConflict(ctx context.Context, instanceID string) (bool, er
 		}
 		was = conflict.Valid
 		_, err = tx.ExecContext(ctx, `UPDATE instances SET conflict_at = NULL, conflict_source_a = NULL,
-			conflict_source_b = NULL WHERE id = ?`, instanceID)
+			conflict_source_b = NULL, conflict_name_a = NULL, conflict_name_b = NULL WHERE id = ?`, instanceID)
 		return err
 	})
 	return was, err
-}
-
-// InstanceStatus implements Store.
-func (s *SQLite) InstanceStatus(ctx context.Context, instanceID string) ([]byte, time.Time, error) {
-	var status sql.NullString
-	var at sql.NullInt64
-	err := s.db.QueryRowContext(ctx, "SELECT last_status, last_status_at FROM instances WHERE id = ?",
-		instanceID).Scan(&status, &at)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && !status.Valid) {
-		return nil, time.Time{}, ErrNotFound
-	}
-	if err != nil {
-		return nil, time.Time{}, err
-	}
-	return []byte(status.String), fromMS(at.Int64), nil
 }

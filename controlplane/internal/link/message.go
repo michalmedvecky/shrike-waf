@@ -122,4 +122,5 @@ type errorBody struct {
 const (
 	errUnsupported = "unsupported"
 	errBadRequest  = "bad_request"
+	errBusy        = "busy"
 )

@@ -18,6 +18,7 @@ import (
 
 	"modernc.org/sqlite" // the "sqlite" driver, pure Go
 
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/peertext"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/ulid"
 )
 
@@ -294,7 +295,8 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 		COALESCE((SELECT u.source FROM token_uses u WHERE u.instance_id = i.id
 			ORDER BY u.used_at DESC LIMIT 1), ''),
 		i.link_opened_at, COALESCE(i.link_source, ''), i.last_contact_at, i.last_status_at, i.clock_offset_ms,
-		i.conflict_at, COALESCE(i.conflict_source_a, ''), COALESCE(i.conflict_source_b, '')
+		i.conflict_at, COALESCE(i.conflict_source_a, ''), COALESCE(i.conflict_source_b, ''),
+		COALESCE(i.conflict_name_a, ''), COALESCE(i.conflict_name_b, '')
 		FROM instances i ORDER BY i.created_at, i.id`)
 	if err != nil {
 		return nil, err
@@ -306,10 +308,11 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 		var labels string
 		var created, enrolled int64
 		var revoked, opened, contact, status, offset, conflict sql.NullInt64
-		var sources [2]string
+		var sources, names [2]string
 		if err := rows.Scan(&in.ID, &in.Name, &labels, &in.Version, &in.Commit,
 			&created, &enrolled, &revoked, &in.LastSource,
-			&opened, &in.LinkSource, &contact, &status, &offset, &conflict, &sources[0], &sources[1]); err != nil {
+			&opened, &in.LinkSource, &contact, &status, &offset, &conflict, &sources[0], &sources[1],
+			&names[0], &names[1]); err != nil {
 			return nil, err
 		}
 		in.LinkOpenedAt, in.LastContactAt, in.LastStatusAt = fromNullMS(opened), fromNullMS(contact), fromNullMS(status)
@@ -318,7 +321,7 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 			in.ClockOffset = &d
 		}
 		if conflict.Valid {
-			in.Conflict = &Conflict{At: fromMS(conflict.Int64), Sources: sources}
+			in.Conflict = &Conflict{At: fromMS(conflict.Int64), Sources: sources, Names: names}
 		}
 		if err := json.Unmarshal([]byte(labels), &in.Labels); err != nil {
 			return nil, fmt.Errorf("instance %s: labels: %w", in.ID, err)
@@ -339,6 +342,8 @@ func (s *SQLite) Enrol(ctx context.Context, e Enrolment) (Enrolled, error) {
 	if err != nil {
 		return Enrolled{}, err
 	}
+	// Shown by instance list: control characters replaced, as from hello.
+	e.Version, e.Commit = peertext.Clip(e.Version, maxHelloText), peertext.Clip(e.Commit, maxHelloText)
 	var out Enrolled
 	err = s.tx(ctx, func(tx *sql.Tx) error {
 		var tokenID string
@@ -389,7 +394,8 @@ func (s *SQLite) Enrol(ctx context.Context, e Enrolment) (Enrolled, error) {
 			out = Enrolled{InstanceID: target.String, Reenrolled: true}
 			_, err = tx.ExecContext(ctx, `UPDATE instances SET name = ?, labels = ?, version = ?,
 				build_commit = ?, secret_sha256 = ?, enrolled_at = ?, revoked_at = NULL,
-				conflict_at = NULL, conflict_source_a = NULL, conflict_source_b = NULL WHERE id = ?`,
+				conflict_at = NULL, conflict_source_a = NULL, conflict_source_b = NULL,
+				conflict_name_a = NULL, conflict_name_b = NULL WHERE id = ?`,
 				e.Name, string(labels), e.Version, e.Commit, e.SecretHash, ms(e.Now), target.String)
 		} else {
 			out = Enrolled{InstanceID: ulid.New(e.Now)}

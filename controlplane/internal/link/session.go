@@ -3,31 +3,43 @@ package link
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/peertext"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/ulid"
 )
 
-// session is one open link.
+// session is one upgraded link.
 type session struct {
 	h    *Hub
 	conn *websocket.Conn
 	peer Peer
-	id   string // the link's own id: store writes name it
 	done chan struct{}
+	// Set by hello, before the link registers: the link's id, which store
+	// writes name (empty until the hello is recorded), and hello's name.
+	id   string
+	name string
 
 	lastFrame atomic.Int64 // Unix nanoseconds of the last frame received
-	helloDone atomic.Bool
+	helloSeen atomic.Bool  // a hello arrived (it may still be recording)
+	helloDone atomic.Bool  // hello recorded and answered
 	closeOnce sync.Once
 
-	// Inbound rate bucket, used by the read loop only.
-	tokens float64
-	filled time.Time
+	mu      sync.Mutex
+	pending *store.LinkStatus // the newest status, not yet written
+
+	// Inbound limits, used by the read loop only.
+	answers    float64
+	filled     time.Time
+	flood      int
+	floodStart time.Time
 }
 
 func (s *session) touch() { s.lastFrame.Store(time.Now().UnixNano()) }
@@ -38,17 +50,27 @@ func (s *session) contact() store.LinkContact {
 	return store.LinkContact{InstanceID: s.peer.InstanceID, LinkID: s.id, At: s.last()}
 }
 
+// takeStatus returns the newest status not yet written, and forgets it.
+func (s *session) takeStatus() *store.LinkStatus {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	st := s.pending
+	s.pending = nil
+	return st
+}
+
 // close closes the link with a close frame; only the first close or drop
-// counts. It blocks for the close handshake (bounded by the library), so
-// other goroutines call it with go.
-func (s *session) close(code websocket.StatusCode, reason string) {
-	if len(reason) > maxReason {
-		reason = reason[:maxReason]
-	}
+// counts. It blocks for the close handshake (bounded by the library: 5 s
+// to write, 5 s for the answer), so other goroutines call it with go. It
+// reports whether this call closed the link and the peer answered with
+// the same code.
+func (s *session) close(code websocket.StatusCode, reason string) (answered bool) {
+	reason = peertext.Clip(reason, maxReason)
 	s.closeOnce.Do(func() {
 		s.h.log.Debug("link closing", "instance", s.peer.InstanceID, "code", int(code), "reason", reason)
-		_ = s.conn.Close(code, reason)
+		answered = s.conn.Close(code, reason) == nil
 	})
+	return answered
 }
 
 // maxReason is the close reason limit (C10 "Limits", RFC 6455).
@@ -97,7 +119,7 @@ func (s *session) watch() {
 		case <-s.done:
 			return
 		case <-hello.C:
-			if !s.helloDone.Load() {
+			if !s.helloSeen.Load() {
 				s.close(CodeProtocol, "no hello in time")
 				return
 			}
@@ -113,18 +135,27 @@ func (s *session) watch() {
 	}
 }
 
-// allow takes one message from the rate bucket.
-func (s *session) allow() bool {
-	now := time.Now()
-	if s.filled.IsZero() {
-		s.tokens, s.filled = rateBurst, now
+// flooded counts a message and reports whether the link sent more than
+// floodLimit within floodWindow.
+func (s *session) flooded(now time.Time) bool {
+	if now.Sub(s.floodStart) >= floodWindow {
+		s.floodStart, s.flood = now, 0
 	}
-	s.tokens = min(rateBurst, s.tokens+float64(now.Sub(s.filled))/float64(rateEvery))
+	s.flood++
+	return s.flood > floodLimit
+}
+
+// allowAnswer takes one message from the bucket of messages answered.
+func (s *session) allowAnswer(now time.Time) bool {
+	if s.filled.IsZero() {
+		s.answers, s.filled = answerBurst, now
+	}
+	s.answers = min(answerBurst, s.answers+float64(now.Sub(s.filled))/float64(answerEvery))
 	s.filled = now
-	if s.tokens < 1 {
+	if s.answers < 1 {
 		return false
 	}
-	s.tokens--
+	s.answers--
 	return true
 }
 
@@ -135,15 +166,17 @@ func (s *session) handle(data []byte) bool {
 		s.close(CodeProtocol, "malformed message: "+err.Error())
 		return false
 	}
-	if !s.helloDone.Load() {
+	if !s.helloSeen.Load() {
 		if env.Type != "hello" {
 			s.close(CodeProtocol, "the first message must be hello")
 			return false
 		}
+		s.helloSeen.Store(true)
 		return s.hello(env)
 	}
-	if !s.allow() {
-		s.close(CodeProtocol, "too many messages: at most 10 at once, then 1 per 5 s")
+	now := time.Now()
+	if s.flooded(now) {
+		s.close(CodeProtocol, "too many messages: more than "+strconv.Itoa(floodLimit)+" in 10 s")
 		return false
 	}
 	switch env.Type {
@@ -151,18 +184,24 @@ func (s *session) handle(data []byte) bool {
 		s.close(CodeProtocol, "a second hello")
 		return false
 	case "status":
-		s.status(env)
+		s.status(env, now)
 	case "config_result", "event_label_ack", "api_response", "error":
 		// Answers: this control plane has sent no request yet, so there
 		// is nothing to match. Never answer an answer.
 		s.h.log.Debug("link: unexpected answer ignored", "instance", s.peer.InstanceID, "type", clip(env.Type))
 	default:
+		if !s.allowAnswer(now) {
+			s.reply(env, "error", errorBody{Code: errBusy, Message: "too many messages to answer: at most 10 at once, then 1 per 5 s"})
+			return true
+		}
 		s.reply(env, "error", errorBody{Code: errUnsupported,
 			Message: "message type " + clip(env.Type) + " is not supported by this control plane"})
 	}
 	return true
 }
 
+// hello records the link (the only store write per message), registers
+// it, superseding the instance's previous link, and answers hello_ack.
 func (s *session) hello(env envelope) bool {
 	h, err := parseHello(env.Body)
 	if err != nil {
@@ -173,38 +212,58 @@ func (s *session) hello(env envelope) bool {
 		s.close(CodeProtocol, "hello instance_id is not the credential's instance")
 		return false
 	}
+	s.name = clip(*h.Name)
+	s.id = s.h.nextID()
 	now := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), s.h.opt.Write)
+	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
 	err = s.h.st.LinkOpened(ctx, store.LinkOpen{InstanceID: s.peer.InstanceID, LinkID: s.id,
 		Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, At: now})
 	cancel()
-	if err != nil {
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		// A newer link of the instance was recorded meanwhile.
+		s.close(CodeSuperseded, supersededReason)
+		return false
+	case err != nil:
 		// Like a 503 on the upgrade: the daemon waits its wider window.
 		s.h.log.Error("link: recording hello failed", "instance", s.peer.InstanceID, "error", err)
 		s.close(CodeGoingAway, "control plane unavailable")
 		return false
 	}
+	old, refuse := s.h.register(s)
+	if refuse != 0 {
+		s.close(refuse, map[websocket.StatusCode]string{CodeGoingAway: "control plane stopping",
+			CodeSuperseded: supersededReason}[refuse])
+		return false
+	}
 	s.helloDone.Store(true)
-	s.h.log.Info("link up", "instance", s.peer.InstanceID, "source", s.peer.Source, "version", clip(*h.Version))
+	s.h.log.Info("link up", "instance", s.peer.InstanceID, "source", s.peer.Source, "name", s.name,
+		"version", clip(*h.Version))
 	s.reply(env, "hello_ack", helloAck{InstanceID: s.peer.InstanceID, Capabilities: []string{},
 		EventsCursor: nil, Time: stamp(now)})
+	if old != nil {
+		go s.h.supersede(old, s)
+	}
 	return true
 }
 
-func (s *session) status(env envelope) {
+// status keeps the newest status in memory; the next flush writes it.
+func (s *session) status(env envelope, now time.Time) {
+	if len(env.Body) > MaxStatus {
+		s.reply(env, "error", errorBody{Code: errBadRequest,
+			Message: "status body over " + strconv.Itoa(MaxStatus) + " bytes: not stored"})
+		return
+	}
 	daemonTime, status, err := parseStatus(env.Body)
 	if err != nil {
 		s.reply(env, "error", errorBody{Code: errBadRequest, Message: err.Error()})
 		return
 	}
-	now := time.Now()
-	ctx, cancel := context.WithTimeout(context.Background(), s.h.opt.Write)
-	defer cancel()
-	err = s.h.st.LinkStatus(ctx, store.LinkStatus{InstanceID: s.peer.InstanceID, LinkID: s.id,
-		Status: status, ClockOffset: daemonTime.Sub(now), At: now})
-	if err != nil {
-		s.h.log.Error("link: storing status failed", "instance", s.peer.InstanceID, "error", err)
-	}
+	st := &store.LinkStatus{InstanceID: s.peer.InstanceID, LinkID: s.id, Status: status,
+		ClockOffset: daemonTime.Sub(now), At: now}
+	s.mu.Lock()
+	s.pending = st
+	s.mu.Unlock()
 }
 
 // reply sends a message answering env.
@@ -228,22 +287,6 @@ func (s *session) send(typ string, replyTo *string, body any) {
 	}
 }
 
-// clip bounds peer text quoted in a log or message, replacing control
-// characters (C10: peer text is logged truncated).
-func clip(s string) string {
-	const max = 64
-	out := make([]rune, 0, len(s))
-	n := 0
-	for _, r := range s {
-		if n >= max {
-			out = append(out, '…')
-			break
-		}
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
-			r = '?'
-		}
-		out = append(out, r)
-		n++
-	}
-	return string(out)
-}
+// clip bounds peer text quoted in a log, a message or the store,
+// replacing control characters (C10: peer text is logged truncated).
+func clip(s string) string { return peertext.Clip(s, 64) }

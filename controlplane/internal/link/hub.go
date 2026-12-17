@@ -1,11 +1,12 @@
 // Package link is the control plane side of the C10 WebSocket link,
 // GET /v1/link (dev-docs/contracts/control-plane-link.md, "Messages").
 //
-// The server (internal/server) answers the HTTP refusals (Origin, 503,
-// 401, 426) and hands an authenticated upgrade to Hub.Serve. The Hub
-// keeps one link per instance: a new link supersedes the old (4002), more
-// than 3 supersedes in 10 min mark the instance in conflict (4009). A
-// session per link runs hello, status and liveness. Later message types
+// The server (internal/server) answers the HTTP refusals (Origin, 429,
+// 401, 503, 426) and hands an authenticated upgrade to Hub.Serve. The Hub
+// keeps one link per instance: a new link supersedes the old (4002) once
+// its hello is recorded, and more than 3 supersedes in 10 min that the
+// old link answered mark the instance in conflict (4009). A session per
+// link runs hello, status and liveness. Later message types
 // (config_offer, event_label, api_request) are sent through a session and
 // handled in session.handle.
 package link
@@ -13,7 +14,7 @@ package link
 import (
 	"bytes"
 	"context"
-	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"sync"
@@ -22,7 +23,6 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
-	"github.com/michalmedvecky/shrike-waf/controlplane/internal/ulid"
 )
 
 // Subprotocol is the only link version this control plane speaks.
@@ -31,6 +31,11 @@ const Subprotocol = "shrike-link.1"
 // MaxMessage is the C10 message limit, for each frame and the reassembled
 // message. A longer message closes the link with 1009.
 const MaxMessage = 2 << 20
+
+// MaxStatus bounds the body of a status message the control plane keeps;
+// a larger one is answered error bad_request and not stored. A C3 Status
+// is a few KiB.
+const MaxStatus = 64 << 10
 
 // Close codes of C10 ("Messages").
 const (
@@ -48,13 +53,26 @@ const (
 	supersedeWindow = 10 * time.Minute
 )
 
-// Inbound message rate per link: a bucket of rateBurst messages refilled
-// one per rateEvery. A v1 daemon sends hello once and status at most once
-// per 5 s (C10 "Limits"); over the bucket the link closes with 4003.
+// Inbound limits per link after hello (C10: above its inbound limits a
+// side answers error busy; 4003 only for a protocol error). status is not
+// limited: only the newest is kept, in memory, so more status overwrites.
+// Messages the control plane would answer (an unknown type) take one from
+// a bucket of answerBurst refilled one per answerEvery; over it they are
+// answered error busy. Answers to nothing are ignored. More than
+// floodLimit messages of any type within floodWindow is a sustained
+// flood, which no daemon keeping C10 sends (status at most once per 5 s):
+// the link closes with 4003.
 const (
-	rateBurst = 10
-	rateEvery = 5 * time.Second
+	answerBurst = 10
+	answerEvery = 5 * time.Second
+	floodLimit  = 100
+	floodWindow = 10 * time.Second
 )
+
+// storeWait bounds each store call of the hub: the hello write (under the
+// daemon's 10 s hello_ack wait), the check after the upgrade, and the two
+// calls of each re-check.
+const storeWait = 5 * time.Second
 
 // Options are the hub's timings and limits. Zero values take the
 // defaults; tests shorten the timings.
@@ -65,7 +83,7 @@ type Options struct {
 	// is dropped without a close frame (C10: 45 s; the daemon sees 1006).
 	Silence time.Duration
 	// Recheck: how often each open link's credential and conflict are
-	// read again and the last contacts written.
+	// read again and the links' state written (LinkFlush).
 	Recheck time.Duration
 	// Write bounds sending one message.
 	Write time.Duration
@@ -79,7 +97,9 @@ const (
 	DefaultSilence   = 45 * time.Second // C10 "Limits"
 	DefaultRecheck   = 10 * time.Second
 	DefaultWrite     = 10 * time.Second
-	DefaultMaxLinks  = 4096
+	// DefaultMaxLinks: see "Memory and store load" in
+	// dev-docs/control-plane.md for what a link costs.
+	DefaultMaxLinks = 4096
 )
 
 // Retry-After of a 503 on the upgrade.
@@ -105,14 +125,20 @@ type Hub struct {
 	opt Options
 
 	mu         sync.Mutex
-	links      map[string]*session    // by instance id
-	supersedes map[string][]time.Time // recent supersedes by instance id
+	links      map[string]*session    // after hello, by instance id
+	all        map[*session]struct{}  // every upgraded link, for Shutdown
+	ended      []*session             // recorded at hello, ended since the last flush
+	supersedes map[string][]time.Time // answered supersedes by instance id
+	conflicted map[string]bool        // marked in conflict by this process, not seen cleared yet
+	seq        uint64                 // the last link id
 	reserved   int                    // open links plus upgrades in progress
+	fullLogged time.Time
 	closing    bool
 	wg         sync.WaitGroup // one per reservation
 
-	loop sync.Once
-	stop chan struct{}
+	loop     sync.Once
+	stop     chan struct{}
+	loopDone chan struct{}
 }
 
 // New returns a hub over st.
@@ -129,13 +155,15 @@ func New(st Store, log *slog.Logger, opt Options) *Hub {
 	if opt.MaxLinks == 0 {
 		opt.MaxLinks = DefaultMaxLinks
 	}
-	return &Hub{st: st, log: log, opt: opt, links: map[string]*session{},
-		supersedes: map[string][]time.Time{}, stop: make(chan struct{})}
+	return &Hub{st: st, log: log, opt: opt, links: map[string]*session{}, all: map[*session]struct{}{},
+		supersedes: map[string][]time.Time{}, conflicted: map[string]bool{},
+		stop: make(chan struct{}), loopDone: make(chan struct{})}
 }
 
-// Reserve takes a place for one upgrade. It returns release, to call when
-// the upgrade or the link ends, or nil and how long the client should
-// wait (503 Retry-After) when the hub is shutting down or full.
+// Reserve takes a place for one authenticated upgrade. It returns
+// release, to call when the upgrade or the link ends, or nil and how long
+// the client should wait (503 Retry-After) when the hub is shutting down
+// or full. A full hub logs a warning at most once a minute.
 func (h *Hub) Reserve() (release func(), retryAfter time.Duration) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -143,6 +171,10 @@ func (h *Hub) Reserve() (release func(), retryAfter time.Duration) {
 	case h.closing:
 		return nil, RetryShutdown
 	case h.reserved >= h.opt.MaxLinks:
+		if now := time.Now(); now.Sub(h.fullLogged) >= time.Minute {
+			h.fullLogged = now
+			h.log.Warn("link limit reached: new links are refused with 503 until one ends", "max_links", h.opt.MaxLinks)
+		}
 		return nil, RetryFull
 	}
 	h.reserved++
@@ -159,11 +191,11 @@ func (h *Hub) Reserve() (release func(), retryAfter time.Duration) {
 }
 
 // Serve upgrades an authenticated request (the caller checked the
-// subprotocol) and runs the link until it ends. Call it with a
-// reservation held.
+// upgrade headers and the subprotocol) and runs the link until it ends.
+// Call it with a reservation held.
 func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, p Peer) {
 	h.loop.Do(func() { go h.recheckLoop() })
-	s := &session{h: h, peer: p, id: ulid.New(time.Now()), done: make(chan struct{})}
+	s := &session{h: h, peer: p, done: make(chan struct{})}
 	s.touch()
 	touch := func(context.Context, []byte) { s.touch() }
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
@@ -181,115 +213,177 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, p Peer) {
 	s.conn = conn
 	conn.SetReadLimit(MaxMessage)
 	defer conn.CloseNow()
+	if !h.track(s) {
+		s.close(CodeGoingAway, "control plane stopping")
+		return
+	}
+	defer h.untrack(s)
 
 	// The credential may have changed since the request was authenticated;
 	// an instance in conflict is closed right after the upgrade (C10).
-	ctx, cancel := context.WithTimeout(context.Background(), h.opt.Write)
-	check, err := h.st.LinkCheck(ctx, p.InstanceID)
+	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
+	checks, err := h.st.LinkChecks(ctx, []string{p.InstanceID})
 	cancel()
+	check, known := checks[p.InstanceID]
 	switch {
-	case err != nil && !errors.Is(err, store.ErrNotFound):
+	case err != nil:
 		h.log.Error("link: reading the instance failed", "instance", p.InstanceID, "error", err)
 		s.close(CodeGoingAway, "control plane unavailable")
 		return
-	case err != nil || !bytes.Equal(check.SecretHash, p.SecretHash):
-		s.close(CodeRejected, "credential revoked or replaced")
+	case !known || !bytes.Equal(check.SecretHash, p.SecretHash):
+		s.close(CodeRejected, rejectedReason)
 		return
 	case check.Conflict:
 		s.close(CodeConflict, conflictReason)
 		return
 	}
-
-	old, conflict, closing := h.register(s)
-	if closing {
-		s.close(CodeGoingAway, "control plane stopping")
-		return
-	}
-	if conflict {
-		sources := [2]string{old.peer.Source, p.Source}
-		h.log.Warn("link conflict: instance marked conflict, every link is refused until cleared",
-			"instance", p.InstanceID, "sources", sources[:])
-		ctx, cancel := context.WithTimeout(context.Background(), h.opt.Write)
-		if err := h.st.SetConflict(ctx, p.InstanceID, sources, time.Now()); err != nil {
-			h.log.Error("link: storing the conflict failed", "instance", p.InstanceID, "error", err)
-		}
-		cancel()
-		go old.close(CodeConflict, conflictReason)
-		s.close(CodeConflict, conflictReason)
-		return
-	}
-	if old != nil {
-		h.log.Warn("link superseded by a newer link of the instance", "instance", p.InstanceID,
-			"old_source", old.peer.Source, "source", p.Source)
-		go old.close(CodeSuperseded, "superseded by a newer link of this instance")
-	}
-	defer h.unregister(s)
+	h.cleared(p.InstanceID)
 	s.run()
 }
 
-const conflictReason = "instance in conflict (cloned credential): enrol the copy as a new instance"
+const (
+	conflictReason   = "instance in conflict (cloned credential): enrol the copy as a new instance"
+	rejectedReason   = "credential revoked or replaced"
+	supersededReason = "superseded by a newer link of this instance"
+)
 
-// register makes s the instance's link. It returns the link s supersedes,
-// and conflict when that is one supersede too many: then neither link
-// stays. While shutting down it registers nothing and returns closing.
-func (h *Hub) register(s *session) (old *session, conflict, closing bool) {
+// track adds an upgraded link, unless the hub is shutting down.
+func (h *Hub) track(s *session) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closing {
-		return nil, false, true
+		return false
 	}
-	id := s.peer.InstanceID
-	old = h.links[id]
-	if old != nil {
-		now := time.Now()
-		recent := h.supersedes[id][:0]
-		for _, t := range h.supersedes[id] {
-			if now.Sub(t) < supersedeWindow {
-				recent = append(recent, t)
-			}
-		}
-		recent = append(recent, now)
-		if len(recent) > supersedeLimit {
-			delete(h.supersedes, id)
-			delete(h.links, id)
-			return old, true, false
-		}
-		h.supersedes[id] = recent
-	}
-	h.links[id] = s
-	return old, false, false
+	h.all[s] = struct{}{}
+	return true
 }
 
-func (h *Hub) unregister(s *session) {
+// untrack removes an ended link. One whose hello was recorded is written
+// as ended at the next flush.
+func (h *Hub) untrack(s *session) {
 	h.mu.Lock()
+	defer h.mu.Unlock()
+	delete(h.all, s)
 	if h.links[s.peer.InstanceID] == s {
 		delete(h.links, s.peer.InstanceID)
 	}
-	h.mu.Unlock()
-	if !s.helloDone.Load() {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), h.opt.Write)
-	defer cancel()
-	if err := h.st.LinkClosed(ctx, s.contact()); err != nil {
-		h.log.Error("link: recording the close failed", "instance", s.peer.InstanceID, "error", err)
+	if s.id != "" {
+		h.ended = append(h.ended, s)
 	}
 }
 
-func (h *Hub) open() []*session {
+// nextID numbers links in the order of their hello. Fixed width, so the
+// store's string comparison is this order (store.LinkOpened).
+func (h *Hub) nextID() string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	out := make([]*session, 0, len(h.links))
-	for _, s := range h.links {
-		out = append(out, s)
+	h.seq++
+	return fmt.Sprintf("%020d", h.seq)
+}
+
+// register makes s, whose hello is recorded, the instance's link. It
+// returns the link s supersedes, or a close code for s: 1001 while
+// shutting down, 4002 when a newer link of the instance registered first.
+func (h *Hub) register(s *session) (old *session, refuse websocket.StatusCode) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closing {
+		return nil, CodeGoingAway
+	}
+	id := s.peer.InstanceID
+	old = h.links[id]
+	if old != nil && old.id > s.id {
+		return nil, CodeSuperseded
+	}
+	h.links[id] = s
+	return old, 0
+}
+
+// supersede closes old, which s replaced, with 4002. Only a link that
+// answers the close handshake counts toward conflict (C10 enrolment rule
+// 12): a half-open link left by a network flap does not answer.
+func (h *Hub) supersede(old, s *session) {
+	h.log.Warn("link superseded by a newer link of the instance", "instance", s.peer.InstanceID,
+		"old_source", old.peer.Source, "source", s.peer.Source)
+	if !old.close(CodeSuperseded, supersededReason) {
+		h.log.Debug("superseded link did not answer the close: not counted", "instance", s.peer.InstanceID,
+			"old_source", old.peer.Source)
+		return
+	}
+	if h.countSupersede(s.peer.InstanceID, time.Now()) {
+		h.conflict(old, s)
+	}
+}
+
+// cleared notes that an instance this process marked in conflict is no
+// longer in conflict (the operator cleared it, or re-enrolled it): its
+// supersede count starts again from zero.
+func (h *Hub) cleared(id string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.conflicted[id] {
+		delete(h.conflicted, id)
+		delete(h.supersedes, id)
+	}
+}
+
+// countSupersede records an answered supersede and reports whether it is
+// one too many. Until the conflict is seen cleared, answers (of links
+// superseded before the conflict, still closing) are not counted.
+func (h *Hub) countSupersede(id string, now time.Time) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.conflicted[id] {
+		return false
+	}
+	recent := append(within(h.supersedes[id], now), now)
+	if len(recent) > supersedeLimit {
+		delete(h.supersedes, id)
+		h.conflicted[id] = true
+		return true
+	}
+	h.supersedes[id] = recent
+	return false
+}
+
+// within returns the times of ts inside the supersede window, in place.
+func within(ts []time.Time, now time.Time) []time.Time {
+	out := ts[:0]
+	for _, t := range ts {
+		if now.Sub(t) < supersedeWindow {
+			out = append(out, t)
+		}
 	}
 	return out
 }
 
-// recheckLoop notices what the CLI changed in the database: a revoked or
-// replaced credential closes the link with 4001 (C10 enrolment rules 8
-// and 9), a conflict with 4009. It also writes the last contacts.
+// conflict marks the instance in conflict with the two links that made
+// it and closes its open link with 4009. Later links are closed with
+// 4009 after the upgrade until the operator clears it.
+func (h *Hub) conflict(old, s *session) {
+	id := s.peer.InstanceID
+	c := store.Conflict{At: time.Now(), Sources: [2]string{old.peer.Source, s.peer.Source},
+		Names: [2]string{old.name, s.name}}
+	h.log.Warn("link conflict: two hosts use the instance's credential; every link is refused until cleared",
+		"instance", id, "sources", c.Sources[:], "names", c.Names[:])
+	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
+	if err := h.st.SetConflict(ctx, id, c); err != nil {
+		h.log.Error("link: storing the conflict failed", "instance", id, "error", err)
+	}
+	cancel()
+	h.mu.Lock()
+	cur := h.links[id]
+	delete(h.links, id)
+	h.mu.Unlock()
+	if cur != nil {
+		cur.close(CodeConflict, conflictReason)
+	}
+}
+
+// recheckLoop notices what the CLI changed in the database and writes
+// the links' state, every Recheck.
 func (h *Hub) recheckLoop() {
+	defer close(h.loopDone)
 	t := time.NewTicker(h.opt.Recheck)
 	defer t.Stop()
 	for {
@@ -302,36 +396,89 @@ func (h *Hub) recheckLoop() {
 	}
 }
 
-func (h *Hub) recheck() {
-	ctx, cancel := context.WithTimeout(context.Background(), h.opt.Recheck)
-	defer cancel()
-	var contacts []store.LinkContact
-	for _, s := range h.open() {
-		check, err := h.st.LinkCheck(ctx, s.peer.InstanceID)
-		switch {
-		case err != nil && !errors.Is(err, store.ErrNotFound):
-			h.log.Error("link: re-checking the credential failed", "instance", s.peer.InstanceID, "error", err)
-			continue
-		case err != nil || !bytes.Equal(check.SecretHash, s.peer.SecretHash):
-			h.log.Info("link closed: credential revoked or replaced", "instance", s.peer.InstanceID)
-			go s.close(CodeRejected, "credential revoked or replaced")
-			continue
-		case check.Conflict:
-			go s.close(CodeConflict, conflictReason)
-			continue
-		}
-		if s.helloDone.Load() {
-			contacts = append(contacts, s.contact())
+// tick prunes the supersede memory and returns the registered links and
+// those that ended since the last tick.
+func (h *Hub) tick(now time.Time) (open, ended []*session) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, ts := range h.supersedes {
+		if ts = within(ts, now); len(ts) == 0 {
+			delete(h.supersedes, id)
+		} else {
+			h.supersedes[id] = ts
 		}
 	}
-	if err := h.st.LinkContact(ctx, contacts); err != nil {
-		h.log.Error("link: writing last contacts failed", "error", err)
+	open = make([]*session, 0, len(h.links))
+	for _, s := range h.links {
+		open = append(open, s)
+	}
+	ended, h.ended = h.ended, nil
+	return open, ended
+}
+
+// recheck reads every open link's credential and conflict in one query:
+// a revoked or replaced credential closes the link with 4001 (C10
+// enrolment rules 8 and 9), a conflict with 4009. Then it writes the
+// links' state in one transaction.
+func (h *Hub) recheck() {
+	open, ended := h.tick(time.Now())
+	ids := make([]string, len(open))
+	for i, s := range open {
+		ids[i] = s.peer.InstanceID
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
+	checks, err := h.st.LinkChecks(ctx, ids)
+	cancel()
+	if err != nil {
+		h.log.Error("link: re-checking open links failed", "links", len(open), "error", err)
+	} else {
+		for _, s := range open {
+			c, ok := checks[s.peer.InstanceID]
+			switch {
+			case !ok || !bytes.Equal(c.SecretHash, s.peer.SecretHash):
+				h.log.Info("link closed: credential revoked or replaced", "instance", s.peer.InstanceID)
+				go s.close(CodeRejected, rejectedReason)
+			case c.Conflict:
+				go s.close(CodeConflict, conflictReason)
+			}
+		}
+	}
+	h.flush(open, ended)
+}
+
+// flush writes the newest status of each link that sent one, the last
+// contact of open links and the end of ended ones. A failed write loses
+// them: the daemon sends status at least every 60 s, and an ended link
+// whose end was not written counts as offline once its last contact is
+// older than store.OnlineWithin.
+func (h *Hub) flush(open, ended []*session) {
+	var f store.LinkFlush
+	for _, s := range open {
+		if st := s.takeStatus(); st != nil {
+			f.Statuses = append(f.Statuses, *st)
+		}
+		f.Contacts = append(f.Contacts, s.contact())
+	}
+	for _, s := range ended {
+		if st := s.takeStatus(); st != nil {
+			f.Statuses = append(f.Statuses, *st)
+		}
+		f.Closed = append(f.Closed, s.contact())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
+	defer cancel()
+	if err := h.st.LinkFlush(ctx, f); err != nil {
+		h.log.Error("link: writing the links' state failed", "statuses", len(f.Statuses),
+			"open", len(f.Contacts), "ended", len(f.Closed), "error", err)
 	}
 }
 
-// Shutdown refuses new links (503), closes every open link with 1001
-// (C10: the daemon then waits its wider first window) and returns when
-// every link has ended, dropping those still open after shutdownWait.
+// Shutdown refuses new links (503), closes every link with 1001 (C10:
+// the daemon then waits its wider first window), waits for every link to
+// end and writes their state. Each close is bounded by the WebSocket
+// library's close handshake (5 s to write the close frame, then 5 s for
+// the answer), so Shutdown returns within about 10 s even when peers do
+// not answer.
 func (h *Hub) Shutdown() {
 	h.mu.Lock()
 	if h.closing {
@@ -339,23 +486,18 @@ func (h *Hub) Shutdown() {
 		return
 	}
 	h.closing = true
+	all := make([]*session, 0, len(h.all))
+	for s := range h.all {
+		all = append(all, s)
+	}
 	h.mu.Unlock()
 	close(h.stop)
-	for _, s := range h.open() {
+	for _, s := range all {
 		go s.close(CodeGoingAway, "control plane stopping")
 	}
-	done := make(chan struct{})
-	go func() { h.wg.Wait(); close(done) }()
-	select {
-	case <-done:
-		return
-	case <-time.After(shutdownWait):
-	}
-	for _, s := range h.open() {
-		s.drop()
-	}
-	<-done
+	h.wg.Wait()
+	h.loop.Do(func() { close(h.loopDone) }) // the loop never started
+	<-h.loopDone
+	_, ended := h.tick(time.Now())
+	h.flush(nil, ended)
 }
-
-// shutdownWait bounds the close handshakes at shutdown.
-const shutdownWait = 5 * time.Second

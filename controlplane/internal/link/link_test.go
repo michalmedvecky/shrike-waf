@@ -13,24 +13,41 @@ func TestClip(t *testing.T) {
 	if got := clip("a\x1bb\nc"); got != "a?b?c" {
 		t.Errorf("control characters: %q", got)
 	}
-	if got := clip(strings.Repeat("é", 100)); got != strings.Repeat("é", 64)+"…" {
+	if got := clip(strings.Repeat("é", 100)); got != strings.Repeat("é", 30)+"..." {
 		t.Errorf("long: %q", got)
 	}
 }
 
-func TestRateBucket(t *testing.T) {
+func TestAnswerBucket(t *testing.T) {
 	s := &session{}
-	for i := 0; i < rateBurst; i++ {
-		if !s.allow() {
+	now := time.Now()
+	for i := 0; i < answerBurst; i++ {
+		if !s.allowAnswer(now) {
 			t.Fatalf("message %d refused", i)
 		}
 	}
-	if s.allow() {
+	if s.allowAnswer(now) {
 		t.Fatal("over the burst allowed")
 	}
-	s.filled = s.filled.Add(-rateEvery) // one interval later: one more
-	if !s.allow() || s.allow() {
+	now = now.Add(answerEvery) // one interval later: one more
+	if !s.allowAnswer(now) || s.allowAnswer(now) {
 		t.Fatal("refill")
+	}
+}
+
+func TestFlood(t *testing.T) {
+	s := &session{}
+	now := time.Now()
+	for i := 0; i < floodLimit; i++ {
+		if s.flooded(now) {
+			t.Fatalf("message %d counted as a flood", i)
+		}
+	}
+	if !s.flooded(now.Add(floodWindow - time.Millisecond)) {
+		t.Fatal("message 101 within the window passed")
+	}
+	if s.flooded(now.Add(floodWindow)) {
+		t.Fatal("a new window did not start")
 	}
 }
 

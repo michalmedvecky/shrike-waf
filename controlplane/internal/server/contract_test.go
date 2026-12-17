@@ -28,7 +28,7 @@ type contract struct {
 	compiler *jsonschema.Compiler
 }
 
-func loadDoc(t *testing.T, path string) map[string]any {
+func loadDoc(t testing.TB, path string) map[string]any {
 	t.Helper()
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -46,7 +46,7 @@ func loadDoc(t *testing.T, path string) map[string]any {
 	return v.(map[string]any)
 }
 
-func loadContract(t *testing.T) *contract {
+func loadContract(t testing.TB) *contract {
 	t.Helper()
 	c := &contract{doc: loadDoc(t, contracts+"control-plane-link/openapi.yaml"), compiler: jsonschema.NewCompiler()}
 	c.compiler.DefaultDraft(jsonschema.Draft2020)

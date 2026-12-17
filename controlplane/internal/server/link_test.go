@@ -1,19 +1,29 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/santhosh-tekuri/jsonschema/v6"
@@ -21,6 +31,7 @@ import (
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/creds"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/link"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/testcert"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/ulid"
 )
 
@@ -32,14 +43,26 @@ type linkFixture struct {
 	url  string
 	mu   sync.Mutex
 	open []*websocket.Conn // dropped at cleanup, so Shutdown does not wait on them
+	skew atomic.Int64      // added to the server's clock
 }
 
-func newLinkFixture(t *testing.T, opt link.Options) *linkFixture {
+func newLinkFixture(t testing.TB, opt link.Options) *linkFixture {
+	return newLinkFixtureOver(t, opt, nil)
+}
+
+// newLinkFixtureOver serves over wrap(the store) when wrap is not nil.
+func newLinkFixtureOver(t testing.TB, opt link.Options, wrap func(*store.SQLite) Store) *linkFixture {
 	f := newFixture(t)
 	f.clock = time.Now() // tokens are enrolled at the real time below
-	f.srv = newServer(f.st, slog.New(slog.NewTextHandler(io.Discard, nil)), opt)
+	var st Store = f.st
+	if wrap != nil {
+		st = wrap(f.st)
+	}
+	f.srv = newServer(st, slog.New(slog.NewTextHandler(io.Discard, nil)), opt)
+	lf := &linkFixture{fixture: f}
+	f.srv.now = func() time.Time { return time.Now().Add(time.Duration(lf.skew.Load())) }
 	hs := httptest.NewServer(f.srv.Handler())
-	lf := &linkFixture{fixture: f, http: hs, url: "ws" + strings.TrimPrefix(hs.URL, "http") + "/v1/link"}
+	lf.http, lf.url = hs, "ws"+strings.TrimPrefix(hs.URL, "http")+"/v1/link"
 	t.Cleanup(func() {
 		lf.mu.Lock()
 		for _, c := range lf.open {
@@ -67,9 +90,10 @@ func (f *linkFixture) enrol(name string) (string, string) {
 
 // daemon is a test client that plays shriked's side of the link.
 type daemon struct {
-	t    *testing.T
+	t    testing.TB
 	f    *linkFixture
 	id   string
+	name string // hello's name
 	conn *websocket.Conn
 }
 
@@ -104,13 +128,20 @@ func (f *linkFixture) connect(id, credential string) *daemon {
 		f.t.Fatalf("extensions negotiated: %q", ext)
 	}
 	conn.SetReadLimit(link.MaxMessage)
-	return &daemon{t: f.t, f: f, id: id, conn: conn}
+	return &daemon{t: f.t, f: f, id: id, name: "web-01", conn: conn}
 }
 
 // link connects and completes hello.
 func (f *linkFixture) link(id, credential string) *daemon {
 	f.t.Helper()
+	return f.linkAs(id, credential, "web-01")
+}
+
+// linkAs is link with another name in hello.
+func (f *linkFixture) linkAs(id, credential, name string) *daemon {
+	f.t.Helper()
 	d := f.connect(id, credential)
+	d.name = name
 	hid := d.send("hello", d.helloBody())
 	ack := d.recv()
 	if ack["type"] != "hello_ack" || ack["reply_to"] != hid {
@@ -120,7 +151,7 @@ func (f *linkFixture) link(id, credential string) *daemon {
 }
 
 func (d *daemon) helloBody() map[string]any {
-	return map[string]any{"instance_id": d.id, "name": "web-01", "labels": map[string]string{"env": "prod"},
+	return map[string]any{"instance_id": d.id, "name": d.name, "labels": map[string]string{"env": "prod"},
 		"version": "0.6.0", "commit": "def456", "capabilities": []string{"config", "events", "labels", "api"},
 		"revision": 3, "delivery": nil, "future_field": true}
 }
@@ -247,26 +278,85 @@ func eventually(t *testing.T, what string, cond func() bool) {
 	t.Fatalf("not within 5 s: %s", what)
 }
 
+// column reads one column of an instance straight from the database: the
+// last status and the link id have no reader yet.
+func (f *linkFixture) column(id, col string) string {
+	f.t.Helper()
+	db, err := sql.Open("sqlite", "file:"+f.db+"?mode=ro")
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	defer db.Close()
+	var v sql.NullString
+	if err := db.QueryRow("SELECT "+col+" FROM instances WHERE id = ?", id).Scan(&v); err != nil {
+		f.t.Fatal(err)
+	}
+	return v.String
+}
+
 func TestLinkHelloAndStatus(t *testing.T) {
-	f := newLinkFixture(t, link.Options{})
+	f := newLinkFixture(t, link.Options{Recheck: 50 * time.Millisecond})
 	id, cred := f.enrol("web-01")
 	d := f.link(id, cred)
 	in := f.instance(id)
 	if !in.Online(time.Now()) || in.Version != "0.6.0" || in.Commit != "def456" || in.LinkSource != "127.0.0.1" {
 		t.Fatalf("after hello: %+v", in)
 	}
+	// Status is kept in memory, newest wins, and written at the next tick.
 	d.send("status", statusBody(3))
-	d.send("status", statusBody(4)) // the newest is kept
-	eventually(t, "status stored", func() bool {
-		raw, _, err := f.st.InstanceStatus(context.Background(), id)
-		return err == nil && bytes.Contains(raw, []byte(`"revision":4`))
-	})
+	d.send("status", statusBody(4))
+	eventually(t, "status stored", func() bool { return strings.Contains(f.column(id, "last_status"), `"revision":4`) })
 	in = f.instance(id)
 	if in.LastStatusAt == nil || in.ClockOffset == nil || in.LastContactAt == nil {
 		t.Fatalf("after status: %+v", in)
 	}
+	// A status sent just before the link ends is written with its end.
+	d.send("status", statusBody(5))
 	d.conn.Close(websocket.StatusNormalClosure, "")
 	eventually(t, "offline after close", func() bool { return !f.instance(id).Online(time.Now()) })
+	if got := f.column(id, "last_status"); !strings.Contains(got, `"revision":5`) {
+		t.Fatalf("last status before the close: %s", got)
+	}
+}
+
+func TestLinkHelloSanitised(t *testing.T) {
+	f := newLinkFixture(t, link.Options{})
+	id, cred := f.enrol("web-01")
+	d := f.connect(id, cred)
+	b := d.helloBody()
+	b["version"] = "0.6.0\x1b[2J" + strings.Repeat("é", 40)
+	b["commit"] = "abc\ndef"
+	d.send("hello", b)
+	if ack := d.recv(); ack["type"] != "hello_ack" {
+		t.Fatalf("%v", ack)
+	}
+	in := f.instance(id)
+	if strings.ContainsAny(in.Version+in.Commit, "\x1b\n") || len(in.Version) > 64 || !utf8.ValidString(in.Version) ||
+		in.Commit != "abc?def" {
+		t.Fatalf("stored %q %q", in.Version, in.Commit)
+	}
+}
+
+func TestLinkStatusLimits(t *testing.T) {
+	f := newLinkFixture(t, link.Options{Recheck: 50 * time.Millisecond})
+	id, cred := f.enrol("web-01")
+	d := f.link(id, cred)
+	// Over 64 KiB: error bad_request, not stored, link kept.
+	big := statusBody(9)
+	big["status"].(map[string]any)["padding"] = strings.Repeat("a", link.MaxStatus)
+	d.send("status", big)
+	if e := d.recv(); e["type"] != "error" || e["body"].(map[string]any)["code"] != "bad_request" {
+		t.Fatalf("big status: %v", e)
+	}
+	// Status is not limited by rate below the flood limit: 98 in a row
+	// are accepted, the newest is stored.
+	for i := 0; i < 98; i++ {
+		d.send("status", statusBody(i+1))
+	}
+	eventually(t, "newest status stored", func() bool { return strings.Contains(f.column(id, "last_status"), `"revision":98,`) })
+	if strings.Contains(f.column(id, "last_status"), "padding") {
+		t.Fatal("the big status was stored")
+	}
 }
 
 func TestLinkHelloAckBody(t *testing.T) {
@@ -302,8 +392,11 @@ func (f *linkFixture) refusal(h http.Header, status int, typ string) http.Header
 }
 
 func upgradeHeader(credential string, protocols string) http.Header {
-	h := http.Header{"Connection": {"Upgrade"}, "Upgrade": {"websocket"}, "Sec-WebSocket-Version": {"13"},
-		"Sec-WebSocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="}}
+	h := http.Header{}
+	h.Set("Connection", "Upgrade")
+	h.Set("Upgrade", "websocket")
+	h.Set("Sec-WebSocket-Version", "13")
+	h.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 	if credential != "" {
 		h.Set("Authorization", "Bearer "+credential)
 	}
@@ -326,6 +419,27 @@ func TestLinkRefusals(t *testing.T) {
 	h.Set("Origin", "https://evil.example")
 	f.refusal(h, 403, "forbidden-origin")
 	f.refusal(http.Header{"Authorization": {"Bearer " + cred}}, 400, "bad-request")
+	for name, change := range map[string]func(http.Header){
+		"version 8":   func(h http.Header) { h.Set("Sec-WebSocket-Version", "8") },
+		"no key":      func(h http.Header) { h.Del("Sec-WebSocket-Key") },
+		"short key":   func(h http.Header) { h.Set("Sec-WebSocket-Key", "c2hvcnQ=") },
+		"no upgrade":  func(h http.Header) { h.Del("Upgrade") },
+		"not base64!": func(h http.Header) { h.Set("Sec-WebSocket-Key", "!!!!!!!!!!!!!!!!!!!!!!!!") },
+	} {
+		h := upgradeHeader(cred, link.Subprotocol)
+		change(h)
+		t.Log(name)
+		f.refusal(h, 400, "bad-request")
+	}
+	// HTTP/1.0 (the test client speaks 1.1, so straight to the handler).
+	r := httptest.NewRequest(http.MethodGet, "/v1/link", nil)
+	r.Proto, r.ProtoMinor = "HTTP/1.0", 0
+	r.Header = upgradeHeader(cred, link.Subprotocol)
+	w := httptest.NewRecorder()
+	f.srv.Handler().ServeHTTP(w, r)
+	if err := f.c.checkProblem("bad-request", 400, w.Body.Bytes()); w.Code != 400 || err != nil {
+		t.Errorf("HTTP/1.0: %d %s %v", w.Code, w.Body, err)
+	}
 
 	// The real client: 401 and 426 surface as dial errors.
 	if _, resp, err := f.dialRaw(id+"."+secret(2), link.Subprotocol); err == nil || resp.StatusCode != 401 {
@@ -345,6 +459,25 @@ func TestLinkRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.refusal(upgradeHeader(cred, link.Subprotocol), 401, "unauthorized")
+}
+
+func TestLinkRepeated401IsSlowedDown(t *testing.T) {
+	f := newLinkFixture(t, link.Options{})
+	id, cred := f.enrol("web-01")
+	for i := 0; i < failBurst; i++ {
+		f.refusal(upgradeHeader(id+"."+secret(i), link.Subprotocol), 401, "unauthorized")
+	}
+	// Even a valid credential waits now: the source is limited.
+	h := f.refusal(upgradeHeader(cred, link.Subprotocol), 429, "slow-down")
+	if h.Get("Retry-After") != "6" {
+		t.Errorf("Retry-After %q", h.Get("Retry-After"))
+	}
+	f.skew.Store(int64(failRefill))
+	f.link(id, cred)
+	// Valid upgrades are never charged: many from one source pass.
+	for i := 0; i < 2*failBurst; i++ {
+		f.link(id, cred)
+	}
 }
 
 func TestLinkOverLimitAndShuttingDown(t *testing.T) {
@@ -456,10 +589,24 @@ func TestLinkUnknownTypeAndBadMessages(t *testing.T) {
 		d.send("hello", d.helloBody())
 		d.closedWith(link.CodeProtocol)
 	})
-	t.Run("rate", func(t *testing.T) {
+	t.Run("busy", func(t *testing.T) {
 		d := f.link(id, cred)
 		d.t = t
-		for i := 0; i < 11; i++ {
+		for i := 0; i < 10; i++ {
+			d.send("telemetry", map[string]any{})
+			if e := d.recv(); e["body"].(map[string]any)["code"] != "unsupported" {
+				t.Fatalf("message %d: %v", i, e)
+			}
+		}
+		d.send("telemetry", map[string]any{})
+		if e := d.recv(); e["body"].(map[string]any)["code"] != "busy" {
+			t.Fatalf("over the bucket: %v", e)
+		}
+	})
+	t.Run("flood", func(t *testing.T) {
+		d := f.link(id, cred)
+		d.t = t
+		for i := 0; i < 101; i++ {
 			d.send("status", statusBody(i+1))
 		}
 		d.closedWith(link.CodeProtocol)
@@ -510,45 +657,227 @@ func TestLinkSilence(t *testing.T) {
 	}
 }
 
-func TestLinkSupersedeAndConflict(t *testing.T) {
-	f := newLinkFixture(t, link.Options{})
-	id, cred := f.enrol("web-01")
-	// Four links: each of the three later ones supersedes the previous
-	// (4002), which is 3 supersedes: not yet a conflict.
-	prev := f.link(id, cred)
-	for i := 0; i < 3; i++ {
+// supersedeAnswered links again count times, each link superseding the
+// previous, which answers the 4002 close. It returns the newest link.
+func (f *linkFixture) supersedeAnswered(id, cred string, prev *daemon, count int) *daemon {
+	f.t.Helper()
+	for i := 0; i < count; i++ {
 		next := f.link(id, cred)
 		prev.closedWith(link.CodeSuperseded)
 		prev = next
 	}
+	return prev
+}
+
+func TestLinkSupersedeAndConflict(t *testing.T) {
+	f := newLinkFixture(t, link.Options{})
+	id, cred := f.enrol("web-01")
+	// Four links: each of the three later ones supersedes the previous
+	// (4002), which answers: 3 supersedes, not yet a conflict.
+	prev := f.supersedeAnswered(id, cred, f.link(id, cred), 3)
+	time.Sleep(50 * time.Millisecond) // the third answer is counted
 	if in := f.instance(id); in.Conflict != nil || !in.Online(time.Now()) {
 		t.Fatalf("after 3 supersedes: %+v", in)
 	}
-	// The fourth supersede within 10 min: conflict, both links 4009.
-	last := f.connect(id, cred)
+	// The fourth answered supersede within 10 min: conflict. The new link
+	// has its hello_ack, then 4009.
+	last := f.linkAs(id, cred, "web-01-copy")
+	prev.closedWith(link.CodeSuperseded)
 	last.closedWith(link.CodeConflict)
-	prev.closedWith(link.CodeConflict)
 	in := f.instance(id)
-	if in.Conflict == nil || in.Conflict.Sources != [2]string{"127.0.0.1", "127.0.0.1"} || in.Online(time.Now()) {
-		t.Fatalf("after the 4th supersede: %+v", in)
+	want := store.Conflict{At: in.Conflict.At, Sources: [2]string{"127.0.0.1", "127.0.0.1"}, Names: [2]string{"web-01", "web-01-copy"}}
+	if *in.Conflict != want || in.Online(time.Now()) {
+		t.Fatalf("after the 4th supersede: %+v", in.Conflict)
 	}
 	// Sticky: every link is closed with 4009 after the upgrade.
 	f.connect(id, cred).closedWith(link.CodeConflict)
 
-	// Cleared: the next link is accepted, and the count starts again.
+	// Cleared: the next link is accepted, and the count starts again:
+	// 3 supersedes are no conflict, the 4th is.
 	if was, err := f.st.ClearConflict(context.Background(), id); err != nil || !was {
 		t.Fatalf("clear: %v %v", was, err)
 	}
+	prev = f.supersedeAnswered(id, cred, f.link(id, cred), 3)
+	time.Sleep(50 * time.Millisecond)
+	if in := f.instance(id); in.Conflict != nil || !in.Online(time.Now()) {
+		t.Fatalf("3 supersedes after clearing: %+v", in.Conflict)
+	}
+	last = f.link(id, cred)
+	prev.closedWith(link.CodeSuperseded)
+	last.closedWith(link.CodeConflict)
+}
+
+// rawLink plays a daemon by hand that never answers a close frame: a
+// half-open link, as a network flap leaves one.
+type rawLink struct {
+	t    testing.TB
+	conn net.Conn
+	br   *bufio.Reader
+}
+
+func (f *linkFixture) rawLink(id, cred string) *rawLink {
+	f.t.Helper()
+	addr := strings.TrimPrefix(f.http.URL, "http://")
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	f.t.Cleanup(func() { conn.Close() })
+	req := "GET /v1/link HTTP/1.1\r\nHost: " + addr + "\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+		"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n" +
+		"Sec-WebSocket-Protocol: " + link.Subprotocol + "\r\nAuthorization: Bearer " + cred + "\r\n\r\n"
+	if _, err := conn.Write([]byte(req)); err != nil {
+		f.t.Fatal(err)
+	}
+	r := &rawLink{t: f.t, conn: conn, br: bufio.NewReaderSize(conn, 16)}
+	resp, err := http.ReadResponse(r.br, nil)
+	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
+		f.t.Fatalf("raw upgrade: %v %v", resp, err)
+	}
+	d := &daemon{id: id, name: "web-01"}
+	hello, _ := json.Marshal(map[string]any{"type": "hello", "id": ulid.New(time.Now()), "body": d.helloBody()})
+	r.write(hello)
+	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	if op, payload, err := r.frame(); err != nil || op != 1 || !bytes.Contains(payload, []byte(`"hello_ack"`)) {
+		f.t.Fatalf("raw hello: %d %s %v", op, payload, err)
+	}
+	return r
+}
+
+// write sends one masked text frame (the mask key is zero).
+func (r *rawLink) write(p []byte) {
+	h := []byte{0x81}
+	switch {
+	case len(p) < 126:
+		h = append(h, 0x80|byte(len(p)))
+	default:
+		h = append(h, 0x80|126, byte(len(p)>>8), byte(len(p)))
+	}
+	h = append(h, 0, 0, 0, 0)
+	if _, err := r.conn.Write(append(h, p...)); err != nil {
+		r.t.Fatal(err)
+	}
+}
+
+// frame reads one frame from the control plane: opcode and payload.
+func (r *rawLink) frame() (int, []byte, error) {
+	var h [2]byte
+	if _, err := io.ReadFull(r.br, h[:]); err != nil {
+		return 0, nil, err
+	}
+	n := int(h[1] & 0x7f)
+	switch n {
+	case 126:
+		var l [2]byte
+		if _, err := io.ReadFull(r.br, l[:]); err != nil {
+			return 0, nil, err
+		}
+		n = int(l[0])<<8 | int(l[1])
+	case 127:
+		return 0, nil, errors.New("frame over 64 KiB")
+	}
+	p := make([]byte, n)
+	_, err := io.ReadFull(r.br, p)
+	return int(h[0] & 0x0f), p, err
+}
+
+// ended reads, without answering, until the control plane ends the
+// connection, and returns the close code it sent (0 for none).
+func (r *rawLink) ended(within time.Duration) websocket.StatusCode {
+	r.t.Helper()
+	r.conn.SetReadDeadline(time.Now().Add(within))
+	var code websocket.StatusCode
+	for {
+		op, p, err := r.frame()
+		var ne net.Error
+		switch {
+		case errors.As(err, &ne) && ne.Timeout():
+			r.t.Errorf("the connection did not end within %s", within)
+			return code
+		case err != nil:
+			return code
+		case op == 8 && len(p) >= 2:
+			code = websocket.StatusCode(int(p[0])<<8 | int(p[1]))
+		}
+	}
+}
+
+func TestLinkHalfOpenSupersedeIsNotCounted(t *testing.T) {
+	t.Parallel() // waits for the library's close handshake
+	f := newLinkFixture(t, link.Options{})
+	id, cred := f.enrol("web-01")
+	// Six links, none answering the close: five supersedes, none counted.
+	var raws []*rawLink
+	for i := 0; i < 6; i++ {
+		raws = append(raws, f.rawLink(id, cred))
+	}
+	var wg sync.WaitGroup
+	for _, r := range raws[:5] {
+		wg.Go(func() {
+			if code := r.ended(15 * time.Second); code != link.CodeSuperseded {
+				t.Errorf("closed with %d, want 4002", code)
+			}
+		})
+	}
+	wg.Wait()
+	if in := f.instance(id); in.Conflict != nil || !in.Online(time.Now()) {
+		t.Fatalf("after 5 unanswered supersedes: %+v", in)
+	}
+	// Live links still count from zero: 3 answered supersedes are no
+	// conflict (the first supersedes the last raw link, which does not
+	// answer either).
 	d := f.link(id, cred)
-	next := f.link(id, cred)
-	d.closedWith(link.CodeSuperseded)
-	_ = next
+	f.supersedeAnswered(id, cred, d, 3)
+	time.Sleep(50 * time.Millisecond)
+	if in := f.instance(id); in.Conflict != nil {
+		t.Fatalf("conflict: %+v", in.Conflict)
+	}
+}
+
+// gateStore holds the first LinkOpened until gate is closed.
+type gateStore struct {
+	*store.SQLite
+	once    sync.Once
+	entered chan struct{}
+	gate    chan struct{}
+}
+
+func (g *gateStore) LinkOpened(ctx context.Context, o store.LinkOpen) error {
+	first := false
+	g.once.Do(func() { first = true })
+	if first {
+		close(g.entered)
+		<-g.gate
+	}
+	return g.SQLite.LinkOpened(ctx, o)
+}
+
+func TestLinkLateHelloNeverReplacesANewerLink(t *testing.T) {
+	g := &gateStore{entered: make(chan struct{}), gate: make(chan struct{})}
+	f := newLinkFixtureOver(t, link.Options{}, func(st *store.SQLite) Store { g.SQLite = st; return g })
+	id, cred := f.enrol("web-01")
+	a := f.connect(id, cred)
+	a.send("hello", a.helloBody())
+	<-g.entered // a's hello is numbered and its write held
+	b := f.linkAs(id, cred, "web-02")
+	newer := f.column(id, "link_id")
+	close(g.gate)
+	a.closedWith(link.CodeSuperseded)
+	if got := f.column(id, "link_id"); got != newer || !f.instance(id).Online(time.Now()) {
+		t.Fatalf("link_id %s, want %s", got, newer)
+	}
+	// b is still the open link.
+	b.send("telemetry", map[string]any{})
+	if e := b.recv(); e["body"].(map[string]any)["code"] != "unsupported" {
+		t.Fatalf("%v", e)
+	}
 }
 
 func TestLinkConflictClearedByReenrolment(t *testing.T) {
 	f := newLinkFixture(t, link.Options{})
 	id, cred := f.enrol("web-01")
-	if err := f.st.SetConflict(context.Background(), id, [2]string{"192.0.2.1", "192.0.2.2"}, time.Now()); err != nil {
+	if err := f.st.SetConflict(context.Background(), id, store.Conflict{At: time.Now(),
+		Sources: [2]string{"192.0.2.1", "192.0.2.2"}, Names: [2]string{"web-01", "web-01"}}); err != nil {
 		t.Fatal(err)
 	}
 	f.connect(id, cred).closedWith(link.CodeConflict)
@@ -653,6 +982,7 @@ var linkTitles = map[string]string{
 	"control-plane-unavailable": "The control plane cannot serve this now",
 	"forbidden-origin":          "Cross-origin requests are refused",
 	"bad-request":               "The request is malformed",
+	"slow-down":                 "Send fewer requests",
 }
 
 // checkProblem validates an upgrade refusal: LinkProblem, its type,
@@ -689,5 +1019,110 @@ func TestContractCheckerRejectsMessages(t *testing.T) {
 		if c.checkMessage(schema, []byte(msg)) == nil {
 			t.Errorf("%s passed", name)
 		}
+	}
+}
+
+func TestLinkShutdownWithAPeerThatNeverAnswers(t *testing.T) {
+	t.Parallel() // waits for the library's close handshake
+	f := newLinkFixture(t, link.Options{})
+	id, cred := f.enrol("web-01")
+	r := f.rawLink(id, cred)
+	start := time.Now()
+	f.srv.links.Shutdown()
+	// Bounded by the close handshake: 5 s to write, 5 s for the answer.
+	if took := time.Since(start); took > 12*time.Second {
+		t.Errorf("Shutdown took %s", took)
+	}
+	if code := r.ended(5 * time.Second); code != link.CodeGoingAway {
+		t.Errorf("closed with %d, want 1001", code)
+	}
+	if f.instance(id).Online(time.Now()) {
+		t.Error("online after shutdown")
+	}
+}
+
+// TestServeTLSOffersOnlyHTTP11: a client offering h2 first still gets
+// HTTP/1.1, so a client that would use h2 still upgrades (C10 Transport
+// rule 5).
+func TestServeTLSOffersOnlyHTTP11(t *testing.T) {
+	f := newLinkFixture(t, link.Options{})
+	id, cred := f.enrol("web-01")
+	certFile, keyFile := testcert.Write(t, t.TempDir(), "localhost")
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.srv.ServeTLS(ctx, ln, certFile, keyFile) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+	pem, _ := os.ReadFile(certFile)
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(pem)
+	cfg := &tls.Config{RootCAs: pool, ServerName: "localhost", NextProtos: []string{"h2", "http/1.1"}}
+
+	c, err := tls.Dial("tcp", ln.Addr().String(), cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := c.ConnectionState().NegotiatedProtocol; p != "http/1.1" {
+		t.Errorf("ALPN %q, want http/1.1", p)
+	}
+	c.Close()
+
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg, ForceAttemptHTTP2: true}}
+	dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dcancel()
+	conn, _, err := websocket.Dial(dctx, "wss://"+ln.Addr().String()+"/v1/link", &websocket.DialOptions{
+		HTTPClient: client, Subprotocols: []string{link.Subprotocol},
+		HTTPHeader: http.Header{"Authorization": {"Bearer " + cred}}})
+	if err != nil {
+		t.Fatalf("upgrade over TLS with h2 offered: %v", err)
+	}
+	d := &daemon{t: t, f: f, id: id, name: "web-01", conn: conn}
+	d.send("hello", d.helloBody())
+	if ack := d.recv(); ack["type"] != "hello_ack" {
+		t.Fatalf("%v", ack)
+	}
+	go d.closeCode(15 * time.Second) // answers the 1001 at shutdown
+}
+
+// BenchmarkLinkIdleMemory opens b.N idle links (after hello) and reports
+// the control plane's heap and stack per link. The clients are raw
+// connections with a 16-byte read buffer, so nearly all of it is the
+// server's. Run: go test -run - -bench LinkIdleMemory -benchtime 2000x ./internal/server
+func BenchmarkLinkIdleMemory(b *testing.B) {
+	f := newLinkFixture(b, link.Options{MaxLinks: b.N + 1})
+	id, cred := f.enrol("web-01")
+	ids := make([]string, b.N)
+	creds := make([]string, b.N)
+	for i := range ids {
+		ids[i], creds[i] = id, cred
+		if i > 0 {
+			ids[i], creds[i] = f.enrol(fmt.Sprintf("web-%d", i))
+		}
+	}
+	inUse := func() uint64 {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return m.HeapInuse + m.StackInuse
+	}
+	before := inUse()
+	b.ResetTimer()
+	raws := make([]*rawLink, b.N)
+	for i := range raws {
+		raws[i] = f.rawLink(ids[i], creds[i])
+	}
+	b.StopTimer()
+	after := inUse()
+	b.ReportMetric(float64(after-before)/float64(b.N), "B/link")
+	for _, r := range raws {
+		r.conn.Close()
 	}
 }
