@@ -669,7 +669,18 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   request is left out of that gate); recorded attack requests in which the
   prefilter flags no field are neither benign nor attack, so they are left
   out of detection and reported as a count per source and per tool
-  (`unflagged_requests`, issue #110). The false positive rate is also
+  (`unflagged_requests`, issue #110). Recorded attack requests labelled
+  `xss` that carry nothing an XSS payload needs (`evaluate.xss_payload`:
+  metacharacters, entities, escapes, leftover encoding, script schemes,
+  calls, separators, traversals and URLs in parameter values, base64 of
+  any of these) are a tool's crawl, baseline or reflection probes; they
+  are left out of detection too and scored on their own, per tool and per
+  reason (`xss_set_aside`: `payload_free`, or `uninspected` when the
+  request uploads a file, names an `.svg`, or sends a SAML message
+  whose base64 is not text), and xss detection is given
+  with and without them (`xss_both_bases`, issue #153). The rule errs
+  wide and reads the request, never a
+  score. The false positive rate is also
   given per benign test source, and detection of recorded attack-lab
   requests per (tool, class) (`per_tool_and_class`), so a class's rate
   shows which tools it rests on. A shortcut report, never a gate,

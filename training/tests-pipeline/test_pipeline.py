@@ -5,6 +5,7 @@ only, a few seconds; the data is synthetic and built in a temporary
 directory (fixtures.py).
 """
 
+import base64
 import contextlib
 import gzip
 import hashlib
@@ -16,6 +17,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import zlib
 import urllib.parse
 
 HERE = pathlib.Path(__file__).resolve().parent
@@ -935,6 +937,79 @@ class AttackLabSplit(AttackLabBase):
         self.assertEqual(attacks.label, ["sqli"])
         self.assertEqual(attacks.group, ["recorded"])
         self.assertEqual(attacks.tool, ["sqlmap"])
+        self.assertEqual(side["xss_set_aside_requests"], {r: {"requests": 0, "per_tool": {}} for r in
+                                                          evaluate.XSS_SET_ASIDE})
+        # Issue #153: the same request labelled xss, with nothing an XSS payload needs in any field, is payload-free:
+        # counted and set apart, not scored with the attacks. One `<` anywhere makes it an attack again.
+        for r in test:
+            if r["id"].endswith("sqlmap/s0"):
+                r["label"] = "xss"
+                r["fields"] = [records.put_bytes({k: v for k, v in f.items() if not k.startswith("decoded")},
+                                                 "decoded", b"Lookup DNS") for f in r["fields"]]
+        records.write_jsonl_gz(copy, test)
+        side, aside = {}, {r: evaluate.Set(r) for r in evaluate.XSS_SET_ASIDE}
+        attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side, aside)
+        self.assertEqual(attacks.requests, [])
+        self.assertEqual(side["xss_set_aside_requests"]["payload_free"], {"requests": 1, "per_tool": {"sqlmap": 1}})
+        self.assertEqual(side["xss_set_aside_requests"]["uninspected"]["requests"], 0)
+        self.assertEqual((aside["payload_free"].label, aside["payload_free"].tool), (["xss"], ["sqlmap"]))
+        for r in test:
+            if r["id"].endswith("sqlmap/s0"):
+                records.put_bytes(r["fields"][-1], "decoded", b"Lookup <DNS")
+        records.write_jsonl_gz(copy, test)
+        side = {}
+        attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side)
+        self.assertEqual((attacks.label, side["xss_set_aside_requests"]["payload_free"]["requests"]), (["xss"], 0))
+
+    def test_xss_set_aside_rule(self):
+        def rec(*fields, label="xss", payload_fields=None):
+            return {"label": label, "payload_fields": payload_fields,
+                    "fields": [records.put_bytes({"kind": k}, "decoded", v) for k, v in fields]}
+        crawl = [("path", b"/index.php"), ("query", b"Lookup DNS"), ("query", b"v3dm0s"), ("form", b"45R3YEXENU97S"),
+                 ("form_name", b"hosted_button_id"), ("path", b"/https://www.paypal.com/cgi-bin/webscr"),
+                 ("header", b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+                 ("header", b"Mozilla/5.0 (X11; Linux x86_64; rv:128.0) Gecko/20100101 Firefox/128.0"),
+                 ("header", b"https://shop.example.com/index.php")]
+        # XSStrike's crawl, reflection markers, random ids and browser headers: payload-free.
+        self.assertEqual(evaluate.xss_set_aside(rec(*crawl)), "payload_free")
+        payloads = (
+            b"<svg/onload=alert(1)>", b'" autofocus onfocus=alert(1) x="', b"javascript:alert(1)", b"%3Cscript%3E",
+            b"&#60;script&#62;", b"'-alert(1)-'", b"`${alert(1)}`", b"x onmouseover = alert(1)",
+            b"\\u003cimg src=x\\u003e",
+            # #156 review: shapes the first rule missed.
+            b"alert(document.domain)//", b"1;alert(document.cookie)//", b"};alert(1)//", b"{alert(document.domain)}",
+            b"(alert(1),{})", b"&quot;;alert(1)//", b"javascript&colon;alert(document.domain);dd&sol;&sol;",
+            b"java\tscript:alert(1)", b"java\nscript:alert(1)", b"{{constructor.constructor(name)()}}",
+            b"${alert(1)}", b"#{alert(1)}", b"data:image/svg+xml;base64,PHN2Zz4=", b"data:application/xhtml+xml,x",
+            b"expression(alert(1))", b"-moz-binding:url(x)", b"[script]alert(document.domain)[/script]",
+            b"%253Cscript%253E", b"\\74script", b"\\u{3c}", b"%u003cscript", b"+ADw-script+AD4-",
+            b"srcdoc=&lt;script&gt;", b"\\x3cscript", b"\xef\xbc\x9cscript\xef\xbc\x9e",
+            b"/test.txt\r\nSet-Cookie: x=1", b"uIqkAOOc(1)", b"https://interact.sh", b"/\\/\\interact.sh/",
+            b"../../../../etc/passwd", b"PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==", b"JzthbGVydChkb2N1bWVudC5kb21haW4pOy8v",
+            b"PC9zY3JpcHQ PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg", b"(alert)(1)", b"alert?.(1)", b"x;(confirm) (1)",
+            # A raw-deflated, base64-encoded payload (as SAMLRequest in the redirect binding).
+            base64.b64encode(zlib.compress(b"<svg onload=alert(1)>")[2:-4]))
+        for p in payloads:
+            self.assertIsNone(evaluate.xss_set_aside(rec(*crawl, ("query", p))), p)
+        # A payload in a header still counts; a URL there (a Referer) does not.
+        self.assertIsNone(evaluate.xss_set_aside(rec(("path", b"/"), ("header", b"<script>alert(1)</script>"))))
+        # A file upload or an .svg: the payload may be in a part the MVP does not inspect.
+        self.assertEqual(evaluate.xss_set_aside(rec(("path", b"/upload.php"), ("multipart_name", b"file"),
+                                                    ("multipart_filename", b"x.svg"))), "uninspected")
+        self.assertEqual(evaluate.xss_set_aside(rec(("path", b"/unsafe/plain/raw.example.org/xss.svg"))),
+                         "uninspected")
+        # A SAML message whose base64 is not text, even after a raw inflate, is not inspected; one that inflates to
+        # XML holds a payload; random bytes under another name are an id.
+        opaque = base64.b64encode(bytes(range(256)) * 2)
+        self.assertEqual(evaluate.xss_set_aside(rec(*crawl, ("form_name", b"SAMLResponse"), ("form", opaque))),
+                         "uninspected")
+        self.assertEqual(evaluate.xss_set_aside(rec(*crawl, ("query_name", b"token"), ("query", opaque))),
+                         "payload_free")
+        saml = base64.b64encode(zlib.compress(b"<samlp:AuthnRequest ID=\"x\"/>")[2:-4])
+        self.assertIsNone(evaluate.xss_set_aside(rec(*crawl, ("query_name", b"SAMLRequest"), ("query", saml))))
+        # Only recorded xss requests: other classes, and placed payloads (payload_fields known), never.
+        self.assertIsNone(evaluate.xss_set_aside(rec(*crawl, label="sqli")))
+        self.assertIsNone(evaluate.xss_set_aside(rec(*crawl, payload_fields=[0])))
 
     def test_unflagged_record_claims_no_key(self):
         # The unflagged crawl (attack-lab) is read before the baseline's
