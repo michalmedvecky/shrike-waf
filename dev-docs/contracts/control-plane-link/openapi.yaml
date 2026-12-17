@@ -759,7 +759,7 @@ components:
             - $ref: '#/components/schemas/RevisionNumber'
             - type: 'null'
         replaced:
-          description: '`activated`: api-origin resources whose names the delivery took.'
+          description: '`activated`: api-origin resources the delivery now shadows.'
           type: array
           items:
             $ref: '../admin-api/openapi.yaml#/components/schemas/Referrer'
