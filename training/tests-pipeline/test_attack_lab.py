@@ -13,14 +13,18 @@ import importlib.util
 import json
 import pathlib
 import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock
+import urllib.request
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from shrike_training import adapters, records  # noqa: E402
+from shrike_training import adapters, manifest, records  # noqa: E402
 
 try:  # the dedup-key test needs the normaliser (scripts/check pipeline builds it)
     from shrike_training import dedup, extract  # noqa: E402
@@ -349,7 +353,18 @@ class DriverPlan(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("drive", REPO / "labs" / "attack" / "driver" / "drive.py")
         cls.drive = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.drive)
-        cls.calls = cls.drive.dry_run()
+
+        def refuse(*_a, **_k):
+            raise AssertionError("the dry run tried to run a process or open a connection")
+
+        # Anything that sends, logs in or starts a tool fails the dry run instead of happening.
+        with unittest.mock.patch.object(subprocess, "run", refuse), \
+                unittest.mock.patch.object(subprocess, "Popen", refuse), \
+                unittest.mock.patch.object(urllib.request, "urlopen", refuse), \
+                unittest.mock.patch.object(urllib.request, "build_opener", refuse), \
+                unittest.mock.patch.object(socket, "create_connection", refuse), \
+                unittest.mock.patch.object(socket.socket, "connect", refuse):
+            cls.calls = cls.drive.dry_run()
 
     def test_commix_training_runs_never_reach_a_test_target(self):
         # More commix on the training targets (cmdi stability): every one on a train target, on that target's own
@@ -378,6 +393,23 @@ class DriverPlan(unittest.TestCase):
         # One round's plan: every invocation is recorded, none runs, and DVWA's login is not attempted.
         self.assertIn("commix", {tool for tool, _a, _k in self.calls})
         self.assertEqual(self.drive.dvwa_session.__name__, "dvwa_session")
+
+    def test_commix_seed_values_are_not_benign_baseline_requests(self):
+        # commix's first request repeats the seed unchanged; it must not share a dedup key with a baseline request.
+        baseline = {path.format(w=w) for routes in self.drive.BENIGN.values() for path, _m, _b in routes
+                    for w in self.drive.WORDS}
+        baseline |= {b for routes in self.drive.BENIGN.values() for _p, _m, b in routes if b}
+        for target, u, data in self.drive.COMMIX_TRAIN:
+            if target == "sink":
+                self.assertNotIn(u.split(".lab.test", 1)[1], baseline)
+                self.assertNotIn(data, baseline)
+
+    def test_test_sources_keep_their_own_runs(self):
+        # A new lab run goes to training only; the held-out recording stays the one decision 0011 compares on.
+        m = manifest.Manifest()
+        for name in ("attack-lab-test", "attack-lab-benign-test"):
+            self.assertEqual([r["run"] for r in m.source(name)["runs"]], ["20261211T115127Z"], name)
+        self.assertIsNot(m.source("attack-lab-test")["runs"], m.source("attack-lab")["runs"])
 
 
 if __name__ == "__main__":

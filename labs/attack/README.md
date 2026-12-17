@@ -183,7 +183,9 @@ it matches each event to its window and labels it, into four manifest
 sources, **held out by target application** so a test target is never trained
 on (spec 10.4). It reads only the runs the sources list under `runs`, each
 with its `lab-commit.txt`, and fails a run with more than 1 % of its events
-in no window (a broken sidecar or clock):
+in no window (a broken sidecar or clock). The two test sources keep their own
+`runs` list, so a new run adds training data only and the test set stays
+fixed until a decision adopts a new one:
 
 | Source | Targets | Split |
 | --- | --- | --- |

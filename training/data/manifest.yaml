@@ -281,7 +281,8 @@ sources:
       requests); from the lab commit that adds COMMIX_TRAIN to the driver,
       commix also runs on the training sink's /cmd route (query host and
       cmd, form host), commix's own generated traffic, never a test target.
-      Such a run is listed under runs once it is recorded.
+      Such a run is listed under runs once it is recorded, here and under
+      attack-lab-benign only; the test sources keep their own runs list.
     kind: attack
     origin: local
     pin: null
@@ -468,7 +469,12 @@ sources:
     hosts: &test_hosts
       - mutillidae.lab.test
       - sink-test.lab.test
-    runs: *attack_runs
+    # The test set stays fixed: a new lab run is listed under attack-lab (and
+    # attack-lab-benign) only, so the held-out recording is the one below
+    # until a decision adopts a new test set and re-runs the comparison arms.
+    runs: &test_runs
+      - run: 20261211T115127Z
+        lab_commit: 6bac2cf2bd123567451d4de212fcf61e47dea9dc
     licence_review:
       outcome: eval_only
       notes: >-
@@ -527,7 +533,7 @@ sources:
     attribution: null
     targets: *heldout_targets
     hosts: *test_hosts
-    runs: *attack_runs
+    runs: *test_runs
     licence_review:
       outcome: cleared
       notes: Our own generated requests; no third-party text. Test only.

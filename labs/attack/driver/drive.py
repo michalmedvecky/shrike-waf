@@ -391,14 +391,15 @@ WEBGOAT_LOGIN = url("webgoat", "/WebGoat/login")
 # after a few requests there (23 distinct ones in run 20261211T115127Z,
 # against 1,781 on Mutillidae); the training sink executes nothing, so
 # commix goes through its whole payload set on the sink's /cmd route, in
-# the query and in a form body. Juice Shop and WebGoat have no parameter
+# the query and in a form body. The seed value (`lab-host.example`) is one the benign baseline never sends, so
+# commix's first, unmodified request never shares a dedup key with a baseline request. Juice Shop and WebGoat have no parameter
 # that takes shell-like input. Never a test target (Mutillidae, sink-test):
 # a test checks it.
 COMMIX_TRAIN = (
     ("dvwa", DVWA["exec"], "ip=127.0.0.1&Submit=Submit"),
-    ("sink", url("sink", "/cmd?host=example.org"), None),
+    ("sink", url("sink", "/cmd?host=lab-host.example"), None),
     ("sink", url("sink", "/cmd?cmd=uptime"), None),
-    ("sink", url("sink", "/cmd"), "host=example.org"),
+    ("sink", url("sink", "/cmd"), "host=lab-host.example"),
 )
 
 # Benign request templates per target: (path, method, form body); {w} is an
