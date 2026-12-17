@@ -5,7 +5,8 @@ Debian's own nginx. The capture build runs in detect mode: it never blocks
 a request, and it records every request, redacted, in a local event store.
 It is for the benign traffic lab and the honeypot, not for production. The
 packages are not published; you get the two `.deb` files from the team that
-built them (`scripts/package-deb`).
+built them (`scripts/package-deb --capture`). For everything else, use the
+release packages: [Install Shrike on Debian or Ubuntu](install.md).
 
 | File | What it is |
 | --- | --- |
@@ -55,7 +56,7 @@ No line with `"level":"warn"` or `"level":"error"` is expected. One
 
 - `the built-in default resources cannot be built in this daemon, so they
   are not created`: the built-in defaults use the ML model, which this
-  build does not ship yet. The capture site `default` in
+  build does not ship. The capture site `default` in
   `/etc/shrike/resources/capture.yaml` inspects the traffic instead
   (built-in defaults: [The ML engine](ml-engine.md#built-in-defaults)).
 
@@ -236,6 +237,20 @@ load the new module:
 sudo apt install ./shrike_*_amd64.deb ./shrike-nginx-1.22.1_*_amd64.deb
 sudo nginx -t && sudo systemctl reload nginx
 ```
+
+### From the capture build to the release build
+
+Install the release packages over the capture build the same way. This
+removes `/etc/shrike/resources/capture.yaml` (kept as
+`capture.yaml.dpkg-bak` if you had changed it; the daemon does not read
+that file), so the capture site is gone. At its next start the daemon
+creates the release build's defaults, because no site `default` exists
+any more: site `default`, policy `default` and the engine config
+`ml-default` in detect mode. From then on only flagged requests are
+recorded: the release build's `/etc/shrike/shriked.yaml` replaces the
+capture one, unless you had changed it (then apt asks which to keep). The
+token and the recorded events are kept.
+Check it as in [Install, step 3](install.md#3-check-that-it-works).
 
 ## Removal
 

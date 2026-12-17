@@ -1,15 +1,26 @@
 #!/bin/sh
-# Install test of the internal packages (dev-docs/packaging.md). Runs as root
-# on a disposable Debian 12 or 13 host with Debian's nginx installed and
-# nothing listening on 127.0.0.1:8081 and :8082.
+# Install test of the Debian packages (dev-docs/packaging.md), release or
+# capture build (told apart by the package's contents). Runs as root on a
+# disposable Debian 12, Debian 13 or Ubuntu 24.04 host with the
+# distribution's nginx installed and nothing listening on 127.0.0.1:8081
+# and :8082.
 #
 # Usage: sudo scripts/test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 #
-# Install, health, hardening score, a request through nginx to an upstream
-# recorded as an event, fail open with the daemon stopped, a reload refused
-# by the check, reinstall over itself, upgrade (with the newer pair), remove
-# and install again, a new token through dpkg-reconfigure, purge, install
-# again, purge. The host
+# Install, health, shrikectl status, hardening score, the release build's engines and
+# seeded defaults (ml only, site default in detect mode, a clean request not
+# recorded) and its packaged files (owners, modes, digests), an attack
+# request through nginx to an upstream that passes and is recorded as an
+# event, in the release build a cross-site scripting request recorded with
+# an xss finding, block mode and a rollback (spec 14.3 steps 5 and 8), a
+# false positive labelled legit (dry run, then exceptions: the request is no
+# longer recorded and passes in block mode while another attack is blocked;
+# a rollback removes the exceptions) and a changed model refused by the
+# admin API and accepted again once restored, fail open with the daemon stopped, a reload
+# refused by the check, reinstall over itself, upgrade (with the newer pair;
+# from a capture pair to a release pair the capture resources must go),
+# remove and install again, a new token through dpkg-reconfigure, purge,
+# install again, purge. The host
 # must have no login account named shrike: the package refuses to use one.
 # Leaves the host as it found it, except the shrike user and group, which
 # purge keeps (Debian policy).
@@ -21,6 +32,7 @@ abs() { case "$1" in "" | /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
 deb="$(abs "$1")" mod="$(abs "$2")"
 new_deb="$(abs "${3:-}")" new_mod="$(abs "${4:-}")"
 pkg="$(dpkg-deb -f "$mod" Package)"
+is_release() { dpkg-deb -c "$1" | grep ' \./usr/lib/shrike/libonnxruntime\.so\.' >/dev/null; }
 
 export DEBIAN_FRONTEND=noninteractive
 api=http://127.0.0.1:7480
@@ -29,10 +41,11 @@ link=/etc/nginx/modules-enabled/50-mod-http-shrike.conf
 
 step() { echo "== $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
+tmp="$(mktemp)"
 cleanup() {
-    rm -f "$conf"
+    rm -f "$conf" "$tmp"
     apt-get purge -y -q shrike "$pkg" >/dev/null 2>&1 || true
-    nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+    if nginx -t >/dev/null 2>&1; then systemctl reload nginx || true; fi
 }
 trap cleanup EXIT
 
@@ -61,6 +74,20 @@ check_installed() {
     [ "$(getent passwd shrike | cut -d: -f7)" = /usr/sbin/nologin ] || fail "shrike has a login shell"
 }
 
+# shrikectl, as root (docs/install.md runs it with sudo): installed as C9
+# says, and `shrikectl status` finds the daemon and its token from
+# /etc/shrike/shriked.yaml and exits 0 (every engine ready).
+check_shrikectl() {
+    [ "$(stat -c '%U:%G %a' /usr/bin/shrikectl)" = "root:root 755" ] || fail "/usr/bin/shrikectl owner or mode"
+    out="$(shrikectl status)" || fail "shrikectl status exited $?: $out"
+    printf '%s\n' "$out" | head -n 1 | grep -q '^shriked .*, revision [0-9]*$' ||
+        fail "shrikectl status does not report the daemon: $out"
+    if [ "$release" = yes ]; then
+        printf '%s\n' "$out" | grep -q 'ml-default (ml): ready' || fail "shrikectl status: ml-default not ready: $out"
+    fi
+    echo "shrikectl status: $(printf '%s' "$out" | head -n 1)"
+}
+
 enable_module() {
     ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf "$link"
     cat >"$conf" <<'EOF'
@@ -84,25 +111,259 @@ written() {
     curl -s "$api/metrics" | sed -n 's/^shrike_events_written_total \([0-9]*\)$/\1/p'
 }
 
-# Sends a request with a fresh marker path through nginx to the upstream and
-# waits until the event store has committed one more event, then finds it
-# through GET /v1/events. After a daemon restart the module reconnects with a backoff of up to 5 s
-# and lets requests pass uninspected meanwhile, so this tries for 15 s.
+get() {
+    curl -s -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$api$1"
+}
+
+# Sends METHOD PATH with the token and any further curl arguments; prints
+# the status code and leaves the body in $tmp.
+req() {
+    m="$1" p="$2"
+    shift 2
+    curl -s -o "$tmp" -w '%{http_code}' -X "$m" -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$@" "$api$p"
+}
+
+# Status code of a request through nginx: an SQL injection or a clean one.
+sqli_status() {
+    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8081/shrike-block?id=1'%20OR%20'1'='1"
+}
+clean_status() {
+    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8081/shrike-clean"
+}
+
+# Prints the JSON objects without nested objects in $1 that contain $2, one
+# per line: the keys of such an object are then checked one at a time, in
+# any order. (The test hosts have neither jq nor python3.)
+objects_with() {
+    printf '%s' "$1" | grep -o "{[^{}]*$2[^{}]*}" || true
+}
+
+# The release build: the ml engine only, and the defaults the daemon seeds
+# on first start (site default, policy default, ml-default in detect mode)
+# built and in effect.
+check_release() {
+    [ ! -e /etc/shrike/resources/capture.yaml ] || fail "capture.yaml in the release build"
+    engines="$(get /v1/engines)"
+    echo "$engines" | grep -q '"kind":"ml"' || fail "no ml engine: $engines"
+    ! echo "$engines" | grep -q '"kind":"noop"' || fail "the release build has the noop engine"
+    get /v1/sites/default | grep -q '"policy":"default"' || fail "site default does not use policy default"
+    policy="$(get /v1/policies/default)"
+    objects_with "$policy" '"config":"ml-default"' | grep -q '"mode":"detect"' ||
+        fail "policy default does not run ml-default in detect mode: $policy"
+    status="$(get /v1/status)"
+    objects_with "$status" '"config":"ml-default"' | grep '"engine":"ml"' | grep -q '"state":"ready"' ||
+        fail "ml-default is not ready: $status"
+    for d in /usr/share/shrike /usr/share/shrike/artifacts; do
+        [ "$(stat -c '%U:%G %a' "$d")" = "root:root 755" ] || fail "$d owner or mode"
+    done
+    for f in /usr/share/shrike/artifacts/general /usr/share/shrike/builtin-artifacts.sha256 \
+        /usr/lib/shrike/libonnxruntime.so.1.31.0; do
+        [ "$(stat -c '%U:%G %a' "$f")" = "root:root 644" ] || fail "$f owner or mode"
+    done
+    (cd /usr/share/shrike/artifacts && sha256sum -c --quiet ../builtin-artifacts.sha256) ||
+        fail "the built-in artifacts do not match builtin-artifacts.sha256"
+}
+
+# dpkg --verify shrike, without the documentation that a minimal image's
+# dpkg configuration keeps from being installed (the Docker images of
+# Debian and Ubuntu: path-exclude=/usr/share/doc/*), which it reports as
+# missing.
+verify() {
+    if grep -qs '^path-exclude=/usr/share/doc/' /etc/dpkg/dpkg.cfg.d/*; then
+        dpkg --verify shrike | grep -v '^missing .* /usr/share/doc/' || true
+    else
+        dpkg --verify shrike || true
+    fi
+}
+
+ml_put() {
+    req PUT "/v1/engine-configs/$1" -H 'Content-Type: application/json' \
+        -d "{\"kind\":\"EngineConfig\",\"name\":\"$1\",\"engine\":\"ml\",\"spec\":{\"model\":\"builtin:general\"}}"
+}
+
+# A packaged model that fails the digest list is neither served nor
+# accepted; restored, it is both again (C9, "Built-in artifacts").
+check_tampered_model() {
+    model=/usr/share/shrike/artifacts/general
+    [ -z "$(verify)" ] || fail "dpkg --verify before the change: $(verify)"
+    bak="$(mktemp)"
+    cp -p "$model" "$bak"
+    off=$(($(stat -c %s "$model") / 2))
+    b="$(od -An -tu1 -j "$off" -N 1 "$model" | tr -d ' ')"
+    # shellcheck disable=SC2059 # the format is the byte, as an octal escape
+    printf "\\$(printf %03o $((255 - b)))" | dd of="$model" bs=1 seek="$off" conv=notrunc status=none
+    ! cmp -s "$model" "$bak" || fail "the model was not changed"
+    verify | grep -q " $model\$" || fail "dpkg --verify does not report the changed model"
+    code="$(req GET /v1/artifacts/builtin:general)"
+    [ "$code" = 404 ] || fail "GET of the changed model answered $code: $(cat "$tmp")"
+    grep -q 'does not match the built-in digest list' "$tmp" || fail "the 404 gives no reason: $(cat "$tmp")"
+    echo "changed model: 404, $(grep -o '"detail":"[^"]*"' "$tmp")"
+    code="$(ml_put test-builtin)"
+    [ "$code" = 422 ] || fail "PUT of an ml config with the changed model answered $code: $(cat "$tmp")"
+    echo "changed model: PUT 422, $(grep -o '"detail":"[^"]*"' "$tmp")"
+    cp -p "$bak" "$model"
+    rm -f "$bak"
+    [ -z "$(verify)" ] || fail "dpkg --verify after restore: $(verify)"
+    code="$(req GET /v1/artifacts/builtin:general)"
+    [ "$code" = 200 ] || fail "GET of the restored model answered $code: $(cat "$tmp")"
+    code="$(ml_put test-builtin)"
+    [ "$code" = 201 ] || fail "PUT of an ml config with the restored model answered $code: $(cat "$tmp")"
+    code="$(req DELETE /v1/engine-configs/test-builtin)"
+    case "$code" in 2??) ;; *) fail "DELETE of test-builtin answered $code: $(cat "$tmp")" ;; esac
+    systemctl restart shriked
+    check_installed
+    check_release
+    echo "restored model: GET 200, PUT 201, dpkg --verify clean, restart ready"
+}
+
+# The active revision: the first "revision" key of /v1/status (the only
+# one: the nested objects have none).
+revision() {
+    r="$(get /v1/status | grep -o '"revision":[0-9]*' | head -n 1 | cut -d: -f2)"
+    [ -n "$r" ] || fail "no revision in /v1/status"
+    echo "$r"
+}
+
+block_mode() {
+    code="$(req PATCH /v1/policies/default/engines/ml-default -H 'Content-Type: application/json' -d '{"mode":"block"}')"
+    [ "$code" = 200 ] || fail "PATCH to block mode answered $code: $(cat "$tmp")"
+    objects_with "$(get /v1/policies/default)" '"config":"ml-default"' | grep -q '"mode":"block"' ||
+        fail "policy default is not in block mode after the PATCH"
+}
+
+# Spec 14.3 steps 5 and 8, as docs/install.md gives them: one PATCH to block
+# mode makes the injection 403 while a clean request passes; a rollback to
+# the revision noted before restores detect mode.
+check_block_and_rollback() {
+    rev="$(revision)"
+    block_mode
+    code="$(sqli_status)"
+    [ "$code" = 403 ] || fail "in block mode the injection answered $code"
+    code="$(clean_status)"
+    [ "$code" = 200 ] || fail "in block mode a clean request answered $code"
+    echo "block mode: injection 403, clean request 200"
+    code="$(req POST "/v1/revisions/$rev/rollback")"
+    [ "$code" = 200 ] || fail "rollback to revision $rev answered $code: $(cat "$tmp")"
+    check_release
+    code="$(sqli_status)"
+    [ "$code" = 200 ] || fail "after the rollback the injection answered $code"
+    echo "rollback to revision $rev: detect mode again, injection 200"
+}
+
+# Sends GET PATH?QUERY (the query percent-encoded) through nginx, where it
+# must pass, and waits up to 5 s for the event store to commit one more
+# event; then the event of PATH must have a finding of CLASS. Sets $event to
+# the event's id. The daemon is up and connected when this runs.
+flagged() {
+    p="$1" q="$2" class="$3"
+    before="$(written)"
+    body="$(curl -s "http://127.0.0.1:8081$p?$q")"
+    [ "$body" = upstream ] || fail "GET $p?$q through nginx answered '$body'"
+    i=0
+    until [ "$(written)" -gt "$before" ]; do
+        i=$((i + 1))
+        [ "$i" -lt 50 ] || fail "GET $p?$q: no event committed within 5 s"
+        sleep 0.1
+    done
+    events="$(get "/v1/events?path=$p")"
+    echo "$events" | grep -q "\"class\":\"$class\"" || fail "the event of $p has no $class finding: $events"
+    event="$(printf '%s' "$events" | grep -o '"id":"[0-9A-Z]*"' | head -n 1 | cut -d'"' -f4)"
+    [ -n "$event" ] || fail "no event id for $p: $events"
+    echo "$class: $(printf '%s' "$events" | grep -o '"findings":\[[^]]*\]' | head -n 1)"
+}
+
+# GET PATH?QUERY through nginx is not recorded (nothing flagged it).
+not_recorded() {
+    before="$(written)"
+    body="$(curl -s "http://127.0.0.1:8081$1?$2")"
+    [ "$body" = upstream ] || fail "GET $1?$2 through nginx answered '$body'"
+    sleep 2
+    [ "$(written)" -eq "$before" ] || fail "GET $1?$2 was recorded"
+}
+
+# A false positive, as docs/install.md "Before switching to block mode"
+# fixes it: the event of a flagged request labelled legit, first as a dry
+# run (nothing created), then for real (one exception on the query
+# parameter, on that path). The same request is then not recorded and
+# passes in block mode, while the same injection on another path is
+# blocked; a rollback to the revision noted first removes the exception and
+# block mode.
+check_false_positive() {
+    p="/shrike-fp-$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')"
+    q="id=1'%20OR%20'1'='1"
+    flagged "$p" "$q" sqli
+    rev="$(revision)"
+    label='{"label":"legit","create_exception":true}'
+    code="$(req POST "/v1/events/$event/label?dry_run=true" -H 'Content-Type: application/json' -d "$label")"
+    [ "$code" = 200 ] || fail "dry run label answered $code: $(cat "$tmp")"
+    grep -q '"dry_run":true' "$tmp" || fail "the dry run is not one: $(cat "$tmp")"
+    name="$(grep -o '"name":"event-[^"]*"' "$tmp" | head -n 1 | cut -d'"' -f4)"
+    [ -n "$name" ] || fail "the dry run lists no exception: $(cat "$tmp")"
+    [ "$(grep -o '"name":"event-[^"]*"' "$tmp" | sort -u | wc -l)" -eq 1 ] ||
+        fail "the dry run lists more than one exception: $(cat "$tmp")"
+    code="$(req GET "/v1/exceptions/$name")"
+    [ "$code" = 404 ] || fail "the dry run created $name ($code)"
+    [ "$(revision)" = "$rev" ] || fail "the dry run changed the revision"
+    echo "dry run: would create $name"
+    code="$(req POST "/v1/events/$event/label" -H 'Content-Type: application/json' -d "$label")"
+    [ "$code" = 200 ] || fail "label answered $code: $(cat "$tmp")"
+    grep -q '"exception_outcome":"created"' "$tmp" || fail "label created no exception: $(cat "$tmp")"
+    code="$(req GET "/v1/exceptions/$name")"
+    [ "$code" = 200 ] || fail "GET of $name answered $code: $(cat "$tmp")"
+    grep -q "\"value\":\"$p\"" "$tmp" || fail "$name does not match the path $p: $(cat "$tmp")"
+    grep -q '"name":"id"' "$tmp" || fail "$name does not skip the field id: $(cat "$tmp")"
+    [ "$(revision)" -gt "$rev" ] || fail "the label did not make a new revision"
+    not_recorded "$p" "$q"
+    echo "labelled legit: $name created, the same request not recorded"
+    block_mode
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8081$p?$q")"
+    [ "$code" = 200 ] || fail "in block mode the excepted request answered $code"
+    code="$(sqli_status)"
+    [ "$code" = 403 ] || fail "in block mode the injection on another path answered $code"
+    echo "block mode: the excepted request 200, the injection on another path 403"
+    code="$(req POST "/v1/revisions/$rev/rollback")"
+    [ "$code" = 200 ] || fail "rollback to revision $rev answered $code: $(cat "$tmp")"
+    code="$(req GET "/v1/exceptions/$name")"
+    [ "$code" = 404 ] || fail "after the rollback GET of $name answered $code"
+    check_release
+    flagged "$p" "$q" sqli
+    echo "rollback to revision $rev: $name gone, detect mode, the request recorded again"
+}
+
+# Sends an SQL injection with a fresh marker path through nginx to the
+# upstream: it must pass (detect mode). Waits until the event store has
+# committed one more event, then finds it through GET /v1/events. After a
+# daemon restart the module reconnects with a backoff of up to 1 s and lets
+# requests pass uninspected meanwhile, so this tries for 15 s.
 request_recorded() {
     i=0
     while :; do
         marker="/shrike-test-$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')"
         before="$(written)"
-        body="$(curl -s -d 'name=value' "http://127.0.0.1:8081$marker")"
+        body="$(curl -s -d "name=1' OR '1'='1" "http://127.0.0.1:8081$marker?id=1'%20OR%20'1'='1")"
         [ "$body" = upstream ] || fail "request through nginx answered '$body'"
         sleep 0.5
         [ "$(written)" -le "$before" ] || break
         i=$((i + 1))
         [ "$i" -lt 30 ] || fail "no event committed within 15 s"
     done
-    curl -s -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$api/v1/events?path=$marker" |
-        grep -q "\"target\":\"$marker\"" || fail "GET /v1/events does not list $marker"
+    events="$(get "/v1/events?path=$marker")"
+    echo "$events" | grep -q "\"target\":\"$marker?" || fail "GET /v1/events does not list $marker"
+    if [ "$release" = yes ]; then
+        echo "$events" | grep -q '"class":"sqli"' || fail "the event of $marker has no sqli finding: $events"
+        echo "findings: $(printf '%s' "$events" | grep -o '"findings":\[[^]]*\]' | head -n 1)"
+    fi
     echo "event recorded for $marker"
+}
+
+# The release build records flagged requests only (clean_sample_ratio 0).
+clean_not_recorded() {
+    before="$(written)"
+    body="$(curl -s "http://127.0.0.1:8081/shrike-clean")"
+    [ "$body" = upstream ] || fail "clean request through nginx answered '$body'"
+    sleep 2
+    [ "$(written)" -eq "$before" ] || fail "a clean request was recorded"
+    echo "clean request not recorded"
 }
 
 # The export holds only events committed more than a minute ago (contract
@@ -116,10 +377,14 @@ exported() {
     echo "event for $1 exported"
 }
 
-step "install $(dpkg-deb -f "$deb" Version)"
+release=no
+is_release "$deb" && release=yes
+step "install $(dpkg-deb -f "$deb" Version) (release build: $release)"
 install_pair "$deb" "$mod"
 check_installed
 token="$(cat /etc/shrike/api-token)"
+[ "$release" = no ] || check_release
+check_shrikectl
 
 step "hardening score"
 score="$(systemd-analyze security shriked.service 2>/dev/null | sed -n 's/.*Overall exposure level for shriked.service: \([0-9.]*\).*/\1/p')"
@@ -129,7 +394,19 @@ awk -v s="$score" 'BEGIN { exit !(s != "" && s <= 2.0) }' || fail "exposure $sco
 step "nginx with the module, request to an upstream"
 enable_module
 request_recorded
+[ "$release" = no ] || clean_not_recorded
 exported "$marker"
+
+if [ "$release" = yes ]; then
+    step "cross-site scripting recorded"
+    flagged "/shrike-xss-$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')" 'q=%3Cscript%3Ealert(1)%3C/script%3E' xss
+    step "block mode and rollback"
+    check_block_and_rollback
+    step "a false positive labelled legit, then rolled back"
+    check_false_positive
+    step "a changed built-in model is refused; restored, it works"
+    check_tampered_model
+fi
 
 step "fail open with shriked stopped"
 systemctl stop shriked
@@ -140,14 +417,17 @@ check_installed
 request_recorded
 
 step "reload checks the files first, as the shrike user in the sandbox"
-res=/etc/shrike/resources/capture.yaml
-cp -p "$res" "$res.test-backup"
-sed -i 's/^policy: capture$/policy: nowhere/' "$res"
+# A file of its own, so that this works in both builds (the release build
+# ships no resource file).
+res=/etc/shrike/resources/test-reload.yaml
+printf 'kind: Site\nname: test-reload\npolicy: nowhere\n' >"$res"
+chown root:shrike "$res"
+chmod 0640 "$res"
 ! systemctl reload shriked 2>/dev/null || fail "systemctl reload succeeded with an invalid file"
 journalctl -u shriked --since "1 min ago" | grep -q 'Policy "nowhere" does not exist' ||
     fail "the journal does not show the check's error"
 systemctl is-active --quiet shriked || fail "shriked stopped after a refused reload"
-mv "$res.test-backup" "$res"
+rm -f "$res"
 systemctl reload shriked || fail "systemctl reload failed with valid files"
 check_installed
 
@@ -163,9 +443,17 @@ if [ -n "$new_deb" ]; then
     check_installed
     [ "$(dpkg-query -W -f '${Version}' shrike)" = "$(dpkg-deb -f "$new_deb" Version)" ] || fail "version after upgrade"
     [ "$(cat /etc/shrike/api-token)" = "$token" ] || fail "upgrade replaced the token"
+    if is_release "$new_deb"; then
+        release=yes
+        check_release
+    fi
+    check_shrikectl
     systemctl reload nginx
     sleep 1
     request_recorded
+    [ "$release" = no ] || clean_not_recorded
+    [ "$release" = no ] || check_block_and_rollback
+    [ "$release" = no ] || check_false_positive
 fi
 
 cur_deb="${new_deb:-$deb}" cur_mod="${new_mod:-$mod}"
@@ -199,6 +487,9 @@ rm -f "$conf"
 apt-get purge -y -q shrike "$pkg" >/dev/null
 [ ! -e /etc/shrike ] || fail "/etc/shrike left after purge"
 [ ! -e /var/lib/shrike ] || fail "/var/lib/shrike left after purge"
+[ ! -e /usr/lib/shrike ] || fail "/usr/lib/shrike left after purge"
+[ ! -e /usr/share/shrike ] || fail "/usr/share/shrike left after purge"
+[ ! -e /usr/bin/shrikectl ] || fail "/usr/bin/shrikectl left after purge"
 [ ! -L "$link" ] || fail "$link left after purge"
 ! systemctl is-active --quiet shriked || fail "shriked still active after purge"
 nginx -t -q || fail "nginx configuration broken after purge"
@@ -208,5 +499,7 @@ step "install again after purge"
 install_pair "$cur_deb" "$cur_mod"
 check_installed
 [ "$(cat /etc/shrike/api-token)" != "$token" ] || fail "token survived the purge"
+[ "$release" = no ] || check_release
+check_shrikectl
 
 step "all passed"

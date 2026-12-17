@@ -1,7 +1,10 @@
 #!/bin/sh
 # postrm of the shrike package. Purge deletes the API token, the revisions
 # and the event store; the shrike user and group stay (Debian policy).
+# scripts/package-deb replaces the MAINTSCRIPT line (see shrike.preinst).
 set -e
+
+#MAINTSCRIPT#
 
 if [ -d /run/systemd/system ] && [ "$1" = remove ]; then
     systemctl --system daemon-reload >/dev/null || true

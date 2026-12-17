@@ -7,7 +7,7 @@
 # Usage (as root, from this folder): ./setup DEB_DIR
 #
 # DEB_DIR holds shrike_<version>_amd64.deb and
-# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb on Debian 12).
+# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb --capture on Debian 12).
 # Run it once per server: the servers are ephemeral (scripts/infra run benign).
 set -eu
 here="$(cd "$(dirname "$0")" && pwd -P)"
@@ -26,6 +26,12 @@ dc() { docker-compose --project-directory "$LAB" -p lab -f "$LAB/compose.yaml" "
 [ "${VERSION_CODENAME:-}" = bookworm ] || die "needs Debian 12 (the internal .deb is built for it), not ${PRETTY_NAME:-?}"
 ls "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null ||
     die "no shrike packages in $debs"
+# The lab records with the capture build; a release build would record only
+# flagged requests.
+for d in "$debs"/shrike_*_amd64.deb; do
+    dpkg-deb -c "$d" | grep -q ' \./etc/shrike/resources/capture\.yaml$' ||
+        die "$d is not the capture build (no capture.yaml): build it with scripts/package-deb --capture"
+done
 
 # Waits up to $2 seconds until URL $1 answers with any HTTP status below 500.
 wait_http() {

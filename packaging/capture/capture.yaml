@@ -1,5 +1,5 @@
-# Resources of the internal capture build (dev-docs/packaging.md). There is
-# no ML engine yet (W12), so the site runs the no-op engine in detect mode:
+# Resources of the internal capture build (dev-docs/packaging.md). It ships
+# no ML model, so the site runs the no-op engine in detect mode:
 # it never blocks, and it declares the body phase so that events carry the
 # body prefix. Edit this file and run `systemctl reload shriked` to change
 # it; resources from files cannot be changed through the API.

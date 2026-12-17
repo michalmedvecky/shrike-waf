@@ -1,0 +1,98 @@
+#!/bin/sh
+# Runs scripts/test-deb in a container of one distribution release booted
+# with systemd (packaging/docker/Dockerfile.test), so that the install test
+# runs from any host with Docker, without a VM.
+#
+# Usage: scripts/test-deb-docker bookworm|trixie|noble SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
+#
+# The container is privileged (systemd needs to manage cgroups) and is
+# removed afterwards. Prints the test's output and exits with its status.
+# The test takes about two minutes, most of it the 65 s wait for the export.
+#
+# cgroups: on a cgroup v2 host (/sys/fs/cgroup is cgroup2fs) the container
+# gets a private cgroup namespace, in which systemd sees and manages a
+# cgroup tree of its own, and the host's tree is not mounted in. On a cgroup
+# v1 or hybrid host a private namespace does not give systemd a usable
+# tree, so the container shares the host's namespace and gets the host's
+# /sys/fs/cgroup mounted read-write, as systemd in a container needs there.
+# The container can then change the host's whole cgroup tree (it is
+# privileged either way): run it on a development host or a VM, not on one
+# that serves anything.
+#
+# The image build needs the distribution's package mirror. A proxy set on
+# the host (HTTP_PROXY, HTTPS_PROXY, NO_PROXY, in either case) and its CA
+# (SSL_CERT_FILE) are passed on to the image build, which then uses the
+# host's network. The test itself needs no network beyond loopback.
+set -eu
+
+usage() {
+    echo "usage: scripts/test-deb-docker bookworm|trixie|noble SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]" >&2
+    exit 2
+}
+case "${1:-}" in
+    bookworm | trixie) base="debian:$1" ;;
+    noble) base="ubuntu:$1" ;;
+    *) usage ;;
+esac
+release="$1"
+shift
+[ "$#" -eq 2 ] || [ "$#" -eq 4 ] || { echo "scripts/test-deb-docker: give two or four packages" >&2; exit 2; }
+# The packages, as absolute paths, taken relative to the caller's directory
+# before the cd below.
+abs() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+debs=""
+for f in "$@"; do
+    [ -f "$f" ] || { echo "scripts/test-deb-docker: $f is not a file" >&2; exit 2; }
+    f="$(abs "$f")"
+    # The list below is split on spaces: package file names have none.
+    case "$f" in *[!A-Za-z0-9._+~/-]*) echo "scripts/test-deb-docker: a space or unusual character in $f" >&2; exit 2 ;; esac
+    debs="$debs $f"
+done
+cd "$(dirname "$0")/.."
+
+image="shrike-deb-test:$release"
+set -- build -q -t "$image" --build-arg BASE="$base" -f packaging/docker/Dockerfile.test
+net=""
+for v in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy; do
+    if [ -n "$(printenv "$v" || true)" ]; then
+        set -- "$@" --build-arg "$v"
+        net="host"
+    fi
+done
+[ -z "$net" ] || set -- "$@" --network "$net"
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -f "$SSL_CERT_FILE" ]; then
+    set -- "$@" --secret "id=ca,src=$(abs "$SSL_CERT_FILE")"
+fi
+docker "$@" packaging/docker >/dev/null
+
+set -- run -d --privileged --tmpfs /run --tmpfs /run/lock
+if [ "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs ]; then
+    set -- "$@" --cgroupns=private
+else
+    set -- "$@" --cgroupns=host --mount type=bind,src=/sys/fs/cgroup,dst=/sys/fs/cgroup
+fi
+c="$(docker "$@" "$image")"
+trap 'docker rm -f "$c" >/dev/null' EXIT
+
+# Wait for the boot to finish (degraded counts: some units fail in containers).
+i=0
+until state="$(docker exec "$c" systemctl is-system-running 2>/dev/null)" ||
+    [ "$state" = degraded ]; do
+    i=$((i + 1))
+    [ "$i" -lt 60 ] || { echo "scripts/test-deb-docker: the container did not boot ($state)" >&2; exit 1; }
+    sleep 1
+done
+
+docker exec "$c" mkdir /root/t
+docker cp scripts/test-deb "$c:/root/t/test-deb"
+set --
+n=0
+# Split on spaces: checked above. Each package goes to a directory of its
+# own: a capture and a release package of one commit have the same file name.
+for f in $debs; do
+    n=$((n + 1))
+    docker exec "$c" mkdir "/root/t/$n"
+    docker cp "$f" "$c:/root/t/$n/"
+    set -- "$@" "$n/$(basename "$f")"
+done
+docker exec -w /root/t "$c" sh test-deb "$@"
