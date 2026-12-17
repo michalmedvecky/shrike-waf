@@ -22,8 +22,12 @@ data, both forbidden to you by SKILL.md, "Privacy").
    nginx", nothing else. Ask before each of these, one at a time:
    - `sudo apt install ...` (installs packages, starts a daemon),
    - editing `/etc/nginx/nginx.conf` (show the one line you add),
+   - the `ln -s` that enables the module snippet (show the exact command),
    - `sudo nginx -t && sudo systemctl reload nginx` (the user's web
      server; run `nginx -t` first and stop if it fails).
+
+   Any `journalctl` line in section 1 is for the user's own terminal, not
+   for you.
 
    Skip sections "3. Check that nginx reaches the daemon" and "4. Read the
    recorded requests": [verify](verify.md) replaces them. If anything

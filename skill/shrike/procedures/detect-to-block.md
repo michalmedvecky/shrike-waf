@@ -13,7 +13,7 @@ costliest WAF mistake.
    ```
 
    Note REV (`revision` in `status`), the policy's engine entries with
-   their config, engine kind and mode, NOW and WEEK (the two times, as
+   their config and mode, the engine kind (from `status`, `engines[].engine`), NOW and WEEK (the two times, as
    literals). With several entries, ask the user which one (CONFIG) and
    add `--config CONFIG` to every `set-mode` below. Another policy: add
    `--policy NAME`.
