@@ -27,6 +27,10 @@ pub enum Rule {
     /// Shown as a fixed placeholder, whatever the value (for a field that
     /// must stay but whose content may not, such as a path: `{path}`).
     Placeholder(&'static str),
+    /// Computed by a function, for a value of which only a part may be
+    /// shown (a derived exception name without its field hash); `None`
+    /// drops it.
+    Map(fn(&Value) -> Option<Value>),
 }
 
 /// Applies `rule` to `value`; `None` when nothing of it may be shown.
@@ -47,6 +51,7 @@ pub fn apply(value: &Value, rule: &Rule) -> Option<Value> {
             Some(Value::Object(out))
         }
         (Rule::Placeholder(p), _) => Some(Value::String((*p).to_owned())),
+        (Rule::Map(f), v) => f(v),
         _ => None,
     }
 }

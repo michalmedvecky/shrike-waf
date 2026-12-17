@@ -10,6 +10,7 @@ mod api;
 mod cli;
 mod discovery;
 mod engines;
+mod events;
 mod problem;
 pub mod redact;
 mod status;
@@ -100,6 +101,7 @@ fn execute(cli: &cli::Cli, host: &Host, mode: Output, out: &mut dyn Write) -> Re
         cli::Command::Engines(cli::EnginesCommand::List { limit, cursor }) => {
             engines::list(&api, mode, *limit, cursor.clone(), out)
         }
+        cli::Command::Events(cmd) => events::run(&api, mode, cmd, out),
     }
 }
 

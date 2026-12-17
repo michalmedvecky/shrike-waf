@@ -204,6 +204,7 @@ exception created: event-01jdz3k7q4r8s6t2v9w5x1y0ab-query-6b86b273
   site default, GET /search exact, field query q, exclude_field from ml-default
 revision 9
 undo: shrikectl events label 01JDZ3K7Q4R8S6T2V9W5X1Y0AB none
+  (none clears the label; it does not restore an earlier attack label)
 ```
 
 `legit` creates exceptions by default (the API's `create_exception: true`),
