@@ -181,7 +181,7 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
 - `shriked events export` holds only events committed more than a minute
   ago (C7), so the test waits 65 s once for it.
 - After `shriked` restarts, nginx workers reconnect with a backoff of up to
-  5 s; requests in that window pass uninspected and are not recorded.
+  1 s; requests in that window pass uninspected and are not recorded.
 - The first start logs two expected errors (see Decisions).
 - The capture resources declare the body phase, so nginx reads every
   request body before passing the request on, also under

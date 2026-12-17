@@ -5,6 +5,17 @@ The module is specified in spec section 8; the code is in
 [connectors/nginx](../connectors/nginx/README.md), the language choice in
 [decision 0008](decisions/0008-nginx-connector-on-rust-bindings.md).
 
+## Configuration
+
+The operator's configuration is one line, `shrike on;` in the `http`
+block (spec 8.2, 13.1). The module package installs
+`/usr/share/nginx/modules-available/mod-http-shrike.conf` (one
+`load_module` line) and links it from `/etc/nginx/modules-enabled/`, which
+the stock Debian and Ubuntu `nginx.conf` includes. Loading the module
+changes nothing until `shrike on;` is set. Linking the snippet from the
+package is team 5's part (issue #64); until it lands, the internal package
+prints the `ln -s` command, and `docs/install-internal-deb.md` has it.
+
 ## Directives
 
 | Directive | Context | Default |
@@ -29,14 +40,22 @@ The module is specified in spec section 8; the code is in
   worker sees `overloaded` while the daemon still has spare capacity; leave
   it at 1 otherwise.
 - `$shrike_action` is `allow`, `block`, `fail_open` or `fail_closed`.
-  `$shrike_reason` is the verdict's reason, or the failure reason under a
-  fail mode: `timeout`, `unavailable` (no ready connection), `overloaded`
-  (daemon said OVERLOADED, or the connection's send buffer is full) or
-  `error` (stream ERROR or a protocol violation). These four words appear
-  only with `fail_open` or `fail_closed`; the daemon's reasons never use
-  them. `$shrike_id` is the ULID
-  of the transaction, `$shrike_score` the verdict's score. All are not
-  found (`-` in an access log) when the request was not inspected.
+  `$shrike_reason` is the reason the daemon sent in the VERDICT, with an
+  `allow` as with a `block`, or the failure reason under a fail mode:
+  `timeout`, `unavailable` (no ready connection), `overloaded` (daemon said
+  OVERLOADED, or the connection's send buffer is full) or `error` (stream
+  ERROR or a protocol violation). These four words name the module's fail
+  mode only together with `fail_open` or `fail_closed`. When the daemon
+  applies its own fail mode, its failure reason (`deadline`,
+  `engine_error` or `overloaded`) arrives with `allow` or `block`. When
+  the VERDICT carries an empty reason, `$shrike_reason` is not found (`-`
+  in an access log). Today `shriked` sends a reason only when an engine's
+  enforced verdict or a fail mode decided the request, so a request
+  allowed because no engine objected logs `allow -`, while its event
+  shows the engine's reason (such as `noop.pass`; issue #86).
+  `$shrike_id` is the ULID of the transaction, `$shrike_score` the
+  verdict's score. All are not found (`-` in an access log) when the
+  request was not inspected.
 
 ## Known limits (spec 8.5)
 
@@ -86,7 +105,8 @@ Each of these is behaviour operators should find in the docs.
    original verdict.
 8. **The block page.** On `BLOCK` the module answers the verdict's status
    (403 if it is not 400 to 599, or is 444) with a short built-in page that
-   shows the transaction id. An `error_page` for that status in the
+   shows the transaction id and asks the visitor to contact the site's
+   operator and quote it. An `error_page` for that status in the
    location replaces it. Under `satisfy any` a blocked request is not let
    through by access modules that run after this one (nginx's own, and
    dynamic modules loaded before it); a dynamic access module loaded after
@@ -108,13 +128,29 @@ Each of these is behaviour operators should find in the docs.
   bytes, C2) plus a 4 MiB send buffer; a request that does not fit gets the
   fail mode, counted as `overloaded`. Per request: the body sent, at most
   1 MiB, copied once.
-- Lost connections reconnect with backoff from 100 ms to 5 s. Handshake and
-  partial frames time out after 5 s. Fail-mode counts are logged at most
-  every 10 s per worker, at `warn`.
-- A daemon that cannot be reached is logged once per outage and connection,
-  at `warn` (`shrike: connection N cannot connect to the daemon at ...`),
-  and again when it is back (`... ready ... after Ns unreachable`). nginx's
-  own line for each failed attempt is not logged.
+- Lost connections reconnect with backoff from 100 ms to 1 s (spec 8.4),
+  so inspection resumes at most about 1 s after the daemon is back, also
+  after a long outage (spec 14.3 step 6 allows 5 s, daemon start
+  included). A connect attempt to a local socket once a second per
+  connection costs nothing, and the outage is logged once. Handshake and
+  partial frames time out after 5 s.
+- Inspection being off is logged at `error`, nginx's default `error_log`
+  level, so a stock install shows it (X7 M2). Each line is rate-limited:
+  - once per outage and connection:
+    `shrike: connection N cannot connect to the daemon at ADDR: ERR;
+    requests get the fail mode until it is reachable (is shriked running?
+    see shrike_socket)`; nginx's own line for each failed attempt is not
+    logged;
+  - when it is back: `shrike: connection N to the daemon at ADDR ready
+    (max streams M) after Ns unreachable`;
+  - at most every 10 s per worker, when a request got the fail mode:
+    `shrike: fail mode applied to N requests since TIME (daemon at ADDR):
+    a timeout, b unavailable, c overloaded, d error`. TIME is the RFC 3339
+    UTC time of the previous line (or of the worker's start): the line is
+    written by the first fail-mode request after 10 s, so after a quiet
+    spell the count covers a longer time than 10 s.
+  A connection that closes while it was ready is logged at `warn`: it
+  reconnects at once, and the lines above report a longer outage.
 
 ## What the daemon (W5) must do for the module
 

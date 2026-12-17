@@ -47,7 +47,7 @@ Background and rationale are in the [architecture proposal](https://claude.ai/ar
 
 ### MVP in one paragraph
 
-An operator installs two packages on a Linux VM that runs nginx: the daemon and the nginx module. They add three lines to the nginx configuration. From then on every request is scored by a small ML classifier on CPU. The engine starts in detect mode and writes an event for every suspicious request. The operator reads events and metrics through the local API, marks false positives as legitimate, and switches the engine to block mode when satisfied.
+An operator installs two packages on a Linux VM that runs nginx: the daemon and the nginx module. They add one line to the nginx configuration. From then on every request is scored by a small ML classifier on CPU. The engine starts in detect mode and writes an event for every suspicious request. The operator reads events and metrics through the local API, marks false positives as legitimate, and switches the engine to block mode when satisfied.
 
 ## 2. System overview
 
@@ -489,7 +489,7 @@ A dynamic module, `ngx_http_shrike_module`, loaded with `load_module`. It is wri
 | `shrike_timeout <time>` | http, server, location | `50ms` | How long to wait for a verdict. |
 | `shrike_connections <n>` | http | `1` | Connections to the daemon per worker. |
 
-The minimal configuration is `load_module`, then `shrike on;` in the `http` block.
+The operator's whole configuration is one line, `shrike on;` in the `http` block: the module package installs the `load_module` snippet where the distribution's `nginx.conf` already includes it (13.1).
 
 ### 8.3 Behaviour
 
@@ -504,7 +504,8 @@ The minimal configuration is `load_module`, then `shrike on;` in the `http` bloc
 ### 8.4 Failure handling
 
 - No verdict within `shrike_timeout`: apply the fail mode, send ABORT, and count it.
-- No connection to the daemon: apply the fail mode immediately without waiting, and reconnect in the background with exponential backoff from 100 ms to 5 s.
+- No connection to the daemon: apply the fail mode immediately without waiting, and reconnect in the background with exponential backoff from 100 ms to 1 s, so that inspection resumes within about a second of the daemon's return (14.3 step 6).
+- The module logs at `error`, rate-limited, when it cannot reach the daemon, when the daemon is ready again, and how many requests got the fail mode: nginx's default `error_log` level is `error`, and inspection being off is something the operator must act on.
 - A stream ERROR or `OVERLOADED`: apply the fail mode.
 - In fail mode `closed` the module answers 503.
 - A reload or restart of nginx or of the daemon MUST NOT cause requests to hang. Each case is an end-to-end test.
@@ -766,7 +767,7 @@ The repository contains a `SECURITY.md` with a private reporting address and a s
 | `shrike` | The `shriked` binary, the bundled inference runtime library, the systemd unit, default `shriked.yaml`, default resources, the built-in model, the `shrike` user and group. |
 | `shrike-nginx-<version>` | The module built for exactly one nginx version, and a configuration snippet that loads it. One package per supported nginx version; the package depends on that nginx's module ABI (on Debian, the `nginx-abi-*` virtual package that Debian's nginx provides), so a mismatch cannot be installed. |
 
-Installing `shrike` starts the daemon in detect mode. Installing the module package adds the web server's user to the `shrike` group and prints the three lines to add to the nginx configuration. It does not edit the nginx configuration and does not reload nginx.
+Installing `shrike` starts the daemon in detect mode. Installing the module package adds the web server's user to the `shrike` group and installs the snippet that loads the module where the distribution's stock `nginx.conf` includes it (Debian and Ubuntu: `/usr/share/nginx/modules-available/mod-http-shrike.conf`, linked from `/etc/nginx/modules-enabled/`, as the `libnginx-mod-*` packages do). Loading the module changes nothing, because `shrike` is `off` by default. The package then prints the one line to add to the nginx configuration, `shrike on;` in the `http` block, and `nginx -t && systemctl reload nginx`. It does not otherwise edit the nginx configuration and does not reload nginx.
 
 File locations: binary in `/usr/sbin/shriked`, configuration in `/etc/shrike/`, state in `/var/lib/shrike/`, socket in `/run/shrike/`, built-in artifacts in `/usr/share/shrike/artifacts/`.
 

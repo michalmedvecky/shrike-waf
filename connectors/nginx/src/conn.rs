@@ -5,7 +5,7 @@
 //! nginx timers. A connection is in one of four states:
 //!
 //! - `Idle`: not connected; a reconnect timer runs with exponential backoff
-//!   from 100 ms to 5 s (spec 8.4).
+//!   from 100 ms to 1 s (spec 8.4).
 //! - `Connecting`: a non-blocking connect is in progress.
 //! - `Handshake`: HELLO sent, waiting for HELLO_ACK.
 //! - `Ready`: streams may be opened.
@@ -34,8 +34,8 @@ use core::ptr;
 use std::collections::HashMap;
 
 use ngx::ffi::{
-    NGX_AGAIN, NGX_ERROR, NGX_LOG_INFO, NGX_LOG_WARN, NGX_OK, SO_ERROR, SOL_SOCKET, getsockopt,
-    ngx_add_timer, ngx_close_connection, ngx_connection_t, ngx_cycle_t, ngx_del_timer,
+    NGX_AGAIN, NGX_ERROR, NGX_LOG_ERR, NGX_LOG_INFO, NGX_LOG_WARN, NGX_OK, SO_ERROR, SOL_SOCKET,
+    getsockopt, ngx_add_timer, ngx_close_connection, ngx_connection_t, ngx_cycle_t, ngx_del_timer,
     ngx_delete_posted_event, ngx_event_connect_peer, ngx_event_get_peer, ngx_event_t, ngx_exiting,
     ngx_handle_read_event, ngx_handle_write_event, ngx_int_t, ngx_log_t, ngx_msec_t,
     ngx_peer_connection_t, ngx_pid, ngx_pnalloc, ngx_post_event, ngx_posted_events, ngx_quit,
@@ -60,7 +60,9 @@ pub const BODY_CAP: usize = 1 << 20;
 const HANDSHAKE_TIMEOUT_MS: ngx_msec_t = 5000;
 /// How long the rest of a frame may take once its first byte arrived (C2).
 const PARTIAL_FRAME_TIMEOUT_MS: ngx_msec_t = 5000;
-/// Fail-mode counts are logged at most this often per worker.
+/// Fail-mode counts are logged at most this often per worker, at `error`
+/// like the other lines that say inspection is off (nginx's default
+/// `error_log` level, X7 M2).
 const STATS_LOG_INTERVAL_S: i64 = 10;
 /// Receive buffer kept between frames; larger buffers are shrunk back.
 const RBUF_KEEP: usize = 16 << 10;
@@ -138,6 +140,8 @@ struct Inner {
 
 #[derive(Default)]
 struct Stats {
+    /// When the counts started: the worker's start or the last summary line
+    /// (nginx's cached time, seconds).
     since: i64,
     timeout: u64,
     unavailable: u64,
@@ -298,8 +302,11 @@ impl Worker {
         }
     }
 
-    /// Counts a request that got the fail mode, and logs the counts at most
-    /// every [`STATS_LOG_INTERVAL_S`] seconds (spec 8.4: "and count it").
+    /// Counts a request that got the fail mode (spec 8.4: "and count it").
+    /// The first such request at least [`STATS_LOG_INTERVAL_S`] seconds
+    /// after the counts started logs them and starts new counts. The line
+    /// names the time the counts started rather than a length, because
+    /// after a quiet spell the counted time is longer than the interval.
     pub fn count(&self, reason: FailReason) {
         let Ok(mut s) = self.stats.try_borrow_mut() else {
             return;
@@ -315,12 +322,13 @@ impl Worker {
         if now - s.since >= STATS_LOG_INTERVAL_S {
             let total = s.timeout + s.unavailable + s.overloaded + s.error;
             ngx_log_error!(
-                NGX_LOG_WARN,
+                NGX_LOG_ERR,
                 self.log,
-                "shrike: fail mode applied to {} requests in the last {}s: {} timeout, \
+                "shrike: fail mode applied to {} requests since {} (daemon at {}): {} timeout, \
                  {} unavailable, {} overloaded, {} error",
                 total,
-                now - s.since,
+                util::Rfc3339(s.since),
+                self.name().escape_ascii(),
                 s.timeout,
                 s.unavailable,
                 s.overloaded,
@@ -632,14 +640,15 @@ impl Conn {
 }
 
 impl Inner {
-    /// Logs a failed connect, once per outage.
+    /// Logs a failed connect, once per outage, at `error`: inspection is off
+    /// until the daemon is back (X7 M2).
     fn connect_failed(&mut self, conn: &Conn, w: &Worker, err: &std::io::Error) {
         if self.down_since != 0 {
             return;
         }
         self.down_since = ngx_time().max(1);
         ngx_log_error!(
-            NGX_LOG_WARN,
+            NGX_LOG_ERR,
             w.log,
             "shrike: connection {} cannot connect to the daemon at {}: {}; requests get the \
              fail mode until it is reachable (is shriked running? see shrike_socket)",
@@ -968,8 +977,9 @@ impl Inner {
                     ngx_time()
                 };
                 if self.down_since != 0 {
+                    // At `error`, like the outage line it ends.
                     ngx_log_error!(
-                        NGX_LOG_WARN,
+                        NGX_LOG_ERR,
                         w.log,
                         "shrike: connection {} to the daemon at {} ready (max streams {}) after \
                          {}s unreachable",
