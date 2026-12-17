@@ -283,6 +283,14 @@ itself:
 - The log level cannot be changed.
 - Release builds must turn off the `noop` feature
   (`--no-default-features`).
+- A label cannot derive an exception for a field stored as
+  `__redacted_<n>__` (a withheld body, or a name too long to check): the
+  real name is not stored, and the only field-less scope, `skip_engine` on
+  the path, is far broader than the label asked for. When such fields are
+  all a label could use, `create_exception: true` is a `422` at
+  `/create_exception` that changes nothing; its message carries the
+  exception to `PUT` by hand with the real name, and the `skip_engine`
+  fallback (`derive` in `shrike-api/src/events.rs`, issue #166).
 
 ## Admin API and metrics (W6)
 

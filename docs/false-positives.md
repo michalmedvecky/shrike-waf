@@ -90,7 +90,7 @@ still inspected, and so is `name` on every other path.
 | Value | Meaning |
 | --- | --- |
 | `created` | Exceptions were created, one per flagged field. |
-| `no_findings` | Nothing to derive: the event has no findings Shrike can turn into an exception, for example when the field name shows as `__redacted_<n>__` (see below). The label is still set. |
+| `no_findings` | Nothing to derive: the event has no findings Shrike can turn into an exception. The label is still set. When the only flagged field name shows as `__redacted_<n>__`, the call fails with `422` instead, changes nothing, and its message gives the exception to write by hand (below) with the field's real name. |
 | `not_requested` | The call had no `create_exception: true`. |
 | `path_not_matchable` | The path contains `.` or `..` segments, so no exception could match it. Write one by hand (below). |
 

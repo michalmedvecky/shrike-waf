@@ -1905,6 +1905,123 @@ async fn labels_never_exclude_the_raw_body() {
     env.stop().await;
 }
 
+/// A form body with a raw space is withheld and its flagged field stored
+/// as `__redacted_<n>__`: labelling it with `create_exception` is a `422`
+/// that changes nothing and gives the exception to write by hand; the
+/// hand-written one with the real name then works (issue #166).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn labels_on_a_withheld_form_field_say_what_to_write() {
+    let env = Env::start(|_| {}).await;
+    let api = env.api.clone();
+    marker_config(&api, "e").await;
+    // Findings, not the deadline (see `labels_never_exclude_the_raw_body`).
+    let r = api
+        .send(
+            "PUT",
+            "/v1/sites/default",
+            &json!({"kind": "Site", "name": "default", "policy": "default", "deadline_ms": 1000}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let mut c = Connector::connect(&env.config.connector.socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
+    let form: &[(&[u8], &[u8])] = &[(b"Content-Type", b"application/x-www-form-urlencoded")];
+    let body: &[u8] = b"a SECRET-MARKER";
+    let id = event_of(
+        c.request(1, "default", b"POST", b"/login", form, Some(body))
+            .await,
+    );
+    assert!(env.events.flush(Duration::from_secs(10)));
+    let before = api.get(&format!("/v1/events/{id}")).await;
+    let stored = before.json();
+    assert!(
+        stored["flags"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("body_withheld")),
+        "{stored}"
+    );
+    let findings: Vec<Value> = stored["decisions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|d| {
+            d["decision"]["findings"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(findings.len(), 1, "{stored}");
+    let field = &findings[0]["field"];
+    let kind = field["kind"].as_str().unwrap().to_owned();
+    assert_eq!(field["name"], "__redacted_15__", "{stored}");
+
+    let r = api
+        .send(
+            "POST",
+            &format!("/v1/events/{id}/label"),
+            &json!({"label": "legit", "create_exception": true}),
+        )
+        .await;
+    assert_eq!(r.status, 422, "{}", r.text());
+    let p = r.json();
+    let err = &p["errors"][0];
+    assert_eq!(err["path"], "/create_exception", "{p}");
+    let msg = err["message"].as_str().unwrap();
+    let lower = id.to_ascii_lowercase();
+    for part in [
+        format!("PUT /v1/exceptions/event-{lower}"),
+        r#""path":{"kind":"exact","value":"/login"}"#.to_owned(),
+        r#""method":"POST""#.to_owned(),
+        format!(r#""field":{{"kind":"{kind}","name":"<the field's name>"}}"#),
+        "any POST /login request".to_owned(),
+    ] {
+        assert!(msg.contains(&part), "{part}: {msg}");
+    }
+    let after = api.get(&format!("/v1/events/{id}")).await;
+    assert_eq!(after.json()["label"], "none");
+    assert_eq!(after.header("etag"), before.header("etag"));
+    assert_eq!(api.get("/v1/exceptions").await.json()["items"], json!([]));
+
+    // What the message says: label without create_exception, then PUT the
+    // exception with the real name. The same request is then not flagged.
+    let r = api
+        .send(
+            "POST",
+            &format!("/v1/events/{id}/label"),
+            &json!({"label": "legit"}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let name = format!("event-{lower}");
+    let r = api
+        .send(
+            "PUT",
+            &format!("/v1/exceptions/{name}"),
+            &json!({"kind": "Exception", "name": name, "site": "default", "configs": ["e"],
+                    "match": {"path": {"kind": "exact", "value": "/login"}, "method": "POST",
+                              "field": {"kind": kind, "name": "a SECRET-MARKER"}},
+                    "action": "exclude_field", "source_event": id}),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    let again = event_of(
+        c.request(2, "default", b"POST", b"/login", form, Some(body))
+            .await,
+    );
+    assert!(env.events.flush(Duration::from_secs(10)));
+    // Not flagged: either not stored at all, or stored without findings.
+    let r = api.get(&format!("/v1/events/{again}")).await;
+    assert!(
+        r.status == 404 || (r.status == 200 && finding_kinds(&r.json()).is_empty()),
+        "{} {}",
+        r.status,
+        r.text()
+    );
+    env.stop().await;
+}
+
 /// The label is stored before the exceptions are committed; if the commit
 /// then fails, the old label and bookkeeping are put back (review of #78,
 /// N1), with the same `ETag` (second review). The commit is made to fail
