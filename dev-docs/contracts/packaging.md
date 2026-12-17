@@ -22,8 +22,8 @@ Spec 13.1 is the source. How the packages are built and tested:
 
 | Package | Contents | Depends |
 | --- | --- | --- |
-| `shrike` (release build) | `shriked` (ML engine, no no-op engine), ONNX Runtime 1.31.0, the built-in model, the list of built-in digests, its systemd unit, `shriked.yaml` (all defaults) | the C and C++ libraries (`dpkg-shlibdeps`), `adduser`, `init-system-helpers` |
-| `shrike` (capture build) | `shriked` (with the no-op engine), its systemd unit, `shriked.yaml`, the capture resources | the C library, `adduser`, `init-system-helpers` |
+| `shrike` (release build) | `shriked` (ML engine, no no-op engine), `shrikectl`, ONNX Runtime 1.31.0, the built-in model, the list of built-in digests, its systemd unit, `shriked.yaml` (all defaults) | the C and C++ libraries (`dpkg-shlibdeps`), `adduser`, `init-system-helpers` |
+| `shrike` (capture build) | `shriked` (with the no-op engine), `shrikectl`, its systemd unit, `shriked.yaml`, the capture resources | the C library, `adduser`, `init-system-helpers` |
 | `shrike-nginx-<nginx version>` | `ngx_http_shrike_module.so` for that nginx version, the snippet that loads it | `shrike`, the distribution's `nginx-abi-<version>-<n>` |
 
 The module package depends on the ABI that the distribution's nginx
@@ -45,6 +45,7 @@ need `Conflicts:` with each other or per-version file names.
 | Path | Owner, mode | Kind |
 | --- | --- | --- |
 | `/usr/sbin/shriked` | root, 0755 | |
+| `/usr/bin/shrikectl` | root, 0755 | the admin API client, built from the same commit as `shriked` |
 | `/usr/lib/systemd/system/shriked.service` | root, 0644 | |
 | `/etc/shrike/` | root:shrike, 0750 | |
 | `/etc/shrike/shriked.yaml` | root:shrike, 0640 | conffile |

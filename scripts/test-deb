@@ -7,7 +7,7 @@
 #
 # Usage: sudo scripts/test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 #
-# Install, health, hardening score, the release build's engines and
+# Install, health, shrikectl status, hardening score, the release build's engines and
 # seeded defaults (ml only, site default in detect mode, a clean request not
 # recorded) and its packaged files (owners, modes, digests), an attack
 # request through nginx to an upstream that passes and is recorded as an
@@ -72,6 +72,20 @@ check_installed() {
     id -nG www-data | tr ' ' '\n' | grep -qx shrike || fail "www-data is not in the shrike group"
     [ "$(id -u shrike)" -lt 1000 ] || fail "shrike is not a system user"
     [ "$(getent passwd shrike | cut -d: -f7)" = /usr/sbin/nologin ] || fail "shrike has a login shell"
+}
+
+# shrikectl, as root (docs/install.md runs it with sudo): installed as C9
+# says, and `shrikectl status` finds the daemon and its token from
+# /etc/shrike/shriked.yaml and exits 0 (every engine ready).
+check_shrikectl() {
+    [ "$(stat -c '%U:%G %a' /usr/bin/shrikectl)" = "root:root 755" ] || fail "/usr/bin/shrikectl owner or mode"
+    out="$(shrikectl status)" || fail "shrikectl status exited $?: $out"
+    printf '%s\n' "$out" | head -n 1 | grep -q '^shriked .*, revision [0-9]*$' ||
+        fail "shrikectl status does not report the daemon: $out"
+    if [ "$release" = yes ]; then
+        printf '%s\n' "$out" | grep -q 'ml-default (ml): ready' || fail "shrikectl status: ml-default not ready: $out"
+    fi
+    echo "shrikectl status: $(printf '%s' "$out" | head -n 1)"
 }
 
 enable_module() {
@@ -370,6 +384,7 @@ install_pair "$deb" "$mod"
 check_installed
 token="$(cat /etc/shrike/api-token)"
 [ "$release" = no ] || check_release
+check_shrikectl
 
 step "hardening score"
 score="$(systemd-analyze security shriked.service 2>/dev/null | sed -n 's/.*Overall exposure level for shriked.service: \([0-9.]*\).*/\1/p')"
@@ -432,6 +447,7 @@ if [ -n "$new_deb" ]; then
         release=yes
         check_release
     fi
+    check_shrikectl
     systemctl reload nginx
     sleep 1
     request_recorded
@@ -473,6 +489,7 @@ apt-get purge -y -q shrike "$pkg" >/dev/null
 [ ! -e /var/lib/shrike ] || fail "/var/lib/shrike left after purge"
 [ ! -e /usr/lib/shrike ] || fail "/usr/lib/shrike left after purge"
 [ ! -e /usr/share/shrike ] || fail "/usr/share/shrike left after purge"
+[ ! -e /usr/bin/shrikectl ] || fail "/usr/bin/shrikectl left after purge"
 [ ! -L "$link" ] || fail "$link left after purge"
 ! systemctl is-active --quiet shriked || fail "shriked still active after purge"
 nginx -t -q || fail "nginx configuration broken after purge"
@@ -483,5 +500,6 @@ install_pair "$cur_deb" "$cur_mod"
 check_installed
 [ "$(cat /etc/shrike/api-token)" != "$token" ] || fail "token survived the purge"
 [ "$release" = no ] || check_release
+check_shrikectl
 
 step "all passed"

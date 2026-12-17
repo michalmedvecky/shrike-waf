@@ -1,8 +1,8 @@
 # Packaging: the Debian and Ubuntu packages
 
 Owner: team 5, with team 1. `scripts/package-deb` builds two packages,
-`shrike` (the daemon) and `shrike-nginx-<nginx version>` (the module), in
-one of two builds:
+`shrike` (the daemon and its client `shrikectl`) and
+`shrike-nginx-<nginx version>` (the module), in one of two builds:
 
 - the **release build** (the default; W15, MVP P5): `shriked` with the ML
   engine and without the no-op engine, ONNX Runtime 1.31.0 and the
@@ -128,6 +128,22 @@ with `--version 0.1.0~rc1`.
 - **Depends** come from `dpkg-shlibdeps` over the binary and the library:
   `libc6 (>= 2.34), libgcc-s1, libstdc++6 (>= 10.2)` (the last for ONNX
   Runtime). The build fails if `dpkg-shlibdeps` yields nothing.
+
+### shrikectl
+
+Both builds ship `shrikectl` (team 4, `crates/shrikectl`) as
+`/usr/bin/shrikectl` (root, 0755), built from the same commit as
+`shriked` so the two speak the same API version
+([design section 8](ux/shrikectl.md#8-language-and-packaging), issue
+#181). It is built with its own `cargo build --release --locked -p
+shrikectl`, not in the same invocation as `shriked`: Cargo unifies the
+features of the packages one invocation builds, and `shriked`'s build
+must not change. It is copied into the run's staging directory, stripped,
+and given to `dpkg-shlibdeps` with the other binaries (it links only the C
+library and libgcc). It is in the same workspace and under the same
+licence; its crates are part of the per-crate notices still owed (Known
+limits). Not yet: bash and zsh completion, and the static musl binary per
+release (design section 8).
 
 ### The module against the distribution's nginx
 
@@ -282,7 +298,13 @@ sh test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 It tells the release build from the capture build by the package's
 contents (ONNX Runtime). It installs the pair and checks the daemon is
 active, `/healthz` answers, owners and modes, the system account, and that
-`systemd-analyze security` scores 2.0 or less. For the release build it
+`systemd-analyze security` scores 2.0 or less. It checks that
+`/usr/bin/shrikectl` is root:root 0755 and that `shrikectl status` (as
+root, with no flags: endpoint and token from `/etc/shrike`) exits 0 and
+reports the daemon (first line `shriked <version> on <instance>, ...,
+revision <n>`; in the release build `ml-default (ml): ready`); again after
+an upgrade and after the install that follows a purge, and that a purge
+leaves no `/usr/bin/shrikectl`. For the release build it
 checks that `GET /v1/engines` lists `ml` and not `noop`, that the site
 `default` uses the policy `default`, which runs `ml-default` in detect
 mode, that `ml-default` is `ready` in `GET /v1/status`, that there is
@@ -394,8 +416,8 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
   the release job names files differently.
 - **Before a public release: per-crate licence notices (S6).**
   `/usr/share/doc/shrike/copyright` holds Shrike's licence and ONNX
-  Runtime's, but not the notices of the Rust crates linked into `shriked`
-  and the module (MIT, BSD and similar licences require their text to
+  Runtime's, but not the notices of the Rust crates linked into `shriked`,
+  `shrikectl` and the module (MIT, BSD and similar licences require their text to
   ship with binaries). To be generated (for example with `cargo about`)
   and installed before the first public release.
 - The release build was verified on Ubuntu 24.04 only; the Debian 12 and

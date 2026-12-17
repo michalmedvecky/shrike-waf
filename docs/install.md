@@ -82,7 +82,13 @@ The daemon starts at once. Check it:
 ```sh
 systemctl is-active shriked                 # prints: active
 curl http://127.0.0.1:7480/healthz          # prints: ok
+sudo shrikectl status                       # shriked ..., ml-default (ml): ready
 ```
+
+`shrikectl` is the command line client of the admin API, installed with
+the daemon. It reads the address and the token from
+`/etc/shrike/shriked.yaml` and `/etc/shrike/api-token`, so it runs with
+`sudo`.
 
 ## 2. Turn Shrike on in nginx
 
@@ -226,6 +232,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7480/v1/revis
 | `/etc/shrike/shriked.yaml` | Daemon settings, all at their defaults. `sudo systemctl restart shriked` after a change. |
 | `/etc/shrike/resources/` | Optional resource files; empty. Resources created through the API live in the daemon's state. |
 | `/etc/shrike/api-token` | The admin API token. |
+| `/usr/bin/shrikectl` | The command line client of the admin API. |
 | `/var/lib/shrike/` | The event store and the configuration history. |
 | `/usr/share/shrike/artifacts/general` | The built-in model. |
 | `/usr/share/doc/shrike/MODEL` | The built-in model's name, version and digest. |
