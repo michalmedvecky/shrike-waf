@@ -10,10 +10,10 @@ use shrike_admin_client::{
 use crate::discovery::Target;
 use crate::problem::Failure;
 
-/// [`HttpTransport`] that remembers the last response body.
-#[derive(Debug)]
+/// A transport (HTTP, or a fake in unit tests) that remembers the last
+/// response body.
 pub struct Recording {
-    inner: HttpTransport,
+    inner: Box<dyn Transport>,
     last: RefCell<Vec<u8>>,
 }
 
@@ -45,8 +45,14 @@ pub struct Body<T> {
 impl Api {
     /// A client for `target`, sending `token` if there is one.
     pub fn connect(target: Target, token: Option<&str>) -> Self {
+        let http = HttpTransport::new(&target.endpoint, token);
+        Self::with_transport(target, Box::new(http))
+    }
+
+    /// A client sending through `inner` (unit tests use a fake).
+    pub fn with_transport(target: Target, inner: Box<dyn Transport>) -> Self {
         let client = Client::with_transport(Recording {
-            inner: HttpTransport::new(&target.endpoint, token),
+            inner,
             last: RefCell::new(Vec::new()),
         });
         Api { client, target }
@@ -110,5 +116,66 @@ impl Api {
             raw: raw.body,
             etag: raw.etag,
         })
+    }
+}
+
+/// A fake transport for unit tests: answers by a function of the request
+/// and records every request it got.
+#[cfg(test)]
+pub mod fake {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+    use std::rc::Rc;
+
+    use shrike_admin_client::{RawResponse, Request, Transport};
+
+    use super::Api;
+    use crate::discovery::{Target, TokenSource};
+
+    /// The requests a fake got, in order.
+    pub type Log = Rc<RefCell<Vec<Request>>>;
+
+    struct Fake {
+        answer: Box<dyn Fn(&Request) -> RawResponse>,
+        log: Log,
+    }
+
+    impl Transport for Fake {
+        fn send(&self, request: Request) -> Result<RawResponse, String> {
+            let r = (self.answer)(&request);
+            self.log.borrow_mut().push(request);
+            Ok(r)
+        }
+    }
+
+    /// A response with a JSON body.
+    pub fn json(status: u16, etag: Option<&str>, body: serde_json::Value) -> RawResponse {
+        RawResponse {
+            status,
+            etag: etag.map(str::to_owned),
+            body: body.to_string().into_bytes(),
+        }
+    }
+
+    /// An `Api` that answers with `answer`, and the log of its requests.
+    pub fn api(answer: impl Fn(&Request) -> RawResponse + 'static) -> (Api, Log) {
+        let log = Log::default();
+        let target = Target {
+            endpoint: "http://127.0.0.1:7480".into(),
+            token: TokenSource::File(PathBuf::from("/etc/shrike/api-token")),
+        };
+        let fake = Fake {
+            answer: Box::new(answer),
+            log: log.clone(),
+        };
+        (Api::with_transport(target, Box::new(fake)), log)
+    }
+
+    /// The `If-Match` header of `r`.
+    pub fn if_match(r: &Request) -> Option<&str> {
+        r.headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("if-match"))
+            .map(|(_, v)| v.as_str())
     }
 }

@@ -98,3 +98,27 @@ fn every_mapped_command_exists() {
         );
     }
 }
+
+/// `apply -f` builds its request by hand (the generated `ApplyRequest`
+/// would rewrite the file), so its path is checked here: it must be the
+/// contract's path of `applyResources`, a `POST` with a `dry_run` query.
+#[test]
+fn the_hand_built_apply_path_is_the_contracts() {
+    let lines: Vec<&str> = CONTRACT.lines().collect();
+    let at = lines
+        .iter()
+        .position(|l| l.trim() == "operationId: applyResources")
+        .expect("applyResources in openapi.yaml");
+    assert_eq!(lines[at - 1].trim(), "post:");
+    assert_eq!(lines[at - 2].trim(), format!("{}:", shrikectl::APPLY_PATH));
+    let op_end = lines[at..]
+        .iter()
+        .position(|l| l.starts_with("  /"))
+        .map_or(lines.len(), |n| at + n);
+    assert!(
+        lines[at..op_end]
+            .iter()
+            .any(|l| l.trim() == "- $ref: '#/components/parameters/DryRun'"),
+        "applyResources takes dry_run"
+    );
+}

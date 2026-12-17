@@ -207,7 +207,7 @@ const EXCEPTION_MATCH: Rule = Rule::Object(&[
 /// `Exception`.
 pub static EXCEPTION: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
-    ("name", Rule::Scalar),
+    ("name", Rule::Name),
     ("origin", Rule::Scalar),
     ("site", Rule::Scalar),
     ("configs", Rule::Array(&Rule::Scalar)),
@@ -221,7 +221,7 @@ pub static EXCEPTION: Rule = Rule::Object(&[
 /// rules, which share no field name with different meanings.
 pub static RESOURCE: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
-    ("name", Rule::Scalar),
+    ("name", Rule::Name),
     ("origin", Rule::Scalar),
     ("policy", Rule::Scalar),
     ("fail_mode", Rule::Scalar),
@@ -698,5 +698,125 @@ mod tests {
              edge     file    -\n\
              more: shrikectl policies list --limit 2 --cursor abc\n"
         );
+    }
+
+    // --- If-Match on set-mode and delete (fake transport) -----------------
+
+    use crate::api::fake;
+    use shrike_admin_client::{RawResponse, Request};
+
+    struct No;
+    impl Prompt for No {
+        fn ask(&mut self, _: &str) -> Option<bool> {
+            None
+        }
+    }
+
+    fn policy() -> Value {
+        json!({"kind": "Policy", "name": "default", "origin": "api",
+               "body": {"inspect": true, "max_bytes": 1}, "block": {"status": 403},
+               "engines": [{"config": "e", "mode": "detect"}]})
+    }
+
+    fn written(rev: u64, dry: bool) -> RawResponse {
+        fake::json(
+            200,
+            None,
+            json!({"revision": rev, "dry_run": dry,
+                   "changes": [{"kind": "Policy", "name": "default", "operation": "updated"}]}),
+        )
+    }
+
+    /// GET answers the policy with ETag `"e1"`; a dry run answers a
+    /// change; the write answers `write_status`.
+    fn daemon(write_status: u16) -> impl Fn(&Request) -> RawResponse {
+        move |r: &Request| match r.method {
+            "GET" => fake::json(200, Some("\"e1\""), policy()),
+            _ if r.path.contains("dry_run=true") => written(1, true),
+            _ if write_status == 412 => fake::json(
+                412,
+                None,
+                json!({"type": "urn:shrike:problem:precondition-failed", "title": "T",
+                       "status": 412, "detail": "the resource changed"}),
+            ),
+            _ => written(2, false),
+        }
+    }
+
+    fn set_mode_block(api: &Api, out: &mut Vec<u8>) -> Result<(), Failure> {
+        let flags = WriteFlags {
+            dry_run: false,
+            yes: true,
+        };
+        set_mode(
+            api,
+            ModeArg::Block,
+            "default",
+            None,
+            flags,
+            Output::Json,
+            out,
+            &mut No,
+        )
+    }
+
+    fn delete_policy(api: &Api, out: &mut Vec<u8>) -> Result<(), Failure> {
+        let cmd = ResourceCommand::Delete {
+            name: "default".into(),
+            write: WriteFlags {
+                dry_run: false,
+                yes: true,
+            },
+        };
+        run(api, Kind::Policy, &cmd, Output::Json, out, &mut No)
+    }
+
+    type Command = fn(&Api, &mut Vec<u8>) -> Result<(), Failure>;
+
+    #[test]
+    fn set_mode_and_delete_send_if_match_from_the_read() {
+        for (name, command) in [
+            ("set-mode", set_mode_block as Command),
+            ("delete", delete_policy),
+        ] {
+            let (api, log) = fake::api(daemon(200));
+            let mut out = Vec::new();
+            command(&api, &mut out).unwrap_or_else(|f| panic!("{name}: {}", f.message));
+            let log = log.borrow();
+            let write = log.last().unwrap();
+            assert!(
+                write.path.contains("dry_run=false"),
+                "{name}: {}",
+                write.path
+            );
+            assert_eq!(fake::if_match(write), Some("\"e1\""), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_412_changes_nothing_and_says_run_again() {
+        for (name, command) in [
+            ("set-mode", set_mode_block as Command),
+            ("delete", delete_policy),
+        ] {
+            let (api, log) = fake::api(daemon(412));
+            let mut out = Vec::new();
+            let f = command(&api, &mut out).expect_err(name);
+            assert_eq!(f.exit, 1, "{name}");
+            assert!(
+                f.message.ends_with("run the command again"),
+                "{name}: {}",
+                f.message
+            );
+            assert_eq!(f.problem["status"], 412, "{name}");
+            // No result was printed; one write was tried, not retried.
+            assert!(out.is_empty(), "{name}: {}", String::from_utf8_lossy(&out));
+            let writes = log
+                .borrow()
+                .iter()
+                .filter(|r| r.method != "GET" && r.path.contains("dry_run=false"))
+                .count();
+            assert_eq!(writes, 1, "{name}");
+        }
     }
 }

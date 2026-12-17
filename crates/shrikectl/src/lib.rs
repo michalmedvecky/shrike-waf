@@ -27,6 +27,7 @@ use std::path::PathBuf;
 use clap::Parser;
 
 pub use cli::Output;
+pub use config::APPLY_PATH;
 pub use problem::{EXIT_ERROR, EXIT_NOT_DONE, EXIT_OK, EXIT_USAGE, Failure};
 
 /// Looks up an environment variable.

@@ -9,7 +9,7 @@ use shrike_admin_client::types::WriteResult;
 use shrike_admin_client::{ListRevisionsParams, ReloadResourcesParams, RollbackRevisionParams};
 
 use crate::Output;
-use crate::api::Api;
+use crate::api::{Api, Body};
 use crate::problem::{ClientProblem, Failure};
 use crate::redact::Rule;
 use crate::resources::{RESOURCE, more, table};
@@ -43,7 +43,7 @@ pub enum RevisionsCommand {
 
 const CHANGE: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
-    ("name", Rule::Scalar),
+    ("name", Rule::Name),
     ("operation", Rule::Scalar),
 ]);
 
@@ -71,6 +71,10 @@ pub static REVISION: Rule = Rule::Object(&[
     ("changes", Rule::Array(&CHANGE)),
     ("resources", Rule::Array(&RESOURCE)),
 ]);
+
+/// The path of `applyResources`, sent by hand (see [`Api::send_json`]);
+/// `tests/coverage.rs` checks it against the contract.
+pub const APPLY_PATH: &str = "/v1/apply";
 
 /// The largest file `apply -f` reads, as `shriked` for resource files.
 const MAX_FILE_BYTES: u64 = 4 << 20;
@@ -127,17 +131,17 @@ pub fn apply(
             None => format!("{shown}: {}", e.message),
         })
     })?;
-    let reasons = reductions(api, &docs);
-    let question = (!reasons.is_empty())
-        .then(|| format!("Apply? This reduces protection: {}.", reasons.join("; ")));
+    let asks = confirmations(api, &docs)?;
+    let question = asks.question();
     let body = json!({ "resources": docs });
-    let send =
-        |dry: bool| api.send_json::<WriteResult>("POST", format!("/v1/apply?dry_run={dry}"), &body);
+    let send = |dry: bool| {
+        api.send_json::<WriteResult>("POST", format!("{APPLY_PATH}?dry_run={dry}"), &body)
+    };
     let plan = Plan {
         flags,
         question,
         intro: String::new(),
-        undo: Undo::Rollback,
+        undo: Undo::RollbackUnguarded,
         send: &send,
     };
     write::run(plan, mode, out, prompt)
@@ -151,53 +155,118 @@ fn rank(mode: Option<&str>) -> u8 {
     }
 }
 
-/// What in `docs` reduces protection (section 6): a policy whose engine
-/// entry gets a lower mode or is removed, and a `skip_engine` exception
-/// that is new or changed. A resource that cannot be read now is new.
-fn reductions(api: &Api, docs: &[Value]) -> Vec<String> {
-    let mut reasons = Vec::new();
+/// Why `apply -f` asks (section 6).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Asks {
+    /// What reduces protection.
+    reductions: Vec<String>,
+    /// Engine entries that become `block`, as `set-mode block` asks.
+    blocks: Vec<String>,
+}
+
+impl Asks {
+    fn question(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if !self.reductions.is_empty() {
+            parts.push(format!(
+                "This reduces protection: {}.",
+                self.reductions.join("; ")
+            ));
+        }
+        if !self.blocks.is_empty() {
+            parts.push(format!(
+                "This switches to block, which can block real users: {}.",
+                self.blocks.join("; ")
+            ));
+        }
+        (!parts.is_empty()).then(|| format!("Apply? {}", parts.join(" ")))
+    }
+}
+
+/// The resource read now; `None` only when the API answers 404 (the
+/// resource is new). Any other failure (401, 500, no answer) is returned:
+/// it must never pass as "new" and skip the confirmation.
+fn existing<T>(r: Result<Body<T>, Failure>) -> Result<Option<Body<T>>, Failure> {
+    match r {
+        Ok(b) => Ok(Some(b)),
+        Err(f) if f.problem.get("status").and_then(Value::as_u64) == Some(404) => Ok(None),
+        Err(f) => Err(f),
+    }
+}
+
+/// What in `docs` asks (section 6): a policy whose engine entry gets a
+/// lower mode or is removed, a `skip_engine` exception that is new or
+/// changed, and an engine entry that becomes `block` (new ones included).
+fn confirmations(api: &Api, docs: &[Value]) -> Result<Asks, Failure> {
+    let mut asks = Asks::default();
     for doc in docs {
         let name = doc.get("name").and_then(Value::as_str).unwrap_or_default();
         match doc.get("kind").and_then(Value::as_str) {
             Some("Policy") => {
-                let Ok(old) = api.call(|c| c.get_policy(name)) else {
-                    continue;
-                };
-                let new_entries = doc.get("engines").and_then(Value::as_array);
-                for e in &old.value.engines {
-                    let new_mode = new_entries.into_iter().flatten().find_map(|n| {
-                        (n.get("config").and_then(Value::as_str) == Some(e.config.as_str()))
-                            .then(|| n.get("mode").and_then(Value::as_str).unwrap_or("off"))
-                    });
-                    let config = e.config.as_str();
-                    let old_mode = e.mode.to_string();
-                    match new_mode {
-                        None => reasons.push(format!(
+                let old = existing(api.call(|c| c.get_policy(name)))?;
+                let old_entries: Vec<(String, String)> = old
+                    .map(|o| {
+                        o.value
+                            .engines
+                            .iter()
+                            .map(|e| (e.config.as_str().to_owned(), e.mode.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let new_entries: Vec<(&str, &str)> = doc
+                    .get("engines")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(|n| {
+                        let config = n.get("config").and_then(Value::as_str).unwrap_or_default();
+                        (
+                            config,
+                            n.get("mode").and_then(Value::as_str).unwrap_or("off"),
+                        )
+                    })
+                    .collect();
+                for (config, old_mode) in &old_entries {
+                    match new_entries.iter().find(|(c, _)| c == config) {
+                        None => asks.reductions.push(format!(
                             "Policy {name} no longer runs {config} ({old_mode})"
                         )),
-                        Some(m) if rank(Some(m)) < rank(Some(&old_mode)) => reasons
+                        Some((_, m)) if rank(Some(m)) < rank(Some(old_mode)) => asks
+                            .reductions
                             .push(format!("Policy {name}, config {config}: {old_mode} -> {m}")),
                         Some(_) => {}
+                    }
+                }
+                for (config, m) in new_entries.iter().filter(|(_, m)| *m == "block") {
+                    let old_mode = old_entries
+                        .iter()
+                        .find(|(c, _)| c == config)
+                        .map_or("none", |(_, o)| o.as_str());
+                    if old_mode != "block" {
+                        asks.blocks
+                            .push(format!("Policy {name}, config {config}: {old_mode} -> {m}"));
                     }
                 }
             }
             Some("Exception")
                 if doc.get("action").and_then(Value::as_str) == Some("skip_engine") =>
             {
-                let same = api.call(|c| c.get_exception(name)).ok().is_some_and(|old| {
+                let old = existing(api.call(|c| c.get_exception(name)))?;
+                let same = old.is_some_and(|old| {
                     let old: Value = serde_json::from_slice(&old.raw).unwrap_or_default();
                     ["site", "configs", "match", "action"]
                         .iter()
                         .all(|k| old.get(k) == doc.get(k))
                 });
                 if !same {
-                    reasons.push(format!("Exception {name} skips engines"));
+                    asks.reductions
+                        .push(format!("Exception {name} skips engines"));
                 }
             }
             _ => {}
         }
     }
-    reasons
+    Ok(asks)
 }
 
 /// Runs `reload`. It does not ask: the files are the source of truth for
@@ -318,7 +387,7 @@ pub fn revisions(
                     "Roll back to revision {revision}? This can reduce protection."
                 )),
                 intro: String::new(),
-                undo: Undo::Rollback,
+                undo: Undo::RollbackUnguarded,
                 send: &send,
             };
             write::run(plan, mode, out, prompt)
@@ -349,5 +418,76 @@ mod tests {
         assert!(!r.to_string().contains("CANARY"), "{r}");
         assert_eq!(r["resources"][0]["policy"], "default");
         assert_eq!(r["changes"][0]["operation"], "created");
+    }
+
+    use crate::api::fake;
+
+    fn policy_doc(engines: Value) -> Value {
+        json!({"kind": "Policy", "name": "default", "engines": engines})
+    }
+
+    fn current(mode: &str) -> Value {
+        json!({"kind": "Policy", "name": "default", "origin": "api",
+               "body": {"inspect": true, "max_bytes": 1}, "block": {"status": 403},
+               "engines": [{"config": "e", "mode": mode}]})
+    }
+
+    #[test]
+    fn only_a_404_means_new_any_other_error_stops_apply() {
+        let skip = json!({"kind": "Exception", "name": "x", "action": "skip_engine"});
+        for status in [401, 500] {
+            for doc in [policy_doc(json!([])), skip.clone()] {
+                let (api, log) = fake::api(move |_| {
+                    fake::json(
+                        status,
+                        None,
+                        json!({"type": "about:blank", "title": "T",
+                                                    "status": status}),
+                    )
+                });
+                let f = confirmations(&api, std::slice::from_ref(&doc)).unwrap_err();
+                assert_eq!(f.problem["status"], status, "{doc}");
+                assert_eq!(log.borrow().len(), 1, "no write after the failed read");
+            }
+        }
+        let (api, _) = fake::api(|_| {
+            fake::json(
+                404,
+                None,
+                json!({"type": "urn:shrike:problem:not-found",
+                                         "title": "T", "status": 404}),
+            )
+        });
+        let asks = confirmations(&api, &[skip]).unwrap();
+        assert_eq!(asks.reductions, ["Exception x skips engines"]);
+    }
+
+    #[test]
+    fn apply_asks_when_an_engine_becomes_block() {
+        let file = policy_doc(json!([{"config": "e", "mode": "block"}]));
+        let (api, _) = fake::api(|_| fake::json(200, Some("\"e1\""), current("detect")));
+        let asks = confirmations(&api, std::slice::from_ref(&file)).unwrap();
+        assert!(asks.reductions.is_empty());
+        assert_eq!(asks.blocks, ["Policy default, config e: detect -> block"]);
+        assert_eq!(
+            asks.question().unwrap(),
+            "Apply? This switches to block, which can block real users: \
+             Policy default, config e: detect -> block."
+        );
+
+        let (api, _) = fake::api(|_| fake::json(200, None, current("block")));
+        let asks = confirmations(&api, std::slice::from_ref(&file)).unwrap();
+        assert_eq!(asks, Asks::default(), "already block: no question");
+
+        let (api, _) = fake::api(|_| {
+            fake::json(
+                404,
+                None,
+                json!({"type": "urn:shrike:problem:not-found",
+                                         "title": "T", "status": 404}),
+            )
+        });
+        let asks = confirmations(&api, &[file]).unwrap();
+        assert_eq!(asks.blocks, ["Policy default, config e: none -> block"]);
     }
 }

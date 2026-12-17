@@ -39,7 +39,7 @@ pub static WRITE_RESULT: Rule = Rule::Object(&[
         "changes",
         Rule::Array(&Rule::Object(&[
             ("kind", Rule::Scalar),
-            ("name", Rule::Scalar),
+            ("name", Rule::Name),
             ("operation", Rule::Scalar),
         ])),
     ),
@@ -50,6 +50,10 @@ pub static WRITE_RESULT: Rule = Rule::Object(&[
 pub enum Undo {
     /// Roll back to the revision that was active before.
     Rollback,
+    /// As `Rollback`, for a write sent without `If-Match` (`apply`,
+    /// `revisions rollback`): another write can land between the preview
+    /// and this one, and the rollback undoes it too, so the output says so.
+    RollbackUnguarded,
     /// `reload`: file-origin resources are undone in the files.
     Files,
 }
@@ -201,7 +205,13 @@ pub fn render_done(r: &WriteResult, before: std::num::NonZeroU64, undo: Undo) ->
         Undo::Rollback if *r.revision != before => {
             text.push_str(&format!("undo: shrikectl revisions rollback {before}\n"));
         }
-        Undo::Rollback => {}
+        Undo::RollbackUnguarded if *r.revision != before => {
+            text.push_str(&format!(
+                "undo: shrikectl revisions rollback {before}\n\
+                 (it also undoes any other write made since the preview)\n"
+            ));
+        }
+        Undo::Rollback | Undo::RollbackUnguarded => {}
         Undo::Files => text.push_str("undo: revert the files, then: shrikectl reload\n"),
     }
     text
@@ -247,6 +257,11 @@ mod tests {
             render_done(&two, before, Undo::Files),
             "revision 9:\n  Policy default updated\n  Site shop created\n\
              undo: revert the files, then: shrikectl reload\n"
+        );
+        assert_eq!(
+            render_done(&one, before, Undo::RollbackUnguarded),
+            "revision 8: Policy default updated\nundo: shrikectl revisions rollback 7\n\
+             (it also undoes any other write made since the preview)\n"
         );
         assert_eq!(
             render_preview(&result(7, json!([]))),

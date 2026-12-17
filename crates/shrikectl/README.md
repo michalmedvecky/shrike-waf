@@ -101,6 +101,7 @@ entry's kind, by reason: an upper bound, and says so.
 | Field | Shown as |
 | --- | --- |
 | Site, Policy (all fields), EngineConfig `engine`, names, modes, revisions, changes, artifact metadata | as is |
+| A name derived from an event, `event-<id>-<kind>-<8 hex>` (the hash is of the field name), wherever a resource name is shown | `event-<id>-<kind>-{h}` (`Rule::Name`) |
 | Exception `match.path.value` | `{path}` (`match.path.kind` is kept) |
 | Exception `match.field.name`, `name_base64` | `{name}` (`match.field.kind` is kept) |
 | Exception `match.method` | `{method}` |
@@ -125,7 +126,8 @@ keep everything.
 
 `tests/coverage.rs` maps every `operationId` in `openapi.yaml` to a
 command line and checks that clap accepts it, or lists it as exempt
-(`getMetrics` and the four `put*` covered by `apply -f`).
+(`getMetrics` and the four `put*` covered by `apply -f`). It also checks
+the path `apply -f` sends by hand (`APPLY_PATH`) against `applyResources`.
 
 A new command: add a variant to `cli::Command`, a file with its `Rule` and
 human view, and print through `emit` in `lib.rs`. A rule that lets through
@@ -178,6 +180,9 @@ against the contract's generated types.
 `tests/daemon/`) runs detect to block and rollback, `apply` with invalid
 input, confirmation exit 3 through the binary with no terminal,
 file-origin resources and `reload`, and canary checks of the redacted
-views. One test is ignored: `artifacts show|delete` with a `sha256:`
-reference get 400 because `shrike-api` does not percent-decode path
-segments and the generated client encodes `:`.
+views. Unit tests with a fake transport (`api::fake`) check that
+`set-mode` and `delete` send `If-Match` and that a 412 changes nothing,
+and that `apply` treats only a 404 as "new". One test is ignored:
+`artifacts show|delete` with a `sha256:` reference get 400 because
+`shrike-api` does not percent-decode path segments and the generated
+client encodes `:` (issue #176, team 3).

@@ -408,9 +408,10 @@ fn engine_configs_in_use_artifacts_and_schemas() {
 /// `artifacts show` and `delete` take a reference with a `:`. The
 /// generated client percent-encodes it (`sha256%3A...`) and `shrike-api`
 /// matches path segments without decoding them, so the daemon answers
-/// 400. Fixed on the API side (team 3), this test runs as is.
+/// 400. Team 3 decodes path segments in shrike-api (issue #176); then
+/// this test runs as is.
 #[test]
-#[ignore = "shrike-api does not percent-decode path segments (sha256%3A... is a 400)"]
+#[ignore = "issue #176: shrike-api does not percent-decode path segments (sha256%3A... is a 400)"]
 fn artifacts_show_and_delete() {
     let d = Shriked::start();
     let bin = file(&d, "model.bin", "not a model");
