@@ -28,14 +28,24 @@ scripts/package-deb-docker bookworm --capture             # capture build
 
 `bookworm`, `trixie` and `noble` are the releases. The script builds the
 image `packaging/docker/Dockerfile` (the release's build dependencies and
-the toolchain of `rust-toolchain.toml`, installed with `rustup-init` from
-static.rust-lang.org), then runs `scripts/package-deb` in it as the calling
-user, with the checkout mounted. Cargo's output and downloads stay in
-`target/docker/` between runs; the version is computed on the host from
-git (a worktree's `.git` is not visible in the container). A proxy
-(`HTTPS_PROXY`, `NO_PROXY`) and its CA (`SSL_CERT_FILE`) set on the host are
-passed to the image build (the CA as a build secret, not kept in the image)
-and to the container.
+the toolchain of `rust-toolchain.toml`, installed with `rustup-init` 1.29.3
+from static.rust-lang.org's archive, checked against a SHA-256 pinned per
+architecture in the Dockerfile), then runs `scripts/package-deb` in it as
+the calling user, with the checkout bind-mounted (`--mount`, the model
+read-only). Paths may be relative to the caller's directory. Cargo's output
+and downloads stay in `target/docker/` between runs; the version is
+computed on the host (`scripts/package-deb --print-version`; a worktree's
+`.git` is not visible in the container). A proxy (`HTTP_PROXY`,
+`HTTPS_PROXY`, `NO_PROXY`, either case) and its CA (`SSL_CERT_FILE`) set on
+the host are passed to the image builds of both docker scripts (the CA as
+a build secret, not kept in the image) and to the build container.
+
+Each run stages in its own `mktemp -d` directory under the target
+directory: the binary and the module are copied there right after they are
+built, checked there (symbols, ONNX Runtime path, module signature) and
+packaged from there, so concurrent runs never remove or overwrite each
+other's files. The staged `DEBIAN/` and file modes do not depend on the
+caller's umask (`umask 022`).
 
 `scripts/package-deb` also runs directly on the release itself (the dev
 VMs `dev-d12`, `dev-d13`):
@@ -52,9 +62,11 @@ scripts/package-deb --model <bundle.swm>     # or --capture; writes target/deb/*
 | Debian 13 trixie | 1.26.3 | `shrike-nginx-1.26.3` | `nginx-abi-1.26.3-1` |
 | Ubuntu 24.04 noble | 1.24.0 | `shrike-nginx-1.24.0` | `nginx-abi-1.24.0-1` |
 
-The version is `<workspace version>~git<commit time UTC>.<commit>`, so
-packages of later commits upgrade earlier ones and every release version
-sorts above them. `--version` overrides it.
+The version is `X` when HEAD is exactly at the tag `vX` and the tracked
+files are unchanged, otherwise `<workspace version>~git<commit time
+UTC>.<commit>` (with `+dirty` for uncommitted changes), so packages of
+later commits upgrade earlier ones and the release of a workspace version
+sorts above its development builds. `--version` overrides it.
 
 ### The release build
 
@@ -64,7 +76,12 @@ sorts above them. `--version` overrides it.
   not final (W13), so it is a build input, not a file in the repository;
   tests use the fixture `testdata/model-bundle/valid/tiny.swm`. The script
   checks that the file is a tar of the four C6 entries in order; the
-  engine checks the rest at start. The list of built-in digests
+  engine checks the rest at start. It prints the manifest's `name` and
+  `version` and the bundle's SHA-256, and writes them to
+  `/usr/share/doc/shrike/MODEL`. A test fixture (manifest `name` is
+  `fixture`, or `source_commit` is all zeros, as every bundle of
+  `testdata/model-bundle` has) is refused unless the version contains
+  `~git`, so a tagged or `--version` release cannot ship one. The list of built-in digests
   (`/usr/share/shrike/builtin-artifacts.sha256`, `sha256sum` format,
   names relative to the artifacts directory) is written next to it (C9,
   owed to C6).
@@ -94,7 +111,7 @@ sorts above them. `--version` overrides it.
   debhelper's `#DEBHELPER#`.
 - **Depends** come from `dpkg-shlibdeps` over the binary and the library:
   `libc6 (>= 2.34), libgcc-s1, libstdc++6 (>= 10.2)` (the last for ONNX
-  Runtime).
+  Runtime). The build fails if `dpkg-shlibdeps` yields nothing.
 
 ### The module against the distribution's nginx
 
@@ -185,7 +202,14 @@ in them are the ones debhelper would generate (`deb-systemd-helper`,
   an existing system group is used for the new account. An existing system
   user without a group of its own gets one.
 - **The module is not enabled by the package** (spec 13.1). The package
-  adds `www-data` to the group `shrike` and prints the steps.
+  adds `www-data` to the group `shrike` and prints the steps: the
+  `modules-enabled` link (still manual; #64) and
+  `echo 'shrike on;' | sudo tee /etc/nginx/conf.d/shrike.conf`, a file of
+  its own that the distribution's `nginx.conf` includes in `http` and that
+  removal deletes with one `rm`.
+- **The lab setups refuse a release build.** `labs/*/setup` check that the
+  `shrike` package contains `/etc/shrike/resources/capture.yaml`, so a lab
+  never records with a release build by mistake.
 - **The module package depends on `nginx-abi-*`**, the virtual package
   Debian's and Ubuntu's nginx provide for exactly this purpose, not on an
   exact nginx revision. Spec 13.1 was changed to say so, approved by the product
@@ -209,7 +233,12 @@ It builds `packaging/docker/Dockerfile.test` (the release with systemd and
 nginx; the base image's `policy-rc.d`, which stops packages from starting
 services, is removed, and so is the default site's IPv6 `listen`), boots it
 privileged with systemd as PID 1, copies the test and the packages in and
-runs the test. On the dev VMs, which have a login account `shrike`, the
+runs the test (about two minutes, 65 s of it the export wait). On a cgroup
+v2 host the container gets `--cgroupns=private` and no bind mount of
+`/sys/fs/cgroup`; on a v1 or hybrid host it shares the host's cgroup
+namespace with `/sys/fs/cgroup` bind-mounted, as before. The JSON checks
+are independent of key order (each flat object is matched, then its keys
+one at a time; the test hosts have neither `jq` nor `python3`). On the dev VMs, which have a login account `shrike`, the
 test also runs in a systemd-nspawn container:
 
 ```sh
@@ -270,6 +299,15 @@ that host (its network allows the Ubuntu archive but not Debian's).
 | Release, with that refusal taken out of `engine-ml` locally (not committed) | All steps pass: `ml` only, defaults seeded in detect mode, `ml-default` ready with ONNX Runtime loaded under the unit's hardening, the injection passes with an `sqli` finding (score 0.987, flag `would_block`), clean requests not recorded, exposure score 0.9, remove and purge as C9. By hand: `PATCH .../engines/ml-default {"mode":"block"}` makes the injection 403 and leaves a clean request 200. |
 | Capture build, then that release build as the upgrade | Capture steps pass (exposure 0.9). On the upgrade `capture.yaml` is removed (kept as `capture.yaml.dpkg-bak` when changed), but the daemon then has no site: the capture build's revisions never had the defaults, and the daemon does not seed them later (#60 K3), so it allows every request uninspected. Fails at "site default does not use policy default". |
 
+After the review changes (per-run staging, `--mount`, pinned
+`rustup-init`, fixture check, key-order-independent JSON checks), on the
+same host, 2026-12-17: the noble release build with `tiny.swm` (accepted
+for its `~git` version; refused with `--version 0.1.0`) and the noble
+capture build both built; `scripts/test-deb-docker noble` passed every step
+for the capture pair (exposure 0.9) and, for the release pair, fails at
+`/healthz` (503) as above until #167 lands. Only the cgroup v1/hybrid path
+of `test-deb-docker` ran; the v2 path (`--cgroupns=private`) is untested.
+
 ### Results of the capture build (2026-12-09)
 
 `scripts/test-deb` passed in fresh containers (debootstrap and
@@ -301,11 +339,23 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
 ## Known limits
 
 - The release build does not run its model until `engine-ml` accepts
-  `builtin:` references (see Results); upgrading from a capture build
+  `builtin:` references (#167, teams 2 and 3; see Results); upgrading from a capture build
   leaves no site until the daemon seeds the defaults when no default site
   exists (#60 K3).
 - No signing, no checksums file, no CI job and no release upload yet (spec
   13.2); amd64 only; nginx.org's nginx packages are not targeted.
+  docs/install.md says there is no public release and gives the planned
+  URL pattern (`releases/download/vX/`, `SHA256SUMS`); change it there if
+  the release job names files differently.
+- **Before a public release: per-crate licence notices (S6).**
+  `/usr/share/doc/shrike/copyright` holds Shrike's licence and ONNX
+  Runtime's, but not the notices of the Rust crates linked into `shriked`
+  and the module (MIT, BSD and similar licences require their text to
+  ship with binaries). To be generated (for example with `cargo about`)
+  and installed before the first public release.
+- The release build was verified on Ubuntu 24.04 only; the Debian 12 and
+  13 release builds have not been built or tested (docs/install.md says
+  so).
 - `shriked` is not bit-for-bit reproducible: Cargo embeds paths of the
   build container (`/src`, the Cargo home) in panic messages. The build
   environment is reproducible (one image per release, pinned toolchain).

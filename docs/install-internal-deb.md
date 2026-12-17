@@ -238,6 +238,19 @@ sudo apt install ./shrike_*_amd64.deb ./shrike-nginx-1.22.1_*_amd64.deb
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
+### From the capture build to the release build
+
+Installing the release packages over the capture build removes
+`/etc/shrike/resources/capture.yaml` (kept as `capture.yaml.dpkg-bak` if
+you had changed it), so the capture site is gone. The release build's
+default site, policy and `ml-default` config are seeded only on a daemon's
+first start, and a capture install has already started once: the daemon
+re-seeds the defaults after such an upgrade only once the seeding fix
+lands (see [dev-docs/packaging.md](../dev-docs/packaging.md#known-limits)).
+Until then, purge the capture build first
+(`sudo apt purge shrike-nginx-1.22.1 shrike`, which deletes its events) and
+install the release packages fresh.
+
 ## Removal
 
 Take the module out of nginx first, or nginx fails at its next reload:
