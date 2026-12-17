@@ -293,9 +293,10 @@ impl Exception {
 }
 
 /// The message for a `skip_engine` exception with a field condition.
-const SKIP_ENGINE_WITH_FIELD: &str = "match.field is not allowed with action skip_engine \
-     (allowed with exclude_field): use action exclude_field to hide the field, \
-     or a path or method condition to skip the configs";
+/// Shared with the daemon's resource validation so the two cannot drift.
+pub const SKIP_ENGINE_WITH_FIELD: &str = "match.field cannot be used with action skip_engine \
+     (a client could send the field to skip inspection): use action exclude_field \
+     to ignore this field, or remove match.field and skip by path or method";
 
 /// The error returned for an exception that breaks a rule of spec 6.4 or
 /// C3. The message names the offending key.

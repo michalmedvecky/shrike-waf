@@ -67,7 +67,7 @@ use crate::transaction::{BodyState, Transaction};
 
 pub use exception::{
     Exception, ExceptionAction, ExceptionMatch, InvalidException, MAX_PATH_MATCH_BYTES, PathMatch,
-    PathMatchKind,
+    PathMatchKind, SKIP_ENGINE_WITH_FIELD,
 };
 
 /// The default transaction deadline (spec 3.6, `Site.deadline_ms`).
@@ -335,7 +335,7 @@ impl Site {
                     continue;
                 }
                 match (se.exception.action(), &m.field) {
-                    (ExceptionAction::SkipEngine, _) => {
+                    (ExceptionAction::SkipEngine, None) => {
                         se.entries.iter().for_each(|&e| entries[e].skipped = true);
                     }
                     (ExceptionAction::ExcludeField, Some(field)) => {
@@ -345,9 +345,12 @@ impl Site {
                             }
                         }
                     }
-                    // `Exception::new` rejects it, and `skip_engine` with a
-                    // field (issue #57).
-                    (ExceptionAction::ExcludeField, None) => {}
+                    // `Exception::new` rejects both (spec 6.4, issue #57). Should
+                    // that guarantee ever break, they inspect more, never less.
+                    (ExceptionAction::ExcludeField, None)
+                    | (ExceptionAction::SkipEngine, Some(_)) => {
+                        debug_assert!(false, "Exception::new admits an invalid exception");
+                    }
                 }
             }
         }

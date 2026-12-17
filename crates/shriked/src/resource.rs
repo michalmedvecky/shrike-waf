@@ -560,9 +560,7 @@ impl Resource {
                 if m.field.is_some() && x.action == ExceptionAction::SkipEngine {
                     issues.push(Issue::new(
                         "/match/field",
-                        "match.field is not allowed with action skip_engine \
-                         (allowed with exclude_field): use action exclude_field to hide the field, \
-                         or a path or method condition to skip the configs",
+                        shrike_core::pipeline::SKIP_ENGINE_WITH_FIELD,
                     ));
                 }
                 if x.reason.len() > MAX_REASON_BYTES {

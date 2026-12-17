@@ -37,7 +37,9 @@ response fields, new enum values in responses, new problem types. Clients
 must therefore ignore unknown response fields and accept unknown enum values
 in responses. Anything else is breaking and needs `/v2`: removing or
 renaming a field or path, making an optional request field required,
-narrowing what a request accepts, changing a type or a meaning.
+narrowing what a request accepts, changing a type or a meaning. Until
+`v0.1.0` ships, breaking changes stay in `/v1`, raise the minor version of
+the document, and are listed under the departures below.
 
 To keep that promise for generated clients, response schemas are open (no
 `additionalProperties: false`); only request-only schemas (`ApplyRequest`,
@@ -255,7 +257,10 @@ the product owner and the architect.
     `exclude_field`; skipping the configs needs a path or method condition.
     This narrows what `PUT /v1/exceptions` and apply accept; it stays in
     `/v1` because no release (`v0.1.0`) has shipped, and `info.version` went
-    to 1.1.0.
+    to 1.1.0. Upgrade note for dev and lab state: delete such an exception
+    (or change it to `exclude_field`) before upgrading; otherwise the newest
+    revision cannot be activated at start and no configuration is active
+    (recover with `POST /v1/revisions/{n}/rollback` to an earlier revision).
 
 ### For the product owner and the architect
 
