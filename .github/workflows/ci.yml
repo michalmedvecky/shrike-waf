@@ -219,7 +219,7 @@ jobs:
           python3 -B -m unittest discover -s bindings/python/tests -t bindings/python/tests
 
   openapi:
-    name: admin API contract
+    name: API contracts (admin API, control plane link)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

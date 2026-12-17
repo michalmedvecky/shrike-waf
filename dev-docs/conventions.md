@@ -97,6 +97,9 @@ characters.
   that is safe and works. A missing key means the default; there is no
   "required unless". Fields that identify or link resources (`name`,
   `policy`, `engine`) are required.
+- A key that names what an optional block connects to is required inside
+  that block (`control_plane.url`); the block itself is optional and absent
+  by default. This is the only such key.
 - A new key needs a sentence in its pull request saying why the default is
   not enough (AGENTS.md principle 1).
 - Booleans are positive statements (`inspect`, not `skip_inspect`). The
