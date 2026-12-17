@@ -64,6 +64,10 @@ class Raw:
             self.loaded[name] = (reqs, vals)
         return self.loaded[name]
 
+    def is_request(self, rec):
+        """True when rec comes from a request record of the ingest output (a placed request among them)."""
+        return rec["id"] in self._source(rec["source"])[0]
+
     def request(self, rec):
         reqs, _ = self._source(rec["source"])
         if rec["id"] not in reqs:

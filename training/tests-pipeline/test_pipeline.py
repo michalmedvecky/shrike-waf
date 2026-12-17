@@ -1518,6 +1518,26 @@ class Units(unittest.TestCase):
         self.assertTrue(augment.is_placed_request(dict(rec, payload_fields=[1])))
         self.assertFalse(augment.is_placed_request(dict(rec, payload_fields=None)))
 
+    def test_placed_request_is_scored_as_ingested(self):
+        # evaluate's attack sets (the validation proxy) score a placed request as ingested, never as a value.
+        req = replay.as_request(b"GET", b"/?next=//e.example", [(b"Host", b"app.test")], b"", "none")
+        rec = {"id": "pl/x.txt:1@query:next", "source": "pl", "label": "other_attack", "group": "pl/b0",
+               "payload_fields": [1], "windows": 2,
+               "fields": [records.put_bytes({"kind": "path", "name": "", "windows": [0, 1]}, "decoded", b"/"),
+                          records.put_bytes({"kind": "query", "name": "next", "windows": [1, 1]}, "decoded",
+                                            b"//e.example")]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp) / "validation.jsonl.gz"
+            records.write_jsonl_gz(path, [rec])
+            raw = replay.Raw(pathlib.Path(tmp))
+            raw.loaded["pl"] = ({rec["id"]: req}, {})
+            side = {}
+            s, cleared, fields = evaluate._attack_sets(raw, path, "validation-proxy", side)
+            self.assertEqual((s.requests, s.label, s.group, cleared, fields),
+                             ([req], ["other_attack"], ["placed"], 0, 0))
+            records.write_jsonl_gz(path, [dict(rec, payload_fields=[0])])  # a payload in the path is field 0
+            self.assertEqual(evaluate._proxy_evasion(raw, path).requests, [])
+
     def test_place_with_a_documented_location(self):
         import random
         default = placement.place("query", b"x", random.Random(7))
