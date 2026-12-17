@@ -36,6 +36,12 @@ case "$domain" in
 esac
 ls "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null ||
     die "no shrike packages in $debs"
+# The lab records with the capture build; a release build would record only
+# flagged requests.
+for d in "$debs"/shrike_*_amd64.deb; do
+    dpkg-deb -c "$d" | grep -q ' \./etc/shrike/resources/capture\.yaml$' ||
+        die "$d is not the capture build (no capture.yaml): build it with scripts/package-deb --capture"
+done
 [ ! -f /etc/honeypot/installed ] || die "already set up on $(cat /etc/honeypot/installed); rebuild the server for a fresh one"
 
 # Unless setup reaches its end, nothing may stay online.

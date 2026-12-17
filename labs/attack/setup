@@ -37,6 +37,12 @@ dc() { docker-compose --project-directory "$LAB" -p lab -f "$LAB/compose.yaml" "
 case "$bastion" in *[!0-9.]* | "") die "BASTION_IP must be an IPv4 address" ;; esac
 ls "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null ||
     die "no shrike packages in $debs"
+# The lab records with the capture build; a release build would record only
+# flagged requests.
+for d in "$debs"/shrike_*_amd64.deb; do
+    dpkg-deb -c "$d" | grep -q ' \./etc/shrike/resources/capture\.yaml$' ||
+        die "$d is not the capture build (no capture.yaml): build it with scripts/package-deb --capture"
+done
 [ ! -f /etc/attack-lab/installed ] || die "already set up; the servers are ephemeral, use a fresh one"
 
 on_exit() {
