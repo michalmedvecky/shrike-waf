@@ -689,8 +689,9 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   and argument parameter names, server-side script file names,
   open-redirect paths and outside hosts, also inside base64 or a
   tilde-hex encoding, in every field, a non-standard header's too,
-  `labels.payload`). A request of sqlmap, ghauri or commix, which send a
-  payload in every request, is never set aside. A payload-free request of
+  `labels.payload`). A request of sqlmap, ghauri or commix is never set
+  aside: almost all of their requests carry a payload, and keeping their
+  few crawl and baseline requests as attacks errs against the model. A payload-free request of
   a scanner (nikto's and ZAP's probes for files and pages, with no
   payload in them) is class `recon`, whose detection is reported (`recon`)
   and never gated. split leaves recon requests out of train and

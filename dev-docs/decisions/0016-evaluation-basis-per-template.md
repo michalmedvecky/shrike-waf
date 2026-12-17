@@ -83,7 +83,11 @@ The safeguards:
      tilde-hex.
    - Non-standard headers also get the host and URL rules.
    - **A request of sqlmap, ghauri or commix is never set aside.** These
-     tools send a payload in every request.
+     are injection tools: almost every request they make carries a
+     payload. Their few crawl and baseline requests do not (about ten in
+     the 0.6.0 test set, such as sqlmap's original-value request). Those
+     stay in the attack set. That errs against the model, which is the
+     safe direction.
 3. **Recon is reported, never gated.** A payload-free request of a
    scanner (nikto, ZAP) is class `recon`. Its detection is reported
    (`attack.recon`) and is never in a gate. Split leaves recon out of

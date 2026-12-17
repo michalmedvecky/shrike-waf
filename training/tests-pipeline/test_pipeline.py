@@ -945,7 +945,7 @@ class AttackLabSplit(AttackLabBase):
         self.assertEqual(side["relabelled_requests"], {})
         # Issue #153: the same request labelled xss, with nothing an XSS payload needs in any field, is payload-free:
         # counted and set apart, not scored with the attacks. One `<` anywhere makes it an attack again. The fixture's
-        # tool is sqlmap, which sends a payload in every request and is never set aside (labels.PAYLOAD_TOOLS): the
+        # tool is sqlmap, an injection tool whose requests are never set aside (labels.PAYLOAD_TOOLS): the
         # set-aside checks run with that list empty, and the rule itself is checked after them.
         no_payload_tools = unittest.mock.patch.object(labels, "PAYLOAD_TOOLS", frozenset())
         no_payload_tools.start()

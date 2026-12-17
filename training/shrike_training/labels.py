@@ -12,7 +12,7 @@ evaluation bases are reported side by side (`evaluate`):
     `xss_set_aside` does for xss (`set_aside`);
   - a payload-free request of a scanner (RECON_TOOLS: nikto's and ZAP's probes for files and pages, with no payload
     in them) is class `recon`: detection on it is reported, it is never in a gate (`evaluation_label`);
-  - a request of a tool that sends a payload in every request (PAYLOAD_TOOLS) is never set aside.
+  - a request of an injection tool (PAYLOAD_TOOLS) is never set aside.
 
 `recon` is the one rule that reaches training: split leaves a recon request out of train and validation, as it
 leaves out an attack request with no flagged field (issue #110), so a scanner's request for a random file name is
@@ -188,7 +188,8 @@ STANDARD_HEADERS = frozenset({b"host", b"user-agent", b"accept", b"accept-langua
                               b"connection", b"content-type", b"content-length", b"cache-control", b"pragma",
                               b"referer", b"origin", b"cookie", b"dnt", b"upgrade-insecure-requests", b"te",
                               b"authorization", b"x-requested-with", b"if-modified-since", b"if-none-match", b"range"})
-# Tools that send a payload in every request they make: none of their requests is set aside.
+# Injection tools: almost all of their requests carry a payload. None of their requests is set aside; their few
+# crawl and baseline requests stay attacks, which errs against the model (decision 0016).
 PAYLOAD_TOOLS = frozenset({"sqlmap", "ghauri", "commix"})
 
 # Encodings a payload hides in: elFinder's volume prefix before a base64 path (`l1_Li4vLi4v...`), HTTP Basic
