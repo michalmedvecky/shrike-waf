@@ -2,7 +2,9 @@ name: Packages
 
 # The Debian and Ubuntu package pairs (dev-docs/packaging.md, "CI and
 # releases"): built and install-tested for each release and architecture,
-# and, for a tag vX.Y.Z, signed and put in a draft GitHub release.
+# and, for a tag vX.Y.Z, signed and put in a draft GitHub release. Run by
+# hand on main with prerelease_version set, the same makes an internal draft
+# pre-release (dev-docs/packaging.md, "Internal pre-releases").
 on:
   pull_request:
     # Keep in step with push.paths below.
@@ -14,7 +16,9 @@ on:
       - scripts/fetch-model
       - connectors/nginx/**
       - crates/**
+      - Cargo.toml
       - Cargo.lock
+      - testdata/model-bundle/**
       - rust-toolchain.toml
       - .github/workflows/packages.yml
   push:
@@ -29,12 +33,22 @@ on:
       - scripts/fetch-model
       - connectors/nginx/**
       - crates/**
+      - Cargo.toml
       - Cargo.lock
+      - testdata/model-bundle/**
       - rust-toolchain.toml
       - .github/workflows/packages.yml
   schedule:
     - cron: "41 2 * * *" # nightly: new base images and distribution updates
   workflow_dispatch:
+    inputs:
+      prerelease_version:
+        description: >-
+          Internal draft pre-release, run on main only: X.Y.Z~rcN (the
+          released model of packaging/model.lock) or X.Y.Z~git<letters,
+          digits, dots> (the test fixture model). Empty: build and test only.
+        required: false
+        default: ""
 
 permissions:
   contents: read
@@ -60,23 +74,44 @@ jobs:
     timeout-minutes: 90
     env:
       RELEASE: ${{ matrix.release }}
+      PRERELEASE: ${{ inputs.prerelease_version }}
+    defaults:
+      run:
+        shell: bash # -eo pipefail: the test steps pipe into tee
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       # Cargo's downloads and build, the nginx tarball and configured tree,
-      # in target/docker/ (scripts/package-deb-docker). Written by main only
-      # and never read by a tag: a release builds from nothing cached.
+      # in target/docker/ (scripts/package-deb-docker). Written by main only,
+      # a new entry per run (caches are immutable; the newest one matching a
+      # prefix is restored), and never read by a tag or a pre-release: those
+      # build from nothing cached.
       - name: restore the build cache
-        if: github.ref_type != 'tag'
+        if: github.ref_type != 'tag' && !inputs.prerelease_version
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/docker
-          key: packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}
-          restore-keys: packages-${{ matrix.release }}-${{ matrix.arch }}-
+          key: packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}-
+            packages-${{ matrix.release }}-${{ matrix.arch }}-
       - name: version
         run: |
-          version="$(scripts/package-deb --print-version)"
+          if [ -n "$PRERELEASE" ]; then
+            if [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "::error::an internal pre-release is built from main, not $GITHUB_REF"
+              exit 1
+            fi
+            if ! printf '%s\n' "$PRERELEASE" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+~(rc[0-9]+|git[0-9A-Za-z.]+)'; then
+              echo "::error::prerelease_version '$PRERELEASE' is not X.Y.Z~rcN or X.Y.Z~git<letters, digits, dots>"
+              exit 1
+            fi
+            # Checks X.Y.Z against the workspace version for ~rcN.
+            version="$(scripts/package-deb --print-version --version "$PRERELEASE")"
+          else
+            version="$(scripts/package-deb --print-version)"
+          fi
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
             echo "::error::the tag $GITHUB_REF_NAME gives version $version; a release tag is vX.Y.Z with X.Y.Z the workspace version"
             exit 1
@@ -87,15 +122,16 @@ jobs:
           echo "release $version, capture $capture"
           echo "VERSION=$version" >>"$GITHUB_ENV"
           echo "CAPTURE_VERSION=$capture" >>"$GITHUB_ENV"
-      # A tag ships the released model of packaging/model.lock (fails while
-      # it names none); anything else the test fixture.
+      # A release or ~rc version ships the released model of
+      # packaging/model.lock (fails while it names none); a ~git development
+      # version the test fixture (scripts/package-deb refuses the fixture
+      # for anything else).
       - name: model bundle
         run: |
-          if [ "$GITHUB_REF_TYPE" = tag ]; then
-            model="$(scripts/fetch-model "$RUNNER_TEMP/model")"
-          else
-            model=testdata/model-bundle/valid/tiny.swm
-          fi
+          case "$VERSION" in
+            *~git*) model=testdata/model-bundle/valid/tiny.swm ;;
+            *) model="$(scripts/fetch-model "$RUNNER_TEMP/model")" ;;
+          esac
           echo "MODEL=$model" >>"$GITHUB_ENV"
       - name: build the release pair
         run: scripts/package-deb-docker "$RELEASE" --model "$MODEL" --version "$VERSION" --out "target/deb/$RELEASE/release"
@@ -106,7 +142,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/docker
-          key: packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}
+          key: packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: debs-${{ matrix.release }}-${{ matrix.arch }}
@@ -114,31 +150,44 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       # scripts/test-deb in a systemd container of the release; the runners
-      # are cgroup v2 hosts (--cgroupns=private).
+      # are cgroup v2 hosts (--cgroupns=private). Each test's last line,
+      # "summary: <release> <arch>, shrike <versions>, nginx <version>,
+      # exposure <score>, ...", goes to the job summary, to copy into the
+      # results of dev-docs/packaging.md.
       - name: test the release pair
         run: |
           d="target/deb/$RELEASE"
-          scripts/test-deb-docker "$RELEASE" "$d"/release/shrike_*.deb "$d"/release/shrike-nginx-*.deb
+          scripts/test-deb-docker "$RELEASE" "$d"/release/shrike_*.deb "$d"/release/shrike-nginx-*.deb |
+            tee "$RUNNER_TEMP/test.log"
+          grep '^summary:' "$RUNNER_TEMP/test.log" | sed 's/^summary:/- release pair:/' >>"$GITHUB_STEP_SUMMARY"
       - name: test the capture pair
         run: |
           d="target/deb/$RELEASE"
-          scripts/test-deb-docker "$RELEASE" "$d"/capture/shrike_*.deb "$d"/capture/shrike-nginx-*.deb
+          scripts/test-deb-docker "$RELEASE" "$d"/capture/shrike_*.deb "$d"/capture/shrike-nginx-*.deb |
+            tee "$RUNNER_TEMP/test.log"
+          grep '^summary:' "$RUNNER_TEMP/test.log" | sed 's/^summary:/- capture pair:/' >>"$GITHUB_STEP_SUMMARY"
       - name: test the upgrade from the capture pair to the release pair
         run: |
           d="target/deb/$RELEASE"
           scripts/test-deb-docker "$RELEASE" "$d"/capture/shrike_*.deb "$d"/capture/shrike-nginx-*.deb \
-            "$d"/release/shrike_*.deb "$d"/release/shrike-nginx-*.deb
+            "$d"/release/shrike_*.deb "$d"/release/shrike-nginx-*.deb |
+            tee "$RUNNER_TEMP/test.log"
+          grep '^summary:' "$RUNNER_TEMP/test.log" | sed 's/^summary:/- upgrade, capture to release:/' >>"$GITHUB_STEP_SUMMARY"
 
   # Spec 13.2 and decision 0014: SHA256SUMS over the release packages and
   # the model, signed keylessly with Sigstore (the workflow's GitHub OIDC
   # identity; no key exists to keep), build provenance attestations, and a
-  # draft release: publishing it stays a person's step.
+  # draft release: publishing it stays a person's step. The same for an
+  # internal pre-release (workflow_dispatch with prerelease_version), as a
+  # draft pre-release labelled not for production.
   release:
     name: draft release
-    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    if: (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.prerelease_version
     needs: packages
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    env:
+      PRERELEASE: ${{ inputs.prerelease_version }}
     permissions:
       contents: write # the draft release
       id-token: write # the OIDC token for Sigstore and the attestations
@@ -162,7 +211,11 @@ jobs:
             ls -l dist
             exit 1
           fi
-          scripts/fetch-model dist >/dev/null
+          # The model the packages were built with (the "model bundle" step).
+          case "$PRERELEASE" in
+            *~git*) cp testdata/model-bundle/valid/tiny.swm dist/ ;;
+            *) scripts/fetch-model dist >/dev/null ;;
+          esac
           ls -l dist
       - name: SHA256SUMS
         working-directory: dist
@@ -183,11 +236,33 @@ jobs:
           subject-path: |
             dist/*.deb
             dist/*.swm
+      # A rerun of the job finds its draft and replaces the files in it
+      # (--clobber); a published release is never changed.
       - name: draft GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
-            --title "Shrike ${GITHUB_REF_NAME#v}" \
-            --notes "Draft made by the packages workflow (run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Install and verify: docs/install.md." \
-            dist/*
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ -n "$PRERELEASE" ]; then
+            # Git refuses ~ in a tag; internal-* never matches the v* trigger.
+            tag="internal-${PRERELEASE//\~/-}"
+            case "$PRERELEASE" in
+              *~git*) label="internal, test-fixture model, not for production" ;;
+              *) label="internal pre-release, not for production" ;;
+            esac
+            set -- --prerelease --target "$GITHUB_SHA" --title "Shrike $PRERELEASE ($label)" \
+              --notes "**${label^}.** Draft made by the packages workflow (run $run) from $GITHUB_SHA. Verify as docs/install.md with the identity .github/workflows/packages.yml@refs/heads/main."
+          else
+            tag="$GITHUB_REF_NAME"
+            set -- --verify-tag --title "Shrike ${GITHUB_REF_NAME#v}" \
+              --notes "Draft made by the packages workflow (run $run). Install and verify: docs/install.md."
+          fi
+          if draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" != true ]; then
+              echo "::error::the release $tag is published; it is not changed"
+              exit 1
+            fi
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft "$@" dist/*
+          fi

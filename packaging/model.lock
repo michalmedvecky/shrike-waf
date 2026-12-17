@@ -2,8 +2,9 @@
 # `builtin:general`: a .swm bundle (contract C6) published by team 2 (W13).
 # scripts/fetch-model downloads it and checks its SHA-256;
 # .github/workflows/packages.yml builds every release package with it and
-# attaches it to the GitHub release. Builds of anything but a tag use the
-# test fixture testdata/model-bundle/valid/tiny.swm instead.
+# attaches it to the GitHub release; so does an internal X.Y.Z~rcN
+# pre-release. Development (~git) builds use the test fixture
+# testdata/model-bundle/valid/tiny.swm instead.
 #
 # Empty until W13 publishes the first trained bundle: until then a tag
 # build fails, saying so. To set it: url= an https URL whose last path

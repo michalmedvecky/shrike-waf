@@ -211,9 +211,9 @@ ships the directory.
 
 `.github/workflows/packages.yml` runs on pull requests and pushes to
 `main` that touch the packages (`packaging/`, the package scripts,
-`crates/`, `connectors/nginx/`, `Cargo.lock`, the toolchain, the
-workflow), every night, by hand (`workflow_dispatch`) and for every tag
-`v*`.
+`crates/`, `connectors/nginx/`, `Cargo.toml`, `Cargo.lock`, the toolchain,
+the fixture bundles in `testdata/model-bundle/`, the workflow), every
+night, by hand (`workflow_dispatch`) and for every tag `v*`.
 
 **Matrix.** One job per release (bookworm, trixie, noble) and
 architecture: amd64 on `ubuntu-24.04`, arm64 on `ubuntu-24.04-arm`
@@ -226,13 +226,21 @@ release pair), uploads both as the artifact `debs-<release>-<arch>` (kept
 pair, the capture pair, and the capture pair upgraded to the release pair.
 The runners are cgroup v2 hosts, so the test container gets
 `--cgroupns=private`; if it does not boot, the script prints its console
-and failed units.
+and failed units. Each test ends with one line, `summary: <release>
+<arch>, shrike <versions> (release build: yes|no), nginx <Debian
+version>, exposure <score>, module signature <value> (as nginx's)`, and
+the job copies it into its summary page, so a run's results can be copied
+into the table below without reading the logs.
 
 **Cache.** `target/docker/` (Cargo's downloads and build, the nginx
 tarball and configured tree) is cached per release and architecture, keyed
 by the lock files and the toolchain. Only pushes to `main` (and nightly
-and manual runs on `main`) save it; pull requests restore it; tags neither
-restore nor save it, so a release is built from nothing cached. Docker
+and manual runs on `main`) save it, under a key ending in the run's id
+(a cache entry cannot be overwritten); a run restores the newest entry
+with the same lock files, or else the newest of its release and
+architecture. GitHub evicts the oldest entries past the repository's
+10 GB. Pull requests restore it; tags and internal pre-releases neither
+restore nor save it, so they are built from nothing cached. Docker
 image layers are not cached: the two images build in a few minutes, and
 caching them would need buildx options in the scripts.
 
@@ -255,12 +263,34 @@ matrix job passed:
    bundle (`actions/attest-build-provenance`);
 5. creates the GitHub release `vX.Y.Z` as a **draft** with the packages,
    the bundle, `SHA256SUMS` and `SHA256SUMS.sigstore.json`. Publishing
-   it is a person's step.
+   it is a person's step. If the draft exists (a rerun of the job), the
+   files in it are replaced (`gh release upload --clobber`); a published
+   release is never changed, the job fails instead.
 
 Only the `release` job has `id-token: write` (OIDC for Sigstore and the
 attestations), `attestations: write` and `contents: write`; the workflow
-default is `contents: read`. A pre-release is not a tag (git refuses `~`):
-build it by hand with `--version X.Y.Z~rcN`.
+default is `contents: read`.
+
+**Internal pre-releases (#185).** A pre-release is not a tag (git refuses
+`~`). Run the workflow by hand on `main` (Actions, Packages, Run workflow,
+or `gh workflow run packages.yml --ref main -f
+prerelease_version=0.1.0~rc1`) with `prerelease_version` set:
+
+- `X.Y.Z~rcN`, with `X.Y.Z` the workspace version: built with the
+  released model of `packaging/model.lock` (fails while it names none);
+- `X.Y.Z~git<letters, digits, dots>`: built with the test fixture, the
+  only version the fixture is allowed for.
+
+The matrix builds and tests as for a tag, with that version (no cache),
+then the `release` job signs and attests the same way and makes a
+**draft pre-release** `internal-<version, ~ as ->` at the run's commit
+(`internal-*` never matches the `v*` trigger), titled "internal, test-fixture
+model, not for production" for `~git` and "internal pre-release, not for
+production" for `~rc`. The signing identity is
+`.github/workflows/packages.yml@refs/heads/main`, not a tag's: the
+`cosign verify-blob` of docs/install.md with that identity checks it.
+Publishing such a draft (as a GitHub pre-release) is the product owner's
+call; it is for testers, never linked from `docs/`.
 
 **Signing design** ([decision 0014](decisions/0014-keyless-package-signing.md)).
 The signature is Sigstore keyless: Fulcio certifies the job's GitHub OIDC
@@ -271,6 +301,19 @@ that identity and the issuer `https://token.actions.githubusercontent.com`
 There is no key to keep, rotate, leak or revoke, and no secret in the
 repository or CI; in exchange, trust rests on the protection of `v*` tags
 and of the workflow file, and on Sigstore's public instance.
+
+**CI results (per release × arch).** Filled from the summary lines of
+the pull request's run (`summary:` lines in each job's summary page);
+the module signature is in the same line.
+
+| Release | Arch | nginx | Release pair | Capture pair | Capture to release | Exposure | Run |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| bookworm | amd64 | | | | | | |
+| bookworm | arm64 | | | | | | |
+| trixie | amd64 | | | | | | |
+| trixie | arm64 | | | | | | |
+| noble | amd64 | | | | | | |
+| noble | arm64 | | | | | | |
 
 What only CI checks: the arm64 builds and tests, Debian 12 and 13 (Debian
 mirrors and nginx.org are not reachable from the agents' build host), the

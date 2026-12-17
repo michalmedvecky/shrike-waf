@@ -534,3 +534,10 @@ check_installed
 check_shrikectl
 
 step "all passed"
+# One line to copy into a results table (dev-docs/packaging.md); CI puts it
+# in the job summary.
+versions="$(dpkg-deb -f "$deb" Version)"
+[ -z "$new_deb" ] || versions="$versions -> $(dpkg-deb -f "$new_deb" Version)"
+echo "summary: $(sed -n "s/^VERSION_CODENAME=//p" /etc/os-release) $(dpkg --print-architecture)," \
+    "shrike $versions (release build: $release), nginx $(dpkg-query -W -f '${Version}' nginx)," \
+    "exposure $score, module signature $got (as nginx's)"
