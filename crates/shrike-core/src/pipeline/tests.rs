@@ -853,23 +853,6 @@ async fn skip_engine_by_path_and_method() {
 }
 
 #[tokio::test]
-async fn skip_engine_with_a_field_condition() {
-    let skip_if_q = |name| {
-        exception(
-            &["a"],
-            None,
-            None,
-            Some((LocationKind::Query, name)),
-            ExceptionAction::SkipEngine,
-        )
-    };
-    let (_, calls, _) = with_exceptions(vec![skip_if_q("q")], &tx_at(b"GET", "/")).await;
-    assert_eq!(calls, [0, 1]);
-    let (_, calls, _) = with_exceptions(vec![skip_if_q("other")], &tx_at(b"GET", "/")).await;
-    assert_eq!(calls, [1, 1]);
-}
-
-#[tokio::test]
 async fn exclude_field_hides_fields_from_listed_configs_only() {
     let ex = |path| {
         exception(

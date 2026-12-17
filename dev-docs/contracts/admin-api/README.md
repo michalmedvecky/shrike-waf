@@ -246,6 +246,16 @@ the product owner and the architect.
 22. **Daemon limits**: `deadline_ms` 1 to 1000, `body.max_bytes` at most
     16 MiB, JSON request bodies at most 1 MiB, artifact uploads at most
     256 MiB.
+23. **`skip_engine` takes no field condition (PO; narrows 6.4, issue
+    #57).** 6.4 lets `match` combine `field` with either action. An
+    exception with `action: skip_engine` and `match.field` is rejected with
+    `422 validation-failed` at `match.field`: a client controls which fields
+    it sends, so "skip the engine when field X is present" would let any
+    client switch inspection off by adding X. "This field is noisy" is
+    `exclude_field`; skipping the configs needs a path or method condition.
+    This narrows what `PUT /v1/exceptions` and apply accept; it stays in
+    `/v1` because no release (`v0.1.0`) has shipped, and `info.version` went
+    to 1.1.0.
 
 ### For the product owner and the architect
 
@@ -257,6 +267,7 @@ the product owner and the architect.
   point 1. Team 1 implements the seeding in W6; packaging (C9) installs the
   defaults file.
 - Host check only for a loopback listen address (12.1), point 19.
+- `skip_engine` with a field condition rejected (6.4), point 23.
 - Event additions from C7, point 14: `_base64` twins for `method`, `target`
   and header names (so `method` and `target` are no longer always present),
   the flag `body_withheld`, and the finding evidence fields. Approved by the

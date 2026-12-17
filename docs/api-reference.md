@@ -4,7 +4,7 @@
 
 > This page is generated from the OpenAPI contract [`dev-docs/contracts/admin-api/openapi.yaml`](../dev-docs/contracts/admin-api/openapi.yaml) by `scripts/generate-api-docs`. Do not edit it by hand: change the contract and regenerate.
 
-API version 1.0.0. Local admin API of shriked, also served through the control plane gateway.
+API version 1.1.0. Local admin API of shriked, also served through the control plane gateway.
 
 - Server: `http://127.0.0.1:7480`: The daemon's default listen address (`api.listen` in `shriked.yaml`).
 - Authentication: HTTP `bearer` (The token from `api.token_file` (generated on first start, 256 bits). Not needed when the daemon runs with `api.auth: none`.)
@@ -1187,7 +1187,8 @@ Response example (`200`):
 **Create or replace an exception.**
 
 Replaces the whole resource. An exception without `match.field` must
-use `action: skip_engine`. Unknown keys are rejected with `422`.
+use `action: skip_engine`, and one with `match.field` must use
+`action: exclude_field`. Unknown keys are rejected with `422`.
 Returns `201` when created and `200` when replaced.
 
 Parameters:
@@ -3224,7 +3225,11 @@ Engine-specific settings, validated against the engine's schema.
 A scoped exemption (spec 6.4). `configs` holds EngineConfig names,
 the same names as `Policy.engines[].config` (spec 6.3 calls the
 field `engines`; renamed because `engine` means a kind). An
-exception without `match.field` must use `action: skip_engine`.
+exception without `match.field` must use `action: skip_engine`, and
+one with `match.field` must use `action: exclude_field`: a field
+condition on `skip_engine` would let any client skip inspection by
+sending the field, so it is rejected with `422` at `match.field`
+(use `exclude_field`, or a path or method condition).
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3238,7 +3243,7 @@ exception without `match.field` must use `action: skip_engine`.
 | `reason` | string | no | Why the exception exists, for people. At most 1024 bytes of UTF-8.<br>Default `""`; max length 1024. |
 | `source_event` | [Ulid](#schema-ulid) | no | The event the exception was derived from, if any. |
 
-Further validation rules (`if`, `then`) are stated in the description above and defined in the contract.
+Further validation rules (`not`, `if`, `then`) are stated in the description above and defined in the contract.
 
 <a id="schema-exceptionmatch"></a>
 
