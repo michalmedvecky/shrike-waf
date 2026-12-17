@@ -285,8 +285,10 @@ the product owner and the architect.
     (or change it to `exclude_field`) before upgrading; otherwise the start
     leaves it out and activates the rest as a new revision with cause
     `start_repair` (1.4.0, issue #170; this applies to any resource that a
-    later rule makes invalid). The revision before keeps the exception, to
-    fix and write again; `shriked --check` lists it before the restart.
+    later rule makes invalid, or whose engine cannot be built at start),
+    whose `source_revision` is the revision repaired. That revision keeps
+    the exception, to fix and write again; `shriked --check` lists it
+    before the restart.
 24. **Event filters, field grouping and client counts (issue #176,
     1.3.0, additive).** For the `set-mode block` preflight of
     `dev-docs/ux/shrikectl.md` section 9: `flag` and `config` filters on

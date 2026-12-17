@@ -2563,20 +2563,20 @@ pub mod types {
     #[doc = "A revision with the full snapshot of its active resources."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Revision {
-        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate, and those that depend on them, were left out; the\nprevious revision keeps them).\n"]
+        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
         pub cause: RevisionCause,
         #[doc = "What changed against the previous revision."]
         pub changes: ::std::vec::Vec<Change>,
         #[doc = "Every resource active in this revision, of both origins, ordered by kind then name."]
         pub resources: ::std::vec::Vec<Resource>,
         pub revision: RevisionNumber,
-        #[doc = "For `rollback`, the revision that was rolled back to; otherwise `null`."]
+        #[doc = "For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub source_revision: ::std::option::Option<RevisionNumber>,
         #[doc = "When the revision was activated."]
         pub time: Timestamp,
     }
-    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate, and those that depend on them, were left out; the\nprevious revision keeps them).\n"]
+    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
     #[derive(
         :: serde :: Deserialize,
         :: serde :: Serialize,
@@ -2687,18 +2687,18 @@ pub mod types {
     #[doc = "A revision without its snapshot."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct RevisionSummary {
-        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate, and those that depend on them, were left out; the\nprevious revision keeps them).\n"]
+        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
         pub cause: RevisionSummaryCause,
         #[doc = "What changed against the previous revision."]
         pub changes: ::std::vec::Vec<Change>,
         pub revision: RevisionNumber,
-        #[doc = "For `rollback`, the revision that was rolled back to; otherwise `null`."]
+        #[doc = "For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`."]
         #[serde(deserialize_with = "::std::option::Option::deserialize")]
         pub source_revision: ::std::option::Option<RevisionNumber>,
         #[doc = "When the revision was activated."]
         pub time: Timestamp,
     }
-    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate, and those that depend on them, were left out; the\nprevious revision keeps them).\n"]
+    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
     #[derive(
         :: serde :: Deserialize,
         :: serde :: Serialize,

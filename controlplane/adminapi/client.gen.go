@@ -1728,8 +1728,8 @@ type Revision struct {
 	// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
 	// `label` (exceptions created by labelling) or `start_repair`
 	// (at start, the resources of the last revision that no longer
-	// validate, and those that depend on them, were left out; the
-	// previous revision keeps them).
+	// validate or whose engine could not be built, and those that
+	// depend on them, were left out; `source_revision` keeps them).
 	Cause RevisionCause `json:"cause"`
 
 	// Changes What changed against the previous revision.
@@ -1743,7 +1743,7 @@ type Revision struct {
 	// Examples: 7
 	Revision RevisionNumber `json:"revision"`
 
-	// SourceRevision For `rollback`, the revision that was rolled back to; otherwise `null`.
+	// SourceRevision For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`.
 	SourceRevision *RevisionNumber `json:"source_revision"`
 
 	// Time When the revision was activated.
@@ -1757,8 +1757,8 @@ type Revision struct {
 // `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
 // `label` (exceptions created by labelling) or `start_repair`
 // (at start, the resources of the last revision that no longer
-// validate, and those that depend on them, were left out; the
-// previous revision keeps them).
+// validate or whose engine could not be built, and those that
+// depend on them, were left out; `source_revision` keeps them).
 type RevisionCause string
 
 // RevisionList A page of revisions, without snapshots.
@@ -1783,8 +1783,8 @@ type RevisionSummary struct {
 	// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
 	// `label` (exceptions created by labelling) or `start_repair`
 	// (at start, the resources of the last revision that no longer
-	// validate, and those that depend on them, were left out; the
-	// previous revision keeps them).
+	// validate or whose engine could not be built, and those that
+	// depend on them, were left out; `source_revision` keeps them).
 	Cause RevisionSummaryCause `json:"cause"`
 
 	// Changes What changed against the previous revision.
@@ -1795,7 +1795,7 @@ type RevisionSummary struct {
 	// Examples: 7
 	Revision RevisionNumber `json:"revision"`
 
-	// SourceRevision For `rollback`, the revision that was rolled back to; otherwise `null`.
+	// SourceRevision For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`.
 	SourceRevision *RevisionNumber `json:"source_revision"`
 
 	// Time When the revision was activated.
@@ -1809,8 +1809,8 @@ type RevisionSummary struct {
 // `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
 // `label` (exceptions created by labelling) or `start_repair`
 // (at start, the resources of the last revision that no longer
-// validate, and those that depend on them, were left out; the
-// previous revision keeps them).
+// validate or whose engine could not be built, and those that
+// depend on them, were left out; `source_revision` keeps them).
 type RevisionSummaryCause string
 
 // Score A score from 0 to 1; higher means more likely an attack.

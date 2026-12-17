@@ -1163,11 +1163,11 @@ fn open_with(env: &Env, registry: Registry) -> ConfigManager {
     ConfigManager::open(&env.state, &env.files, registry, resource::defaults()).unwrap()
 }
 
-/// #170: what a start left out stays in the revision before, so a rollback
-/// brings it back once it is valid again (here: once the engine kind is
-/// back in the build). Restarts in between change nothing.
+/// #170: what a start left out stays in the revision it repaired, and the
+/// next start works from that revision: once the engine kind is back in
+/// the build, all of it is back. Restarts in between change nothing.
 #[test]
-fn what_a_start_left_out_comes_back_with_a_rollback() {
+fn what_a_start_left_out_comes_back_once_it_builds() {
     let env = Env::new();
     let with_extra = || {
         let mut r = registry(&env.builds);
@@ -1196,15 +1196,23 @@ fn what_a_start_left_out_comes_back_with_a_rollback() {
     for _ in 0..2 {
         let m = env.open();
         assert_eq!(m.revision(), 3);
-        assert_eq!(m.get_revision(3).unwrap().cause, Cause::StartRepair);
+        let rev = m.get_revision(3).unwrap();
+        assert_eq!(rev.cause, Cause::StartRepair);
+        assert_eq!(rev.source_revision, Some(2));
         assert!(m.get(Kind::Site, "shop").is_none());
         assert!(m.get(Kind::Site, "blog").is_some());
+        drop(m);
+        // Nothing changes at the next start: a warning, not an error.
+        assert_eq!(check(&env, registry(&env.builds)), Ok(4));
     }
+    assert_eq!(check(&env, with_extra()), Ok(7));
     let m = open_with(&env, with_extra());
-    assert_eq!(m.revision(), 3);
-    let r = m.rollback(2, false).unwrap();
+    assert_eq!(m.revision(), 4);
+    let rev = m.get_revision(4).unwrap();
+    assert_eq!(rev.cause, Cause::Start);
+    assert_eq!(rev.source_revision, None);
     assert_eq!(
-        names(&r.changes),
+        names(&rev.changes),
         [
             "Created EngineConfig e",
             "Created Policy p",
@@ -1212,6 +1220,184 @@ fn what_a_start_left_out_comes_back_with_a_rollback() {
         ]
     );
     assert!(m.get(Kind::Site, "shop").is_some());
+    assert_eq!(m.sites(), 3);
+}
+
+/// An engine kind whose build fails while `down` is set, as when a model
+/// file is missing for a while.
+struct Flaky(Arc<std::sync::atomic::AtomicBool>);
+
+impl EngineFactory for Flaky {
+    fn kind(&self) -> &'static str {
+        "flaky"
+    }
+    fn version(&self) -> &'static str {
+        "0"
+    }
+    fn config_schema(&self) -> Value {
+        json!({})
+    }
+    fn build(&self, _: &Value, deps: &EngineDeps) -> Result<Arc<dyn Engine>, ConfigError> {
+        if self.0.load(Ordering::Relaxed) {
+            return Err(ConfigError::single("/model", "cannot read the model"));
+        }
+        engine_noop::NoopFactory.build(&json!({}), deps)
+    }
+}
+
+/// A Flaky EngineConfig `f` used by Policy `p` and Site `shop`, next to
+/// Site `blog`, written while the engine builds; then the engine goes
+/// down and the daemon restarts. Returns the switch.
+fn flaky_setup(env: &Env) -> (Arc<std::sync::atomic::AtomicBool>, impl Fn() -> Registry) {
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reg = {
+        let (down, builds) = (Arc::clone(&down), Arc::clone(&env.builds));
+        move || {
+            let mut r = registry(&builds);
+            r.register(Arc::new(Flaky(Arc::clone(&down)))).unwrap();
+            r
+        }
+    };
+    let m = open_with(env, reg());
+    m.apply(
+        vec![
+            res(json!({"kind": "EngineConfig", "name": "f", "engine": "flaky", "spec": {}})),
+            res(json!({"kind": "Policy", "name": "p", "engines": [{"config": "f", "mode": "block"}]})),
+            res(json!({"kind": "Site", "name": "shop", "policy": "p"})),
+            res(json!({"kind": "Site", "name": "blog", "policy": "default"})),
+        ],
+        Cause::Apply,
+        false,
+    )
+    .unwrap();
+    drop(m);
+    down.store(true, Ordering::Relaxed);
+    (down, reg)
+}
+
+/// #170: an engine that cannot be built at start is left out with what
+/// uses it, as possibly transient; the next start with the engine back
+/// restores all of it.
+#[test]
+fn an_engine_that_cannot_be_built_at_start_comes_back_at_the_next_start() {
+    let env = Env::new();
+    let (down, reg) = flaky_setup(&env);
+    let m = open_with(&env, reg());
+    assert_eq!(m.revision(), 3);
+    let rev = m.get_revision(3).unwrap();
+    assert_eq!(
+        (rev.cause, rev.source_revision),
+        (Cause::StartRepair, Some(2))
+    );
+    assert_eq!(
+        names(&rev.changes),
+        [
+            "Deleted EngineConfig f",
+            "Deleted Policy p",
+            "Deleted Site shop"
+        ]
+    );
+    drop(m);
+    // The build error is classified as possibly transient.
+    {
+        let m = open_with(&env, reg());
+        let inner = m.lock();
+        let base = snapshot_set(inner.revisions.get(2).unwrap()).unwrap();
+        let (_, _, dropped) = m.repair(base, &HashMap::new()).unwrap();
+        assert!(matches!(dropped[0].reason, Reason::Unbuilt(_)));
+        assert!(matches!(dropped[1].reason, Reason::Needs(_)));
+    }
+    down.store(false, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    assert_eq!(m.revision(), 4);
+    let rev = m.get_revision(4).unwrap();
+    assert_eq!((rev.cause, rev.source_revision), (Cause::Start, None));
+    assert_eq!(
+        names(&rev.changes),
+        [
+            "Created EngineConfig f",
+            "Created Policy p",
+            "Created Site shop"
+        ]
+    );
+    assert_eq!(m.sites(), 3);
+}
+
+/// #170: the same through a reload: while the engine is down a reload
+/// goes on as usual; once it is back, a reload restores all of it.
+#[test]
+fn an_engine_that_cannot_be_built_at_start_comes_back_with_a_reload() {
+    let env = Env::new();
+    let (down, reg) = flaky_setup(&env);
+    let m = open_with(&env, reg());
+    assert_eq!(m.revision(), 3);
+    let r = m.reload(false).unwrap();
+    assert_eq!((r.revision, r.changes.len()), (3, 0));
+    down.store(false, Ordering::Relaxed);
+    let r = m.reload(true).unwrap();
+    assert_eq!((r.revision, r.changes.len()), (3, 3));
+    let r = m.reload(false).unwrap();
+    assert_eq!(r.revision, 4);
+    let rev = m.get_revision(4).unwrap();
+    assert_eq!((rev.cause, rev.source_revision), (Cause::Reload, None));
+    assert_eq!(
+        names(&rev.changes),
+        [
+            "Created EngineConfig f",
+            "Created Policy p",
+            "Created Site shop"
+        ]
+    );
+    assert_eq!(m.sites(), 3);
+    // Once the newest revision is no start repair, a reload is as usual.
+    assert_eq!(m.reload(false).unwrap().revision, 4);
+}
+
+/// #170: with a transient and a lasting failure, the next start brings
+/// back what builds again and keeps leaving out the rest, still against
+/// the revision first repaired.
+#[test]
+fn a_start_brings_back_what_builds_again() {
+    let env = Env::new();
+    let (down, reg) = flaky_setup(&env);
+    // Write an exception while the engine builds, then tighten its rule.
+    down.store(false, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    m.put(
+        res(json!({"kind": "Exception", "name": "y", "site": "blog", "configs": ["ml-default"],
+                   "match": {"path": {"kind": "prefix", "value": "/api/"}}, "action": "skip_engine"})),
+        false,
+    )
+    .unwrap();
+    let n = m.revision();
+    drop(m);
+    edit_revision(&env, n, |r| {
+        if r["name"] == "y" {
+            r["match"]["field"] = json!({"kind": "query", "name": "debug"});
+        }
+    });
+    down.store(true, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    assert_eq!(m.revision(), n + 1);
+    assert_eq!(m.get_revision(n + 1).unwrap().changes.len(), 4);
+    drop(m);
+    down.store(false, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    assert_eq!(m.revision(), n + 2);
+    let rev = m.get_revision(n + 2).unwrap();
+    assert_eq!(
+        (rev.cause, rev.source_revision),
+        (Cause::StartRepair, Some(n))
+    );
+    assert_eq!(
+        names(&rev.changes),
+        [
+            "Created EngineConfig f",
+            "Created Policy p",
+            "Created Site shop"
+        ]
+    );
+    assert!(m.get(Kind::Exception, "y").is_none());
 }
 
 /// #170: a file resource that depends on an API resource left out is left
@@ -1266,4 +1452,142 @@ fn file_resources_that_depend_on_what_a_start_left_out() {
     assert_eq!(m.get_revision(7).unwrap().cause, Cause::StartRepair);
     assert!(m.get(Kind::Site, "shop").is_none());
     assert!(m.get(Kind::Site, "default").is_some());
+}
+
+/// #170: what a start leaves out is found in the revision, not in the
+/// files on disk: an API resource whose file dependency is gone from disk
+/// is not left out; the revision is repaired as it is instead.
+#[test]
+fn a_file_gone_from_disk_never_makes_a_start_leave_out_an_api_resource() {
+    let env = Env::new();
+    let m = env.open();
+    env.write(
+        "fp.yaml",
+        "kind: Policy\nname: fp\nengines:\n  - config: ml-default\n    mode: block\n",
+    );
+    m.reload(false).unwrap();
+    m.apply(
+        vec![
+            res(json!({"kind": "Policy", "name": "strict", "engines": [{"config": "ml-default", "mode": "block"}],
+                       "block": {"status": 403}})),
+            res(json!({"kind": "Site", "name": "shop", "policy": "strict"})),
+            res(json!({"kind": "Site", "name": "shop2", "policy": "fp"})),
+        ],
+        Cause::Apply,
+        false,
+    )
+    .unwrap();
+    let n = m.revision();
+    drop(m);
+    edit_revision(&env, n, |r| {
+        if r["name"] == "strict" {
+            r["block"]["status"] = json!(200);
+        }
+    });
+    std::fs::remove_file(env.files.join("fp.yaml")).unwrap();
+    // `--check` repairs the revision as it is too.
+    let errors = check(&env, registry(&env.builds)).unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:#?}");
+    assert_eq!(
+        errors[1],
+        "Site \"shop\": depends on Policy \"strict\", which is left out"
+    );
+    let m = env.open();
+    assert_eq!(m.revision(), n + 1);
+    let rev = m.get_revision(n + 1).unwrap();
+    assert_eq!(
+        (rev.cause, rev.source_revision),
+        (Cause::StartRepair, Some(n))
+    );
+    assert_eq!(
+        names(&rev.changes),
+        ["Deleted Policy strict", "Deleted Site shop"]
+    );
+    assert!(m.get(Kind::Site, "shop2").is_some());
+    assert!(m.get(Kind::Policy, "fp").is_some());
+}
+
+/// #170: a file resource left out takes the API resource it shadowed with
+/// it; that one is reported as left out too, and the revision repaired
+/// keeps it.
+#[test]
+fn a_start_reports_the_api_resource_a_file_resource_left_out_shadowed() {
+    let env = Env::new();
+    let m = env.open();
+    m.apply(
+        vec![
+            res(json!({"kind": "Policy", "name": "strict", "engines": [{"config": "ml-default", "mode": "block"}],
+                       "block": {"status": 403}})),
+            res(json!({"kind": "Site", "name": "shop", "policy": "default"})),
+        ],
+        Cause::Apply,
+        false,
+    )
+    .unwrap();
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: strict\n");
+    m.reload(false).unwrap();
+    let n = m.revision();
+    drop(m);
+    edit_revision(&env, n, |r| {
+        if r["name"] == "strict" {
+            r["block"]["status"] = json!(200);
+        }
+    });
+    let m = env.open();
+    {
+        let inner = m.lock();
+        let rec = inner.revisions.get(n).unwrap();
+        let snapshot = snapshot_set(rec).unwrap();
+        let api = api_resources(&snapshot);
+        let files = read_files(&env.files).unwrap();
+        let ((_, _, dropped), from_files) = m
+            .repair_start(snapshot, &api, Some(files), &HashMap::new())
+            .unwrap();
+        assert!(from_files);
+        let got: Vec<String> = dropped.iter().flat_map(Dropped::lines).collect();
+        assert_eq!(
+            got[1..],
+            [
+                "Site \"shop\": depends on Policy \"strict\", which is left out",
+                "Site \"shop\" (API): the file resource that shadows it is left out",
+            ]
+        );
+    }
+    assert_eq!(m.revision(), n + 1);
+    assert!(m.get(Kind::Site, "shop").is_none());
+    assert!(rev_file(&env, n + 1)["internal"]["shadowed"].is_null());
+    assert_eq!(rev_file(&env, n)["internal"]["shadowed"][0]["name"], "shop");
+}
+
+/// #170: when neither the files on disk nor the revision as it is can be
+/// repaired (here an invalid file resource in both), nothing is active
+/// and every request is allowed (fail open).
+#[test]
+fn a_start_that_cannot_repair_fails_open() {
+    let env = Env::new();
+    let m = env.open();
+    m.put(
+        res(json!({"kind": "Policy", "name": "strict", "engines": [{"config": "ml-default", "mode": "block"}],
+                   "block": {"status": 403}})),
+        false,
+    )
+    .unwrap();
+    env.write(
+        "fp.yaml",
+        "kind: Policy\nname: fp\nengines:\n  - config: ml-default\n    mode: block\nblock:\n  status: 403\n",
+    );
+    m.reload(false).unwrap();
+    let n = m.revision();
+    drop(m);
+    edit_revision(&env, n, |r| {
+        if r["kind"] == "Policy" && r["name"] != "default" {
+            r["block"]["status"] = json!(200);
+        }
+    });
+    env.write("fp.yaml", "kind: Policy\nname: fp\nengines: [\n");
+    let m = env.open();
+    assert_eq!(m.revision(), 0);
+    assert_eq!(m.sites(), 0);
+    assert_eq!(m.active().load().revision(), 0);
+    assert_eq!(m.revisions().len(), n as usize);
 }
