@@ -56,9 +56,9 @@ impl ParseError {
             .into_iter()
             .flat_map(|p| p.iter())
             .filter_map(|s| match s {
-                serde_path_to_error::Segment::Map { key } => Some(Seg::Key(key.clone())),
+                serde_path_to_error::Segment::Map { key } => Some(Seg::Key(cut_key(key))),
                 serde_path_to_error::Segment::Seq { index } => Some(Seg::Index(*index)),
-                serde_path_to_error::Segment::Enum { variant } => Some(Seg::Key(variant.clone())),
+                serde_path_to_error::Segment::Enum { variant } => Some(Seg::Key(cut_key(variant))),
                 serde_path_to_error::Segment::Unknown => None,
             })
             .collect();
@@ -67,16 +67,16 @@ impl ParseError {
             let end = rest.find('`').unwrap_or(rest.len());
             // serde_path_to_error records the unknown key as the last step;
             // add it if a parser did not.
-            let key = &rest[..end];
-            if segs.last() != Some(&Seg::Key(key.to_owned())) {
-                segs.push(Seg::Key(key.to_owned()));
+            let key = Seg::Key(cut_key(&rest[..end]));
+            if segs.last() != Some(&key) {
+                segs.push(key);
             }
             Problem::UnknownKey {
                 known: backquoted(&rest[end..]),
             }
         } else if let Some(rest) = raw.strip_prefix("missing field `") {
             let end = rest.find('`').unwrap_or(rest.len());
-            segs.push(Seg::Key(rest[..end].to_owned()));
+            segs.push(Seg::Key(cut_key(&rest[..end])));
             Problem::Text("missing key".into())
         } else {
             Problem::Text(describe(raw, value.as_deref()))
@@ -303,11 +303,24 @@ fn backquoted(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// A key as a message shows it: cut at [`MAX_VALUE_CHARS`] characters, so
+/// that a pasted blob in key position does not flood the log.
+fn cut_key(key: &str) -> String {
+    match key.char_indices().nth(MAX_VALUE_CHARS) {
+        Some((i, _)) => format!("{}...", &key[..i]),
+        None => key.to_owned(),
+    }
+}
+
 /// The known name nearest to `key`, if it is a likely typo (edit distance
-/// at most 2, and less than the key's length).
+/// at most 2, and less than the key's length). Names whose length differs
+/// by more than 2 cannot be that close and are skipped before the
+/// quadratic distance.
 fn closest<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
+    let len = key.chars().count();
     known
         .iter()
+        .filter(|k| k.chars().count().abs_diff(len) <= 2)
         .map(|k| (edit_distance(key, k), *k))
         .filter(|(d, _)| *d <= 2 && *d < key.chars().count())
         .min_by_key(|(d, _)| *d)
@@ -465,6 +478,17 @@ mod tests {
         let shown = show_value(&long, true);
         assert_eq!(shown, format!("\"{}...\"", "x".repeat(64)));
         assert_eq!(show_value("12", false), "12");
+        let long_key = "k".repeat(10_000);
+        let e = from_json::<Doc>(json!({"name": "a", long_key.clone(): 1})).unwrap_err();
+        assert_eq!(e.pointer(), format!("/{}...", "k".repeat(64)));
+        assert!(e.problem(false).starts_with("unknown key (known keys: "));
+    }
+
+    #[test]
+    fn suggestions_are_near_in_length() {
+        assert_eq!(closest("listn", &["listen", "lis"]), Some("listen"));
+        assert_eq!(closest("ab", &["abcde"]), None);
+        assert_eq!(closest(&"x".repeat(10_000), &["x"]), None);
     }
 
     #[test]
