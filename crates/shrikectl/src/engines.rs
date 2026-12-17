@@ -47,6 +47,5 @@ pub fn list(
         }
         text
     };
-    crate::emit(out, mode, &page.raw, &ENGINE_LIST, human);
-    Ok(())
+    crate::emit(out, mode, &page.raw, &ENGINE_LIST, human)
 }

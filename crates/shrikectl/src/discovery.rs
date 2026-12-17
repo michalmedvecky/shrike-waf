@@ -132,7 +132,7 @@ pub fn resolve(
         if flags.redacted {
             None
         } else {
-            env(name).filter(|v| !v.is_empty())
+            env(name).filter(|v| !v.trim().is_empty())
         }
     };
     let mut loaded: Option<ApiConfig> = None;
@@ -336,6 +336,8 @@ mod tests {
         let mut c = Case::new();
         c.env.insert("SHRIKE_ENDPOINT", "");
         c.env.insert("SHRIKE_TOKEN", "");
+        assert_eq!(c.target(), Case::new().target());
+        c.env.insert("SHRIKE_TOKEN", " \n");
         assert_eq!(c.target(), Case::new().target());
     }
 

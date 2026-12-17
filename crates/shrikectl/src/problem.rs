@@ -105,6 +105,15 @@ impl Failure {
     /// Maps an error of the API client to the message table of section 5.
     pub fn from_api(e: Error, target: &Target) -> Self {
         match e {
+            Error::Transport(_) if target.endpoint.starts_with("https://") => Self::client(
+                ClientProblem::ClientError,
+                format!(
+                    "cannot reach shriked at {}: shrikectl does not support https yet; \
+                     api.tls is set in {} (or the endpoint was given as https)",
+                    target.endpoint,
+                    crate::discovery::CONFIG_PATH
+                ),
+            ),
             Error::Transport(reason) => Self::client(
                 ClientProblem::DaemonUnreachable,
                 format!(
@@ -289,6 +298,19 @@ mod tests {
         );
         assert_eq!(f.problem["type"], "urn:shrike:problem:daemon-unreachable");
         assert_eq!(f.problem["detail"], f.message.as_str());
+    }
+
+    #[test]
+    fn https_says_it_is_not_supported_yet() {
+        let mut t = target();
+        t.endpoint = "https://127.0.0.1:7480".into();
+        let f = Failure::from_api(Error::Transport("tls: unsupported".into()), &t);
+        assert!(
+            f.message.contains("does not support https yet"),
+            "{}",
+            f.message
+        );
+        assert!(!f.message.contains("is it running"));
     }
 
     #[test]

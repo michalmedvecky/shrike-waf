@@ -63,10 +63,89 @@ pub fn document(value: &Value, rule: &Rule) -> Value {
     Value::Object(out)
 }
 
+/// What `--output redacted` shows of a daemon's problem details: the
+/// type, status and the structure of `errors`, never a text the daemon
+/// wrote. `detail` and `errors[].message` can quote what was being
+/// validated, and that can be request data (a path or field name of an
+/// exception derived from an event, rolled back or reloaded), so both
+/// become `{detail}`/`{message}`; `file` (a resource file path) becomes
+/// `{path}`. The human message and `--output json` keep them.
+pub static PROBLEM: Rule = Rule::Object(&[
+    ("type", Rule::Scalar),
+    ("title", Rule::Scalar),
+    ("status", Rule::Scalar),
+    ("detail", Rule::Placeholder("{detail}")),
+    (
+        "errors",
+        Rule::Array(&Rule::Object(&[
+            ("kind", Rule::Scalar),
+            ("name", Rule::Scalar),
+            ("path", Rule::Scalar),
+            ("message", Rule::Placeholder("{message}")),
+            ("file", Rule::Placeholder("{path}")),
+            ("line", Rule::Scalar),
+        ])),
+    ),
+    ("file", Rule::Placeholder("{path}")),
+    (
+        "referrers",
+        Rule::Array(&Rule::Object(&[
+            ("kind", Rule::Scalar),
+            ("name", Rule::Scalar),
+        ])),
+    ),
+    ("revisions", Rule::Array(&Rule::Scalar)),
+]);
+
+/// A problem object as `--output redacted` prints it on stderr. Problems
+/// from the daemon (they carry `status`), `invalid-file` (its detail
+/// quotes the file) and `unexpected-response` (its detail carries the
+/// decoder's error, which can quote the response) go through [`PROBLEM`];
+/// the other client-side problems are built by `shrikectl` from its own
+/// text and the command line, and are kept.
+pub fn problem(value: &Value) -> Value {
+    let from_daemon = value.get("status").is_some();
+    let quotes_input = matches!(
+        value.get("type").and_then(Value::as_str),
+        Some("urn:shrike:problem:invalid-file" | "urn:shrike:problem:unexpected-response")
+    );
+    if from_daemon || quotes_input {
+        document(value, &PROBLEM)
+    } else {
+        value.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn daemon_problems_lose_their_texts_and_file_paths() {
+        let p = json!({
+            "type": "urn:shrike:problem:validation-failed", "title": "T", "status": 422,
+            "detail": "CANARY-1", "file": "/etc/CANARY-2",
+            "errors": [{"kind": "Exception", "name": "x", "path": "/match/path/value",
+                        "message": "CANARY-3", "file": "/etc/CANARY-4", "line": 3},
+                       {"path": "/b", "message": "CANARY-6"}],
+            "extra": "CANARY-5"
+        });
+        let r = problem(&p);
+        assert!(!r.to_string().contains("CANARY"), "{r}");
+        assert_eq!(r["type"], "urn:shrike:problem:validation-failed");
+        assert_eq!(r["status"], 422);
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(2));
+        assert_eq!(r["errors"][0]["path"], "/match/path/value");
+        assert_eq!(r["errors"][0]["line"], 3);
+        assert_eq!(r["errors"][1]["message"], "{message}");
+        assert_eq!(r["detail"], "{detail}");
+        let usage = json!({"type": "urn:shrike:problem:usage-error", "title": "T", "detail": "d"});
+        assert_eq!(problem(&usage), usage);
+        let decode = json!({"type": "urn:shrike:problem:unexpected-response", "title": "T",
+                            "detail": "invalid value: string \"CANARY\""});
+        assert!(!problem(&decode).to_string().contains("CANARY"));
+    }
 
     static RULE: Rule = Rule::Object(&[
         ("id", Rule::Scalar),

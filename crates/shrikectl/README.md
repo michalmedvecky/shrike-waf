@@ -34,8 +34,12 @@ has a test that seeds canary strings into the fields it must drop.
 
 In `--output human` an error is one `error: ` line on stderr. In `json` and
 `redacted`, stderr carries the problem details object: the daemon's
-unchanged, or one of these client-side types, which have no `status`
-because no HTTP response exists:
+(unchanged in `json`; in `redacted` through `redact::PROBLEM`, which keeps
+`type`, `title`, `status` and the structure of `errors` but replaces
+`detail`, `errors[].message` and `file` with placeholders), or one of these
+client-side types, which have no `status` because no HTTP response exists
+(`unexpected-response` is redacted the same way, since its detail can quote
+the response):
 
 | `urn:shrike:problem:` | When |
 | --- | --- |
@@ -44,8 +48,8 @@ because no HTTP response exists:
 | `config-unreadable` | `shriked.yaml` exists but cannot be read or parsed (exit 1) |
 | `usage-error` | bad command line (exit 2) |
 | `not-ready` | `status`: the daemon answers, but an engine is not `ready` (exit 1) |
-| `unexpected-response` | a success body the contract does not describe (exit 1) |
-| `client-error` | the request could not be built (exit 1) |
+| `unexpected-response` | a success body the contract does not describe, or in `redacted` one that is not JSON (exit 1) |
+| `client-error` | the request could not be built, or the endpoint is https (`api.tls`), which is not supported yet (exit 1) |
 
 ## Tests
 

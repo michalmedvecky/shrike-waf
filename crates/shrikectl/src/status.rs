@@ -47,7 +47,7 @@ pub fn run(api: &Api, mode: Output, out: &mut dyn Write) -> Result<(), Failure> 
     let status = api.call(|c| c.get_status())?;
     let health = api.call(|c| c.get_health()).err();
     let human = || render(&status.value, now_unix());
-    crate::emit(out, mode, &status.raw, &STATUS, human);
+    crate::emit(out, mode, &status.raw, &STATUS, human)?;
     if let Some(f) = health {
         return Err(f);
     }

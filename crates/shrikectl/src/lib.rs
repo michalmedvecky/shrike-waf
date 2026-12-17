@@ -108,20 +108,22 @@ fn execute(cli: &cli::Cli, host: &Host, mode: Output, out: &mut dyn Write) -> Re
 fn report(failure: &Failure, mode: Output, err: &mut dyn Write) -> i32 {
     let _ = match mode {
         Output::Human => writeln!(err, "error: {}", failure.message),
-        Output::Json | Output::Redacted => writeln!(err, "{}", failure.problem),
+        Output::Json => writeln!(err, "{}", failure.problem),
+        Output::Redacted => writeln!(err, "{}", redact::problem(&failure.problem)),
     };
     failure.exit
 }
 
 /// Prints a response: the human view, the raw JSON unchanged, or the JSON
-/// redacted by `rule`.
+/// redacted by `rule`. In redacted mode a body that is not JSON is an
+/// `unexpected-response` failure, never an empty redacted document.
 fn emit(
     out: &mut dyn Write,
     mode: Output,
     raw: &[u8],
     rule: &redact::Rule,
     human: impl FnOnce() -> String,
-) {
+) -> Result<(), Failure> {
     let written = match mode {
         Output::Human => out.write_all(human().as_bytes()),
         Output::Json => out.write_all(raw).and_then(|()| {
@@ -132,11 +134,43 @@ fn emit(
             }
         }),
         Output::Redacted => {
-            // The body decoded as the contract says, so it is JSON.
-            let value = serde_json::from_slice(raw).unwrap_or(serde_json::Value::Null);
+            let value: serde_json::Value = serde_json::from_slice(raw).map_err(|_| {
+                Failure::client(
+                    problem::ClientProblem::UnexpectedResponse,
+                    "shriked answered with a body that is not JSON; are shrikectl and shriked \
+                     the same version?"
+                        .into(),
+                )
+            })?;
             writeln!(out, "{}", redact::document(&value, rule))
         }
     };
     // A closed stdout (`shrikectl status | head -0`) is not worth a message.
     let _ = written;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    static ANY: redact::Rule = redact::Rule::Object(&[("a", redact::Rule::Scalar)]);
+
+    #[test]
+    fn redacted_output_of_a_body_that_is_not_json_is_an_error() {
+        let mut out = Vec::new();
+        let f = emit(
+            &mut out,
+            Output::Redacted,
+            b"<html>CANARY",
+            &ANY,
+            String::new,
+        )
+        .expect_err("not JSON");
+        assert_eq!(f.exit, EXIT_ERROR);
+        assert_eq!(f.problem["type"], "urn:shrike:problem:unexpected-response");
+        assert!(out.is_empty());
+        emit(&mut out, Output::Redacted, br#"{"a":1}"#, &ANY, String::new).expect("JSON");
+        assert_eq!(out, b"{\"a\":1,\"redacted\":true}\n");
+    }
 }
