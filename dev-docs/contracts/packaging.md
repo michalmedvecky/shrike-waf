@@ -42,6 +42,8 @@ need `Conflicts:` with each other or per-version file names.
 | `/etc/shrike/api-token` | shrike:shrike, 0600 | created by postinst, kept on upgrade, removed on purge |
 | `/var/lib/shrike/` | shrike:shrike, 0700 | state: revisions, event store; removed on purge |
 | `/run/shrike/` | shrike:shrike, 0750 | systemd `RuntimeDirectory`; socket `shriked.sock` 0660 |
+| `/usr/share/shrike/` | root, 0755 | release build |
+| `/usr/share/shrike/artifacts/` | root, 0755 | release build |
 | `/usr/share/shrike/artifacts/general` | root, 0644 | release build; the model `builtin:general` |
 | `/usr/share/shrike/builtin-artifacts.sha256` | root, 0644 | release build; the list of built-in digests |
 | `/usr/lib/nginx/modules/ngx_http_shrike_module.so` | root, 0644 | module package |
@@ -77,9 +79,11 @@ The list of built-in digests that C6 ("Digest") asks of C9 is
 `/usr/share/shrike/builtin-artifacts.sha256`: one line per built-in
 artifact, `<64 lowercase hex digits>  <name>`, the format `sha256sum`
 writes (two spaces, or a space and `*`), names relative to the artifacts
-directory (so
+directory, each a valid `builtin:` name (so the backslash-escaped lines
+`sha256sum` writes for unusual file names never occur; empty lines are
+ignored), each line ending in a newline, so
 `cd /usr/share/shrike/artifacts && sha256sum -c ../builtin-artifacts.sha256`
-checks them), each line ending in a newline; the list is at most 64 KiB.
+checks them; the list is at most 64 KiB.
 It sits outside the artifacts directory so that it is never listed as an
 artifact. The daemon finds the list in the parent of the artifact
 directory and serves a packaged file only when its SHA-256 equals the

@@ -14,8 +14,11 @@ it. If the file or that list is missing or changed, an engine config with
 built-in defaults are not created; the daemon logs a line saying so at
 every start (a warning unless a Site `default` exists), and
 `GET /v1/artifacts/builtin:general` answers 404 with the same reason.
-Reinstall the `shrike` package. To use another model, upload a bundle as
-below.
+To find out whether the packaged files were changed, run
+`cd /usr/share/shrike/artifacts && sha256sum -c ../builtin-artifacts.sha256`
+(or `dpkg --verify shrike`); to restore them, run
+`sudo apt install --reinstall shrike` and `sudo systemctl restart shriked`.
+To use another model, upload a bundle as below.
 
 ## Use an uploaded model bundle
 
