@@ -95,15 +95,27 @@ and an API resource share a name, the file wins and an error is logged.
 `ConfigManager::check` (through `Daemon::check`) validates and builds the
 set a start would activate: the resource files with the api-origin
 resources of the newest revision, or with the defaults when there is no
-revision (defaults that cannot be built are left out, as at start). Every
-engine is built, so a bad `EngineConfig.spec` or a missing model fails
-the check.
+revision (defaults that cannot be built are left out, as at start, and
+the first such error is printed as `shriked: warning: default resources
+left out: ...`; the exit code stays 0). Every engine is built, so a bad
+`EngineConfig.spec` or a missing model fails the check. An existing
+`api.token_file` that the admin API would refuse (empty, unreadable) fails
+it too; a missing one does not, since the start generates it.
+
+Every rule a start enforces before it binds belongs in
+`DaemonConfig::validate` or `Daemon::check`, so `--check` cannot say ok
+for a config the daemon refuses. The admin API's start-up rules (no
+`api.tls` in this build, `api.listen` on loopback only) are in `validate`;
+`api::start` calls `validate` again for configs built in code.
 
 It creates and writes nothing: no state directory, no revision, no
 socket, no event store. Revisions are read with
 `RevisionStore::read_latest`, which does not create or prune the
 directory, and artifacts with `Artifacts::read_only`. Run it as a user
-that can read `state_dir`, or it reports the revisions as unreadable.
+that can read `state_dir` (usually `sudo shriked --check`): a revisions
+directory it cannot look into is an error (`cannot read
+/var/lib/shrike/revisions: Permission denied`), never a silent check
+against the defaults.
 
 Exit 0 prints `shriked: configuration ok: ...` on stdout. Exit 1 prints
 one error per line on stderr, then `shriked: configuration invalid: N
@@ -184,7 +196,14 @@ itself:
   `STOPPING=1`, and after a `SIGHUP` reload a `STATUS=`: `reload
   rejected: <first error>` when the reload was refused, empty (clearing
   it) when it succeeded, so `systemctl status shriked` shows a refused
-  reload (#60 T5-1);
+  reload (#60 T5-1). Any local user can read that status, and the error
+  carries a file path and may quote a value from it (cut at 64
+  characters). So never put secrets in values that a message could echo:
+  the API token is a separate file and never appears in one, and resource
+  and config values must stay non-secret. The unit is `Type=notify`, not
+  `Type=notify-reload`: the reload is driven by `ExecReload` sending
+  `SIGHUP`, so the daemon does not send `MONOTONIC_USEC=` with
+  `RELOADING=1`, on purpose;
 - refuses to start on x86-64 without AVX2 (spec 2.4);
 - caps every file it reads at 4 MiB and every frame at the C2 limit.
 

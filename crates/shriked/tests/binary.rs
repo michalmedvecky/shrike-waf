@@ -343,16 +343,15 @@ fn check_validates_without_starting() {
     let socket = dir.join("s.sock");
     let state = dir.join("state");
     let config = dir.join("shriked.yaml");
-    std::fs::write(
-        &config,
-        format!(
-            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\n",
-            socket.display(),
-            resources.display(),
-            state.display(),
-        ),
-    )
-    .unwrap();
+    let token_file = dir.join("api-token");
+    let config_text = format!(
+        "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\napi:\n  token_file: {}\n",
+        socket.display(),
+        resources.display(),
+        state.display(),
+        token_file.display(),
+    );
+    std::fs::write(&config, &config_text).unwrap();
     let check = || {
         Command::new(env!("CARGO_BIN_EXE_shriked"))
             .arg("--check")
@@ -401,6 +400,36 @@ fn check_validates_without_starting() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("EngineConfig \"e\" /spec/verdict"), "{err}");
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: block}") + &policy_yaml("  - {config: e, mode: block}\n", ""),
+    )
+    .unwrap();
+
+    // A token file the admin API would refuse at start: an error here too,
+    // and the check does not create a missing one.
+    std::fs::write(&token_file, "\n").unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot read api.token_file"), "{err}");
+    std::fs::remove_file(&token_file).unwrap();
+    assert!(check().status.success());
+    assert!(!token_file.exists(), "check created the token file");
+
+    // A start-up rule of the admin API: TLS is not in this build.
+    std::fs::write(
+        &config,
+        config_text.clone() + "  tls: {cert_file: /c, key_file: /k}\n",
+    )
+    .unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("api.tls: is not supported in this build"),
+        "{err}"
+    );
 
     // An invalid shriked.yaml fails the same way.
     std::fs::write(&config, "api:\n  listn: x\n").unwrap();

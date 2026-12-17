@@ -170,11 +170,15 @@ impl RevisionStore {
 
     /// The newest revision in `state_dir/revisions`, read with the same
     /// checks as [`open`](Self::open) but without creating, pruning or
-    /// writing anything (`shriked --check`). No directory means none.
+    /// writing anything (`shriked --check`). No directory means none; a
+    /// directory that cannot be looked at (permissions) is an error, so
+    /// that a check never falls back to the defaults without saying so.
     pub fn read_latest(state_dir: &Path) -> Result<Option<Revision>, String> {
         let dir = state_dir.join("revisions");
-        if !dir.exists() {
-            return Ok(None);
+        match dir.try_exists() {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(e) => return Err(format!("cannot read {}: {e}", dir.display())),
         }
         Ok(read_all(&dir)?.pop())
     }

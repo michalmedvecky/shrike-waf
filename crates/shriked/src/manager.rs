@@ -389,7 +389,8 @@ impl ConfigManager {
     /// resources, or every error as one line each.
     ///
     /// As at start, defaults that cannot be built are left out rather than
-    /// reported (the daemon starts without them and logs an error).
+    /// failing the check (the daemon starts without them and logs an
+    /// error); the first such error is printed to stderr as a warning.
     pub fn check(
         state_dir: &Path,
         resources_dir: &Path,
@@ -435,6 +436,9 @@ impl ConfigManager {
         match mgr.build(&set, &HashMap::new()) {
             Ok(_) => Ok(set.len()),
             Err(errors) if latest.is_none() && errors.iter().any(|e| e.file.is_none()) => {
+                if let Some(e) = errors.iter().find(|e| e.file.is_none()) {
+                    eprintln!("shriked: warning: default resources left out: {e}");
+                }
                 let set = merge(Vec::new(), files);
                 mgr.build(&set, &HashMap::new()).map_err(lines)?;
                 Ok(set.len())

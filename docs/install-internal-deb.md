@@ -184,14 +184,15 @@ worker how many requests passed uninspected:
 | `requests_total` and `events_written_total` stay at 0 | nginx does not reach the daemon and lets requests pass. Check that `id -nG www-data` lists `shrike`; reload nginx (step 2); check that `shrike on;` is in the `http` block; look for `shrike` in `/var/log/nginx/error.log`. |
 | `requests_total` goes up but `events_written_total` does not | Look at `journalctl -u shriked` for event store errors, and at `shrike_events_dropped_total` in `/metrics`. Check free disk space in `/var/lib/shrike`. |
 | `shriked` does not start | Read `journalctl -u shriked`. If `/etc/shrike/api-token` was deleted, the daemon cannot create it again (it may not write to `/etc`): run `sudo dpkg-reconfigure shrike`, which creates a new token and restarts the daemon. |
+| `systemctl status shriked` shows `reload rejected: <error>` | The last reload found an error in the resource files and the daemon kept the configuration it was running. Fix the file and line the error names, run `sudo shriked --check`, then `sudo systemctl reload shriked`. |
 | Streaming uploads stall, or clients that send a body slowly wait | The capture build inspects request bodies, so nginx reads the whole body before passing the request on, also under `proxy_request_buffering off`. Put `shrike off;` in locations that stream request bodies. |
 
 ## Files
 
 | Path | Contents |
 | --- | --- |
-| `/etc/shrike/shriked.yaml` | Daemon settings. `sudo systemctl restart shriked` after a change. |
-| `/etc/shrike/resources/capture.yaml` | The site, policy and engine. `sudo systemctl reload shriked` after a change. |
+| `/etc/shrike/shriked.yaml` | Daemon settings. `sudo shriked --check && sudo systemctl restart shriked` after a change. |
+| `/etc/shrike/resources/capture.yaml` | The site, policy and engine. `sudo shriked --check && sudo systemctl reload shriked` after a change. |
 | `/etc/shrike/api-token` | The admin API token. |
 | `/var/lib/shrike/` | The event store and configuration history. |
 | `/run/shrike/shriked.sock` | The socket nginx connects to. |

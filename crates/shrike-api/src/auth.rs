@@ -80,6 +80,20 @@ pub fn load_or_create_token(path: &Path) -> Result<String, String> {
     }
 }
 
+/// Checks, without creating anything, that a start could use `path`: a
+/// missing file is fine (the start generates it), an existing one must be
+/// a token [`load_or_create_token`] accepts (`shriked --check`).
+pub fn check_token_file(path: &Path) -> Result<(), String> {
+    match read_token(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "cannot read api.token_file {}: {e}",
+            path.display()
+        )),
+    }
+}
+
 fn read_token(path: &Path) -> std::io::Result<String> {
     let mut text = String::new();
     let file = std::fs::File::open(path)?;
@@ -243,7 +257,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("shrike-api-token-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("sub").join("api-token");
+        check_token_file(&path).unwrap();
+        assert!(!path.exists(), "the check created the token");
         let t = load_or_create_token(&path).unwrap();
+        check_token_file(&path).unwrap();
         assert_eq!(t.len(), 64);
         assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
@@ -251,6 +268,7 @@ mod tests {
         assert_eq!(load_or_create_token(&path).unwrap(), t);
         std::fs::write(&path, "  \n").unwrap();
         assert!(load_or_create_token(&path).unwrap_err().contains("empty"));
+        assert!(check_token_file(&path).unwrap_err().contains("empty"));
         std::fs::write(&path, " my-token\n").unwrap();
         assert_eq!(load_or_create_token(&path).unwrap(), "my-token");
         let _ = std::fs::remove_dir_all(&dir);

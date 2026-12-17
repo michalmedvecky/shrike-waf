@@ -19,8 +19,8 @@ be from 1 to 65536`, `api.listn: unknown key (did you mean api.listen?)`).
 Syntax, type and unknown-key errors also give the line. Resource errors
 have the same shape with a JSON Pointer as the path
 (`/engines/0/mode: "detct" is not one of: off, detect, block`); the admin
-API returns that pointer and message in a `422`. The file is read at start only; `SIGHUP` re-reads resources, not
-this file.
+API returns that pointer and message in a `422`. The file is read at start
+only; `SIGHUP` re-reads resources, not this file.
 
 | Key | Default | Rule |
 | --- | --- | --- |
@@ -29,10 +29,10 @@ this file.
 | `connector.socket` | `/run/shrike/shriked.sock` | a bare absolute path (no `unix:` prefix: the key names the transport), at most 100 bytes |
 | `connector.tcp_listen` | `null` | loopback address and port only |
 | `connector.max_streams_per_connection` | `4096` | 1 to 65536; sent in `HELLO_ACK` |
-| `api.listen` | `127.0.0.1:7480` | |
-| `api.auth` | `token` | `token` or `none`; a non-loopback `listen` needs `token` |
+| `api.listen` | `127.0.0.1:7480` | loopback address and port only in this build (no TLS yet); spec 6.2 allows a non-loopback `listen` with `auth: token` and `tls` once TLS exists |
+| `api.auth` | `token` | `token` or `none` |
 | `api.token_file` | `/etc/shrike/api-token` | absolute path |
-| `api.tls` | `null` | `{cert_file, key_file}`, absolute paths; required for a non-loopback `listen`; not implemented yet, so a config that sets it fails at start |
+| `api.tls` | `null` | `{cert_file, key_file}`, absolute paths; not implemented yet, so a config that sets it is invalid (also for `shriked --check`) |
 | `api.metrics_public` | `true` | |
 | `runtime.worker_threads` | `auto` | `auto` or 1 to 1024 |
 | `resources_dir` | `/etc/shrike/resources` | absolute path |

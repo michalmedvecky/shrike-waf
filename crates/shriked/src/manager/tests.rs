@@ -557,3 +557,22 @@ fn check_validates_what_a_start_would_activate_and_writes_nothing() {
     let m = env.open();
     assert_eq!(m.revision(), revision, "check wrote a revision");
 }
+
+/// A state directory `--check` cannot look into is an error, not a silent
+/// check against the defaults (an unprivileged user gets EACCES; a parent
+/// that is a regular file gives ENOTDIR, which also works as root).
+#[test]
+fn check_fails_when_the_revisions_cannot_be_read() {
+    let env = Env::new();
+    std::fs::create_dir_all(env.state.parent().unwrap()).unwrap();
+    std::fs::write(&env.state, "not a directory").unwrap();
+    let errors = ConfigManager::check(
+        &env.state,
+        &env.files,
+        registry(&env.builds),
+        resource::defaults(),
+    )
+    .unwrap_err();
+    let want = format!("cannot read {}: ", env.state.join("revisions").display());
+    assert!(errors[0].starts_with(&want), "{errors:?}");
+}

@@ -43,8 +43,9 @@ process.rs     process_* metrics, read from /proc (Linux only)
 - Requests with an `Origin` header, or a `Host` that is not the listen
   address, `localhost:<port>` or `[::1]:<port>`, are refused with 403
   before authentication (cross-site requests and DNS rebinding).
-- `api.tls` is refused at start: TLS is not implemented yet, and without it
-  the daemon does not listen on a non-loopback address.
+- `api.tls` is an invalid `shriked.yaml` (refused at start and by
+  `shriked --check`): TLS is not implemented yet, and without it the daemon
+  does not listen on a non-loopback address.
 
 ### Known limit: connection slots
 

@@ -148,9 +148,17 @@ impl Daemon {
 
     /// `shriked --check`: validates the resources and builds the engines
     /// the way [`open`](Self::open) would, reading the same artifact
-    /// directories, but creates, writes and binds nothing. Returns the
-    /// number of resources, or one line per error.
+    /// directories, but creates, writes and binds nothing. Also reads an
+    /// existing `api.token_file`, which the admin API refuses at start
+    /// when it is empty or unreadable. Returns the number of resources, or
+    /// one line per error.
     pub fn check(config: &DaemonConfig, options: Options) -> Result<usize, Vec<String>> {
+        let token = match config.api.auth {
+            crate::config::ApiAuth::Token => {
+                shrike_api::check_token_file(&config.api.token_file).err()
+            }
+            crate::config::ApiAuth::None => None,
+        };
         let registry = if options.registry.has_artifacts() {
             options.registry
         } else {
@@ -160,12 +168,20 @@ impl Daemon {
             );
             options.registry.with_artifacts(Arc::new(store))
         };
-        ConfigManager::check(
+        let result = ConfigManager::check(
             &config.state_dir,
             &config.resources_dir,
             registry,
             options.defaults,
-        )
+        );
+        match (result, token) {
+            (result, None) => result,
+            (Ok(_), Some(e)) => Err(vec![e]),
+            (Err(mut errors), Some(e)) => {
+                errors.insert(0, e);
+                Err(errors)
+            }
+        }
     }
 
     /// Opens the connector listeners and starts accepting connections.

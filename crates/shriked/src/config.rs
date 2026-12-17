@@ -164,6 +164,10 @@ impl<'de> Deserialize<'de> for WorkerThreads {
         enum Raw {
             N(u64),
             S(String),
+            // Anything else (-1, 1.5, a list) gets the message below, not
+            // serde's "did not match any variant".
+            #[allow(dead_code)]
+            Other(serde::de::IgnoredAny),
         }
         match Raw::deserialize(d)? {
             Raw::S(s) if s == "auto" => Ok(WorkerThreads::Auto),
@@ -387,19 +391,20 @@ impl DaemonConfig {
                 "connector.max_streams_per_connection: {streams} must be from 1 to 65536"
             ));
         }
+        // The admin API has no TLS in this build, and spec 6.2 refuses a
+        // non-loopback listen without it, so both are refused here, where
+        // `shriked --check` sees them, not only when the API starts.
+        if self.api.tls.is_some() {
+            return Err(
+                "api.tls: is not supported in this build; remove it and keep api.listen on a loopback address"
+                    .into(),
+            );
+        }
         if !self.api.listen.ip().is_loopback() {
-            if self.api.auth == ApiAuth::None {
-                return Err(format!(
-                    "api.auth: none is only allowed when api.listen is a loopback address (api.listen is {})",
-                    self.api.listen
-                ));
-            }
-            if self.api.tls.is_none() {
-                return Err(format!(
-                    "api.tls: must be set when api.listen is not a loopback address (api.listen is {})",
-                    self.api.listen
-                ));
-            }
+            return Err(format!(
+                "api.listen: {} must be a loopback address (127.0.0.1 or [::1]); this build does not serve the admin API over TLS",
+                self.api.listen
+            ));
         }
         if !(1..=3650).contains(&self.events.max_age_days) {
             return Err(format!(
@@ -585,6 +590,18 @@ events:
                 "line 2: runtime.worker_threads: 0 must be auto or from 1 to 1024",
             ),
             (
+                "runtime:\n  worker_threads: -1\n",
+                "line 2: runtime.worker_threads: -1 must be auto or from 1 to 1024",
+            ),
+            (
+                "runtime:\n  worker_threads: 1.5\n",
+                "line 2: runtime.worker_threads: 1.5 must be auto or from 1 to 1024",
+            ),
+            (
+                "runtime:\n  worker_threads: many\n",
+                "line 2: runtime.worker_threads: \"many\" must be auto or from 1 to 1024",
+            ),
+            (
                 "api:\n  listen: nope\n",
                 "line 2: api.listen: \"nope\" must be an address and port, such as 127.0.0.1:7480",
             ),
@@ -630,11 +647,30 @@ events:
 
     #[test]
     fn start_up_rules() {
-        let e = parse("api: {listen: '0.0.0.0:7480', auth: none}\n").unwrap_err();
-        assert!(e.0.contains("api.auth: none is only allowed"), "{e}");
-        let e = parse("api: {listen: '0.0.0.0:7480'}\n").unwrap_err();
-        assert!(e.0.contains("api.tls: must be set"), "{e}");
-        parse("api: {listen: '0.0.0.0:7480', tls: {cert_file: /c, key_file: /k}}\n").unwrap();
+        for text in [
+            "api: {listen: '0.0.0.0:7480', auth: none}\n",
+            "api: {listen: '0.0.0.0:7480'}\n",
+            "api: {listen: '[2001:db8::1]:7480', auth: token}\n",
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(
+                e.0.contains("api.listen: ") && e.0.contains("must be a loopback address"),
+                "{text:?}: {e}"
+            );
+        }
+        parse("api: {listen: '[::1]:7480', auth: none}\n").unwrap();
+        // TLS is not in this build: refused by validate, so that
+        // `shriked --check` says so, not only the start.
+        for text in [
+            "api: {tls: {cert_file: /c, key_file: /k}}\n",
+            "api: {listen: '0.0.0.0:7480', tls: {cert_file: /c, key_file: /k}}\n",
+        ] {
+            let e = parse(text).unwrap_err();
+            assert!(
+                e.0.contains("api.tls: is not supported in this build"),
+                "{text:?}: {e}"
+            );
+        }
         let e = parse("connector: {tcp_listen: '0.0.0.0:7481'}\n").unwrap_err();
         assert!(e.0.contains("must be a loopback address"), "{e}");
         let e = parse("state_dir: relative\n").unwrap_err();
