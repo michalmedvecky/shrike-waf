@@ -6,14 +6,45 @@ what `--output redacted` may show:
 [decision 0013](../../dev-docs/decisions/0013-agent-model-sees-decisions-and-counts-only.md).
 Built on [shrike-admin-client](../shrike-admin-client) and clap.
 
-First slice (M2): `status` and `engines list`. Events, writes and the
-other nouns of design section 3 come next.
+M2: `status`, `engines list|schema`, `events list|show|summary|label`,
+the four resource nouns (`sites`, `policies`, `engine-configs`,
+`exceptions`: `list`, `show`, `delete`), `policies set-mode`, `apply -f`,
+`reload`, `revisions list|show|rollback`, `artifacts
+list|show|upload|delete`.
 
 ```sh
 sudo shrikectl status                    # exit 0: reachable and every engine ready
 sudo shrikectl --output json status      # the API's JSON, unchanged
 sudo shrikectl --output redacted status  # only what the WAF produced, "redacted": true
+sudo shrikectl events list --since 1h --action block --limit 20
+sudo shrikectl events summary --group-by path --since 7d
+sudo shrikectl events label 01JDZ3K7Q4R8S6T2V9W5X1Y0AB legit   # adds exceptions; prints the undo
 ```
+
+### Events
+
+- Filters are the API's query parameters with `-` for `_` (`--since`,
+  `--until`, `--site`, `--action`, `--engine`, `--reason`, `--min-score`,
+  `--label`, `--client`, `--path`). One page per call; the human view ends
+  with the `more:` command for the next page.
+- `summary --group-by` takes what the contract has today: `reason`, `path`,
+  `client`, `site`. `field`, two-level grouping (`path,field`), `--flag` and
+  the `clients` count wait for the API additions of design section 9.
+- `label legit` creates exceptions by default (`--create-exception=false`
+  only records the label); the output lists them and the undo (`label
+  <id> none`). `--dry-run` previews; `--yes` is accepted and does nothing
+  (a label asks no question, design section 6).
+- Human views escape control characters in request data. Table times are
+  `HH:MM:SSZ` in UTC (design section 4 asks for local time; that needs a
+  time zone library, left for later). Lines are cut to `COLUMNS` when the
+  shell exports it, and left whole otherwise.
+- Redacted (decision 0013): events keep ids, times, site, action, flags,
+  label, revision, durations, `enforced_by`, `failure_reason` and per
+  decision config, engine, mode, phase, verdict, score, reason and finding
+  `field.kind`, `class`, `score`. Summaries keep `key` only for `reason`
+  and `site`; every group carries `row`, its line number in the human
+  table. Label results show `{path}`, `{name}` and `{h}` (the field hash
+  of a derived exception name) and drop `match.method` and `reason`.
 
 ## Layout
 
@@ -23,7 +54,80 @@ sudo shrikectl --output redacted status  # only what the WAF produced, "redacted
 | `src/discovery.rs` | Endpoint and token: flag, `SHRIKE_ENDPOINT`/`SHRIKE_TOKEN`, `api.*` of `/etc/shrike/shriked.yaml`, defaults. Under `--output redacted`: flags are usage errors, the environment is ignored. |
 | `src/problem.rs` | Exit codes 0/1/2/3 and the message table of design section 5. |
 | `src/redact.rs` | The allow-list redaction. Every command declares a `Rule` for its response; fields it does not name are dropped. |
-| `src/status.rs`, `src/engines.rs` | One file per noun. |
+| `src/status.rs`, `src/engines.rs`, `src/events.rs` | One file per noun. |
+| `src/resources.rs` | The four resource nouns, their redaction rules, `set-mode` and its preflight. |
+| `src/config.rs` | `apply -f`, `reload`, `revisions`. |
+| `src/artifacts.rs` | `artifacts`. |
+| `src/write.rs` | Every write: dry-run preview, confirmation, write, revision and undo. |
+| `src/yaml.rs` | `show` as YAML (a small emitter, no serializer dependency) and reading `apply -f` files (YAML 1.2 booleans, as `shriked`). |
+
+## Writes and confirmation
+
+Every write is sent with `dry_run=true` first. `--dry-run` stops there.
+A change that needs confirmation (design section 6) prints the preview and
+asks `[y/N]` on stderr, reading stdin, only when stdin is a terminal;
+`--yes` skips the question; no terminal and no `--yes` is exit 3
+(`confirmation-required`) with the preview on stdout and nothing changed.
+What asks:
+
+| Command | Asks |
+| --- | --- |
+| `policies set-mode` | always (block can stop real users; detect and off reduce protection) |
+| `revisions rollback` | always |
+| `apply -f` | when a policy's engine entry gets a lower mode or is removed, or a `skip_engine` exception is new or changed |
+| `sites delete`, `engine-configs delete` | always |
+| `policies delete`, `exceptions delete`, `reload`, `artifacts` | never |
+
+`set-mode` and `delete` send `If-Match` with the `ETag` read before the
+preview. `apply` and `rollback` have no `If-Match` in the API, so a change
+made between preview and write is not detected there.
+
+`apply -f -` reads the file from stdin, so it cannot ask: with a change
+that needs confirmation it exits 3 unless `--yes` is given.
+
+`apply -f` sends the file's documents as they are (`Api::send_json`), not
+through the generated `ApplyRequest`: the generated types ignore unknown
+keys and fill defaults, and the daemon's validation (unknown keys, the
+exact path of each error) must see the file. The response is still
+decoded with the generated `WriteResult`.
+
+`set-mode block` shows a preflight in human mode. Until the API has the
+would-block filter of design section 9 (issue #176) it shows, for the
+last 7 days, the allowed events with a detection by an engine of the
+entry's kind, by reason: an upper bound, and says so.
+
+## What `--output redacted` shows of resources and problems
+
+| Field | Shown as |
+| --- | --- |
+| Site, Policy (all fields), EngineConfig `engine`, names, modes, revisions, changes, artifact metadata | as is |
+| A name derived from an event, `event-<id>-<kind>-<8 hex>` (the hash is of the field name), wherever a resource name is shown | `event-<id>-<kind>-{h}` (`Rule::Name`) |
+| Exception `match.path.value` | `{path}` (`match.path.kind` is kept) |
+| Exception `match.field.name`, `name_base64` | `{name}` (`match.field.kind` is kept) |
+| Exception `match.method` | `{method}` |
+| Exception `reason` | `{text}` |
+| EngineConfig `spec` | `{spec}` (engine-specific; can hold paths or rules) |
+| Engine schema (`engines schema`) | whole: compiled into the daemon |
+| Daemon problem `detail`, `errors[].message` | `{detail}`, `{message}` |
+| Daemon problem `file`, `errors[].file` | `{path}` |
+
+Problems: `detail` and `errors[].message` could only quote the operator's
+own file, which decision 0013 allows, except that exceptions derived from
+events by labelling carry request paths and field names, and a reload or
+rollback error can quote them. So every daemon problem keeps only its
+`type`, `title`, `status`, `errors[]` `kind`/`name`/`path`/`line`,
+`referrers` and `revisions`. The `invalid-file` problem (a YAML error
+quotes the file) and `unexpected-response` are reduced the same way (see
+[Errors](#errors)). The other client-side problems are built from
+`shrikectl`'s own text and are kept. The human message and `--output json`
+keep everything.
+
+## Coverage
+
+`tests/coverage.rs` maps every `operationId` in `openapi.yaml` to a
+command line and checks that clap accepts it, or lists it as exempt
+(`getMetrics` and the four `put*` covered by `apply -f`). It also checks
+the path `apply -f` sends by hand (`APPLY_PATH`) against `applyResources`.
 
 A new command: add a variant to `cli::Command`, a file with its `Rule` and
 human view, and print through `emit` in `lib.rs`. A rule that lets through
@@ -46,7 +150,9 @@ the response):
 | `daemon-unreachable` | no connection (exit 1) |
 | `token-unreadable` | the token file cannot be read (exit 1) |
 | `config-unreadable` | `shriked.yaml` exists but cannot be read or parsed (exit 1) |
-| `usage-error` | bad command line (exit 2) |
+| `usage-error` | bad command line; `set-mode` on a policy with several entries and no `--config` (exit 2) |
+| `confirmation-required` | a change needs confirmation: declined, or no terminal and no `--yes` (exit 3) |
+| `invalid-file` | `apply -f` or `artifacts upload`: the file cannot be read, or is not YAML resources (exit 1) |
 | `not-ready` | `status`: the daemon answers, but an engine is not `ready` (exit 1) |
 | `unexpected-response` | a success body the contract does not describe, or in `redacted` one that is not JSON (exit 1) |
 | `client-error` | the request could not be built, or the endpoint is https (`api.tls`), which is not supported yet (exit 1) |
@@ -61,4 +167,22 @@ Unit tests next to the code (discovery precedence, `--output` stickiness,
 exit codes, problem messages, redaction). `tests/status.rs` starts a real
 `shriked` in-process (the `noop` engine, API on an ephemeral loopback port,
 files under `/tmp`) and runs `status` in all three modes, `engines list`,
-and the built binary for its exit codes.
+and the built binary for its exit codes. `tests/events.rs` adds an event
+store and a scripted connector that sends requests with canary strings in
+every client-controlled place (method, path, query, headers, user agent,
+cookie, form and JSON fields, client and peer addresses); every `events`
+command runs with `--output redacted` and fails on any canary in stdout or
+stderr, while `--output json` must show them (so the seeding is checked).
+Unit tests in `src/events.rs` cover what no real engine produces yet (the
+decision message, tags, evidence, `_base64` twins) with fixtures checked
+against the contract's generated types.
+`tests/writes.rs` (harness in
+`tests/daemon/`) runs detect to block and rollback, `apply` with invalid
+input, confirmation exit 3 through the binary with no terminal,
+file-origin resources and `reload`, and canary checks of the redacted
+views. Unit tests with a fake transport (`api::fake`) check that
+`set-mode` and `delete` send `If-Match` and that a 412 changes nothing,
+and that `apply` treats only a 404 as "new". One test is ignored:
+`artifacts show|delete` with a `sha256:` reference get 400 because
+`shrike-api` does not percent-decode path segments and the generated
+client encodes `:` (issue #176, team 3).

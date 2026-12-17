@@ -49,3 +49,20 @@ pub fn list(
     };
     crate::emit(out, mode, &page.raw, &ENGINE_LIST, human)
 }
+
+/// What `--output redacted` shows of an engine's config schema: all of
+/// it. The schema is compiled into the daemon's engine; it holds nothing
+/// from a client, the application or the operator.
+pub static ENGINE_SCHEMA: Rule = Rule::Verbatim;
+
+/// Runs `engines schema <kind>`: the JSON Schema of an engine config's
+/// `spec`, printed as indented JSON in human mode.
+pub fn schema(api: &Api, mode: Output, kind: &str, out: &mut dyn Write) -> Result<(), Failure> {
+    let s = api.call(|c| c.get_engine_schema(kind))?;
+    let human = || {
+        let v: serde_json::Value = serde_json::from_slice(&s.raw).unwrap_or_default();
+        serde_json::to_string_pretty(&v).unwrap_or_default() + "\n"
+    };
+    crate::emit(out, mode, &s.raw, &ENGINE_SCHEMA, human)?;
+    Ok(())
+}

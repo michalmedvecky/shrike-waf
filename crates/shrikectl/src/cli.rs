@@ -56,6 +56,44 @@ pub enum Command {
     /// Engine kinds compiled into shriked.
     #[command(subcommand)]
     Engines(EnginesCommand),
+    /// Events: what the engines decided about requests.
+    #[command(subcommand)]
+    Events(Box<crate::events::EventsCommand>),
+    /// Sites: a connector's site name bound to a policy.
+    #[command(subcommand)]
+    Sites(crate::resources::ResourceCommand),
+    /// Policies: the engines a site runs and their modes.
+    #[command(subcommand)]
+    Policies(crate::resources::PolicyCommand),
+    /// Engine configs: engine-specific settings.
+    #[command(subcommand)]
+    EngineConfigs(crate::resources::ResourceCommand),
+    /// Exceptions: what an engine does not inspect.
+    #[command(subcommand)]
+    Exceptions(crate::resources::ResourceCommand),
+    /// Create or replace the resources of a YAML file as one change
+    /// (POST /v1/apply).
+    Apply {
+        /// The file of resources (`-`: stdin), the same YAML as the files
+        /// in /etc/shrike/resources/.
+        #[arg(short = 'f', long = "file", value_name = "FILE")]
+        file: PathBuf,
+        #[command(flatten)]
+        write: crate::write::WriteFlags,
+    },
+    /// Re-read /etc/shrike/resources/ and print what is invalid
+    /// (POST /v1/reload).
+    Reload {
+        /// Validate the files and show what would change; change nothing.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Configuration revisions and rollback.
+    #[command(subcommand)]
+    Revisions(crate::config::RevisionsCommand),
+    /// Artifacts: immutable files such as model bundles.
+    #[command(subcommand)]
+    Artifacts(crate::artifacts::ArtifactsCommand),
 }
 
 #[derive(Debug, Subcommand)]
@@ -68,6 +106,12 @@ pub enum EnginesCommand {
         /// The page to read, from a previous page's next_cursor.
         #[arg(long, value_name = "C")]
         cursor: Option<String>,
+    },
+    /// Print the JSON Schema of an engine kind's config spec
+    /// (GET /v1/engines/{kind}/schema).
+    Schema {
+        /// The engine kind, as `engines list` shows it.
+        kind: String,
     },
 }
 
