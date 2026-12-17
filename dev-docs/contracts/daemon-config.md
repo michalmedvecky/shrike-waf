@@ -41,6 +41,9 @@ this file.
 | `events.redaction` | `default` | `default` or `none`; `none` turns redaction and withholding off for lab and honeypot instances only, with an error log at every start and reload and the gauge `shrike_events_redaction_disabled` (C7, product owner decision 2026-12-09) |
 | `events.redact_names` | `[]` | extra sensitive-name strings, added to the default list of contract C7; each 1 to 64 printable ASCII characters, compared like the default list (ASCII case, `-` and `_` ignored); at most 64 entries. Spec 6.7 lets operators extend redaction, and application-specific secret names (`pin`, `iban`) cannot be listed in advance. A string that is empty once `-` and `_` are removed is rejected (it would match every name). |
 
+The `control_plane` block (milestone M5) is defined by C10,
+[control-plane-link.md](control-plane-link.md).
+
 YAML is read with strict booleans: only `true` and `false` are booleans, so
 `mode: off` stays the string `off`.
 
