@@ -147,6 +147,18 @@ check_release() {
         fail "the built-in artifacts do not match builtin-artifacts.sha256"
 }
 
+# dpkg --verify shrike, without the documentation that a minimal image's
+# dpkg configuration keeps from being installed (the Docker images of
+# Debian and Ubuntu: path-exclude=/usr/share/doc/*), which it reports as
+# missing.
+verify() {
+    if grep -qs '^path-exclude=/usr/share/doc/' /etc/dpkg/dpkg.cfg.d/*; then
+        dpkg --verify shrike | grep -v '^missing .* /usr/share/doc/' || true
+    else
+        dpkg --verify shrike || true
+    fi
+}
+
 ml_put() {
     req PUT "/v1/engine-configs/$1" -H 'Content-Type: application/json' \
         -d "{\"kind\":\"EngineConfig\",\"name\":\"$1\",\"engine\":\"ml\",\"spec\":{\"model\":\"builtin:general\"}}"
@@ -156,6 +168,7 @@ ml_put() {
 # accepted; restored, it is both again (C9, "Built-in artifacts").
 check_tampered_model() {
     model=/usr/share/shrike/artifacts/general
+    [ -z "$(verify)" ] || fail "dpkg --verify before the change: $(verify)"
     bak="$(mktemp)"
     cp -p "$model" "$bak"
     off=$(($(stat -c %s "$model") / 2))
@@ -163,7 +176,7 @@ check_tampered_model() {
     # shellcheck disable=SC2059 # the format is the byte, as an octal escape
     printf "\\$(printf %03o $((255 - b)))" | dd of="$model" bs=1 seek="$off" conv=notrunc status=none
     ! cmp -s "$model" "$bak" || fail "the model was not changed"
-    dpkg --verify shrike | grep -q " $model\$" || fail "dpkg --verify does not report the changed model"
+    verify | grep -q " $model\$" || fail "dpkg --verify does not report the changed model"
     code="$(req GET /v1/artifacts/builtin:general)"
     [ "$code" = 404 ] || fail "GET of the changed model answered $code: $(cat "$tmp")"
     grep -q 'does not match the built-in digest list' "$tmp" || fail "the 404 gives no reason: $(cat "$tmp")"
@@ -173,7 +186,7 @@ check_tampered_model() {
     echo "changed model: PUT 422, $(grep -o '"detail":"[^"]*"' "$tmp")"
     cp -p "$bak" "$model"
     rm -f "$bak"
-    [ -z "$(dpkg --verify shrike)" ] || fail "dpkg --verify after restore: $(dpkg --verify shrike)"
+    [ -z "$(verify)" ] || fail "dpkg --verify after restore: $(verify)"
     code="$(req GET /v1/artifacts/builtin:general)"
     [ "$code" = 200 ] || fail "GET of the restored model answered $code: $(cat "$tmp")"
     code="$(ml_put test-builtin)"
@@ -325,6 +338,7 @@ if [ -n "$new_deb" ]; then
     sleep 1
     request_recorded
     [ "$release" = no ] || clean_not_recorded
+    [ "$release" = no ] || check_block_and_rollback
 fi
 
 cur_deb="${new_deb:-$deb}" cur_mod="${new_mod:-$mod}"

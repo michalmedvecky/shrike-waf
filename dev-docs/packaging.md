@@ -269,13 +269,32 @@ active, `/healthz` answers, owners and modes, the system account, and that
 `systemd-analyze security` scores 2.0 or less. For the release build it
 checks that `GET /v1/engines` lists `ml` and not `noop`, that the site
 `default` uses the policy `default`, which runs `ml-default` in detect
-mode, that `ml-default` is `ready` in `GET /v1/status`, and that there is
-no `capture.yaml`. It enables the module with a test server proxying to an
+mode, that `ml-default` is `ready` in `GET /v1/status`, that there is
+no `capture.yaml`, the owners and modes of `/usr/share/shrike`, its
+`artifacts` directory (root, 0755), the model, the digest list and
+`/usr/lib/shrike/libonnxruntime.so.1.31.0` (root, 0644), and that
+`sha256sum -c ../builtin-artifacts.sha256` passes in the artifacts
+directory. It enables the module with a test server proxying to an
 upstream, sends an SQL injection (query and form body), checks it passes,
 waits until `shrike_events_written_total` goes up, and finds the request
 in `GET /v1/events` (in the release build with an `sqli` finding) and in
 `shriked events export`; in the release build a clean request is not
-recorded. It stops `shriked` and checks nginx still answers (fail open). It adds a
+recorded. In the release build it then follows spec 14.3 steps 5 and 8
+as `docs/install.md` gives them: it notes `revision` from `GET
+/v1/status`, switches `ml-default` to block with one `PATCH
+/v1/policies/default/engines/ml-default`, checks that the injection gets
+403 and a clean request 200, rolls back to the noted revision and checks
+detect mode is back (the injection passes); the same runs after an upgrade
+from a capture pair. It also flips one byte of the installed model in
+place (a copy kept), checks that `dpkg --verify shrike` reports the file,
+that `GET /v1/artifacts/builtin:general` answers 404 with the digest list
+mismatch as the reason and that a `PUT` of an `ml` config naming
+`builtin:general` answers 422; it restores the file and checks that the
+`GET` answers 200, the `PUT` 201 (the config is deleted again), `dpkg
+--verify shrike` is clean (the Docker images' `path-exclude` of
+`/usr/share/doc/*` keeps documentation out, which dpkg reports as
+missing; those lines are ignored when that rule is configured) and that
+the daemon restarts ready. It stops `shriked` and checks nginx still answers (fail open). It adds a
 resource file naming a policy that does not exist and checks that
 `systemctl reload shriked` fails (the unit's `ExecReload` runs
 `shriked --check` first), that the journal shows the check's error and
@@ -299,19 +318,16 @@ that host (its network allows the Ubuntu archive but not Debian's).
 
 | Package pair | Result |
 | --- | --- |
-| Release | All steps pass: `ml` only, defaults created in detect mode, `ml-default` ready with ONNX Runtime loaded under the unit's hardening, the injection passes with an `sqli` finding on the query parameter `id` (score 0.987), clean requests not recorded, the reload with an invalid file refused while the daemon keeps running, exposure score 0.9, remove and purge as C9. |
+| Release | All steps pass: `ml` only, defaults created in detect mode, `ml-default` ready with ONNX Runtime loaded under the unit's hardening, the packaged files' owners, modes and digests as C9, the injection passes with an `sqli` finding on the query parameter `id` (score 0.987), clean requests not recorded; block mode: the injection 403, a clean request 200; rollback to revision 1 restores detect mode; the changed model: 404 (`... does not match the built-in digest list ...; reinstall the shrike package`) and `PUT` 422 (`/spec/model: bundle.artifact: ...`), restored: 200, 201, `dpkg --verify` clean, ready after a restart; the reload with an invalid file refused while the daemon keeps running, exposure score 0.9, remove and purge as C9. |
 | Capture | All steps pass, including the refused reload; exposure score 0.9. |
-| Capture, then release as the upgrade | All steps pass. The upgrade removes `capture.yaml`; at the next start no Site `default` exists, so the daemon creates the defaults: the release checks pass, the injection gets the same `sqli` finding, and a clean request is not recorded (the release `shriked.yaml` replaced the capture one). |
+| Capture, then release as the upgrade | All steps pass. The upgrade removes `capture.yaml`; at the next start no Site `default` exists, so the daemon creates the defaults: the release checks pass, the injection gets the same `sqli` finding, a clean request is not recorded (the release `shriked.yaml` replaced the capture one), and block mode and the rollback (to revision 2) work as in the release run. |
 
-Run on 2026-12-17 with #167 and the seed-once defaults in (branch
-`team1-builtin`), from commit `ec9bfd2`: release
-`0.0.0~git20261217142108.ec9bfd27d8`, capture built with `--version
-0.0.0~~git20261217142108.ec9bfd27d8` so that the release upgrades it (a
-`~~` sorts below `~`). Only the cgroup v1/hybrid path of `test-deb-docker`
-ran; the v2 path (`--cgroupns=private`) is untested. Earlier, with
-`engine-ml`'s refusal of `builtin:` taken out locally, a
-`PATCH .../engines/ml-default {"mode":"block"}` by hand made the injection
-403 and left a clean request 200; not repeated in this run.
+Run on 2026-12-17 on branch `team1-release-deb` rebased onto
+`team1-builtin` (#167, #177 and the review changes of #180), packages
+from commit `c0d045f`, `scripts/test-deb` as committed after it: release `0.0.0~git20261217143846.c0d045f7f2`, capture built
+with `--version 0.0.0~~git20261217143846.c0d045f7f2` so that the release
+upgrades it (a `~~` sorts below `~`). Only the cgroup v1/hybrid path of
+`test-deb-docker` ran; the v2 path (`--cgroupns=private`) is untested.
 
 ### Results of the capture build (2026-12-09)
 
