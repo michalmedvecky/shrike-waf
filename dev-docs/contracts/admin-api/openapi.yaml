@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Shrike admin API
-  version: 1.1.0
+  version: 1.3.0
   summary: Local admin API of shriked, also served through the control plane gateway.
   license:
     name: Apache-2.0
@@ -22,6 +22,12 @@ info:
     fields, new response fields, new enum values in responses, new problem
     types) stay in `/v1`; clients MUST ignore unknown response fields and
     tolerate unknown enum values in responses. A breaking change needs `/v2`.
+
+    The server splits the request path at `/` and then percent-decodes
+    each segment once, so a client may send `sha256%3A...` for
+    `sha256:...`. A segment with an invalid escape, or that decodes to
+    `/`, a NUL byte or bytes that are not UTF-8, is a `400`; an encoded
+    `/` never separates segments. `+` in a path is a `+`.
 
     ## Authentication
 
@@ -120,7 +126,11 @@ info:
     than `limit` while `next_cursor` is not `null`: the server cuts pages at
     a fixed memory budget (events with many findings are large; for
     `GET /v1/events` the budget is 8 MiB of list items, and a page holds at
-    least one item). Clients stop only when `next_cursor` is `null`. A
+    least one item). An event page also ends after a time budget of 2 s,
+    with the items found so far, possibly none, and a `next_cursor` after
+    the last event it read: with a filter that rarely matches, a client
+    pages through a large range in bounded steps. Clients stop only when
+    `next_cursor` is `null`; an empty page with a cursor is not the end. A
     cursor is valid only with the same filters it was issued for; an event
     cursor also keeps the time window of its first page, so a relative
     `since` does not move while paging.
@@ -1445,6 +1455,10 @@ paths:
         and combine with AND. Items carry everything but headers and body,
         including the decisions and their findings; read one event with
         `GET /v1/events/{id}` for headers and body.
+
+        A page reads for at most 2 s (the time budget, see "Pagination"):
+        then it holds the events found so far, possibly none, and a
+        `next_cursor` that resumes after the last event read.
       tags: [events]
       parameters:
         - $ref: '#/components/parameters/Since'
@@ -1457,6 +1471,8 @@ paths:
         - $ref: '#/components/parameters/LabelFilter'
         - $ref: '#/components/parameters/ClientFilter'
         - $ref: '#/components/parameters/PathFilter'
+        - $ref: '#/components/parameters/FlagFilter'
+        - $ref: '#/components/parameters/ConfigFilter'
         - $ref: '#/components/parameters/Cursor'
         - $ref: '#/components/parameters/Limit'
       responses:
@@ -1508,6 +1524,8 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenOrigin'
+        '422':
+          $ref: '#/components/responses/QueryTooBroad'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -1523,8 +1541,16 @@ paths:
         most `limit` groups are returned; the events in the remaining groups
         are counted in `other_count`. `since` defaults to `24h`. Keys longer
         than 512 bytes are grouped by their first 512 bytes, which is the
-        `key` returned. The counts are one consistent snapshot of the
-        store.
+        `key` (or `path`) returned; field names are not cut (they are at
+        most 1024 bytes). Every group also counts the distinct client
+        addresses of its events (`clients`); the addresses themselves are
+        only in `group_by=client`. The counts are one consistent snapshot
+        of the store.
+
+        A summary reads for at most 10 s (the time budget). One that needs
+        longer is a `422` (`query-too-broad`): narrow `since` and `until`,
+        or add filters. The budget keeps a broad summary from holding up
+        the daemon's other event reads.
       tags: [events]
       parameters:
         - $ref: '#/components/parameters/GroupBy'
@@ -1538,6 +1564,8 @@ paths:
         - $ref: '#/components/parameters/LabelFilter'
         - $ref: '#/components/parameters/ClientFilter'
         - $ref: '#/components/parameters/PathFilter'
+        - $ref: '#/components/parameters/FlagFilter'
+        - $ref: '#/components/parameters/ConfigFilter'
         - $ref: '#/components/parameters/Limit'
       responses:
         '200':
@@ -1546,21 +1574,38 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/EventSummaryReport'
-              example:
-                group_by: reason
-                since: '2026-12-02T09:20:00.000Z'
-                until: '2026-12-03T09:20:00.000Z'
-                total: 1290
-                groups:
-                  - {key: ml.sqli, count: 1102}
-                  - {key: ml.xss, count: 180}
-                other_count: 8
+              examples:
+                reason:
+                  summary: By reason
+                  value:
+                    group_by: reason
+                    since: '2026-12-02T09:20:00.000Z'
+                    until: '2026-12-03T09:20:00.000Z'
+                    total: 1290
+                    groups:
+                      - {key: ml.sqli, count: 1102, clients: 37}
+                      - {key: ml.xss, count: 180, clients: 12}
+                    other_count: 8
+                path_field:
+                  summary: Would-block events of one config by path and field
+                  value:
+                    group_by: path,field
+                    since: '2026-12-10T09:20:00.000Z'
+                    until: '2026-12-17T09:20:00.000Z'
+                    total: 214
+                    groups:
+                      - {path: /search, field: {kind: query, name: q}, count: 180, clients: 41}
+                      - {path: /login, field: {kind: form, name: password}, count: 30, clients: 2}
+                      - {path: /health, field: null, count: 3, clients: 1}
+                    other_count: 1
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/ForbiddenOrigin'
+        '422':
+          $ref: '#/components/responses/QueryTooBroad'
         '429':
           $ref: '#/components/responses/RateLimited'
         '500':
@@ -2006,6 +2051,34 @@ components:
         minLength: 1
         maxLength: 2048
       example: /search
+    FlagFilter:
+      name: flag
+      in: query
+      required: false
+      description: |
+        Only events with this flag in `flags`. With `config`, `would_block`
+        instead means that the decision of that EngineConfig itself was a
+        `block` in `detect` mode, so a would-block preflight for one config
+        does not count blocks another config would have made. A value not
+        listed here is a `400`. With `group_by=field` or `path,field`, send
+        `config` together with `flag=would_block`: without it, an event
+        counts under its top finding of any config, which may be one that
+        did not block.
+      schema:
+        type: string
+        enum: [partial_parse, would_block, sampled, body_withheld, unredacted]
+      example: would_block
+    ConfigFilter:
+      name: config
+      in: query
+      required: false
+      description: |
+        Only events with at least one decision of this EngineConfig
+        (`decisions[].config`). It also narrows `flag=would_block` (see
+        `flag`) and the findings `group_by=field` considers.
+      schema:
+        $ref: '#/components/schemas/Name'
+      example: ml-default
     GroupBy:
       name: group_by
       in: query
@@ -2024,9 +2097,21 @@ components:
         - `client`: `client.address` (without port); the empty string when
           there is no client address.
         - `site`: the event's `site`.
+        - `field`: the field of the event's highest-scoring finding (the
+          first in the record on a tie), among the decisions of the
+          `config` filter's EngineConfig when it is given, else among all
+          decisions. Findings of class `budget` (a field the engine could
+          not inspect) are left out. Header names are folded to ASCII lower
+          case. An event without such a finding counts in a group whose
+          `field` is `null`.
+        - `path,field`: by `path`, then by `field` as above.
+
+        For a would-block view by field, send `config` with
+        `flag=would_block`; without `config`, the grouped field can come
+        from a config that did not block.
       schema:
         type: string
-        enum: [reason, path, client, site]
+        enum: [reason, path, client, site, field, 'path,field']
 
   responses:
     ResourceWritten:
@@ -2278,6 +2363,21 @@ components:
                 kind: Site
                 name: shop
                 message: '"half" is not one of: open, closed'
+    QueryTooBroad:
+      description: |
+        `urn:shrike:problem:query-too-broad`: the event read did not finish
+        within its time budget (10 s for a summary; a list page that could
+        not read a single event within about 2.5 s). Narrow `since` and `until`, or add
+        filters such as `site` or `config`, and send it again.
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+          example:
+            type: urn:shrike:problem:query-too-broad
+            title: The query reads too much of the event store
+            status: 422
+            detail: the event store could not answer within its time budget; narrow since and until, or add filters such as site or config
     RateLimited:
       description: |
         `urn:shrike:problem:rate-limited`: more than 10 failed authentication
@@ -2788,7 +2888,8 @@ components:
     EventList:
       description: |
         A page of events. The server may return fewer than `limit` items with
-        a non-null `next_cursor` to keep a page within its memory budget.
+        a non-null `next_cursor` to keep a page within its memory budget or
+        its time budget (2 s); a page cut by the time budget may be empty.
       type: object
       required: [items, next_cursor]
       properties:
@@ -3425,7 +3526,7 @@ components:
       properties:
         group_by:
           type: string
-          enum: [reason, path, client, site]
+          enum: [reason, path, client, site, field, 'path,field']
         since:
           description: The start of the range, resolved to a time.
           $ref: '#/components/schemas/Timestamp'
@@ -3447,13 +3548,18 @@ components:
           minimum: 0
     EventGroup:
       description: |
-        One group of a summary. Exactly one of `key` (valid UTF-8) and
+        One group of a summary. Its key depends on `group_by`. For `reason`,
+        `path`, `client` and `site`, exactly one of `key` (valid UTF-8) and
         `key_base64` (any other bytes, conventions "Binary data") is
-        present; only `group_by=path` can produce `key_base64`.
+        present; only `path` can produce `key_base64`. For `field`, the
+        group has `field` and no key. For `path,field`, it has exactly one
+        of `path` and `path_base64` (like `key` and `key_base64` of
+        `group_by=path`), and `field`, and never `key` or `key_base64`.
       type: object
-      required: [count]
-      # Exactly one of key and key_base64: the not clause forbids both and
-      # neither, as in EventListItem.
+      required: [count, clients]
+      # Exactly one key per group: the not clause forbids both of a pair,
+      # a key beside field or beside a path, and no key and no field (as in
+      # EventListItem).
       not:
         anyOf:
           - type: object
@@ -3465,8 +3571,51 @@ components:
           - type: object
             additionalProperties: true
             properties:
+              path: true
+              path_base64: true
+            required: [path, path_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              path: true
+              key: true
+            required: [path, key]
+          - type: object
+            additionalProperties: true
+            properties:
+              path: true
+              key_base64: true
+            required: [path, key_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              path_base64: true
+              key: true
+            required: [path_base64, key]
+          - type: object
+            additionalProperties: true
+            properties:
+              path_base64: true
+              key_base64: true
+            required: [path_base64, key_base64]
+          - type: object
+            additionalProperties: true
+            properties:
+              key: true
+              field: true
+            required: [key, field]
+          - type: object
+            additionalProperties: true
+            properties:
+              key_base64: true
+              field: true
+            required: [key_base64, field]
+          - type: object
+            additionalProperties: true
+            properties:
               key: true
               key_base64: true
+              field: true
             not:
               anyOf:
                 - type: object
@@ -3477,6 +3626,10 @@ components:
                   properties:
                     key_base64: true
                   required: [key_base64]
+                - type: object
+                  properties:
+                    field: true
+                  required: [field]
       properties:
         key:
           description: The value of the grouping dimension.
@@ -3485,7 +3638,28 @@ components:
           description: The value of the grouping dimension, when its bytes are not valid UTF-8.
           type: string
           contentEncoding: base64
+        path:
+          description: The path, for `group_by=path,field`.
+          type: string
+        path_base64:
+          description: The path, for `group_by=path,field`, when its bytes are not valid UTF-8.
+          type: string
+          contentEncoding: base64
+        field:
+          description: |
+            The finding field, for `group_by=field` and `path,field`;
+            `null` for events without a finding.
+          anyOf:
+            - $ref: '#/components/schemas/FieldRef'
+            - type: 'null'
         count:
+          type: integer
+          minimum: 0
+        clients:
+          description: |
+            Distinct client addresses (`client.address`, without the port)
+            among the group's events. Events without a client address add
+            none.
           type: integer
           minimum: 0
 
@@ -3496,6 +3670,9 @@ components:
         is fixed per type, `detail` says what failed, where and what to do.
         Extension members appear only with the types that use them. Clients
         treat an unknown `type` like the generic error of its status code.
+        `README.md` also registers client-only types (such as
+        `daemon-unreachable`) that clients use for their own failures; a
+        server never sends them.
 
         | type | status | title |
         | --- | --- | --- |
@@ -3510,6 +3687,7 @@ components:
         | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
         | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
         | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+        | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
         | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
         | `urn:shrike:problem:internal-error` | 500 | Internal error |
         | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |

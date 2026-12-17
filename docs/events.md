@@ -64,7 +64,7 @@ Filters, all optional and combined:
 | `reason` | `reason=ml.sqli` | Any engine flagged the request with this reason, whether or not that engine decided the action. |
 | `min_score` | `min_score=0.5` | Any engine scored the request at least this, 0 to 1. Clean requests score low, so `0.5` leaves them out. If you set the ML engine's `thresholds.detect` below 0.5, use that value instead. |
 | `site`, `client`, `engine`, `label` | `label=none` | Site name, client address, engine kind, label (`none`, `legit`, `attack`). |
-| `limit` | `limit=100` | At most 1000, default 100. When there are more, the answer has a `next_cursor`; pass it as `cursor=` for the next page. |
+| `limit` | `limit=100` | At most 1000, default 100. When there may be more, the answer has a `next_cursor`; pass it as `cursor=` for the next page. A page can be empty and still carry a cursor (it stopped at its time budget): stop only when `next_cursor` is absent. |
 
 With `jq`, one line per event:
 

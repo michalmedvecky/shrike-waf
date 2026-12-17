@@ -179,18 +179,26 @@ pub(crate) struct Query(Vec<(String, Vec<u8>)>);
 /// (C3 `PathFilter`).
 const BYTE_PARAMS: &[&str] = &["path"];
 
-fn percent_decode(s: &str) -> Option<Vec<u8>> {
+/// Percent-decodes `s` once. `%` must be followed by two hex digits, else
+/// `None` (`u8::from_str_radix` alone would take `%+1` as byte 1). With
+/// `plus_is_space`, `+` is a space (query strings); in a path it is a `+`.
+/// The one decoder for both query strings and path segments.
+fn percent_decode(s: &str, plus_is_space: bool) -> Option<Vec<u8>> {
+    fn hex(c: u8) -> Option<u8> {
+        (c as char).to_digit(16).map(|d| d as u8)
+    }
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         match b[i] {
             b'%' => {
-                let h = std::str::from_utf8(b.get(i + 1..i + 3)?).ok()?;
-                out.push(u8::from_str_radix(h, 16).ok()?);
+                let hi = hex(*b.get(i + 1)?)?;
+                let lo = hex(*b.get(i + 2)?)?;
+                out.push(hi << 4 | lo);
                 i += 3;
             }
-            b'+' => {
+            b'+' if plus_is_space => {
                 out.push(b' ');
                 i += 1;
             }
@@ -203,13 +211,46 @@ fn percent_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// The path split at `/`, then each segment percent-decoded (C3 "Path
+/// parameters"). Splitting comes first, so an encoded `/` (`%2F`) cannot
+/// make a new segment: a segment that decodes to `/` is refused, like an
+/// invalid escape, a NUL byte or bytes that are not UTF-8 (all `400`).
+/// `+` stays `+`: it means a space only in a query string.
+fn path_segments(path: &str) -> Result<Vec<String>> {
+    path.strip_prefix('/')
+        .unwrap_or("")
+        .split('/')
+        .map(|seg| {
+            if !seg.contains('%') {
+                return Ok(seg.to_owned());
+            }
+            let out = percent_decode(seg, false)
+                .ok_or_else(|| bad_segment(seg, "has an invalid percent escape"))?;
+            if out.contains(&b'/') {
+                return Err(bad_segment(seg, "decodes to a / inside one segment"));
+            }
+            if out.contains(&0) {
+                return Err(bad_segment(seg, "decodes to a NUL byte"));
+            }
+            String::from_utf8(out).map_err(|_| bad_segment(seg, "does not decode to UTF-8"))
+        })
+        .collect()
+}
+
+fn bad_segment(seg: &str, why: &str) -> Problem {
+    Problem::bad_request(format!(
+        "invalid path segment {:?}: it {why}; path segments are percent-decoded once",
+        seg.chars().take(64).collect::<String>()
+    ))
+}
+
 impl Query {
     fn parse(q: Option<&str>) -> Result<Self> {
         let mut pairs: Vec<(String, Vec<u8>)> = Vec::new();
         for part in q.unwrap_or("").split('&').filter(|p| !p.is_empty()) {
             let (k, v) = part.split_once('=').unwrap_or((part, ""));
-            let k = percent_decode(k).and_then(|k| String::from_utf8(k).ok());
-            let (Some(k), Some(v)) = (k, percent_decode(v)) else {
+            let k = percent_decode(k, true).and_then(|k| String::from_utf8(k).ok());
+            let (Some(k), Some(v)) = (k, percent_decode(v, true)) else {
                 return Err(Problem::bad_request(
                     "the query string is not valid percent-encoded UTF-8",
                 ));
@@ -628,7 +669,8 @@ async fn route(st: &Arc<State>, req: Request<Incoming>, peer: SocketAddr) -> Res
         authenticate(st, &req, peer)?;
     }
     let q = Query::parse(req.uri().query())?;
-    let segs: Vec<&str> = path.strip_prefix('/').unwrap_or("").split('/').collect();
+    let segs = path_segments(&path)?;
+    let segs: Vec<&str> = segs.iter().map(String::as_str).collect();
     let m = req.method().clone();
     use Method as M;
     match segs.as_slice() {
@@ -1296,6 +1338,17 @@ mod tests {
         assert!(q.only(&["limit", "cursor"]).is_err());
         assert!(Query::parse(Some("a=1&a=2")).is_err());
         assert!(Query::parse(Some("a=%zz")).is_err());
+        // Two hex digits after `%`: `%+1` is not byte 1, `%-1` not 0xFF.
+        for q in ["a=%+1", "a=%-1", "a=% 1", "a=%4", "a=%", "%+1=a"] {
+            let e = Query::parse(Some(q)).err().map(|e| e.detail);
+            assert_eq!(
+                e.as_deref(),
+                Some("the query string is not valid percent-encoded UTF-8"),
+                "{q}"
+            );
+        }
+        let q = Query::parse(Some("a=x+y%2By")).unwrap();
+        assert_eq!(q.0, [("a".to_owned(), b"x y+y".to_vec())]);
         // Bytes that are not UTF-8: only for the byte parameters.
         let q = Query::parse(Some("path=%2F%FF&limit=1")).unwrap();
         assert!(q.only(&["path", "limit"]).is_ok());
@@ -1309,6 +1362,47 @@ mod tests {
         );
         assert!(Query::parse(Some("limit=0")).unwrap().limit().is_err());
         assert!(Query::parse(Some("dry_run=1")).unwrap().dry_run().is_err());
+    }
+
+    #[test]
+    fn path_segments_are_decoded_after_splitting() {
+        let segs = |p: &str| path_segments(p).map_err(|e| e.detail);
+        let digest = "0".repeat(64);
+        assert_eq!(
+            segs(&format!("/v1/artifacts/sha256%3A{digest}")).unwrap(),
+            ["v1", "artifacts", &format!("sha256:{digest}")]
+        );
+        assert_eq!(
+            segs("/v1/artifacts/builtin%3aml-model").unwrap(),
+            ["v1", "artifacts", "builtin:ml-model"]
+        );
+        // An encoded name decodes to the name; one that is no name stays a
+        // 400 from the parameter check, not a new segment.
+        assert_eq!(
+            segs("/v1/sites/shop%2Dfront").unwrap(),
+            ["v1", "sites", "shop-front"]
+        );
+        assert_eq!(segs("/v1/sites/a%3Ab").unwrap(), ["v1", "sites", "a:b"]);
+        assert!(name_param("a:b", "name").is_err());
+        // `+` is not a space in a path.
+        assert_eq!(segs("/v1/sites/a+b").unwrap(), ["v1", "sites", "a+b"]);
+        assert_eq!(segs("/").unwrap(), [""]);
+        for (p, why) in [
+            ("/v1/sites/a%2Fb", "decodes to a /"),
+            ("/v1/sites/a%2fb", "decodes to a /"),
+            ("/v1/%2F/status", "decodes to a /"),
+            ("/v1/sites/a%zz", "invalid percent escape"),
+            ("/v1/sites/a%4", "invalid percent escape"),
+            ("/v1/sites/a%", "invalid percent escape"),
+            ("/v1/sites/a%+1", "invalid percent escape"),
+            ("/v1/sites/a%00", "NUL byte"),
+            ("/v1/sites/a%FF", "does not decode to UTF-8"),
+        ] {
+            let e = segs(p).unwrap_err();
+            assert!(e.contains(why), "{p}: {e}");
+        }
+        // Decoded once: `%253A` is the text `%3A`.
+        assert_eq!(segs("/v1/sites/%253A").unwrap(), ["v1", "sites", "%3A"]);
     }
 
     #[test]

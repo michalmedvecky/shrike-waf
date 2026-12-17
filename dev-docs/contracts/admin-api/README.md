@@ -112,9 +112,26 @@ status.
 | `payload-too-large` | 413 | The request body is too large | |
 | `unsupported-media-type` | 415 | The content type is not supported | |
 | `validation-failed` | 422 | The configuration is invalid | `errors: [{path, message, kind?, name?, file?, line?}]` |
+| `query-too-broad` | 422 | The query reads too much of the event store | |
 | `rate-limited` | 429 | Too many failed authentication attempts | |
 | `internal-error` | 500 | Internal error | |
 | `unavailable` | 503 | The daemon cannot serve verdicts | |
+
+Client-only types are registered here so that names stay unique, but a
+server never sends them: clients (`shrikectl`) use them for failures they
+detect themselves, and they carry no `status` (issue #176).
+
+| `type` (`urn:shrike:problem:` + ) | Status | Title | Extension members |
+| --- | --- | --- | --- |
+| `daemon-unreachable` | none (client only) | The daemon cannot be reached | |
+| `token-unreadable` | none (client only) | The API token cannot be read | |
+| `confirmation-required` | none (client only) | The change was not confirmed | |
+| `config-unreadable` | none (client only) | The daemon configuration cannot be read | |
+| `usage-error` | none (client only) | The command line is invalid | |
+| `not-ready` | none (client only) | An engine is not ready | |
+| `unexpected-response` | none (client only) | The response does not match the contract | |
+| `client-error` | none (client only) | The request cannot be built | |
+| `invalid-file` | none (client only) | The file cannot be read as resources | |
 
 A path parameter that does not match its schema is `400`; a well-formed one
 that names nothing is `404`. `405` can come from any path and is not listed
@@ -268,6 +285,37 @@ the product owner and the architect.
     (or change it to `exclude_field`) before upgrading; otherwise the newest
     revision cannot be activated at start and no configuration is active
     (recover with `POST /v1/revisions/{n}/rollback` to an earlier revision).
+24. **Event filters, field grouping and client counts (issue #176,
+    1.3.0, additive).** For the `set-mode block` preflight of
+    `dev-docs/ux/shrikectl.md` section 9: `flag` and `config` filters on
+    `GET /v1/events` and `/summary`; `group_by=field` and `path,field`;
+    `clients` in every summary group. With `config`, `flag=would_block`
+    is that config's own `detect`-mode `block` (C7's flag is per event,
+    so it alone would count another config's blocks). `field` keeps "each
+    event counts in exactly one group" (point 16): an event counts under
+    the field of its highest-scoring finding. `clients` is a count only,
+    so a client that must not see addresses (decision 0013) can still
+    show how many clients a row affects. Flags and configs are read from
+    the stored record JSON, so these filters and `field` cost a parse of
+    each matching record; like every summary they are bounded by
+    SQLite's cache and temporary files, not by the daemon's memory.
+    Header names stored as `name_base64` (not UTF-8) fold to lower case
+    too. For a would-block view by field, send `config` with
+    `flag=would_block`: without it the grouped field can come from a
+    config that did not block.
+25. **Time budget on event reads (issue #176 review, 1.3.0).** An event
+    list page reads for at most 2 s (shrike-events `READ_BUDGET`) and a
+    summary for at most 10 s (`SUMMARY_BUDGET`; summaries have their own
+    connection, so they never hold up list pages): a scan with JSON
+    filters over a large store takes seconds. A list
+    page cut by the budget returns what it found, possibly nothing, and a
+    `next_cursor` after the last event it read (matching or not), so a
+    rare filter pages through a large range in bounded steps; an empty
+    page with a cursor is not the end. A summary cannot be resumed, so
+    one over budget is `422 query-too-broad` (new problem type) asking
+    the client to narrow `since`/`until` or add filters. `422` rather
+    than `503`: retrying the same query does not help. Summaries run on
+    their own read connection, so a list page never waits behind one.
 
 ### For the product owner and the architect
 

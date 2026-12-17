@@ -269,6 +269,13 @@ func TestSelfCheckerRejects(t *testing.T) {
 		{"405 from any path", "getSite", 405, problemH,
 			`{"type":"urn:shrike:problem:method-not-allowed","title":"The method is not allowed here","status":405,"detail":"x"}`, true},
 		{"body on 204", "deleteArtifact", 204, http.Header{}, `x`, false},
+		{"a path,field group", "getEventSummary", 200, jsonH, summary(`{"path":"/a","field":{"kind":"query","name":"q"},"count":2,"clients":1}`), true},
+		{"a field group without a finding", "getEventSummary", 200, jsonH, summary(`{"field":null,"count":2,"clients":1}`), true},
+		{"a summary group without clients", "getEventSummary", 200, jsonH, summary(`{"key":"a","count":2}`), false},
+		{"a summary group with key and field", "getEventSummary", 200, jsonH, summary(`{"key":"a","field":null,"count":2,"clients":1}`), false},
+		{"a summary group with neither key nor field", "getEventSummary", 200, jsonH, summary(`{"path":"/a","count":2,"clients":1}`), false},
+		{"a summary group with path and path_base64", "getEventSummary", 200, jsonH,
+			summary(`{"path":"/a","path_base64":"L2E=","field":null,"count":2,"clients":1}`), false},
 		{"Retry-After not an integer", "getStatus", 429,
 			http.Header{"Content-Type": {"application/problem+json"}, "Retry-After": {"soon"}},
 			`{"type":"urn:shrike:problem:rate-limited","title":"Too many failed authentication attempts","status":429,"detail":"x"}`, false},
@@ -282,6 +289,12 @@ func TestSelfCheckerRejects(t *testing.T) {
 			t.Errorf("%s: accepted", k.name)
 		}
 	}
+}
+
+// summary is an EventSummaryReport with one group.
+func summary(group string) string {
+	return `{"group_by":"path,field","since":"2026-12-02T09:20:00.000Z","until":"2026-12-03T09:20:00.000Z",` +
+		`"total":2,"groups":[` + group + `],"other_count":0}`
 }
 
 // Path parameters are percent-encoded exactly once, also under a base path.

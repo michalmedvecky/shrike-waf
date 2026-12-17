@@ -71,7 +71,7 @@ impl ClientProblem {
             Self::UnexpectedResponse => "The response does not match the contract",
             Self::ClientError => "The request cannot be built",
             Self::ConfirmationRequired => "The change was not confirmed",
-            Self::InvalidFile => "The file cannot be read",
+            Self::InvalidFile => "The file cannot be read as resources",
         }
     }
 }

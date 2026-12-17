@@ -17,6 +17,8 @@ publish.workspace = true
 #   every platform runs the same SQLite. rusqlite is the maintained, plain
 #   synchronous binding (MIT); the alternatives are async frameworks (sqlx)
 #   that pull in far more, or raw FFI. SQLite itself is public domain.
+#   Feature `functions` (no extra crates): the summary folds header names
+#   stored as base64 to lower case in SQL, so they group like text names.
 # - flate2 (default `rust_backend`, miniz_oxide): the export's
 #   `events.jsonl.gz` (C7: gzip so the pipeline needs only the Python
 #   standard library). Pure Rust backend, no C zlib.
@@ -27,7 +29,7 @@ publish.workspace = true
 [dependencies]
 bytes = "1.12.2"
 flate2 = "1.1.11"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "functions"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
@@ -42,4 +44,11 @@ workspace = true
 # like the normaliser benchmark.
 [[bench]]
 name = "redaction"
+harness = false
+
+# The event read benchmark (summary dimensions and list with a rare flag
+# over a generated store; C3 "Time budget"):
+# `cargo bench -p shrike-events --bench summary`.
+[[bench]]
+name = "summary"
 harness = false

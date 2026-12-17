@@ -33,6 +33,31 @@ pub const JOURNAL_SIZE_LIMIT: i64 = 64 << 20;
 /// a page ends once its list items add up to this many bytes of JSON.
 pub const PAGE_BUDGET: usize = 8 << 20;
 
+/// The longest one list page may read (C3 "Time budget"); summaries get
+/// [`SUMMARY_BUDGET`].
+/// Both run on read connections that other API calls share, and a scan
+/// over a large store with JSON filters takes seconds (README,
+/// "Benchmark"). 2 s keeps an interactive call and the calls queued
+/// behind it responsive, and is long enough for a summary over a typical
+/// day of events. A list page cut by it carries a cursor at the last row
+/// read; a summary cut by it is [`StoreError::OverBudget`].
+pub const READ_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The longest one summary may read (C3 "Time budget"). Summaries run on
+/// their own connection, so a long one delays only other summaries, never
+/// a list page. 10 s covers the field summaries the `set-mode block`
+/// preflight sends over a full default store (about 2.4 times the
+/// 200 000-event benchmark, whose slowest summary takes 3.6 s).
+pub const SUMMARY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// [`SUMMARY_BUDGET`] as a multiple of [`READ_BUDGET`], so that one test
+/// budget scales both.
+const SUMMARY_SCALE: u32 = (SUMMARY_BUDGET.as_secs() / READ_BUDGET.as_secs()) as u32;
+
+/// How long after [`READ_BUDGET`] a list page's statement is interrupted
+/// if one row alone holds it up; the page ends at the budget otherwise.
+const STEP_SLACK: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// Summary keys longer than this are grouped by their first this many
 /// bytes (C3 `getEventSummary`), so no group key is unbounded.
 pub const SUMMARY_KEY_BYTES: usize = 512;
@@ -234,6 +259,39 @@ impl Queued {
 /// page found later fails its batch, which is counted as `store_error`).
 pub const CHECK_BUDGET: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Interrupts the statement running on a connection once a budget has
+/// passed, until dropped. Drop it before the connection is used for
+/// anything else: dropping it stops and joins the timer, so a late
+/// interrupt never reaches a later statement. (An interrupt while no
+/// statement runs does nothing.)
+struct Interrupter(Option<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>)>);
+
+impl Interrupter {
+    fn start(conn: &Connection, budget: std::time::Duration) -> Interrupter {
+        let interrupt = conn.get_interrupt_handle();
+        let (done, wait) = std::sync::mpsc::channel::<()>();
+        let timer = std::thread::spawn(move || {
+            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(budget) {
+                interrupt.interrupt();
+            }
+        });
+        Interrupter(Some((done, timer)))
+    }
+}
+
+impl Drop for Interrupter {
+    fn drop(&mut self) {
+        if let Some((done, timer)) = self.0.take() {
+            drop(done);
+            let _ = timer.join();
+        }
+    }
+}
+
+fn is_interrupt(e: &rusqlite::Error) -> bool {
+    matches!(e, rusqlite::Error::SqliteFailure(f, _) if f.code == ErrorCode::OperationInterrupted)
+}
+
 fn is_corruption(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(f, _)
         if matches!(f.code, ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
@@ -269,21 +327,14 @@ fn inspect(path: &Path) -> Result<Health, OpenError> {
         return Err(OpenError::TooNew(version));
     }
     // A timer interrupts the check at the budget, unless it ends first.
-    let interrupt = conn.get_interrupt_handle();
-    let (done, wait) = std::sync::mpsc::channel::<()>();
-    let timer = std::thread::spawn(move || {
-        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = wait.recv_timeout(CHECK_BUDGET) {
-            interrupt.interrupt();
-        }
-    });
+    let timer = Interrupter::start(&conn, CHECK_BUDGET);
     let check = conn.query_row("PRAGMA quick_check", [], |r| r.get::<_, String>(0));
-    drop(done);
-    let _ = timer.join();
+    drop(timer);
     match check {
         Ok(r) if r == "ok" => Ok(Health::Ok),
         Ok(r) => Ok(Health::Corrupt(r)),
         Err(e) if is_corruption(&e) => Ok(Health::Corrupt(e.to_string())),
-        Err(rusqlite::Error::SqliteFailure(f, _)) if f.code == ErrorCode::OperationInterrupted => {
+        Err(e) if is_interrupt(&e) => {
             tracing::info!(
                 path = %path.display(),
                 "the event store's integrity check ran out of time and was skipped"
@@ -688,12 +739,26 @@ pub struct Filter {
     pub client: Option<ClientFilter>,
     /// A byte prefix of the stored target up to its query.
     pub path: Option<Vec<u8>>,
+    /// A flag of the event (C7 `flags`). `would_block` together with
+    /// `config` means that config's own decision was a `detect`-mode
+    /// `block`.
+    pub flag: Option<String>,
+    /// An EngineConfig with at least one decision.
+    pub config: Option<String>,
 }
 
 impl Filter {
     /// `WHERE` clauses and their values.
     fn sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        let (time, rest, v) = self.sql_split();
+        (format!("{time} AND {rest}"), v)
+    }
+
+    /// The time clauses (which the `events_time` index serves) and the
+    /// other filters, as two clauses over one list of values.
+    fn sql_split(&self) -> (String, String, Vec<rusqlite::types::Value>) {
         use rusqlite::types::Value as V;
+        let mut t = vec!["1".to_string()];
         let mut w = vec!["1".to_string()];
         let mut v: Vec<V> = Vec::new();
         let mut add = |clause: &str, val: V, w: &mut Vec<String>| {
@@ -701,10 +766,10 @@ impl Filter {
             w.push(clause.replace('?', &format!("?{}", v.len())));
         };
         if let Some(s) = self.since_ms {
-            add("time_ms >= ?", V::Integer(s), &mut w);
+            add("time_ms >= ?", V::Integer(s), &mut t);
         }
         if let Some(u) = self.until_ms {
-            add("time_ms < ?", V::Integer(u), &mut w);
+            add("time_ms < ?", V::Integer(u), &mut t);
         }
         if let Some(s) = &self.site {
             add("site = ?", V::Text(s.clone()), &mut w);
@@ -736,7 +801,38 @@ impl Filter {
                 &mut w,
             );
         }
-        (w.join(" AND "), v)
+        // Flags and configs are only in the record: these read its JSON.
+        // `CAST AS TEXT`: a BLOB argument would be read as JSONB.
+        match (self.flag.as_deref(), &self.config) {
+            (Some("would_block"), Some(c)) => {
+                add(
+                    "EXISTS (SELECT 1 FROM json_each(CAST(record AS TEXT), '$.decisions') AS d \
+                     WHERE d.value ->> '$.config' = ? AND d.value ->> '$.mode' = 'detect' \
+                     AND d.value ->> '$.decision.verdict' = 'block')",
+                    V::Text(c.clone()),
+                    &mut w,
+                );
+            }
+            (flag, config) => {
+                if let Some(f) = flag {
+                    add(
+                        "EXISTS (SELECT 1 FROM json_each(CAST(record AS TEXT), '$.flags') \
+                         WHERE value = ?)",
+                        V::Text(f.to_owned()),
+                        &mut w,
+                    );
+                }
+                if let Some(c) = config {
+                    add(
+                        "EXISTS (SELECT 1 FROM json_each(CAST(record AS TEXT), '$.decisions') AS d \
+                         WHERE d.value ->> '$.config' = ?)",
+                        V::Text(c.clone()),
+                        &mut w,
+                    );
+                }
+            }
+        }
+        (t.join(" AND "), w.join(" AND "), v)
     }
 
     /// A short digest of the filters as the client sent them (`sent`) and
@@ -792,15 +888,38 @@ pub enum GroupBy {
     Client,
     /// The Site.
     Site,
+    /// The field of the event's highest-scoring finding (class `budget`
+    /// left out; of the `config` filter's decisions when it is set), header
+    /// names in ASCII lower case; none without such a finding.
+    Field,
+    /// [`Path`](Self::Path), then [`Field`](Self::Field).
+    PathField,
+}
+
+/// The finding field of a group: its location kind and name bytes, as the
+/// record stores them (C3 `FieldRef`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupField {
+    /// The location kind, such as `query`.
+    pub kind: String,
+    /// The name; empty for kinds without one.
+    pub name: Vec<u8>,
 }
 
 /// One group of a summary. `key` is bytes: only `path` can be non-UTF-8.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
-    /// The group's key.
+    /// The group's key: the path for [`GroupBy::PathField`], empty for
+    /// [`GroupBy::Field`].
     pub key: Vec<u8>,
+    /// The field, for [`GroupBy::Field`] and [`GroupBy::PathField`]; `None`
+    /// for events without a finding, and for the other dimensions.
+    pub field: Option<GroupField>,
     /// Events in it.
     pub count: u64,
+    /// Distinct client addresses among them (events without one do not
+    /// count).
+    pub clients: u64,
 }
 
 /// A summary (C3 `EventSummaryReport`, without the resolved times, which
@@ -820,6 +939,10 @@ pub struct Summary {
 pub enum StoreError {
     /// A cursor that is malformed or was issued for other filters.
     BadCursor,
+    /// The read did not finish within its budget ([`SUMMARY_BUDGET`] for a
+    /// summary, [`READ_BUDGET`] for a list page that read no row): narrow the time
+    /// range or add filters.
+    OverBudget,
     /// The store failed.
     Db(rusqlite::Error),
 }
@@ -828,6 +951,7 @@ impl fmt::Display for StoreError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             StoreError::BadCursor => f.write_str("the cursor is not valid for these filters"),
+            StoreError::OverBudget => f.write_str("the read ran past its time budget"),
             StoreError::Db(e) => write!(f, "event store: {e}"),
         }
     }
@@ -837,7 +961,11 @@ impl std::error::Error for StoreError {}
 
 impl From<rusqlite::Error> for StoreError {
     fn from(e: rusqlite::Error) -> Self {
-        StoreError::Db(e)
+        if is_interrupt(&e) {
+            StoreError::OverBudget
+        } else {
+            StoreError::Db(e)
+        }
     }
 }
 
@@ -881,11 +1009,14 @@ fn etag(version: i64) -> String {
 pub struct EventStore {
     /// Get and set-label: short statements.
     conn: Mutex<Connection>,
-    /// A read-only connection for list and summary, which may scan long
-    /// ranges: in WAL mode it neither blocks nor waits for the writer or
-    /// `conn`.
+    /// A read-only connection for list, which may scan long ranges: in WAL
+    /// mode it neither blocks nor waits for the writer or `conn`.
     reader: Mutex<Connection>,
+    /// The same for summaries, so a list page never waits behind one.
+    summarizer: Mutex<Connection>,
     labelling: Mutex<()>,
+    /// [`READ_BUDGET`], shorter in tests.
+    read_budget: std::time::Duration,
 }
 
 impl fmt::Debug for EventStore {
@@ -923,11 +1054,12 @@ impl EventStore {
             .map_err(other)?;
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(other)?;
-        let reader = reader(path).map_err(other)?;
         Ok(EventStore {
             conn: Mutex::new(conn),
-            reader: Mutex::new(reader),
+            reader: Mutex::new(reader(path).map_err(other)?),
+            summarizer: Mutex::new(reader(path).map_err(other)?),
             labelling: Mutex::new(()),
+            read_budget: READ_BUDGET,
         })
     }
 
@@ -951,12 +1083,22 @@ impl EventStore {
         if version > SCHEMA_VERSION {
             return Err(OpenError::TooNew(version));
         }
-        let reader = reader(path).map_err(other)?;
         Ok(EventStore {
             conn: Mutex::new(conn),
-            reader: Mutex::new(reader),
+            reader: Mutex::new(reader(path).map_err(other)?),
+            summarizer: Mutex::new(reader(path).map_err(other)?),
             labelling: Mutex::new(()),
+            read_budget: READ_BUDGET,
         })
+    }
+
+    /// The store with another time budget for list pages and summaries
+    /// than [`READ_BUDGET`]: for tests and benchmarks.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_read_budget(mut self, budget: std::time::Duration) -> EventStore {
+        self.read_budget = budget;
+        self
     }
 
     /// A lock that serialises labelling (C3 `labelEvent`): the caller holds
@@ -976,6 +1118,12 @@ impl EventStore {
 
     fn reader(&self) -> std::sync::MutexGuard<'_, Connection> {
         self.reader
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn summarizer(&self) -> std::sync::MutexGuard<'_, Connection> {
+        self.summarizer
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1002,8 +1150,13 @@ impl EventStore {
     /// replaced by those the cursor carries: the window of the first page
     /// stays fixed. The page ends early, with a cursor, once its items
     /// (read without headers and body) add up to `budget` bytes of JSON;
-    /// it holds at least one item. Rows are pulled one by one and reading
-    /// stops there, so memory stays within `budget` plus two items.
+    /// it holds at least one item then. Rows are pulled one by one and
+    /// reading stops there, so memory stays within `budget` plus two items.
+    ///
+    /// A page also ends after the store's read budget ([`READ_BUDGET`]),
+    /// with the items found so far (perhaps none) and a cursor at the last
+    /// row read, matching or not: a rare filter over a large range is
+    /// paged through in bounded steps instead of one unbounded scan.
     pub fn list_page(
         &self,
         filter: &Filter,
@@ -1034,40 +1187,69 @@ impl EventStore {
             filter.until_ms = c.until_ms;
             after = Some((c.t, c.id.to_vec()));
         }
-        let (where_, values) = keyset(&filter, after.as_ref());
-        // `CAST AS TEXT`: a BLOB argument would be read as JSONB. One row
-        // more than `limit`, to know whether a next page exists.
+        let (where_, matches, values) = keyset(&filter, after.as_ref());
+        // Every row in the time window comes back, in index order; the
+        // other filters decide only whether its record is read. So the
+        // reader always knows the last row scanned, and a page cut by the
+        // time budget resumes after it. `CAST AS TEXT`: a BLOB argument
+        // would be read as JSONB.
         let sql = format!(
-            "SELECT time_ms, id, label, json_remove(CAST(record AS TEXT), '$.headers', '$.body') \
-             FROM events WHERE {where_} ORDER BY time_ms DESC, id DESC LIMIT {}",
-            limit + 1
+            "SELECT time_ms, id, label, CASE WHEN {matches} THEN \
+             json_remove(CAST(record AS TEXT), '$.headers', '$.body') END \
+             FROM events WHERE {where_} ORDER BY time_ms DESC, id DESC"
         );
         let conn = self.reader();
+        let deadline = std::time::Instant::now() + self.read_budget;
+        // The deadline is checked after each row, which gives the exact
+        // cursor. The interrupt, a little later, only stops a single step
+        // that takes long by itself (it should not: rows come in index
+        // order, one record each).
+        let timer = Interrupter::start(&conn, self.read_budget + STEP_SLACK);
         let mut stmt = conn.prepare(&sql)?;
         let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
         let mut items = Vec::new();
         let mut size = 0usize;
-        let mut last: Option<(i64, Vec<u8>)> = None;
+        // The last row considered: the next page starts after it.
+        let mut scanned: Option<(i64, Vec<u8>)> = None;
         let mut more = false;
         let mut read = 0usize;
-        while let Some(r) = rows.next()? {
+        loop {
+            let r = match rows.next() {
+                Ok(Some(r)) => r,
+                Ok(None) => break,
+                Err(e) if is_interrupt(&e) => {
+                    more = true;
+                    break;
+                }
+                Err(e) => return Err(e.into()),
+            };
             read += 1;
-            if items.len() == limit || (!items.is_empty() && size >= budget) {
+            let record = r.get_ref(3)?.as_bytes_or_null().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into())
+            })?;
+            if let Some(record) = record {
+                if items.len() == limit || (!items.is_empty() && size >= budget) {
+                    more = true;
+                    break;
+                }
+                let label: String = r.get(2)?;
+                size += record.len();
+                items.push(read_event(record, &label)?);
+            }
+            scanned = Some((r.get(0)?, r.get(1)?));
+            if std::time::Instant::now() >= deadline {
                 more = true;
                 break;
             }
-            let label: String = r.get(2)?;
-            let record = r.get_ref(3)?.as_bytes().map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, e.into())
-            })?;
-            size += record.len();
-            items.push(read_event(record, &label)?);
-            last = Some((r.get(0)?, r.get(1)?));
         }
-        let next_cursor = if more {
-            last.map(|(t, id)| encode_cursor(&filter, t, &id, digest))
-        } else {
-            None
+        drop(rows);
+        drop(stmt);
+        drop(timer);
+        let next_cursor = match (more, scanned) {
+            (false, _) => None,
+            (true, Some((t, id))) => Some(encode_cursor(&filter, t, &id, digest)),
+            // Interrupted before the first row: nothing to resume from.
+            (true, None) => return Err(StoreError::OverBudget),
         };
         Ok((EventPage { items, next_cursor }, read))
     }
@@ -1103,46 +1285,114 @@ impl EventStore {
     }
 
     /// Counts of the matching events grouped by `group_by`, the largest
-    /// `limit` groups first (ties by key). Keys are cut to
-    /// [`SUMMARY_KEY_BYTES`]. One `GROUP BY` in one read transaction on the
-    /// read-only connection: SQLite groups in its own bounded cache and
-    /// temporary files, and a top-`limit` sort, so memory does not grow
-    /// with the number of distinct keys, and labels do not wait for it.
+    /// `limit` groups first (ties by key), each with its count of distinct
+    /// client addresses. Keys are cut to [`SUMMARY_KEY_BYTES`]; field names
+    /// are not (C5 cuts them at 1024 bytes). One `GROUP BY` in one read
+    /// transaction on the read-only connection: SQLite groups, and counts
+    /// distinct clients per group, in its own bounded cache and temporary
+    /// files, and a top-`limit` sort, so memory does not grow with the
+    /// number of distinct keys or clients. It runs on its own read-only
+    /// connection, so labels and list pages do not wait for it, and ends
+    /// with [`StoreError::OverBudget`] after [`SUMMARY_BUDGET`]. The total is a window sum over the groups, so
+    /// the filters are evaluated once. The field dimensions read each
+    /// matching record's JSON once more.
     pub fn summary(
         &self,
         group_by: GroupBy,
         filter: &Filter,
         limit: usize,
     ) -> Result<Summary, StoreError> {
-        let (where_, values) = filter.sql();
-        let key = match group_by {
-            GroupBy::Reason => "CAST(group_reason AS BLOB)",
-            GroupBy::Path => "path",
-            GroupBy::Client => "CAST(client AS BLOB)",
-            GroupBy::Site => "CAST(site AS BLOB)",
-        };
+        let (where_, mut values) = filter.sql();
         let limit = limit.clamp(1, 1000);
-        let mut conn = self.reader();
-        let tx = conn.transaction()?;
-        let total: i64 = tx.query_row(
-            &format!("SELECT count(*) FROM events WHERE {where_}"),
-            rusqlite::params_from_iter(values.iter()),
-            |r| r.get(0),
-        )?;
-        let groups = {
-            let mut stmt = tx.prepare(&format!(
-                "SELECT coalesce(substr({key}, 1, {SUMMARY_KEY_BYTES}), x'') AS k, count(*) AS n FROM events \
-                 WHERE {where_} GROUP BY k ORDER BY n DESC, k LIMIT {limit}"
-            ))?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
-                Ok(Group {
-                    key: r.get(0)?,
-                    count: u64::try_from(r.get::<_, i64>(1)?).unwrap_or(0),
-                })
-            })?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        let cut = |key: &str| format!("coalesce(substr({key}, 1, {SUMMARY_KEY_BYTES}), x'')");
+        let key = match group_by {
+            GroupBy::Reason => Some("CAST(group_reason AS BLOB)"),
+            GroupBy::Path => Some("path"),
+            GroupBy::Client => Some("CAST(client AS BLOB)"),
+            GroupBy::Site => Some("CAST(site AS BLOB)"),
+            GroupBy::Field | GroupBy::PathField => None,
         };
-        tx.finish()?;
+        let groups_sql = if let Some(key) = key {
+            format!(
+                "SELECT {} AS k, NULL, count(*) AS n, count(DISTINCT client_ip), \
+                 sum(count(*)) OVER () \
+                 FROM events WHERE {where_} GROUP BY k ORDER BY n DESC, k LIMIT {limit}",
+                cut(key)
+            )
+        } else {
+            let path = if group_by == GroupBy::PathField {
+                cut("path")
+            } else {
+                "x''".to_string()
+            };
+            let config = match &filter.config {
+                Some(c) => {
+                    values.push(rusqlite::types::Value::Text(c.clone()));
+                    format!("AND d.value ->> '$.config' = ?{}", values.len())
+                }
+                None => String::new(),
+            };
+            // The top finding per event (highest score, then record order)
+            // as one JSON value, so the subquery runs once per row. Header
+            // names are folded to lower case in SQL, so that names which
+            // differ only in case group together; a name that is not UTF-8
+            // is folded by `shrike_lower_base64` (registered on the
+            // connection by `reader`).
+            format!(
+                "SELECT {path} AS k, ( \
+                   SELECT json_object('kind', f.value ->> '$.field.kind', \
+                     'name', CASE WHEN f.value ->> '$.field.kind' = 'header' \
+                       THEN lower(f.value ->> '$.field.name') ELSE f.value ->> '$.field.name' END, \
+                     'name_base64', CASE WHEN f.value ->> '$.field.kind' = 'header' \
+                       THEN shrike_lower_base64(f.value ->> '$.field.name_base64') \
+                       ELSE f.value ->> '$.field.name_base64' END) \
+                   FROM json_each(CAST(record AS TEXT), '$.decisions') AS d, \
+                     json_each(d.value, '$.decision.findings') AS f \
+                   WHERE f.value ->> '$.class' IS NOT 'budget' {config} \
+                   ORDER BY f.value ->> '$.score' DESC, d.key, f.key LIMIT 1) AS fv, \
+                 count(*) AS n, count(DISTINCT client_ip), sum(count(*)) OVER () \
+                 FROM events WHERE {where_} GROUP BY k, fv ORDER BY n DESC, k, fv LIMIT {limit}"
+            )
+        };
+        let conn = self.summarizer();
+        let timer = Interrupter::start(&conn, self.read_budget * SUMMARY_SCALE);
+        let mut total = 0;
+        // One statement: one read transaction, so one snapshot.
+        let groups = {
+            let mut stmt = conn.prepare(&groups_sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(values.iter()), |r| {
+                let field = r
+                    .get_ref(1)?
+                    .as_str_or_null()
+                    .map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            1,
+                            rusqlite::types::Type::Text,
+                            e.into(),
+                        )
+                    })?
+                    .map(group_field)
+                    .transpose()?;
+                Ok((
+                    Group {
+                        key: r.get(0)?,
+                        field,
+                        count: u64::try_from(r.get::<_, i64>(2)?).unwrap_or(0),
+                        clients: u64::try_from(r.get::<_, i64>(3)?).unwrap_or(0),
+                    },
+                    r.get::<_, i64>(4)?,
+                ))
+            })?;
+            let mut groups = Vec::new();
+            for row in rows {
+                let (g, t) = row?;
+                total = t;
+                groups.push(g);
+            }
+            groups
+        };
+        drop(timer);
+        // No rows: no events matched.
         let total = u64::try_from(total).unwrap_or(0);
         let shown: u64 = groups.iter().map(|g| g.count).sum();
         Ok(Summary {
@@ -1294,6 +1544,27 @@ impl EventStore {
     }
 }
 
+/// A summary's field key: `{"kind", "name", "name_base64"}` with one name
+/// null.
+fn group_field(json: &str) -> rusqlite::Result<GroupField> {
+    #[derive(serde::Deserialize)]
+    struct Key {
+        kind: String,
+        name: Option<String>,
+        name_base64: Option<String>,
+    }
+    let bad = |m: &str| {
+        rusqlite::Error::FromSqlConversionFailure(1, rusqlite::types::Type::Text, m.into())
+    };
+    let k: Key = serde_json::from_str(json).map_err(|_| bad("a summary field key is not JSON"))?;
+    let name = match (k.name, k.name_base64) {
+        (Some(n), _) => n.into_bytes(),
+        (None, Some(b)) => base64::decode(&b).ok_or_else(|| bad("a field name is not base64"))?,
+        (None, None) => Vec::new(),
+    };
+    Ok(GroupField { kind: k.kind, name })
+}
+
 fn label_exceptions(conn: &Connection, id: TransactionId) -> rusqlite::Result<Vec<LabelException>> {
     let mut stmt = conn.prepare_cached(
         "SELECT name, etag FROM label_exceptions WHERE event_id = ?1 ORDER BY name",
@@ -1307,28 +1578,47 @@ fn label_exceptions(conn: &Connection, id: TransactionId) -> rusqlite::Result<Ve
     rows.collect()
 }
 
-/// The read-only connection of an [`EventStore`]. Temporary data of the
+/// A read-only connection of an [`EventStore`]. Temporary data of the
 /// summary's grouping goes to files, not memory.
 fn reader(path: &Path) -> rusqlite::Result<Connection> {
+    use rusqlite::functions::FunctionFlags;
     let c = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     c.busy_timeout(std::time::Duration::from_secs(5))?;
     c.pragma_update(None, "temp_store", "FILE")?;
+    c.create_scalar_function(
+        "shrike_lower_base64",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| Ok(ctx.get::<Option<String>>(0)?.map(|b| lower_base64(&b))),
+    )?;
     Ok(c)
 }
 
-/// `filter`'s `WHERE` clause, and rows after `after` in `list` order.
+/// A base64 name with its bytes folded to ASCII lower case, as a header
+/// name that is UTF-8 is folded by SQL's `lower`. Not base64: unchanged.
+fn lower_base64(b: &str) -> String {
+    match base64::decode(b) {
+        Some(bytes) => base64::encode(&bytes.to_ascii_lowercase()),
+        None => b.to_owned(),
+    }
+}
+
+/// The `WHERE` clause of `filter`'s time window and rows after `after` in
+/// `list` order, the clause of its other filters, and their values.
 fn keyset(
     filter: &Filter,
     after: Option<&(i64, Vec<u8>)>,
-) -> (String, Vec<rusqlite::types::Value>) {
-    let (mut where_, mut values) = filter.sql();
+) -> (String, String, Vec<rusqlite::types::Value>) {
+    let (mut where_, matches, mut values) = filter.sql_split();
     if let Some((t, id)) = after {
         values.push(rusqlite::types::Value::Integer(*t));
         values.push(rusqlite::types::Value::Blob(id.clone()));
         let (a, b) = (values.len() - 1, values.len());
         where_ = format!("{where_} AND (time_ms < ?{a} OR (time_ms = ?{a} AND id < ?{b}))");
     }
-    (where_, values)
+    (where_, matches, values)
 }
 
 fn push_time(raw: &mut Vec<u8>, t: Option<i64>) {
