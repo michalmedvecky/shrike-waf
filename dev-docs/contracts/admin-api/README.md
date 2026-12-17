@@ -282,9 +282,11 @@ the product owner and the architect.
     This narrows what `PUT /v1/exceptions` and apply accept; it stays in
     `/v1` because no release (`v0.1.0`) has shipped, and `info.version` went
     to 1.1.0. Upgrade note for dev and lab state: delete such an exception
-    (or change it to `exclude_field`) before upgrading; otherwise the newest
-    revision cannot be activated at start and no configuration is active
-    (recover with `POST /v1/revisions/{n}/rollback` to an earlier revision).
+    (or change it to `exclude_field`) before upgrading; otherwise the start
+    leaves it out and activates the rest as a new revision with cause
+    `start_repair` (1.4.0, issue #170; this applies to any resource that a
+    later rule makes invalid). The revision before keeps the exception, to
+    fix and write again; `shriked --check` lists it before the restart.
 24. **Event filters, field grouping and client counts (issue #176,
     1.3.0, additive).** For the `set-mode block` preflight of
     `dev-docs/ux/shrikectl.md` section 9: `flag` and `config` filters on

@@ -80,6 +80,32 @@ answer `ok`.
 | `curl -s $API/metrics \| grep connector_connections` shows `kind="unix"} 0` | nginx is not connected. Check `shrike on;` is in the `http` block, the module is loaded (`nginx -T \| grep shrike`), and the error log as above. |
 | nginx sends a `shrike_site` name that has no Site | The request uses site `default`. If there is no Site `default` either, it passes uninspected and `shrike_unknown_site_requests_total` grows. Create the Site, or fix `shrike_site`. |
 
+## Resources left out at start
+
+After an upgrade, a rule can reject a resource that the previous version
+accepted. At start, the daemon then leaves out that resource and every
+resource that depends on it (for example a Site whose Policy is left out),
+and activates the rest as a new revision with cause `start_repair`. The
+other sites stay protected. `journalctl -u shriked` has one error per
+resource left out:
+
+```json
+{"level":"error","msg":"resource left out at start: it no longer validates; revision 7 keeps it (GET /v1/revisions/7); fix it and write it again","kind":"Exception","name":"debug-skip","errors":"Exception \"debug-skip\" /match/field: is not allowed with action skip_engine (a client could send the field to skip inspection): use action exclude_field to ignore this field, or remove match.field and skip by path or method","revision":7}
+```
+
+To bring it back, read it from the revision the log names, fix what the
+error says, and write it again with `PUT` (then the resources that depended
+on it, starting with the one it depends on):
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" $API/v1/revisions/7 | jq '.resources[] | select(.name == "debug-skip")'
+```
+
+A resource file that depended on it comes back with `sudo systemctl reload
+shriked` once the resource it needs exists again. Run `sudo -u shrike
+shriked --check` before a restart: it fails and lists the resources a start
+would leave out.
+
 ## A change is rejected with 422
 
 Shrike checks every change as a whole. If anything is wrong, nothing

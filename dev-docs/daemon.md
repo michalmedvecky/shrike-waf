@@ -126,7 +126,12 @@ the same decision as at start. Defaults that cannot be built, or that
 make the set invalid, are left out as at start; the first such error is
 printed as `shriked: warning: default resources left out: ...` (for
 defaults that cannot be built only when no Site `default` exists), and
-the exit code stays 0. Every engine is built, so a bad
+the exit code stays 0. When the newest revision itself does not validate
+(see "Repair at start" below), the check fails and lists what a start
+would leave out, one line each (the invalid resources with their errors,
+then each dependent as `Site "shop": depends on Policy "strict", which is
+left out`), after a warning naming the revision: the operator sees it
+before restarting. Every engine is built, so a bad
 `EngineConfig.spec` or a missing model fails the check. An existing
 `api.token_file` that the admin API would refuse (empty, unreadable) fails
 it too; a missing one does not, since the start generates it.
@@ -212,9 +217,28 @@ stops the start: it is never silently replaced.
 - **Later starts**: the API resources come from the newest revision (plus
   the shadowed ones), the file resources from disk, plus any seeds. A
   difference becomes a new revision with cause `start`. If that set is
-  invalid, the newest revision runs unchanged and the errors are logged;
-  if even that cannot be built, the daemon starts with no sites and allows
-  everything (fail open).
+  invalid, the newest revision runs unchanged and the errors are logged.
+- **Repair at start** (#170): if the newest revision itself cannot be
+  built (an upgrade tightened a rule, or dropped an engine kind),
+  `ConfigManager::repair` leaves out its invalid api-origin resources and,
+  transitively, every resource that references one (a Policy using a left
+  out EngineConfig, its Sites, their Exceptions; file resources too), and
+  the rest becomes a new revision with cause `start_repair` (a C3 enum
+  value). It repairs the start set without seeds first, so that the files
+  on disk apply; if that has errors of its own (an invalid file resource),
+  the revision as it is, with the file resources it was written with.
+  Each resource left out is logged at `error` with its errors (or what it
+  depends on) and the revision that keeps it, the one before the repair:
+  the operator reads it there, fixes it and writes it again (or rolls back
+  once it is valid again, for example when the engine kind is back). A
+  file resource left out comes back with a reload once what it needs
+  exists. Seeding is unchanged: the repaired revision carries
+  `seeded_defaults` forward, so a default left out is not seeded again,
+  and seeds that would be new wait for the next start. Only when no
+  repair is possible (errors outside api-origin resources in both sets)
+  does the daemon start with no sites and allow everything (fail open).
+  A parse error in a revision file (as opposed to a validation error) is
+  still a corrupt revision and stops the start.
 
 ## Seams for later work packages
 

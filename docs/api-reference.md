@@ -4,7 +4,7 @@
 
 > This page is generated from the OpenAPI contract [`dev-docs/contracts/admin-api/openapi.yaml`](../dev-docs/contracts/admin-api/openapi.yaml) by `scripts/generate-api-docs`. Do not edit it by hand: change the contract and regenerate.
 
-API version 1.3.0. Local admin API of shriked, also served through the control plane gateway.
+API version 1.4.0. Local admin API of shriked, also served through the control plane gateway.
 
 - Server: `http://127.0.0.1:7480`: The daemon's default listen address (`api.listen` in `shriked.yaml`).
 - Authentication: HTTP `bearer` (The token from `api.token_file` (generated on first start, 256 bits). Not needed when the daemon runs with `api.auth: none`.)
@@ -3728,7 +3728,7 @@ A revision without its snapshot.
 | --- | --- | --- | --- |
 | `revision` | [RevisionNumber](#schema-revisionnumber) | yes | A revision number. Revisions count up from 1 and are never reused. |
 | `time` | [Timestamp](#schema-timestamp) | yes | When the revision was activated. |
-| `cause` | string, one of `start`, `reload`, `write`, `apply`, `rollback`, `label` | yes | What created it: `start` (the configuration loaded at start differed from the last revision), `reload`, `write` (`PUT`, `PATCH` or `DELETE` of one resource), `apply`, `rollback` or `label` (exceptions created by labelling). |
+| `cause` | string, one of `start`, `reload`, `write`, `apply`, `rollback`, `label`, `start_repair` | yes | What created it: `start` (the configuration loaded at start differed from the last revision), `reload`, `write` (`PUT`, `PATCH` or `DELETE` of one resource), `apply`, `rollback`, `label` (exceptions created by labelling) or `start_repair` (at start, the resources of the last revision that no longer validate, and those that depend on them, were left out; the previous revision keeps them). |
 | `source_revision` | [RevisionNumber](#schema-revisionnumber) or null | yes | For `rollback`, the revision that was rolled back to; otherwise `null`. |
 | `changes` | array of [Change](#schema-change) | yes | What changed against the previous revision. |
 

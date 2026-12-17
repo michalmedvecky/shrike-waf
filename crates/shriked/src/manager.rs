@@ -210,6 +210,9 @@ type Key = (Kind, String);
 type Set = BTreeMap<Key, Stored>;
 /// The runtime form of a set: its sites and its engine instances by config.
 type BuiltSet = (Vec<Arc<pipeline::Site>>, HashMap<String, Built>);
+/// A set that [`ConfigManager::repair`] made valid: the set, its engine
+/// instances and what was left out.
+type Repaired = (Set, HashMap<String, Built>, Vec<Dropped>);
 
 /// A built engine instance, reused while its EngineConfig is unchanged.
 #[derive(Clone)]
@@ -266,8 +269,13 @@ impl ConfigManager {
     ///
     /// If that set is invalid: without the seeded defaults if that is
     /// valid; else the newest revision unchanged (on first start, the
-    /// defaults alone); else nothing is active and every request is
-    /// allowed. Every rejection is logged.
+    /// defaults alone). If the newest revision itself is invalid (a rule
+    /// tightened since it was written, #170), its invalid api-origin
+    /// resources and what depends on them are left out, from the set
+    /// without seeds or else from the revision as it is, and the rest
+    /// becomes a new revision with cause `start_repair`; the newest
+    /// revision keeps them. Else nothing is active and every request is
+    /// allowed. Every rejection and every resource left out is logged.
     ///
     /// Fails only if the revisions cannot be read or written.
     pub fn open(
@@ -311,7 +319,7 @@ impl ConfigManager {
         // Changes at start are counted against the newest revision.
         inner.set = snapshot.clone().unwrap_or_default();
         let api = api_resources(&inner.set);
-        let result = match files {
+        let result = match files.clone() {
             // Unreadable files: keep the newest revision as it is.
             None if snapshot.is_some() => Err(WriteError::Invalid(Vec::new())),
             files => {
@@ -324,7 +332,7 @@ impl ConfigManager {
                 if let Err(WriteError::Invalid(errors)) = &result
                     && !seeds.is_empty()
                 {
-                    let set = mgr.merge(api, files);
+                    let set = mgr.merge(api.clone(), files);
                     let without = mgr.commit(&mut inner, set, Cause::Start, None, &[], false);
                     if without.is_ok() {
                         tracing::warn!(
@@ -349,24 +357,63 @@ impl ConfigManager {
                 match snapshot {
                     Some(set) => {
                         let revision = latest.map_or(0, |r| r.public.revision);
-                        if !errors.is_empty() {
-                            tracing::error!(
-                                errors,
-                                revision,
-                                "configuration rejected at start; the newest revision stays active"
-                            );
-                        }
                         match mgr.build(&set, &inner.engines) {
                             Ok((sites, engines)) => {
+                                if !errors.is_empty() {
+                                    tracing::error!(
+                                        errors,
+                                        revision,
+                                        "configuration rejected at start; the newest revision stays active"
+                                    );
+                                }
                                 mgr.activate(&mut inner, set, engines, sites, revision);
                             }
-                            Err(errors) => {
-                                inner.set = Set::new();
-                                tracing::error!(
-                                    errors = %join(&errors),
-                                    revision,
-                                    "revision cannot be activated; no configuration is active and every request is allowed"
-                                );
+                            // The newest revision itself no longer validates
+                            // (a rule tightened by an upgrade, #170): leave
+                            // out its invalid api-origin resources. From the
+                            // start set first, so that the files on disk
+                            // apply; else from the revision as it is.
+                            Err(invalid) => {
+                                let from_start = files.and_then(|f| {
+                                    mgr.repair(mgr.merge(api, f), &inner.engines).ok()
+                                });
+                                let repaired = from_start.or_else(|| {
+                                    if !errors.is_empty() {
+                                        tracing::error!(
+                                            errors,
+                                            revision,
+                                            "configuration rejected at start; the newest revision becomes active without its invalid resources"
+                                        );
+                                    }
+                                    mgr.repair(set, &inner.engines).ok()
+                                });
+                                match repaired {
+                                    Some((set, engines, dropped)) => {
+                                        log_dropped(&dropped, revision);
+                                        inner.engines = engines;
+                                        let cause = Cause::StartRepair;
+                                        if let Err(e) =
+                                            mgr.commit(&mut inner, set, cause, None, &[], false)
+                                        {
+                                            if let WriteError::Internal(m) = e {
+                                                return Err(m);
+                                            }
+                                            inner.set = Set::new();
+                                            tracing::error!(
+                                                error = %e,
+                                                "configuration rejected at start; no configuration is active and every request is allowed"
+                                            );
+                                        }
+                                    }
+                                    None => {
+                                        inner.set = Set::new();
+                                        tracing::error!(
+                                            errors = %join(&invalid),
+                                            revision,
+                                            "revision cannot be activated; no configuration is active and every request is allowed"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -410,6 +457,9 @@ impl ConfigManager {
     /// As at start, defaults that cannot be built, or that make the set
     /// invalid, are left out rather than failing the check; that is
     /// printed to stderr as a warning unless a Site `default` exists.
+    /// When the newest revision itself is invalid, the errors are what a
+    /// start leaves out (#170): the invalid resources and what depends on
+    /// them, with a warning that says so.
     pub fn check(
         state_dir: &Path,
         resources_dir: &Path,
@@ -419,13 +469,12 @@ impl ConfigManager {
         let lines = |errors: Vec<ValidationError>| errors.iter().map(ToString::to_string).collect();
         let files = read_files(resources_dir).map_err(lines)?;
         let latest = RevisionStore::read_latest(state_dir).map_err(|e| vec![e])?;
-        let (api, seeded) = match &latest {
-            Some(rec) => (
-                api_resources(&snapshot_set(rec).map_err(|e| vec![e])?),
-                seeded_of(rec),
-            ),
-            None => (Vec::new(), BTreeSet::new()),
+        let snapshot = match &latest {
+            Some(rec) => Some(snapshot_set(rec).map_err(|e| vec![e])?),
+            None => None,
         };
+        let api = snapshot.as_ref().map(api_resources).unwrap_or_default();
+        let seeded = latest.as_ref().map(seeded_of).unwrap_or_default();
         let mgr = ConfigManager {
             inner: Mutex::new(Inner {
                 set: Set::new(),
@@ -458,18 +507,36 @@ impl ConfigManager {
         };
         let all = api.iter().chain(&seeds).cloned().collect();
         let set = mgr.merge(all, files.clone());
-        match mgr.build(&set, &inner.engines) {
-            Ok(_) => Ok(set.len()),
+        let errors = match mgr.build(&set, &inner.engines) {
+            Ok(_) => return Ok(set.len()),
             Err(errors) if !seeds.is_empty() => {
-                let set = mgr.merge(api, files);
-                mgr.build(&set, &inner.engines).map_err(lines)?;
-                if let Some(e) = errors.first() {
-                    eprintln!("shriked: warning: default resources left out: {e}");
+                let set = mgr.merge(api.clone(), files.clone());
+                match mgr.build(&set, &inner.engines) {
+                    Ok(_) => {
+                        if let Some(e) = errors.first() {
+                            eprintln!("shriked: warning: default resources left out: {e}");
+                        }
+                        return Ok(set.len());
+                    }
+                    Err(errors) => errors,
                 }
-                Ok(set.len())
             }
-            Err(errors) => Err(lines(errors)),
+            Err(errors) => errors,
+        };
+        // As at start (#170): when the newest revision itself no longer
+        // validates, list what a start leaves out. Still an error, so that
+        // the operator sees it before a restart.
+        if let (Some(snapshot), Some(rec)) = (snapshot, &latest)
+            && mgr.build(&snapshot, &inner.engines).is_err()
+            && let Ok((_, _, dropped)) = mgr.repair(mgr.merge(api, files), &inner.engines)
+        {
+            eprintln!(
+                "shriked: warning: revision {} no longer validates; a start leaves out the resources below and activates the rest as a new revision (cause start_repair)",
+                rec.public.revision
+            );
+            return Err(dropped.iter().flat_map(Dropped::lines).collect());
         }
+        Err(lines(errors))
     }
 
     /// The built-in defaults to add at start to a configuration of `api`
@@ -557,6 +624,69 @@ impl ConfigManager {
                     tracing::warn!(errors = %join(&errors), "{msg}");
                 }
                 Err(errors)
+            }
+        }
+    }
+
+    /// `set` without its invalid api-origin resources and, transitively,
+    /// the resources that reference one of them, with its engines built
+    /// and what was left out (#170). This is how a start survives a newest
+    /// revision that a tightened rule made invalid. `Err` with the errors
+    /// when one is not about an api-origin resource (an invalid file
+    /// resource, for example): files keep their own rule.
+    fn repair(
+        &self,
+        mut set: Set,
+        cache: &HashMap<String, Built>,
+    ) -> Result<Repaired, Vec<ValidationError>> {
+        let mut dropped = Vec::new();
+        loop {
+            let errors = match self.build(&set, cache) {
+                Ok((_, engines)) => return Ok((set, engines, dropped)),
+                Err(errors) => errors,
+            };
+            let mut invalid: BTreeMap<Key, Vec<ValidationError>> = BTreeMap::new();
+            for e in &errors {
+                let (Some(kind), Some(name)) = (e.kind, &e.name) else {
+                    return Err(errors);
+                };
+                let key = (kind, name.clone());
+                if set.get(&key).map(|s| s.origin) != Some(Origin::Api) {
+                    return Err(errors);
+                }
+                invalid.entry(key).or_default().push(e.clone());
+            }
+            let mut gone = Vec::new();
+            for (key, errors) in invalid {
+                set.remove(&key);
+                dropped.push(Dropped {
+                    key: key.clone(),
+                    origin: Origin::Api,
+                    reason: Reason::Invalid(errors),
+                });
+                gone.push(key);
+            }
+            while let Some(needed) = gone.pop() {
+                let referrers: Vec<Key> = set
+                    .iter()
+                    .filter(|(_, s)| {
+                        s.resource
+                            .references()
+                            .iter()
+                            .any(|(k, n, _)| *k == needed.0 && *n == needed.1)
+                    })
+                    .map(|(k, _)| k.clone())
+                    .collect();
+                for key in referrers {
+                    if let Some(s) = set.remove(&key) {
+                        dropped.push(Dropped {
+                            key: key.clone(),
+                            origin: s.origin,
+                            reason: Reason::Needs(needed.clone()),
+                        });
+                        gone.push(key);
+                    }
+                }
             }
         }
     }
@@ -1065,7 +1195,7 @@ impl ConfigManager {
             "configuration activated"
         );
         // At start, `open` warns once the configuration is settled.
-        if cause != Cause::Start {
+        if !matches!(cause, Cause::Start | Cause::StartRepair) {
             warn_without_default(&inner.set);
         }
         Ok(WriteResult {
@@ -1278,6 +1408,70 @@ fn cause_name(c: Cause) -> &'static str {
         Cause::Apply => "apply",
         Cause::Rollback => "rollback",
         Cause::Label => "label",
+        Cause::StartRepair => "start_repair",
+    }
+}
+
+/// A resource that a start leaves out (#170).
+struct Dropped {
+    key: Key,
+    origin: Origin,
+    reason: Reason,
+}
+
+enum Reason {
+    /// It no longer validates.
+    Invalid(Vec<ValidationError>),
+    /// It references this resource, which was left out.
+    Needs(Key),
+}
+
+impl Dropped {
+    /// One line per error, as `shriked --check` prints them.
+    fn lines(&self) -> Vec<String> {
+        let (kind, name) = (self.key.0, &self.key.1);
+        match &self.reason {
+            Reason::Invalid(errors) => errors.iter().map(ToString::to_string).collect(),
+            Reason::Needs((k, n)) => {
+                vec![format!(
+                    "{kind} {name:?}: depends on {k} {n:?}, which is left out"
+                )]
+            }
+        }
+    }
+}
+
+/// Logs each resource a start left out, and where it is kept: the api-
+/// origin ones in `revision` (the newest before the repair), the file
+/// ones in their files.
+fn log_dropped(dropped: &[Dropped], revision: u64) {
+    for d in dropped {
+        let (kind, name) = (d.key.0.as_str(), d.key.1.as_str());
+        let kept = match d.origin {
+            Origin::Api => format!(
+                "revision {revision} keeps it (GET /v1/revisions/{revision}); fix it and write it again"
+            ),
+            Origin::File => {
+                "its file still defines it; a reload brings it back once what it depends on is fixed"
+                    .to_owned()
+            }
+        };
+        match &d.reason {
+            Reason::Invalid(errors) => tracing::error!(
+                kind,
+                name,
+                errors = %join(errors),
+                revision,
+                "resource left out at start: it no longer validates; {kept}"
+            ),
+            Reason::Needs((k, n)) => tracing::error!(
+                kind,
+                name,
+                needs = format!("{k} {n:?}"),
+                revision,
+                "resource left out at start: it depends on a resource left out; {kept}"
+            ),
+        }
     }
 }
 

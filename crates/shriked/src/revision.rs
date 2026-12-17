@@ -38,6 +38,9 @@ pub enum Cause {
     Rollback,
     /// Exceptions created by labelling an event.
     Label,
+    /// At start, the newest revision held api-origin resources that no
+    /// longer validate: they and what depends on them were left out (#170).
+    StartRepair,
 }
 
 /// What a write did to one resource (C3 `Change.operation`).
