@@ -62,7 +62,10 @@ start on a CPU without AVX2 (spec 2.4); arm64 has no such check.
 
 A package file is named `<package>_<version>_<release>_<arch>.deb`, with
 the release's code name: for example `shrike_0.1.0_noble_arm64.deb` and
-`shrike-nginx-1.24.0_0.1.0_noble_arm64.deb`.
+`shrike-nginx-1.24.0_0.1.0_noble_arm64.deb`. This differs from Debian's
+usual `<package>_<version>_<arch>.deb` on purpose: apt ignores file names,
+and the code name keeps the same version built for three releases apart
+in one release's files.
 
 ## Files
 

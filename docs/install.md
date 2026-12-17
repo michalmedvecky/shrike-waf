@@ -41,15 +41,20 @@ names the model a package contains (the fixture is named `fixture`).
 Once released, each version `V` will be attached to the GitHub release
 `vV`: the packages, named `<package>_<V>_<distribution>_<architecture>.deb`,
 the model bundle, a checksum file `SHA256SUMS` and its signature
-`SHA256SUMS.sigstore.json`. With the distribution's nginx installed, set
-the version; the distribution, architecture and nginx version come from
-the host:
+`SHA256SUMS.sigstore.json`. On Ubuntu 24.04 on amd64, for example, the
+two packages for version 0.1.0 are `shrike_0.1.0_noble_amd64.deb` and
+`shrike-nginx-1.24.0_0.1.0_noble_amd64.deb`.
+
+Set the version; the distribution, architecture and nginx version come
+from the host, so the distribution's nginx is installed first:
 
 ```sh
+sudo apt install nginx                                # the distribution's nginx
 V=0.1.0                                               # the version you install
 R=$(. /etc/os-release && echo "$VERSION_CODENAME")    # noble, bookworm or trixie
 A=$(dpkg --print-architecture)                        # amd64 or arm64
 N=$(dpkg-query -W -f '${Version}' nginx | cut -d- -f1)  # 1.24.0, 1.22.1 or 1.26.3
+: "${N:?install the distribution's nginx first}"
 base=https://github.com/michalmedvecky/shrike-waf/releases/download/v$V
 curl -fLO "$base/shrike_${V}_${R}_${A}.deb" \
      -fLO "$base/shrike-nginx-${N}_${V}_${R}_${A}.deb" \
@@ -82,22 +87,8 @@ sha256sum -c --ignore-missing SHA256SUMS
 Each file you downloaded must print `OK`. Together, the two checks show
 the packages are the ones the release workflow built from the tag.
 
-With the GitHub CLI instead of cosign and `sha256sum`, check each
-package's build provenance, from the same workflow and tag. This needs a
-GitHub account (`gh auth login` first) and a recent `gh`: the `gh`
-packages of Debian 12 and Ubuntu 24.04 are too old to have `gh
-attestation`, so install it from GitHub's own apt repository
-([cli.github.com](https://github.com/cli/cli/blob/trunk/docs/install_linux.md)).
-If `gh attestation verify --help` does not list `--source-ref`, your `gh`
-is too old; use cosign instead.
-
-```sh
-for f in "shrike_${V}_${R}_${A}.deb" "shrike-nginx-${N}_${V}_${R}_${A}.deb"; do
-    gh attestation verify "$f" --repo michalmedvecky/shrike-waf \
-        --signer-workflow michalmedvecky/shrike-waf/.github/workflows/packages.yml \
-        --source-ref "refs/tags/v$V"
-done
-```
+To verify with the GitHub CLI instead, see
+[Other ways to verify](#other-ways-to-verify).
 
 ## 1. Install
 
@@ -307,3 +298,25 @@ Take the module out of nginx first, or nginx fails at its next reload:
    # or
    sudo apt purge shrike-nginx-1.24.0 shrike
    ```
+
+## Other ways to verify
+
+Instead of cosign and `sha256sum`, you can check each package's build
+provenance with the GitHub CLI, from the same workflow and tag. This needs a
+GitHub account (`gh auth login` first) and a recent `gh`: the `gh`
+packages of Debian 12 and Ubuntu 24.04 are too old to have `gh
+attestation`, so install it from GitHub's own apt repository
+([cli.github.com](https://github.com/cli/cli/blob/trunk/docs/install_linux.md)).
+If `gh attestation verify --help` does not list `--source-ref`, your `gh`
+is too old; use cosign instead.
+
+```sh
+for f in "shrike_${V}_${R}_${A}.deb" "shrike-nginx-${N}_${V}_${R}_${A}.deb"; do
+    gh attestation verify "$f" --repo michalmedvecky/shrike-waf \
+        --signer-workflow michalmedvecky/shrike-waf/.github/workflows/packages.yml \
+        --source-ref "refs/tags/v$V"
+done
+```
+
+Run it in the directory with the two files, with `V`, `R`, `A` and `N`
+set as in [Get the packages](#get-the-packages).
