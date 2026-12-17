@@ -616,3 +616,431 @@ fn the_reload_hook_sees_every_reload_but_dry_runs_and_other_writes() {
     let r = m.reload(false).unwrap();
     assert_eq!(take(), [Ok(r.revision)]);
 }
+
+fn origin_of(m: &ConfigManager, kind: Kind, name: &str) -> Option<Value> {
+    m.get(kind, name).map(|(v, _)| v["origin"].clone())
+}
+
+#[test]
+fn a_later_start_seeds_the_defaults_that_are_missing() {
+    let env = Env::new();
+    env.write(
+        "a.yaml",
+        &format!("kind: Site\nname: shop\npolicy: p\n---\n{}", NOOP_POLICY),
+    );
+    // First start without the `ml` engine: the defaults cannot be built.
+    let mut r = Registry::new();
+    r.register(Arc::new(engine_noop::NoopFactory)).unwrap();
+    let m = ConfigManager::open(&env.state, &env.files, r, resource::defaults()).unwrap();
+    assert_eq!(m.revision(), 1);
+    assert!(m.get(Kind::Site, "default").is_none());
+    drop(m);
+    // Nothing internal to keep: the file has the shape of revision files
+    // written before `internal` existed, and loads as one.
+    assert!(rev_file(&env, 1).get("internal").is_none());
+    // With an engine that builds them, the next start seeds them (#60 K3).
+    let m = env.open();
+    assert_eq!(m.revision(), 2);
+    let rev = m.get_revision(2).unwrap();
+    assert_eq!(rev.cause, Cause::Start);
+    assert_eq!(
+        names(&rev.changes),
+        [
+            "Created EngineConfig ml-default",
+            "Created Policy default",
+            "Created Site default"
+        ]
+    );
+    assert_eq!(origin_of(&m, Kind::Site, "default"), Some(json!("api")));
+}
+
+const NOOP_POLICY: &str = "kind: EngineConfig\nname: e\nengine: noop\nspec: {}\n---\nkind: Policy\nname: p\nengines:\n  - {config: e, mode: detect}\n";
+
+#[test]
+fn a_default_deleted_through_the_api_stays_deleted() {
+    let env = Env::new();
+    let m = env.open();
+    // A dry run records nothing.
+    m.delete(Kind::Site, "default", true).unwrap();
+    m.delete(Kind::Site, "default", false).unwrap();
+    drop(m);
+    let m = env.open();
+    assert_eq!(m.revision(), 2);
+    assert!(m.get(Kind::Site, "default").is_none());
+    // Created again through the API and deleted again: still deleted.
+    m.put(
+        res(json!({"kind": "Site", "name": "default", "policy": "default"})),
+        false,
+    )
+    .unwrap();
+    m.delete(Kind::Site, "default", false).unwrap();
+    drop(m);
+    let m = env.open();
+    assert!(m.get(Kind::Site, "default").is_none());
+    assert!(m.get(Kind::Policy, "default").is_some());
+}
+
+#[test]
+fn a_file_shadows_a_default_which_comes_back_when_the_file_goes() {
+    let env = Env::new();
+    drop(env.open());
+    env.write(
+        "p.yaml",
+        "kind: Policy\nname: default\nengines:\n  - {config: ml-default, mode: block}\n",
+    );
+    let m = env.open();
+    assert_eq!(origin_of(&m, Kind::Policy, "default"), Some(json!("file")));
+    assert_eq!(mode_of(&m, "default"), "block");
+    assert_eq!(
+        names(&m.get_revision(2).unwrap().changes),
+        ["Updated Policy default"]
+    );
+    // The shadowed default survives a restart and comes back on reload.
+    drop(m);
+    let m = env.open();
+    assert_eq!(m.revision(), 2);
+    std::fs::remove_file(env.files.join("p.yaml")).unwrap();
+    let r = m.reload(false).unwrap();
+    assert_eq!(names(&r.changes), ["Updated Policy default"]);
+    assert_eq!(origin_of(&m, Kind::Policy, "default"), Some(json!("api")));
+    assert_eq!(mode_of(&m, "default"), "detect");
+}
+
+fn noop_registry() -> Registry {
+    let mut r = Registry::new();
+    r.register(Arc::new(engine_noop::NoopFactory)).unwrap();
+    r
+}
+
+fn rev_path(env: &Env, n: u64) -> PathBuf {
+    env.state.join("revisions").join(format!("{n:020}.json"))
+}
+
+fn rev_file(env: &Env, n: u64) -> Value {
+    serde_json::from_slice(&std::fs::read(rev_path(env, n)).unwrap()).unwrap()
+}
+
+fn deadline(m: &ConfigManager, site: &str) -> Option<(Value, Value)> {
+    m.get(Kind::Site, site)
+        .map(|(v, _)| (v["origin"].clone(), v["deadline_ms"].clone()))
+}
+
+fn put_shop(m: &ConfigManager, deadline_ms: u32) {
+    m.put(
+        res(json!({"kind": "Site", "name": "shop", "policy": "default", "deadline_ms": deadline_ms})),
+        false,
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_file_shadows_an_api_resource_which_comes_back_when_the_file_goes() {
+    let env = Env::new();
+    let m = env.open();
+    put_shop(&m, 40);
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    m.reload(false).unwrap();
+    assert_eq!(origin_of(&m, Kind::Site, "shop"), Some(json!("file")));
+    // Read-only while the file defines it.
+    assert!(matches!(
+        m.delete(Kind::Site, "shop", false),
+        Err(WriteError::ReadOnly { .. })
+    ));
+    // Kept in the revision, not served by the API.
+    let file = rev_file(&env, 3);
+    assert_eq!(file["internal"]["shadowed"][0]["deadline_ms"], json!(40));
+    let api = serde_json::to_value(m.get_revision(3).unwrap()).unwrap();
+    assert!(api.get("internal").is_none(), "{api}");
+    // Survives a restart; back on reload once the file goes.
+    drop(m);
+    let m = env.open();
+    assert_eq!(m.revision(), 3);
+    std::fs::remove_file(env.files.join("s.yaml")).unwrap();
+    let r = m.reload(false).unwrap();
+    assert_eq!(names(&r.changes), ["Updated Site shop"]);
+    assert_eq!(deadline(&m, "shop"), Some((json!("api"), json!(40))));
+    assert!(m.get(Kind::Site, "shop").unwrap().1.is_none());
+    assert!(rev_file(&env, 4).get("internal").unwrap()["shadowed"].is_null());
+}
+
+#[test]
+fn a_file_removed_while_the_daemon_is_down_brings_the_api_resource_back() {
+    let env = Env::new();
+    let m = env.open();
+    put_shop(&m, 40);
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    m.reload(false).unwrap();
+    drop(m);
+    std::fs::remove_file(env.files.join("s.yaml")).unwrap();
+    let m = env.open();
+    assert_eq!(m.revision(), 4);
+    assert_eq!(
+        names(&m.get_revision(4).unwrap().changes),
+        ["Updated Site shop"]
+    );
+    assert_eq!(deadline(&m, "shop"), Some((json!("api"), json!(40))));
+}
+
+#[test]
+fn a_rollback_restores_the_shadowed_resources_of_its_revision() {
+    let env = Env::new();
+    let m = env.open();
+    put_shop(&m, 40); // 2
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    m.reload(false).unwrap(); // 3: the file shadows shop 40
+    std::fs::remove_file(env.files.join("s.yaml")).unwrap();
+    m.reload(false).unwrap(); // 4
+    put_shop(&m, 50); // 5
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    m.reload(false).unwrap(); // 6: the file shadows shop 50
+    assert_eq!(m.revision(), 6);
+
+    // Only the shadowed resource differs: a revision with no changes.
+    let r = m.rollback(3, false).unwrap();
+    assert_eq!(r.revision, 7);
+    assert!(r.changes.is_empty());
+    assert_eq!(
+        rev_file(&env, 7)["internal"]["shadowed"][0]["deadline_ms"],
+        json!(40)
+    );
+    std::fs::remove_file(env.files.join("s.yaml")).unwrap();
+    m.reload(false).unwrap(); // 8
+    assert_eq!(deadline(&m, "shop"), Some((json!("api"), json!(40))));
+
+    // Revision 1 has no shop at all, shadowed or not (C3 rollback): the
+    // file's shop does not keep one created later.
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    m.reload(false).unwrap(); // 9
+    m.rollback(1, false).unwrap(); // 10
+    assert!(rev_file(&env, 10).get("internal").unwrap()["shadowed"].is_null());
+    std::fs::remove_file(env.files.join("s.yaml")).unwrap();
+    let r = m.reload(false).unwrap();
+    assert_eq!(names(&r.changes), ["Deleted Site shop"]);
+    assert!(m.get(Kind::Site, "shop").is_none());
+}
+
+#[test]
+fn dry_runs_write_nothing() {
+    let env = Env::new();
+    let m = env.open();
+    put_shop(&m, 40);
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    let count = || {
+        std::fs::read_dir(env.state.join("revisions"))
+            .unwrap()
+            .count()
+    };
+    let before = count();
+    let r = m.reload(true).unwrap();
+    assert_eq!(names(&r.changes), ["Updated Site shop"]);
+    assert_eq!(r.revision, 2);
+    m.rollback(1, true).unwrap();
+    m.delete(Kind::Site, "default", true).unwrap();
+    assert_eq!(count(), before);
+    assert_eq!(m.revision(), 2);
+    assert_eq!(deadline(&m, "shop"), Some((json!("api"), json!(40))));
+    // The real reload shadows shop; a dry-run rollback keeps it shadowed.
+    m.reload(false).unwrap();
+    m.rollback(1, true).unwrap();
+    assert_eq!(count(), before + 1);
+    assert_eq!(
+        rev_file(&env, 3)["internal"]["shadowed"][0]["deadline_ms"],
+        json!(40)
+    );
+    let state: Vec<_> = std::fs::read_dir(&env.state)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(state, ["revisions"]);
+}
+
+#[test]
+fn an_api_resource_that_comes_back_invalid_says_it_was_shadowed() {
+    let env = Env::new();
+    let m = env.open();
+    m.put(
+        res(json!({"kind": "Policy", "name": "old", "engines": [{"config": "ml-default", "mode": "detect"}]})),
+        false,
+    )
+    .unwrap();
+    m.put(
+        res(json!({"kind": "Site", "name": "shop", "policy": "old"})),
+        false,
+    )
+    .unwrap();
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    m.reload(false).unwrap();
+    // Nothing active uses Policy `old` any more.
+    m.delete(Kind::Policy, "old", false).unwrap();
+    std::fs::remove_file(env.files.join("s.yaml")).unwrap();
+    let Err(WriteError::Invalid(errors)) = m.reload(false) else {
+        panic!("reload must fail");
+    };
+    let file = env.files.join("s.yaml");
+    assert_eq!(
+        errors[0].to_string(),
+        format!(
+            "Site \"shop\" /policy: API resource shadowed by {} until now: Policy \"old\" does not exist",
+            file.display()
+        )
+    );
+    assert_eq!(origin_of(&m, Kind::Site, "shop"), Some(json!("file")));
+}
+
+#[test]
+fn a_rollback_that_removes_the_defaults_survives_a_restart() {
+    let env = Env::new();
+    env.write(
+        "a.yaml",
+        &format!("{NOOP_POLICY}---\nkind: Site\nname: shop\npolicy: p\n"),
+    );
+    // Revision 1 without the defaults (no `ml` engine), 2 seeds them.
+    drop(
+        ConfigManager::open(
+            &env.state,
+            &env.files,
+            noop_registry(),
+            resource::defaults(),
+        )
+        .unwrap(),
+    );
+    let m = env.open();
+    assert_eq!(m.revision(), 2);
+    assert!(m.get(Kind::Site, "default").is_some());
+    m.rollback(1, false).unwrap();
+    assert!(m.get(Kind::Site, "default").is_none());
+    drop(m);
+    let m = env.open();
+    assert_eq!(m.revision(), 3);
+    assert!(m.get(Kind::Site, "default").is_none());
+    assert!(m.get(Kind::Policy, "default").is_none());
+    assert!(m.get(Kind::EngineConfig, "ml-default").is_none());
+}
+
+#[test]
+fn defaults_a_file_defines_are_not_seeded_the_others_are() {
+    let env = Env::new();
+    env.write(
+        "a.yaml",
+        &format!("{NOOP_POLICY}---\nkind: Site\nname: default\npolicy: p\n"),
+    );
+    let m = env.open();
+    assert_eq!(m.revision(), 1);
+    assert_eq!(origin_of(&m, Kind::Site, "default"), Some(json!("file")));
+    assert_eq!(origin_of(&m, Kind::Policy, "default"), Some(json!("api")));
+    assert_eq!(
+        origin_of(&m, Kind::EngineConfig, "ml-default"),
+        Some(json!("api"))
+    );
+    // Site `default` was not seeded, so it is not shadowed either.
+    assert_eq!(
+        rev_file(&env, 1)["internal"]["seeded_defaults"],
+        json!([
+            {"kind": "EngineConfig", "name": "ml-default"},
+            {"kind": "Policy", "name": "default"}
+        ])
+    );
+    assert!(rev_file(&env, 1)["internal"]["shadowed"].is_null());
+    // Once no file defines it, the next start creates it.
+    drop(m);
+    env.write(
+        "a.yaml",
+        &format!("{NOOP_POLICY}---\nkind: Site\nname: shop\npolicy: p\n"),
+    );
+    let m = env.open();
+    assert_eq!(m.revision(), 2);
+    assert_eq!(origin_of(&m, Kind::Site, "default"), Some(json!("api")));
+    assert_eq!(
+        rev_file(&env, 2)["internal"]["seeded_defaults"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[test]
+fn a_default_whose_references_are_gone_is_not_seeded() {
+    let env = Env::new();
+    // A file Policy `default`: EngineConfig `ml-default` and Site `default`
+    // are seeded.
+    env.write(
+        "a.yaml",
+        &format!("{NOOP_POLICY}---\nkind: Policy\nname: default\nengines:\n  - {{config: e, mode: detect}}\n"),
+    );
+    let m = env.open();
+    assert_eq!(origin_of(&m, Kind::Site, "default"), Some(json!("api")));
+    m.delete(Kind::Site, "default", false).unwrap();
+    m.delete(Kind::EngineConfig, "ml-default", false).unwrap();
+    drop(m);
+    // Policy `default` was never seeded, but it needs `ml-default`, which
+    // was deleted: the start leaves it out.
+    env.write("a.yaml", NOOP_POLICY);
+    let m = env.open();
+    assert_eq!(m.revision(), 4);
+    assert_eq!(
+        names(&m.get_revision(4).unwrap().changes),
+        ["Deleted Policy default"]
+    );
+    assert!(m.get(Kind::Policy, "default").is_none());
+    assert!(m.get(Kind::Site, "default").is_none());
+}
+
+/// `--check` reads the internal state of the newest revision as a start
+/// does: an api resource a file shadows comes back when the file goes,
+/// and a corrupt internal state is an error. It writes no revision.
+#[test]
+fn check_reads_the_shadowed_resources_of_the_newest_revision() {
+    let env = Env::new();
+    let m = env.open();
+    put_shop(&m, 40);
+    env.write("s.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    m.reload(false).unwrap();
+    assert_eq!(m.revision(), 3);
+    drop(m);
+    let check = || {
+        ConfigManager::check(
+            &env.state,
+            &env.files,
+            registry(&env.builds),
+            resource::defaults(),
+        )
+    };
+    let files = || {
+        std::fs::read_dir(env.state.join("revisions"))
+            .unwrap()
+            .count()
+    };
+    let before = files();
+    assert_eq!(check(), Ok(4));
+    std::fs::remove_file(env.files.join("s.yaml")).unwrap();
+    // The shadowed api Site `shop` is back: 3 defaults and shop.
+    assert_eq!(check(), Ok(4));
+    assert_eq!(files(), before, "check wrote a revision");
+
+    let mut rev = rev_file(&env, 3);
+    rev["internal"] = json!({"shadowed": [{"kind": "Site"}]});
+    std::fs::write(rev_path(&env, 3), serde_json::to_vec(&rev).unwrap()).unwrap();
+    let errors = check().unwrap_err();
+    assert!(errors[0].contains("is corrupt"), "{errors:?}");
+}
+
+#[test]
+fn a_corrupt_internal_state_stops_the_start() {
+    let env = Env::new();
+    drop(env.open());
+    let mut rev = rev_file(&env, 1);
+    rev["internal"] = json!({"shadowed": [{"kind": "Site"}]});
+    std::fs::write(rev_path(&env, 1), serde_json::to_vec(&rev).unwrap()).unwrap();
+    let e = ConfigManager::open(
+        &env.state,
+        &env.files,
+        registry(&env.builds),
+        resource::defaults(),
+    )
+    .unwrap_err();
+    assert!(
+        e.contains("is corrupt") && e.contains("move it out of the way to start"),
+        "{e}"
+    );
+}

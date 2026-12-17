@@ -75,10 +75,12 @@ debhelper.
   engine, request no body and record no body prefix. The capture resources
   (`/etc/shrike/resources/capture.yaml`) run `noop` with verdict `pass` in
   detect mode, declaring the body phase. Detect mode never blocks, so this
-  is as safe as no engine. On first start the daemon logs two expected
-  errors: the defaults were not seeded, and the capture site `default`
-  replaces the default site of the same name (the file wins). Both go away
-  with W12 and the release resources.
+  is as safe as no engine. At every start the daemon logs one expected
+  `info` line: the defaults cannot be built, so they are not created
+  (`info`, not `warn`, because the capture file defines Site `default`).
+  Once a model is packaged, the next start creates EngineConfig
+  `ml-default` and Policy `default`, unused while the file's Site
+  `default` stays.
 - **Every request is recorded** (`events.clean_sample_ratio: 1.0` in the
   shipped `shriked.yaml`): the purpose of the capture build. Redaction
   stays on (`default`); the lab and honeypot deployments of X9 set
@@ -182,7 +184,7 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
   ago (C7), so the test waits 65 s once for it.
 - After `shriked` restarts, nginx workers reconnect with a backoff of up to
   1 s; requests in that window pass uninspected and are not recorded.
-- The first start logs two expected errors (see Decisions).
+- Every start logs one expected `info` line (see Decisions).
 - The capture resources declare the body phase, so nginx reads every
   request body before passing the request on, also under
   `proxy_request_buffering off`; streaming uploads need `shrike off;`.

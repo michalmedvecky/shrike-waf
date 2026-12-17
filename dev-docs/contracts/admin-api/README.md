@@ -134,6 +134,13 @@ the product owner and the architect.
    revision 1) fail, because file-origin resources cannot be changed or
    rolled back through the API. Rollback to revision 1 also removes later
    api-origin resources, such as the exception from step 4.
+
+   Since #63 M4 and #60 R5 the daemon creates each default once, at the
+   first start that can build it, unless a resource of that name exists;
+   a file resource of an api-origin resource's kind and name shadows it
+   until the file no longer defines it, and a rollback restores the
+   target revision's shadowed resources (`openapi.yaml`, "Resources and
+   writes" and `rollbackRevision`).
 2. **One write result (7.3.5).** Every write returns
    `{revision, dry_run, changes}`; single-resource writes send the stored
    `ETag` instead of echoing the resource. A write that changes nothing

@@ -17,7 +17,7 @@
 //! to [`ConfigManager::reload`] and rollback to
 //! [`ConfigManager::rollback`].
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
@@ -28,13 +28,13 @@ use arc_swap::ArcSwap;
 use bytes::Bytes;
 use serde_json::Value;
 use shrike_core::Engine;
-use shrike_core::pipeline::{self, EngineEntry, Sites};
+use shrike_core::pipeline::{self, DEFAULT_SITE, EngineEntry, Sites};
 
 use crate::config::read_limited;
 use crate::log::format_time;
 use crate::registry::Registry;
 use crate::resource::{self, EngineConfig, Kind, Origin, Resource};
-use crate::revision::{Cause, Change, Operation, Revision, RevisionStore};
+use crate::revision::{Cause, Change, Internal, Name, Operation, Record, Revision, RevisionStore};
 use crate::yaml;
 
 /// One validation failure (C3 `ValidationError`).
@@ -176,6 +176,21 @@ struct Stored {
     origin: Origin,
     /// File and line of a file-origin resource read from disk.
     source: Option<(PathBuf, usize)>,
+    /// For a file-origin resource, the api-origin resource of the same kind
+    /// and name that it shadows. It is active again once no file defines
+    /// that name (#60 R5). Revisions keep it in their internal state.
+    hides: Option<Box<Stored>>,
+}
+
+impl Stored {
+    fn api(resource: Resource) -> Stored {
+        Stored {
+            resource,
+            origin: Origin::Api,
+            source: None,
+            hides: None,
+        }
+    }
 }
 
 /// What [`ConfigManager::label`] did.
@@ -210,6 +225,9 @@ struct Inner {
     revisions: RevisionStore,
     /// The revision of the active set; 0 when none.
     revision: u64,
+    /// The built-in defaults ever seeded: never seeded again. Kept in
+    /// every revision since the one that first seeded them.
+    seeded: BTreeSet<Key>,
 }
 
 /// Owns the active configuration and its revisions. See the module docs.
@@ -218,6 +236,8 @@ pub struct ConfigManager {
     active: Arc<ArcSwap<Sites>>,
     registry: Registry,
     resources_dir: PathBuf,
+    /// The built-in default resources (spec 6.3 rule 5).
+    defaults: Vec<Resource>,
     /// Called with the result of every reload that is not a dry run.
     on_reload: OnceLock<ReloadHook>,
 }
@@ -237,15 +257,17 @@ impl ConfigManager {
     /// Opens the revisions under `state_dir`, reads `resources_dir` and
     /// activates the configuration (blocking).
     ///
-    /// - First start (no revision): `defaults` are seeded as api-origin
-    ///   resources together with the file resources, as revision 1
-    ///   (issue #46). If the defaults do not validate (for example their
-    ///   engine kind is not in this build), the daemon logs an error and
-    ///   starts without them.
-    /// - Later starts: the api-origin resources of the newest revision with
-    ///   the files as they are now. If they differ from that revision, a new
-    ///   revision is created (cause `start`). If they are invalid, the
-    ///   newest revision is activated unchanged and the error is logged.
+    /// The api-origin resources are those of the newest revision, active
+    /// and shadowed; the file resources are read from disk. The built-in
+    /// defaults that [`seeds`](Self::seeds) picks are added as api-origin
+    /// resources (issues #46, #63 M4). A difference from the newest
+    /// revision becomes a new revision with cause `start` (revision 1 on
+    /// first start).
+    ///
+    /// If that set is invalid: without the seeded defaults if that is
+    /// valid; else the newest revision unchanged (on first start, the
+    /// defaults alone); else nothing is active and every request is
+    /// allowed. Every rejection is logged.
     ///
     /// Fails only if the revisions cannot be read or written.
     pub fn open(
@@ -255,16 +277,20 @@ impl ConfigManager {
         defaults: Vec<Resource>,
     ) -> Result<Self, String> {
         let revisions = RevisionStore::open(state_dir)?;
+        let latest = revisions.latest().cloned();
+        let seeded = latest.as_ref().map(seeded_of).unwrap_or_default();
         let mgr = ConfigManager {
             inner: Mutex::new(Inner {
                 set: Set::new(),
                 engines: HashMap::new(),
                 revisions,
                 revision: 0,
+                seeded,
             }),
             active: Arc::new(ArcSwap::from_pointee(Sites::default())),
             registry,
             resources_dir: resources_dir.to_owned(),
+            defaults,
             on_reload: OnceLock::new(),
         };
         let mut inner = mgr.lock();
@@ -278,123 +304,112 @@ impl ConfigManager {
                 None
             }
         };
-        let latest = inner.revisions.latest().cloned();
-        match latest {
-            None => {
-                let api: Vec<Stored> = defaults
-                    .into_iter()
-                    .map(|resource| Stored {
-                        resource,
-                        origin: Origin::Api,
-                        source: None,
-                    })
-                    .collect();
+        let snapshot = match &latest {
+            Some(rec) => Some(snapshot_set(rec)?),
+            None => None,
+        };
+        // Changes at start are counted against the newest revision.
+        inner.set = snapshot.clone().unwrap_or_default();
+        let api = api_resources(&inner.set);
+        let result = match files {
+            // Unreadable files: keep the newest revision as it is.
+            None if snapshot.is_some() => Err(WriteError::Invalid(Vec::new())),
+            files => {
                 let files = files.unwrap_or_default();
-                let seeded = merge(api.clone(), files.clone());
-                match mgr.commit(&mut inner, seeded, Cause::Start, None, false, true) {
-                    Ok(_) => {}
-                    Err(WriteError::Invalid(errors)) => {
-                        // Errors without a file are in the defaults.
-                        if errors.iter().any(|e| e.file.is_none()) {
-                            tracing::error!(
-                                errors = %join(&errors),
-                                "default resources not seeded; starting without them"
-                            );
-                            mgr.start_with(&mut inner, merge(Vec::new(), files))?;
-                        } else {
-                            tracing::error!(
-                                errors = %join(&errors),
-                                "resource files rejected at start; fix them and send SIGHUP"
-                            );
-                            mgr.start_with(&mut inner, merge(api, Vec::new()))?;
-                        }
-                    }
-                    Err(e) => mgr.start_failed(&mut inner, e)?,
-                }
-            }
-            Some(latest) => {
-                let snapshot = latest
-                    .snapshot()
-                    .map_err(|e| format!("revision {}: {e}", latest.revision))?;
-                let snapshot_set: Set = snapshot
-                    .iter()
-                    .map(|(resource, origin)| {
-                        (
-                            (resource.kind(), resource.name().to_owned()),
-                            Stored {
-                                resource: resource.clone(),
-                                origin: *origin,
-                                source: None,
-                            },
-                        )
-                    })
-                    .collect();
-                // Changes at start are counted against the newest revision.
-                inner.set = snapshot_set.clone();
-                let result = match files {
-                    Some(files) => {
-                        let api = snapshot
-                            .iter()
-                            .filter(|(_, o)| *o == Origin::Api)
-                            .map(|(r, o)| Stored {
-                                resource: r.clone(),
-                                origin: *o,
-                                source: None,
-                            })
-                            .collect();
-                        mgr.commit(
-                            &mut inner,
-                            merge(api, files),
-                            Cause::Start,
-                            None,
-                            false,
-                            true,
-                        )
-                    }
-                    None => Err(WriteError::Invalid(Vec::new())),
-                };
-                if let Err(e) = result {
-                    if let WriteError::Invalid(errors) = &e
-                        && !errors.is_empty()
-                    {
-                        tracing::error!(
+                let seeds = mgr.seeds(&mut inner, &api, &files).unwrap_or_default();
+                let keys: Vec<Key> = seeds.iter().map(|s| key_of(&s.resource)).collect();
+                let all = api.iter().chain(&seeds).cloned().collect();
+                let set = mgr.merge(all, files.clone());
+                let mut result = mgr.commit(&mut inner, set, Cause::Start, None, &keys, false);
+                if let Err(WriteError::Invalid(errors)) = &result
+                    && !seeds.is_empty()
+                {
+                    let set = mgr.merge(api, files);
+                    let without = mgr.commit(&mut inner, set, Cause::Start, None, &[], false);
+                    if without.is_ok() {
+                        tracing::warn!(
                             errors = %join(errors),
-                            revision = latest.revision,
-                            "configuration rejected at start; the newest revision stays active"
+                            "built-in default resources not created: the configuration is valid only without them"
                         );
                     }
-                    if let WriteError::Internal(m) = e {
-                        return Err(m);
-                    }
-                    match mgr.build(&snapshot_set, &HashMap::new()) {
-                        Ok((sites, engines)) => {
-                            mgr.activate(&mut inner, snapshot_set, engines, sites, latest.revision);
-                        }
-                        Err(errors) => {
-                            inner.set = Set::new();
+                    result = without;
+                }
+                result
+            }
+        };
+        match result {
+            Ok(_) => {}
+            Err(WriteError::Internal(m)) => return Err(m),
+            Err(e) => {
+                let errors = match &e {
+                    WriteError::Invalid(errors) if !errors.is_empty() => join(errors),
+                    WriteError::Invalid(_) => String::new(),
+                    e => e.to_string(),
+                };
+                match snapshot {
+                    Some(set) => {
+                        let revision = latest.map_or(0, |r| r.public.revision);
+                        if !errors.is_empty() {
                             tracing::error!(
-                                errors = %join(&errors),
-                                revision = latest.revision,
-                                "revision cannot be activated; no configuration is active and every request is allowed"
+                                errors,
+                                revision,
+                                "configuration rejected at start; the newest revision stays active"
+                            );
+                        }
+                        match mgr.build(&set, &inner.engines) {
+                            Ok((sites, engines)) => {
+                                mgr.activate(&mut inner, set, engines, sites, revision);
+                            }
+                            Err(errors) => {
+                                inner.set = Set::new();
+                                tracing::error!(
+                                    errors = %join(&errors),
+                                    revision,
+                                    "revision cannot be activated; no configuration is active and every request is allowed"
+                                );
+                            }
+                        }
+                    }
+                    None => {
+                        let seeds = mgr.seeds(&mut inner, &[], &[]).unwrap_or_default();
+                        let next = if seeds.is_empty() {
+                            "no configuration is active and every request is allowed"
+                        } else {
+                            "starting with the built-in defaults only"
+                        };
+                        tracing::error!(errors, "configuration rejected at start; {next}");
+                        let keys: Vec<Key> = seeds.iter().map(|s| key_of(&s.resource)).collect();
+                        let set = mgr.merge(seeds, Vec::new());
+                        if let Err(e) =
+                            mgr.commit(&mut inner, set, Cause::Start, None, &keys, false)
+                        {
+                            if let WriteError::Internal(m) = e {
+                                return Err(m);
+                            }
+                            tracing::error!(
+                                error = %e,
+                                "configuration rejected at start; no configuration is active and every request is allowed"
                             );
                         }
                     }
                 }
             }
         }
+        warn_without_default(&inner.set);
         drop(inner);
         Ok(mgr)
     }
 
     /// `shriked --check`: validates and builds what [`open`](Self::open)
     /// would activate (the resource files with the api-origin resources of
-    /// the newest revision, or with the defaults when there is none),
-    /// without creating or writing anything. Returns the number of
-    /// resources, or every error as one line each.
+    /// the newest revision, active and shadowed, and the built-in defaults
+    /// that [`seeds`](Self::seeds) picks), without creating or writing
+    /// anything. Returns the number of active resources, or every error as
+    /// one line each.
     ///
-    /// As at start, defaults that cannot be built are left out rather than
-    /// failing the check (the daemon starts without them and logs an
-    /// error); the first such error is printed to stderr as a warning.
+    /// As at start, defaults that cannot be built, or that make the set
+    /// invalid, are left out rather than failing the check; that is
+    /// printed to stderr as a warning unless a Site `default` exists.
     pub fn check(
         state_dir: &Path,
         resources_dir: &Path,
@@ -404,26 +419,12 @@ impl ConfigManager {
         let lines = |errors: Vec<ValidationError>| errors.iter().map(ToString::to_string).collect();
         let files = read_files(resources_dir).map_err(lines)?;
         let latest = RevisionStore::read_latest(state_dir).map_err(|e| vec![e])?;
-        let api: Vec<Stored> = match &latest {
-            Some(rev) => rev
-                .snapshot()
-                .map_err(|e| vec![format!("revision {}: {e}", rev.revision)])?
-                .into_iter()
-                .filter(|(_, o)| *o == Origin::Api)
-                .map(|(resource, origin)| Stored {
-                    resource,
-                    origin,
-                    source: None,
-                })
-                .collect(),
-            None => defaults
-                .into_iter()
-                .map(|resource| Stored {
-                    resource,
-                    origin: Origin::Api,
-                    source: None,
-                })
-                .collect(),
+        let (api, seeded) = match &latest {
+            Some(rec) => (
+                api_resources(&snapshot_set(rec).map_err(|e| vec![e])?),
+                seeded_of(rec),
+            ),
+            None => (Vec::new(), BTreeSet::new()),
         };
         let mgr = ConfigManager {
             inner: Mutex::new(Inner {
@@ -431,43 +432,131 @@ impl ConfigManager {
                 engines: HashMap::new(),
                 revisions: RevisionStore::detached(state_dir),
                 revision: 0,
+                seeded,
             }),
             active: Arc::new(ArcSwap::from_pointee(Sites::default())),
             registry,
             resources_dir: resources_dir.to_owned(),
+            defaults,
             on_reload: OnceLock::new(),
         };
-        let set = merge(api, files.clone());
-        match mgr.build(&set, &HashMap::new()) {
-            Ok(_) => Ok(set.len()),
-            Err(errors) if latest.is_none() && errors.iter().any(|e| e.file.is_none()) => {
-                if let Some(e) = errors.iter().find(|e| e.file.is_none()) {
+        let mut inner = mgr.lock();
+        let has_default_site = api
+            .iter()
+            .chain(&files)
+            .any(|s| key_of(&s.resource) == (Kind::Site, DEFAULT_SITE.to_owned()));
+        let seeds = match mgr.seeds(&mut inner, &api, &files) {
+            Ok(seeds) => seeds,
+            Err(errors) => {
+                if let Some(e) = errors.first()
+                    && !has_default_site
+                {
                     eprintln!("shriked: warning: default resources left out: {e}");
                 }
-                let set = merge(Vec::new(), files);
-                mgr.build(&set, &HashMap::new()).map_err(lines)?;
+                Vec::new()
+            }
+        };
+        let all = api.iter().chain(&seeds).cloned().collect();
+        let set = mgr.merge(all, files.clone());
+        match mgr.build(&set, &inner.engines) {
+            Ok(_) => Ok(set.len()),
+            Err(errors) if !seeds.is_empty() => {
+                let set = mgr.merge(api, files);
+                mgr.build(&set, &inner.engines).map_err(lines)?;
+                if let Some(e) = errors.first() {
+                    eprintln!("shriked: warning: default resources left out: {e}");
+                }
                 Ok(set.len())
             }
             Err(errors) => Err(lines(errors)),
         }
     }
 
-    fn start_with(&self, inner: &mut Inner, set: Set) -> Result<(), String> {
-        match self.commit(inner, set, Cause::Start, None, false, true) {
-            Ok(_) => Ok(()),
-            Err(e) => self.start_failed(inner, e),
+    /// The built-in defaults to add at start to a configuration of `api`
+    /// (active and shadowed) and `files` resources (#63 M4, C3). The one
+    /// place the rule lives:
+    ///
+    /// 1. A default is a candidate if its kind and name were never seeded
+    ///    (recorded in the revision that created it) and no resource, file
+    ///    or api, has them. So each default is created at most once; after
+    ///    that it is an ordinary api-origin resource that a delete or a
+    ///    rollback removes for good.
+    /// 2. Candidates whose references resolve to neither a resource nor
+    ///    another candidate are dropped (for example Policy `default` when
+    ///    EngineConfig `ml-default` was created and later deleted).
+    /// 3. If the three defaults cannot be built together in this daemon
+    ///    (no `ml` engine, model missing), none is seeded: logged `warn`,
+    ///    or `info` when a Site `default` exists anyway. Their engines are
+    ///    otherwise kept for the commit to reuse.
+    ///
+    /// The caller commits the result; if that set is invalid it goes on
+    /// without the seeds and logs why. `Err` is case 3, with the errors
+    /// (already logged), for `--check` to print.
+    fn seeds(
+        &self,
+        inner: &mut Inner,
+        api: &[Stored],
+        files: &[Stored],
+    ) -> Result<Vec<Stored>, Vec<ValidationError>> {
+        let defined: BTreeSet<Key> = api
+            .iter()
+            .chain(files)
+            .map(|s| key_of(&s.resource))
+            .collect();
+        let mut seeds: Vec<&Resource> = self
+            .defaults
+            .iter()
+            .filter(|d| {
+                let key = key_of(d);
+                !inner.seeded.contains(&key) && !defined.contains(&key)
+            })
+            .collect();
+        loop {
+            let names: BTreeSet<Key> = defined
+                .iter()
+                .cloned()
+                .chain(seeds.iter().map(|d| key_of(d)))
+                .collect();
+            let before = seeds.len();
+            seeds.retain(|d| {
+                let missing = d
+                    .references()
+                    .into_iter()
+                    .find(|(k, n, _)| !names.contains(&(*k, (*n).to_owned())));
+                if let Some((kind, name, _)) = &missing {
+                    tracing::info!(
+                        kind = d.kind().as_str(),
+                        name = d.name(),
+                        "built-in default not created: {kind} {name:?} does not exist"
+                    );
+                }
+                missing.is_none()
+            });
+            if seeds.len() == before {
+                break;
+            }
         }
-    }
-
-    fn start_failed(&self, _inner: &mut Inner, e: WriteError) -> Result<(), String> {
-        match e {
-            WriteError::Internal(m) => Err(m),
-            e => {
-                tracing::error!(
-                    error = %e,
-                    "configuration rejected at start; no configuration is active and every request is allowed"
-                );
-                Ok(())
+        if seeds.is_empty() {
+            return Ok(Vec::new());
+        }
+        let all: Set = self
+            .defaults
+            .iter()
+            .map(|d| (key_of(d), Stored::api(d.clone())))
+            .collect();
+        match self.build(&all, &HashMap::new()) {
+            Ok((_, engines)) => {
+                inner.engines = engines;
+                Ok(seeds.into_iter().cloned().map(Stored::api).collect())
+            }
+            Err(errors) => {
+                let msg = "the built-in default resources cannot be built in this daemon, so they are not created";
+                if defined.contains(&(Kind::Site, DEFAULT_SITE.to_owned())) {
+                    tracing::info!(errors = %join(&errors), "{msg}");
+                } else {
+                    tracing::warn!(errors = %join(&errors), "{msg}");
+                }
+                Err(errors)
             }
         }
     }
@@ -487,6 +576,11 @@ impl ConfigManager {
         self.active.load().revision()
     }
 
+    /// How many Sites the active configuration has.
+    pub fn sites(&self) -> usize {
+        site_count(&self.lock().set)
+    }
+
     /// The engine kinds of this build.
     pub fn registry(&self) -> &Registry {
         &self.registry
@@ -498,8 +592,8 @@ impl ConfigManager {
         let result = read_files(&self.resources_dir)
             .map_err(WriteError::Invalid)
             .and_then(|files| {
-                let set = merge(api_resources(&inner.set), files);
-                self.commit(&mut inner, set, Cause::Reload, None, dry_run, false)
+                let set = self.merge(api_resources(&inner.set), files);
+                self.commit(&mut inner, set, Cause::Reload, None, &[], dry_run)
             });
         // Under the lock, so that concurrent reloads report in order.
         if !dry_run && let Some(hook) = self.on_reload.get() {
@@ -594,19 +688,12 @@ impl ConfigManager {
                 });
             }
             keys.push(key.clone());
-            set.insert(
-                key,
-                Stored {
-                    resource,
-                    origin: Origin::Api,
-                    source: None,
-                },
-            );
+            set.insert(key, Stored::api(resource));
         }
         if !dup.is_empty() {
             return Err(WriteError::Invalid(dup));
         }
-        let result = self.commit(&mut inner, set, cause, None, dry_run, false);
+        let result = self.commit(&mut inner, set, cause, None, &[], dry_run);
         match result {
             Err(WriteError::Invalid(mut errors)) if body_paths => {
                 for e in &mut errors {
@@ -692,20 +779,13 @@ impl ConfigManager {
             }
             let json = resource.to_json(Origin::Api);
             owned.push((key.1.clone(), etag(&json)));
-            set.insert(
-                key.clone(),
-                Stored {
-                    resource,
-                    origin: Origin::Api,
-                    source: None,
-                },
-            );
+            set.insert(key.clone(), Stored::api(resource));
             exceptions.push((key, json));
         }
         if !missing.is_empty() {
             return Err(WriteError::Invalid(missing));
         }
-        let result = self.commit(&mut inner, set, Cause::Label, None, dry_run, false)?;
+        let result = self.commit(&mut inner, set, Cause::Label, None, &[], dry_run)?;
         Ok(Labelled {
             result,
             exceptions: exceptions.into_iter().map(|(_, v)| v).collect(),
@@ -764,36 +844,45 @@ impl ConfigManager {
         }
         let mut set = inner.set.clone();
         set.remove(&key);
-        self.commit(&mut inner, set, Cause::Write, None, dry_run, false)
+        self.commit(&mut inner, set, Cause::Write, None, &[], dry_run)
     }
 
-    /// Activates the api-origin resources of revision `n` as a new
-    /// revision; file-origin resources stay as they are now.
+    /// Activates the api-origin resources of revision `n`, active and
+    /// shadowed, as a new revision; file-origin resources stay as they are
+    /// now and shadow those of their names. The seeded defaults stay
+    /// recorded, so a default the rollback removes is not seeded again.
     pub fn rollback(&self, n: u64, dry_run: bool) -> Result<WriteResult, WriteError> {
         let mut inner = self.lock();
-        let rev = inner
+        let rec = inner
             .revisions
             .get(n)
             .ok_or(WriteError::RevisionNotKept(n))?;
-        let api: Vec<Stored> = rev
+        let mut api: Vec<Stored> = rec
+            .public
             .snapshot()
             .map_err(WriteError::Internal)?
             .into_iter()
             .filter(|(_, o)| *o == Origin::Api)
-            .map(|(resource, origin)| Stored {
-                resource,
-                origin,
-                source: None,
-            })
+            .map(|(resource, _)| Stored::api(resource))
             .collect();
+        api.extend(
+            rec.internal
+                .shadowed()
+                .map_err(WriteError::Internal)?
+                .into_iter()
+                .map(Stored::api),
+        );
         let files = inner
             .set
             .values()
             .filter(|s| s.origin == Origin::File)
-            .cloned()
+            .map(|s| Stored {
+                hides: None,
+                ..s.clone()
+            })
             .collect();
-        let set = merge(api, files);
-        self.commit(&mut inner, set, Cause::Rollback, Some(n), dry_run, false)
+        let set = self.merge(api, files);
+        self.commit(&mut inner, set, Cause::Rollback, Some(n), &[], dry_run)
     }
 
     /// The engine instances of the active configuration that a policy
@@ -827,9 +916,9 @@ impl ConfigManager {
         self.lock().revisions.list().cloned().collect()
     }
 
-    /// Revision `n`, if kept.
+    /// Revision `n`, if kept, as the API serves it.
     pub fn get_revision(&self, n: u64) -> Option<Revision> {
-        self.lock().revisions.get(n).cloned()
+        self.lock().revisions.get(n).map(|r| r.public.clone())
     }
 
     /// The active resources of `kind`, by name, in their API form, with the
@@ -858,21 +947,63 @@ impl ConfigManager {
         })
     }
 
+    /// Joins api-origin and file-origin resources. Names are unique per
+    /// kind across origins; on a clash the file wins (spec 6.3 rule 2) and
+    /// shadows the api-origin resource, which is kept (#60 R5). Shadowing
+    /// a built-in default is the way to customise it in a file, so that
+    /// logs `info`; any other clash logs `error`.
+    fn merge(&self, api: Vec<Stored>, files: Vec<Stored>) -> Set {
+        let mut set: Set = api.into_iter().map(|s| (key_of(&s.resource), s)).collect();
+        for mut f in files {
+            let key = key_of(&f.resource);
+            if let Some(api) = set.remove(&key) {
+                let file = f
+                    .source
+                    .as_ref()
+                    .map(|(p, _)| p.display().to_string())
+                    .unwrap_or_default();
+                if self.defaults.iter().any(|d| key_of(d) == key) {
+                    tracing::info!(
+                        kind = key.0.as_str(),
+                        name = key.1.as_str(),
+                        file,
+                        "a file resource replaces the built-in default; the default comes back when no file defines it"
+                    );
+                } else {
+                    tracing::error!(
+                        kind = key.0.as_str(),
+                        name = key.1.as_str(),
+                        file,
+                        "resource is defined both in a file and through the API; the file wins, and the API resource comes back when no file defines it"
+                    );
+                }
+                f.hides = Some(Box::new(api));
+            }
+            set.insert(key, f);
+        }
+        set
+    }
+
     /// The one path every change takes: validate and build, then (unless
     /// `dry_run`) write a revision if anything changed and swap the
-    /// pointer. `force` activates even without changes (start).
+    /// pointer. `seeds` are the built-in defaults this change creates, to
+    /// record. A change of the shadowed resources alone also writes a
+    /// revision (with no changes), so that every revision is a complete
+    /// snapshot. At start (`Cause::Start`) the set is activated even
+    /// without changes.
     fn commit(
         &self,
         inner: &mut Inner,
         set: Set,
         cause: Cause,
         source_revision: Option<u64>,
+        seeds: &[Key],
         dry_run: bool,
-        force: bool,
     ) -> Result<WriteResult, WriteError> {
-        let (sites, engines) = self
-            .build(&set, &inner.engines)
-            .map_err(WriteError::Invalid)?;
+        let (sites, engines) = self.build(&set, &inner.engines).map_err(|mut errors| {
+            mark_unshadowed(&inner.set, &set, &mut errors);
+            WriteError::Invalid(errors)
+        })?;
         let changes = diff(&inner.set, &set);
         let current = inner.revision;
         if dry_run {
@@ -882,10 +1013,16 @@ impl ConfigManager {
                 changes,
             });
         }
-        if changes.is_empty() {
-            if force {
-                let revision = inner.revisions.latest().map_or(0, |r| r.revision);
+        let mut seeded = inner.seeded.clone();
+        seeded.extend(seeds.iter().cloned());
+        let shadowed = hidden(&set);
+        if changes.is_empty() && shadowed == hidden(&inner.set) && seeded == inner.seeded {
+            if cause == Cause::Start {
+                let revision = inner.revisions.latest().map_or(0, |r| r.public.revision);
                 self.activate(inner, set, engines, sites, revision);
+            } else {
+                // Only file positions may differ; the sites are the same.
+                inner.set = set;
             }
             return Ok(WriteResult {
                 revision: inner.revision,
@@ -893,23 +1030,44 @@ impl ConfigManager {
                 changes,
             });
         }
-        let number = inner.revisions.latest().map_or(1, |r| r.revision + 1);
-        let rev = Revision {
-            revision: number,
-            time: format_time(SystemTime::now()),
-            cause,
-            source_revision,
-            changes: changes.clone(),
-            resources: set.values().map(|s| s.resource.to_json(s.origin)).collect(),
+        let number = inner
+            .revisions
+            .latest()
+            .map_or(1, |r| r.public.revision + 1);
+        let rec = Record {
+            public: Revision {
+                revision: number,
+                time: format_time(SystemTime::now()),
+                cause,
+                source_revision,
+                changes: changes.clone(),
+                resources: set.values().map(|s| s.resource.to_json(s.origin)).collect(),
+            },
+            internal: Internal {
+                shadowed: shadowed.iter().map(|r| r.to_json(Origin::Api)).collect(),
+                seeded_defaults: seeded
+                    .iter()
+                    .map(|(kind, name)| Name {
+                        kind: *kind,
+                        name: name.clone(),
+                    })
+                    .collect(),
+            },
         };
-        inner.revisions.push(rev).map_err(WriteError::Internal)?;
+        inner.revisions.push(rec).map_err(WriteError::Internal)?;
+        inner.seeded = seeded;
         self.activate(inner, set, engines, sites, number);
         tracing::info!(
             revision = number,
             cause = cause_name(cause),
             changes = changes.len(),
+            sites = site_count(&inner.set),
             "configuration activated"
         );
+        // At start, `open` warns once the configuration is settled.
+        if cause != Cause::Start {
+            warn_without_default(&inner.set);
+        }
         Ok(WriteResult {
             revision: number,
             dry_run,
@@ -1131,34 +1289,111 @@ fn join(errors: &[ValidationError]) -> String {
         .join("; ")
 }
 
-fn api_resources(set: &Set) -> Vec<Stored> {
-    set.values()
-        .filter(|s| s.origin == Origin::Api)
-        .cloned()
+/// The active set of revision `rec`, with each shadowed resource
+/// attached to the file resource that shadows it.
+fn snapshot_set(rec: &Record) -> Result<Set, String> {
+    let n = rec.public.revision;
+    let mut set: Set = rec
+        .public
+        .snapshot()
+        .map_err(|e| format!("revision {n}: {e}"))?
+        .into_iter()
+        .map(|(resource, origin)| {
+            let stored = Stored {
+                origin,
+                ..Stored::api(resource)
+            };
+            (key_of(&stored.resource), stored)
+        })
+        .collect();
+    for resource in rec
+        .internal
+        .shadowed()
+        .map_err(|e| format!("revision {n}: {e}"))?
+    {
+        match set.get_mut(&key_of(&resource)) {
+            Some(f) if f.origin == Origin::File => f.hides = Some(Box::new(Stored::api(resource))),
+            // Not written by this daemon.
+            _ => tracing::warn!(
+                revision = n,
+                kind = resource.kind().as_str(),
+                name = resource.name(),
+                "a shadowed API resource of the revision has no file resource of its name; ignored"
+            ),
+        }
+    }
+    Ok(set)
+}
+
+/// The built-in defaults ever seeded, as recorded in `rec`.
+fn seeded_of(rec: &Record) -> BTreeSet<Key> {
+    rec.internal
+        .seeded_defaults
+        .iter()
+        .map(|n| (n.kind, n.name.clone()))
         .collect()
 }
 
-/// Joins api-origin and file-origin resources. Names are unique per kind
-/// across origins; on a clash the file wins and an error is logged
-/// (spec 6.3 rule 2).
-fn merge(api: Vec<Stored>, files: Vec<Stored>) -> Set {
-    let mut set: Set = api
-        .into_iter()
-        .map(|s| ((s.resource.kind(), s.resource.name().to_owned()), s))
-        .collect();
-    for f in files {
-        let key = (f.resource.kind(), f.resource.name().to_owned());
-        if set.get(&key).is_some_and(|s| s.origin == Origin::Api) {
-            tracing::error!(
-                kind = key.0.as_str(),
-                name = key.1.as_str(),
-                file = %f.source.as_ref().map(|(p, _)| p.display().to_string()).unwrap_or_default(),
-                "resource is defined both in a file and through the API; the file wins"
-            );
+/// Says in each error about an api-origin resource of `new` that a file
+/// resource of `old` shadowed that it is that resource, coming back
+/// because no file defines its name any more (#60 R5).
+fn mark_unshadowed(old: &Set, new: &Set, errors: &mut [ValidationError]) {
+    for e in errors {
+        let (Some(kind), Some(name)) = (e.kind, &e.name) else {
+            continue;
+        };
+        let key = (kind, name.clone());
+        if let (Some(o), Some(n)) = (old.get(&key), new.get(&key))
+            && o.origin == Origin::File
+            && n.origin == Origin::Api
+        {
+            let file = o
+                .source
+                .as_ref()
+                .map_or_else(|| "a file".to_owned(), |(f, _)| f.display().to_string());
+            e.message = format!("API resource shadowed by {file} until now: {}", e.message);
         }
-        set.insert(key, f);
     }
-    set
+}
+
+/// The api-origin resources of `set`: the active ones and the ones that
+/// file resources shadow.
+fn api_resources(set: &Set) -> Vec<Stored> {
+    set.values()
+        .filter_map(|s| match s.origin {
+            Origin::Api => Some(s.clone()),
+            Origin::File => s.hides.as_deref().cloned(),
+        })
+        .collect()
+}
+
+/// The api-origin resources that file resources shadow, by kind and name.
+fn hidden(set: &Set) -> Vec<&Resource> {
+    set.values()
+        .filter_map(|s| s.hides.as_ref().map(|h| &h.resource))
+        .collect()
+}
+
+fn key_of(r: &Resource) -> Key {
+    (r.kind(), r.name().to_owned())
+}
+
+fn site_count(set: &Set) -> usize {
+    set.keys().filter(|(k, _)| *k == Kind::Site).count()
+}
+
+/// Warns when requests can pass uninspected because no Site `default`
+/// exists (#63 M3).
+fn warn_without_default(set: &Set) {
+    let sites = site_count(set);
+    if sites == 0 {
+        tracing::warn!("no Site is configured: every request is allowed uninspected");
+    } else if !set.contains_key(&(Kind::Site, DEFAULT_SITE.to_owned())) {
+        tracing::warn!(
+            sites,
+            "no Site \"default\": requests for site names without a Site are allowed uninspected"
+        );
+    }
 }
 
 /// What changed from `old` to `new`, by kind then name.
@@ -1258,6 +1493,7 @@ fn read_files(dir: &Path) -> Result<Vec<Stored>, Vec<ValidationError>> {
                         resource,
                         origin: Origin::File,
                         source: Some((path.clone(), doc.first_line)),
+                        hides: None,
                     });
                 }
                 Err(issue) => errors.push(ValidationError {

@@ -47,15 +47,19 @@ prints the `ln -s` command, and `docs/install-internal-deb.md` has it.
   ERROR or a protocol violation). These four words name the module's fail
   mode only together with `fail_open` or `fail_closed`. When the daemon
   applies its own fail mode, its failure reason (`deadline`,
-  `engine_error` or `overloaded`) arrives with `allow` or `block`. When
-  the VERDICT carries an empty reason, `$shrike_reason` is not found (`-`
-  in an access log). Today `shriked` sends a reason only when an engine's
-  enforced verdict or a fail mode decided the request, so a request
-  allowed because no engine objected logs `allow -`, while its event
-  shows the engine's reason (such as `noop.pass`; issue #86).
+  `engine_error` or `overloaded`) arrives with `allow` or `block`. The
+  daemon's reason `unknown_site` means the site name has no Site and there
+  is no Site `default`, so the request was allowed uninspected; such
+  requests still carry `$shrike_id` and `$shrike_reason` (C2, VERDICT).
+  Today `shriked` sends a reason on `allow` only when an engine's enforced
+  verdict, a fail mode or `unknown_site` decided the request, so a request
+  allowed because no engine objected logs `allow -`, while its event shows
+  the engine's reason (such as `noop.pass`; issue #86).
   `$shrike_id` is the ULID of the transaction, `$shrike_score` the
-  verdict's score. All are not found (`-` in an access log) when the
-  request was not inspected.
+  verdict's score. A variable without a value is not found (`-` in an
+  access log): all four under `shrike off`, where the module does not ask
+  the daemon; `$shrike_id` and `$shrike_score` under a fail mode, where no
+  verdict arrived; and `$shrike_reason` when the verdict's reason is empty.
 
 ## Known limits (spec 8.5)
 

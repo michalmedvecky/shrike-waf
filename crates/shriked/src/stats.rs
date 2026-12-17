@@ -23,6 +23,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+
+use crate::site_notices::SiteNotices;
 use shrike_api::metrics::{CounterSeries, DURATION_BUCKETS, HistogramSeries, Registry};
 use shrike_core::pipeline::{Report, Site};
 use shrike_core::{Action, FailureReason, Phase, Verdict};
@@ -54,6 +56,9 @@ pub struct Stats {
     pub log_phase_dropped: AtomicU64,
     /// Decisions whose reason did not start with the engine kind (C1).
     pub foreign_reasons: AtomicU64,
+    /// Log lines for site names without a Site of their own; reset at
+    /// every activation.
+    pub(crate) site_notices: SiteNotices,
     registry: Arc<Registry>,
     sites: ArcSwap<SiteTable>,
     /// Serialises writers of `sites` (activation, scrape, a miss).
@@ -260,6 +265,7 @@ impl Stats {
             aborted: AtomicU64::new(0),
             log_phase_dropped: AtomicU64::new(0),
             foreign_reasons: AtomicU64::new(0),
+            site_notices: SiteNotices::default(),
             registry,
             sites: ArcSwap::from_pointee(SiteTable::default()),
             sites_write: Mutex::new(()),
@@ -287,8 +293,11 @@ impl Stats {
 
     /// Creates the series of `sites`, which are about to become active.
     /// Called by the manager before it publishes them, off the request
-    /// path. Entries of instances that are gone are dropped.
+    /// path. Entries of instances that are gone are dropped. The site
+    /// notices start over, so a name is logged again under the new
+    /// configuration.
     pub fn activate(&self, sites: &[Arc<Site>]) {
+        self.site_notices.reset();
         let _w = self.sites_write.lock().unwrap_or_else(|e| e.into_inner());
         let mut table: SiteTable = self
             .sites

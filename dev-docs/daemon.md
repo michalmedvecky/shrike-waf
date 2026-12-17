@@ -19,6 +19,7 @@ registry.rs    engine kinds compiled in, and their EngineDeps
 report.rs      ReportSink (events seam) and the observer thread
 events.rs      the event store wiring (shrike-events) and `events export`
 stats.rs       counters and per-site metric series
+site_notices.rs log lines for site names without a Site of their own
 connections.rs open connector connections, for the API status
 api.rs         the admin API backend (shrike-api) over the parts above
 config.rs      shriked.yaml
@@ -37,8 +38,15 @@ log.rs         JSON log lines and the panic hook
    without copying (`Bytes`), and the transaction keeps those bytes.
 3. Each `REQ_HEADERS` starts a stream task. It loads the active `Sites` with
    one atomic pointer read (`ArcSwap`), calls `Sites::start`, and runs the
-   pipeline. A site name that does not resolve is allowed and counted
-   (`unknown_site`).
+   pipeline. A site name without a Site runs on Site `default`; the first
+   such request per name logs `info` (`site does not exist; using Site
+   "default"`). If there is no Site `default` either, the request is
+   allowed with verdict reason `unknown_site`, counted
+   (`shrike_unknown_site_requests_total`), and logged as `warn` once per
+   name per minute. At most 1024 names (cut to 64 bytes) are remembered
+   per kind of line; the check is one lock-free map read (`site_notices`
+   bench: about 60 ns on one thread, about 120 ns with four, on a loaded
+   4-core VM).
 4. When the policy inspects bodies, the task sends `NEED_BODY` and collects
    `REQ_BODY` frames until the last one, up to `max_bytes` (the rest is
    cut and the body marked truncated). The transaction deadline is paused
@@ -86,7 +94,25 @@ load).
 
 Origins: resources from files have origin `file` and cannot be changed
 through the API (`ReadOnly`). API resources have origin `api`. If a file
-and an API resource share a name, the file wins and an error is logged.
+and an API resource share a kind and name, the file wins and **shadows**
+the API resource (#60 R5): it is kept, read-only while shadowed, not shown
+by the API, and active again when no file defines that name (the change
+list then says `updated`, because the active definition changed). A
+shadowed built-in default logs `info` (customising a default in a file is
+intended); any other clash logs `error`. Each revision keeps its shadowed
+resources (see below), and a rollback restores exactly those of the
+target revision: a shadowed resource created after it is gone (C3). A
+change that alters only the shadowed resources (such a rollback) writes
+a revision with no changes. A shadowed resource that comes back invalid
+when its file goes says so in the error: `Site "shop" /policy: API
+resource shadowed by <file> until now: Policy "old" does not exist`
+(the reload is refused, or at start the newest revision stays active).
+
+Every activation logs `sites` (the count) and warns when there is no Site
+`default`: `no Site "default": requests for site names without a Site are
+allowed uninspected`, or, with no Site at all, `no Site is configured:
+every request is allowed uninspected`. At start the warning comes once,
+after the configuration is settled.
 
 ### Checking a configuration: `shriked --check`
 
@@ -94,10 +120,13 @@ and an API resource share a name, the file wins and an error is logged.
 `nginx -t` does (#60 T5-3). It reads `shriked.yaml`, then
 `ConfigManager::check` (through `Daemon::check`) validates and builds the
 set a start would activate: the resource files with the api-origin
-resources of the newest revision, or with the defaults when there is no
-revision (defaults that cannot be built are left out, as at start, and
-the first such error is printed as `shriked: warning: default resources
-left out: ...`; the exit code stays 0). Every engine is built, so a bad
+resources of the newest revision (active and shadowed, from its
+`internal` object) and the defaults that `ConfigManager::seeds` picks,
+the same decision as at start. Defaults that cannot be built, or that
+make the set invalid, are left out as at start; the first such error is
+printed as `shriked: warning: default resources left out: ...` (for
+defaults that cannot be built only when no Site `default` exists), and
+the exit code stays 0. Every engine is built, so a bad
 `EngineConfig.spec` or a missing model fails the check. An existing
 `api.token_file` that the admin API would refuse (empty, unreadable) fails
 it too; a missing one does not, since the start generates it.
@@ -146,21 +175,46 @@ change them on purpose only.
 ### Revisions and restarts
 
 Revisions are files `state_dir/revisions/<number>.json` (20 digits) in the
-C3 `Revision` shape, with a full snapshot of the resources. The newest 50
-are kept. A corrupt revision file stops the start: it is never silently
-replaced.
+C3 `Revision` shape, with a full snapshot of the active resources, plus an
+`internal` object that the API never serves (`revision::Internal`):
 
-- **First start** (no revisions): the default resources (`defaults.yaml`,
-  spec 6.3) are seeded with origin `api`, together with the files, as
-  revision 1 (cause `start`, issue #46). If only the files are invalid, the
-  defaults start alone. If the defaults themselves cannot be built, they
-  are not seeded; this is the case today, because the `ml` engine does not
-  exist yet (W12).
-- **Later starts**: the API resources come from the newest revision, the
-  file resources from disk. A difference becomes a new revision with cause
-  `start`. If that set is invalid, the newest revision runs unchanged and
-  the errors are logged; if even that cannot be built, the daemon starts
-  with no sites and allows everything (fail open).
+- `shadowed`: the api-origin resources that file resources shadow;
+- `seeded_defaults`: the kind and name of every built-in default ever
+  seeded, carried forward by every later revision (a rollback keeps it).
+
+Both are left out when empty; files without them (written before they
+existed) load as holding nothing. So each revision is a complete snapshot
+of the API state, written in one atomic step, with no other state file.
+The newest 50 are kept. A corrupt revision file, `internal` included,
+stops the start: it is never silently replaced.
+
+- **Seeding, once per default** (issues #46, #63 M4; one helper,
+  `ConfigManager::seeds`, for start and `--check`): at start, each
+  built-in default (`defaults.yaml`, spec 6.3: EngineConfig `ml-default`,
+  Policy `default`, Site `default`) is added with origin `api` if its name
+  was never seeded and no resource, file or api (active or shadowed), has
+  that kind and name. Of those, a default whose references resolve to
+  neither a resource nor another seed is left out (`info`). The seeded
+  names are recorded in the revision that creates them. From then on a
+  default is an ordinary api-origin resource: `DELETE`, a rollback or a
+  change sticks across restarts. A default a file defines is not seeded
+  and not recorded; the first start after no file defines it seeds it.
+  Before seeding, the three defaults are built alone; if they cannot be
+  built (no `ml` engine in the build, or `builtin:general` cannot be
+  opened), none is seeded and each start says so: `info` when a Site
+  `default` exists anyway (the capture build's file), `warn` otherwise
+  (then also the "no Site `default`" warning). If seeding makes an
+  otherwise valid set invalid, the start goes on without the seeds and a
+  `warn` gives the errors.
+- **First start** (no revisions): the seeded defaults and the files
+  become revision 1 (cause `start`). If only the files are invalid, the
+  defaults start alone.
+- **Later starts**: the API resources come from the newest revision (plus
+  the shadowed ones), the file resources from disk, plus any seeds. A
+  difference becomes a new revision with cause `start`. If that set is
+  invalid, the newest revision runs unchanged and the errors are logged;
+  if even that cannot be built, the daemon starts with no sites and allows
+  everything (fail open).
 
 ## Seams for later work packages
 
@@ -213,13 +267,16 @@ itself:
 ## Known limits
 
 - **Today's build allows every request** unless resources configure an
-  engine: there is no `ml` engine yet, so the defaults are not seeded.
-  Once file resources have created revision 1, the defaults are never
-  seeded later.
+  engine: the `ml` engine refuses `builtin:general` until a model is
+  packaged, so the defaults are not seeded (each start says so). Once
+  they can be built, the next start seeds those never seeded.
+- Seeding happens at start only, not on reload.
+- Shadowed API resources are not visible through the API.
+- `DELETE` checks references among active resources only: a shadowed
+  resource may lose a reference and then comes back invalid (the error
+  says so).
 - A graceful stop drains for 5 s; streams still waiting for a body then
   get the connector's fail mode (503 under `closed`).
-- When a file resource takes the name of an API resource, the API
-  resource is replaced and does not come back when the file goes away.
 - Memory is bounded per frame and per body, not per process.
 - The socket mode is set right after `bind`, so for a moment the socket has
   the mode the umask gives. The systemd unit's `UMask` closes the gap.

@@ -64,11 +64,20 @@ info:
     `GET` body can be edited and sent with `PUT`.
 
     The three default resources of spec 6.3 (EngineConfig `ml-default`,
-    Policy `default`, Site `default`) are api-origin. On first start, when
-    `state_dir` holds no revision, the daemon creates them from a copy
-    built into the daemon and activates them as revision
-    1 (`cause: start`); `resources_dir` ships empty. So a fresh install can
-    switch the engine to block with one `PATCH` and roll back to revision 1.
+    Policy `default`, Site `default`) are api-origin, from a copy built
+    into the daemon; `resources_dir` ships empty. The daemon creates each
+    built-in default once, in the first revision whose start can build it
+    (`cause: start`; on a fresh install, revision 1), unless a resource of
+    that name exists; after that it is an ordinary api-origin resource,
+    and a `DELETE` or a rollback that removes it is kept across restarts.
+    So a fresh install can switch the engine to block with one `PATCH` and
+    roll back to revision 1.
+
+    A file resource with the kind and name of an api-origin resource takes
+    its place while the file defines it; the api-origin resource is kept,
+    cannot be changed meanwhile, and is active again once no file defines
+    that name. A rollback restores the shadowed resources of the target
+    revision.
 
     Request bodies must not contain unknown keys: the server rejects them
     with `422` (`validation-failed`), naming the key. Response schemas are
@@ -1225,8 +1234,10 @@ paths:
         exists) and activated as a new revision. Rolling back to a revision
         whose api-origin resources equal the active ones changes nothing.
         Api-origin resources created after that revision are deleted,
-        including exceptions created by labelling; rolling back to revision
-        1 restores the three defaults as installed.
+        including exceptions created by labelling and api-origin resources
+        that a file resource shadows; the shadowed resources of the target
+        revision are restored. Rolling back to revision 1 of a fresh install
+        restores the three defaults as installed.
         `404` if the revision is no longer kept. No body.
       tags: [config]
       parameters:
@@ -2376,9 +2387,10 @@ components:
       description: |
         Where a resource comes from: `file` (loaded from `resources_dir`,
         read-only through the API) or `api` (created through the API, or one
-        of the three defaults the daemon creates in revision 1 on first
-        start). Read only; a value sent by a client is ignored. Milestone M5 adds a third
-        value for resources delivered by the control plane.
+        of the three defaults, which the daemon creates once, in the first
+        revision whose start can build them, unless a resource of that name
+        exists). Read only; a value sent by a client is ignored. Milestone
+        M5 adds a third value for resources delivered by the control plane.
       type: string
       enum: [file, api]
       readOnly: true

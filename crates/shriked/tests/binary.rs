@@ -371,6 +371,24 @@ fn check_validates_without_starting() {
     assert!(stdout.starts_with("shriked: configuration ok"), "{stdout}");
     assert!(!socket.exists(), "check bound the socket");
     assert!(!state.exists(), "check created the state directory");
+    // This build cannot build the built-in defaults (no model bundle): with
+    // a Site `default` in the files that is not worth a warning, without
+    // one it is.
+    assert!(out.stderr.is_empty(), "{out:?}");
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: block}")
+            + "kind: Policy\nname: p\nengines:\n  - {config: e, mode: block}\n---\nkind: Site\nname: shop\npolicy: p\n",
+    )
+    .unwrap();
+    let out = check();
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.starts_with("shriked: warning: default resources left out: "),
+        "{err}"
+    );
+    assert!(!state.exists(), "check created the state directory");
 
     // An engine spec the engine refuses, and a typo in a mode.
     std::fs::write(
@@ -556,5 +574,118 @@ fn rejected_reload_shows_in_the_systemd_status() {
     assert_eq!(recv(), "STOPPING=1");
     assert!(child.wait().unwrap().success());
     reader.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Requests for a site name without a Site are visible (#63 M3): the start
+/// line counts the Sites, a missing Site `default` is a warning, an
+/// unknown name is warned about once a minute and gets the verdict reason
+/// `unknown_site`, and a fallback to `default` is logged once per name.
+/// This build cannot build the built-in defaults (no model bundle), which
+/// is said at start too.
+#[tokio::test(flavor = "multi_thread")]
+async fn unknown_site_names_are_logged() {
+    let dir = testdir();
+    let socket = dir.join("s.sock");
+    let resources = dir.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let config = dir.join("shriked.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\napi:\n  listen: 127.0.0.1:0\n  auth: none\n",
+            socket.display(),
+            resources.display(),
+            dir.join("state").display(),
+        ),
+    )
+    .unwrap();
+    let shop = noop_yaml("e", "{}")
+        + "kind: Policy\nname: p\nengines:\n  - {config: e, mode: detect}\n---\nkind: Site\nname: shop\npolicy: p\n";
+    std::fs::write(resources.join("a.yaml"), &shop).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shriked"))
+        .arg("--config")
+        .arg(&config)
+        .env_remove("NOTIFY_SOCKET")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let (tx, lines) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for l in BufReader::new(stdout).lines() {
+            if tx.send(l.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    wait_for(&lines, &mut seen, "shriked started");
+    let started = seen.iter().find(|l| l.contains("shriked started")).unwrap();
+    assert!(started.contains("\"sites\":1"), "{started}");
+    let warns = |seen: &[String], needle: &str| {
+        seen.iter()
+            .filter(|l| l.contains(needle) && l.contains("\"level\":\"warn\""))
+            .count()
+    };
+    assert_eq!(warns(&seen, "cannot be built in this daemon"), 1);
+    assert_eq!(warns(&seen, "no Site \\\"default\\\""), 1);
+    wait_socket(&socket);
+
+    let mut c = Connector::connect(&socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { version: 1, .. }));
+    for stream in 1..=2 {
+        let v = c.get(stream, "shpo").await;
+        assert!(
+            matches!(&v, In::Verdict { action: Action::Allow, reason, .. } if reason == "unknown_site"),
+            "{v:?}"
+        );
+    }
+    wait_for(&lines, &mut seen, "\"site\":\"shpo\"");
+
+    // With a Site `default`, the unknown name falls back to it, logged once.
+    let shop = shop + "---\nkind: Site\nname: default\npolicy: p\n";
+    std::fs::write(resources.join("a.yaml"), &shop).unwrap();
+    signal(&child, "HUP");
+    wait_for(&lines, &mut seen, "\"sites\":2");
+    for stream in 3..=4 {
+        let v = c.get(stream, "shpo").await;
+        assert!(
+            matches!(&v, In::Verdict { reason, .. } if reason.is_empty()),
+            "{v:?}"
+        );
+    }
+    wait_for(&lines, &mut seen, "using Site");
+
+    // A new configuration starts over: the name is logged once more.
+    std::fs::write(
+        resources.join("a.yaml"),
+        shop + "---\nkind: Site\nname: blog\npolicy: p\n",
+    )
+    .unwrap();
+    signal(&child, "HUP");
+    wait_for(&lines, &mut seen, "\"sites\":3");
+    let v = c.get(5, "shpo").await;
+    assert!(matches!(&v, In::Verdict { .. }), "{v:?}");
+    let using = |seen: &[String]| seen.iter().filter(|l| l.contains("using Site")).count();
+    while using(&seen) < 2 {
+        let l = lines
+            .recv_timeout(Duration::from_secs(20))
+            .expect("the fallback is logged again after a reload");
+        seen.push(l);
+    }
+
+    signal(&child, "TERM");
+    assert!(child.wait().unwrap().success());
+    reader.join().unwrap();
+    seen.extend(lines.try_iter());
+    let shpo = |level: &str| {
+        seen.iter()
+            .filter(|l| l.contains("\"site\":\"shpo\"") && l.contains(level))
+            .count()
+    };
+    assert_eq!(shpo("\"level\":\"warn\""), 1, "{}", seen.join("\n"));
+    assert_eq!(shpo("\"level\":\"info\""), 2, "{}", seen.join("\n"));
     let _ = std::fs::remove_dir_all(&dir);
 }

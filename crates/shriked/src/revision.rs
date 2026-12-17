@@ -1,10 +1,12 @@
 //! Revisions (spec 6.5, C3 `Revision`): every activated change gets a
 //! number and a full snapshot of the active resources. The last
-//! [`KEEP`] are kept under `state_dir/revisions/`, one JSON file each, in
-//! exactly the shape `GET /v1/revisions/{revision}` returns.
+//! [`KEEP`] are kept under `state_dir/revisions/`, one JSON file each: the
+//! shape `GET /v1/revisions/{revision}` returns, plus an `internal` object
+//! the API never serves ([`Internal`]).
 //!
-//! The api-origin resources have no other store: the active ones are those
-//! of the newest revision.
+//! The api-origin resources have no other store: each revision file is a
+//! complete snapshot of them (the active ones in `resources`, the shadowed
+//! ones in `internal`), written in one atomic step.
 
 use std::fs;
 use std::io::Write;
@@ -98,11 +100,66 @@ impl Revision {
     }
 }
 
+/// What a revision file keeps besides the C3 `Revision`; never served by
+/// the API. Both fields are absent from files written before they existed,
+/// which then hold nothing.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Internal {
+    /// The api-origin resources that file resources shadow (#60 R5), in
+    /// their API form with origin `api`. They are active again once no
+    /// file defines their name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shadowed: Vec<Value>,
+    /// The built-in defaults ever seeded (#63 M4): never seeded again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seeded_defaults: Vec<Name>,
+}
+
+impl Internal {
+    fn is_empty(&self) -> bool {
+        self.shadowed.is_empty() && self.seeded_defaults.is_empty()
+    }
+
+    /// The shadowed resources.
+    pub fn shadowed(&self) -> Result<Vec<Resource>, String> {
+        self.shadowed
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                Resource::from_json(v.clone())
+                    .map_err(|e| format!("internal/shadowed/{i}{}: {}", e.path, e.message))
+            })
+            .collect()
+    }
+}
+
+/// A resource's kind and name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Name {
+    /// The kind.
+    pub kind: Kind,
+    /// The name.
+    pub name: String,
+}
+
+/// One revision file: the C3 `Revision` and the [`Internal`] state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    /// What the API serves.
+    #[serde(flatten)]
+    pub public: Revision,
+    /// What it does not.
+    #[serde(default, skip_serializing_if = "Internal::is_empty")]
+    pub internal: Internal,
+}
+
 /// The kept revisions on disk, oldest first in memory.
 #[derive(Debug)]
 pub struct RevisionStore {
     dir: PathBuf,
-    revisions: Vec<Revision>,
+    revisions: Vec<Record>,
 }
 
 fn file_name(n: u64) -> String {
@@ -111,7 +168,7 @@ fn file_name(n: u64) -> String {
 
 /// Reads every revision file in `dir`, oldest first. A file that cannot
 /// be read or parsed is an error.
-fn read_all(dir: &Path) -> Result<Vec<Revision>, String> {
+fn read_all(dir: &Path) -> Result<Vec<Record>, String> {
     let mut numbers = Vec::new();
     let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
@@ -130,25 +187,22 @@ fn read_all(dir: &Path) -> Result<Vec<Revision>, String> {
     for n in numbers {
         let path = dir.join(file_name(n));
         let text = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let rev: Revision = serde_json::from_slice(&text).map_err(|e| {
+        let corrupt = |e: String| {
             format!(
                 "revision file {} is corrupt: {e}; move it out of the way to start",
                 path.display()
             )
-        })?;
-        if rev.revision != n {
+        };
+        let rev: Record = serde_json::from_slice(&text).map_err(|e| corrupt(e.to_string()))?;
+        if rev.public.revision != n {
             return Err(format!(
                 "revision file {} holds revision {}",
                 path.display(),
-                rev.revision
+                rev.public.revision
             ));
         }
-        rev.snapshot().map_err(|e| {
-            format!(
-                "revision file {} is corrupt: {e}; move it out of the way to start",
-                path.display()
-            )
-        })?;
+        rev.public.snapshot().map_err(corrupt)?;
+        rev.internal.shadowed().map_err(corrupt)?;
         revisions.push(rev);
     }
     Ok(revisions)
@@ -173,7 +227,7 @@ impl RevisionStore {
     /// writing anything (`shriked --check`). No directory means none; a
     /// directory that cannot be looked at (permissions) is an error, so
     /// that a check never falls back to the defaults without saying so.
-    pub fn read_latest(state_dir: &Path) -> Result<Option<Revision>, String> {
+    pub fn read_latest(state_dir: &Path) -> Result<Option<Record>, String> {
         let dir = state_dir.join("revisions");
         match dir.try_exists() {
             Ok(true) => {}
@@ -193,29 +247,30 @@ impl RevisionStore {
     }
 
     /// The newest revision.
-    pub fn latest(&self) -> Option<&Revision> {
+    pub fn latest(&self) -> Option<&Record> {
         self.revisions.last()
     }
 
     /// The revision numbered `n`, if kept.
-    pub fn get(&self, n: u64) -> Option<&Revision> {
+    pub fn get(&self, n: u64) -> Option<&Record> {
         self.revisions
-            .binary_search_by_key(&n, |r| r.revision)
+            .binary_search_by_key(&n, |r| r.public.revision)
             .ok()
             .map(|i| &self.revisions[i])
     }
 
-    /// The kept revisions, newest first.
+    /// The kept revisions, newest first, as the API serves them.
     pub fn list(&self) -> impl Iterator<Item = &Revision> {
-        self.revisions.iter().rev()
+        self.revisions.iter().rev().map(|r| &r.public)
     }
 
     /// Writes `rev` durably (temporary file, fsync, rename, fsync of the
     /// directory), then drops revisions beyond [`KEEP`].
-    pub fn push(&mut self, rev: Revision) -> Result<(), String> {
+    pub fn push(&mut self, rev: Record) -> Result<(), String> {
+        let n = rev.public.revision;
         let bytes = serde_json::to_vec_pretty(&rev).map_err(|e| e.to_string())?;
-        let path = self.dir.join(file_name(rev.revision));
-        let tmp = self.dir.join(format!(".{}.tmp", file_name(rev.revision)));
+        let path = self.dir.join(file_name(n));
+        let tmp = self.dir.join(format!(".{}.tmp", file_name(n)));
         let write = || -> std::io::Result<()> {
             let mut f = state_fs::create_file(&tmp)?;
             f.write_all(&bytes)?;
@@ -232,7 +287,7 @@ impl RevisionStore {
         // (review R6).
         if let Err(e) = fs::File::open(&self.dir).and_then(|d| d.sync_all()) {
             tracing::warn!(
-                revision = rev.revision,
+                revision = n,
                 error = %e,
                 "revision written, but syncing its directory failed"
             );
@@ -245,7 +300,7 @@ impl RevisionStore {
     fn prune(&mut self) {
         while self.revisions.len() > KEEP {
             let old = self.revisions.remove(0);
-            let _ = fs::remove_file(self.dir.join(file_name(old.revision)));
+            let _ = fs::remove_file(self.dir.join(file_name(old.public.revision)));
         }
     }
 }

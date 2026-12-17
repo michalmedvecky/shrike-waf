@@ -27,6 +27,7 @@ pub mod registry;
 pub mod report;
 pub mod resource;
 pub mod revision;
+mod site_notices;
 mod state_fs;
 pub mod stats;
 mod yaml;

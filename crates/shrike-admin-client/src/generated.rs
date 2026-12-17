@@ -1990,7 +1990,7 @@ pub mod types {
             Self(value)
         }
     }
-    #[doc = "Where a resource comes from: `file` (loaded from `resources_dir`,\nread-only through the API) or `api` (created through the API, or one\nof the three defaults the daemon creates in revision 1 on first\nstart). Read only; a value sent by a client is ignored. Milestone M5 adds a third\nvalue for resources delivered by the control plane.\n"]
+    #[doc = "Where a resource comes from: `file` (loaded from `resources_dir`,\nread-only through the API) or `api` (created through the API, or one\nof the three defaults, which the daemon creates once, in the first\nrevision whose start can build them, unless a resource of that name\nexists). Read only; a value sent by a client is ignored. Milestone\nM5 adds a third value for resources delivered by the control plane.\n"]
     #[derive(
         :: serde :: Deserialize,
         :: serde :: Serialize,
