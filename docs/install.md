@@ -7,15 +7,17 @@ scored by the built-in ML model in **detect mode**: nothing is blocked, and
 requests that look like attacks are recorded in a local event store.
 Nothing leaves the host.
 
-| Distribution | nginx | Module package | Tested |
+| Distribution | nginx | Module package | Architectures |
 | --- | --- | --- | --- |
-| Ubuntu 24.04 (noble) | 1.24.0 | `shrike-nginx-1.24.0` | yes |
-| Debian 12 (bookworm) | 1.22.1 | `shrike-nginx-1.22.1` | not yet |
-| Debian 13 (trixie) | 1.26.3 | `shrike-nginx-1.26.3` | not yet |
+| Ubuntu 24.04 (noble) | 1.24.0 | `shrike-nginx-1.24.0` | amd64, arm64 |
+| Debian 12 (bookworm) | 1.22.1 | `shrike-nginx-1.22.1` | amd64, arm64 |
+| Debian 13 (trixie) | 1.26.3 | `shrike-nginx-1.26.3` | amd64, arm64 |
 
-The install has been tested on Ubuntu 24.04 only. The Debian 12 and 13
-packages are built the same way, but have not been built and tested yet;
-expect rough edges there. amd64 only for now.
+Every pair in the table is built and its install tested in CI, on amd64
+and arm64, for every change to the packages and every night: install, the
+checks below, block mode and rollback, upgrade, removal and purge, in a
+container of that distribution with its own nginx. On x86-64 the daemon
+needs a CPU with AVX2; arm64 has no such requirement.
 
 ## Get the packages
 
@@ -32,19 +34,50 @@ fixture to block mode on real traffic.** `/usr/share/doc/shrike/MODEL`
 names the model a package contains (the fixture is named `fixture`).
 
 Once released, each version `V` will be attached to the GitHub release
-`vV`, with a checksum file. Download your distribution's pair and the
-checksums, and check them (Ubuntu 24.04 shown):
+`vV`: the packages, named `<package>_<V>_<distribution>_<architecture>.deb`,
+the model bundle, a checksum file `SHA256SUMS` and its signature
+`SHA256SUMS.sigstore.json`. Set the version, your distribution and
+architecture, and your nginx version from the table (Ubuntu 24.04 shown),
+then download the pair and the checksums and check them:
 
 ```sh
-V=0.1.0   # the version you install
+V=0.1.0                                               # the version you install
+R=$(. /etc/os-release && echo "$VERSION_CODENAME")    # noble, bookworm or trixie
+A=$(dpkg --print-architecture)                        # amd64 or arm64
+N=1.24.0                                              # your nginx: 1.24.0, 1.22.1 or 1.26.3
 base=https://github.com/michalmedvecky/shrike-waf/releases/download/v$V
-curl -fLO "$base/shrike_${V}_amd64.deb" \
-     -fLO "$base/shrike-nginx-1.24.0_${V}_amd64.deb" \
-     -fLO "$base/SHA256SUMS"
+curl -fLO "$base/shrike_${V}_${R}_${A}.deb" \
+     -fLO "$base/shrike-nginx-${N}_${V}_${R}_${A}.deb" \
+     -fLO "$base/SHA256SUMS" \
+     -fLO "$base/SHA256SUMS.sigstore.json"
 sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 Each file you downloaded must print `OK`.
+
+Then check that `SHA256SUMS` was signed by this repository's release
+workflow for the tag `vV`. The signature is keyless (Sigstore): there is
+no public key to fetch, the command names the identity instead. With
+[cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3
+or later:
+
+```sh
+cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+    --certificate-identity "https://github.com/michalmedvecky/shrike-waf/.github/workflows/packages.yml@refs/tags/v$V" \
+    --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+    SHA256SUMS
+```
+
+It must print `Verified OK`. Together with the `OK` lines above, this shows
+the packages are the ones the release workflow built from the tag. With
+the GitHub CLI instead of cosign, check each package's build provenance:
+
+```sh
+gh attestation verify "shrike_${V}_${R}_${A}.deb" --repo michalmedvecky/shrike-waf \
+    --signer-workflow michalmedvecky/shrike-waf/.github/workflows/packages.yml
+gh attestation verify "shrike-nginx-${N}_${V}_${R}_${A}.deb" --repo michalmedvecky/shrike-waf \
+    --signer-workflow michalmedvecky/shrike-waf/.github/workflows/packages.yml
+```
 
 ## Before you start
 
@@ -53,28 +86,11 @@ Each file you downloaded must print `OK`.
 
 ## 1. Install
 
-In the directory with the two files, set `V` to their version and install
-the pair for your distribution.
-
-Ubuntu 24.04:
+In the directory with the two files, with `V`, `R`, `A` and `N` set as in
+[Get the packages](#get-the-packages), install the pair:
 
 ```sh
-V=0.1.0   # the version of your packages
-sudo apt install ./shrike_${V}_amd64.deb ./shrike-nginx-1.24.0_${V}_amd64.deb
-```
-
-Debian 12:
-
-```sh
-V=0.1.0   # the version of your packages
-sudo apt install ./shrike_${V}_amd64.deb ./shrike-nginx-1.22.1_${V}_amd64.deb
-```
-
-Debian 13:
-
-```sh
-V=0.1.0   # the version of your packages
-sudo apt install ./shrike_${V}_amd64.deb ./shrike-nginx-1.26.3_${V}_amd64.deb
+sudo apt install ./shrike_${V}_${R}_${A}.deb ./shrike-nginx-${N}_${V}_${R}_${A}.deb
 ```
 
 The daemon starts at once. Check it:
@@ -245,12 +261,12 @@ days of events (`events.max_bytes`, `events.max_age_days`).
 
 Install the newer pair the same way, with its file names, then reload
 nginx to load the new module. The token, the events and your configuration
-are kept, and the daemon restarts. Ubuntu 24.04 shown; use your module
-package as in step 1:
+are kept, and the daemon restarts. With `R`, `A` and `N` set as in
+[Get the packages](#get-the-packages):
 
 ```sh
 V=0.1.1   # the new version
-sudo apt install ./shrike_${V}_amd64.deb ./shrike-nginx-1.24.0_${V}_amd64.deb
+sudo apt install ./shrike_${V}_${R}_${A}.deb ./shrike-nginx-${N}_${V}_${R}_${A}.deb
 sudo nginx -t && sudo systemctl reload nginx
 ```
 

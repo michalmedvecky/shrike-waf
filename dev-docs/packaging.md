@@ -14,8 +14,9 @@ Owner: team 5, with team 1. `scripts/package-deb` builds two packages,
   [docs/install-internal-deb.md](../docs/install-internal-deb.md).
 
 Layout and install behaviour are in the draft contract
-[C9](contracts/packaging.md). Not done yet: signing, arm64, CI jobs and
-release upload (spec 13.2; see [Known limits](#known-limits)).
+[C9](contracts/packaging.md). Both builds are made for amd64 and arm64.
+CI builds and tests every release and architecture, and a tag makes a
+signed draft GitHub release ([CI and releases](#ci-and-releases)).
 
 ## Build
 
@@ -34,7 +35,12 @@ scripts/package-deb-docker noble --model <bundle.swm>      # writes target/deb/n
 scripts/package-deb-docker bookworm --capture             # capture build
 ```
 
-`bookworm`, `trixie` and `noble` are the releases. The script builds the
+`bookworm`, `trixie` and `noble` are the releases. The packages are built
+for the host's architecture, amd64 or arm64, natively (no cross build);
+the files are named `<package>_<version>_<release>_<arch>.deb`, for
+example `shrike_0.1.0_noble_arm64.deb`: the `shrike` packages of the three
+releases have the same name, version and architecture, and one GitHub
+release holds them all. The script builds the
 image `packaging/docker/Dockerfile` (the release's build dependencies and
 the toolchain of `rust-toolchain.toml`, installed with `rustup-init` 1.29.3
 from static.rust-lang.org's archive, checked against a SHA-256 pinned per
@@ -156,9 +162,28 @@ release (design section 8).
   `ngx_auto_config.h` the bindings read is the distribution's (dynamic
   modules and paths are left out: they do not change what a module
   compiles against);
-- the module signature of the distribution's binary (`8,4,8,...`); the
-  build fails if the module's signature differs, rather than nginx refusing
-  to load it on the target.
+- the module signature of the distribution's binary (`8,4,8,...`), per
+  architecture (`NGINX_SIGNATURE_amd64`, `NGINX_SIGNATURE_arm64`); the
+  build fails if the module's signature differs, rather than nginx
+  refusing to load it on the target. `scripts/test-deb` also compares the
+  installed module's signature with the installed `/usr/sbin/nginx`'s and
+  prints both if they differ.
+
+The signature is the sizes of a pointer, `sig_atomic_t` and `time_t`, then
+one bit per feature nginx's configure found. amd64 values were read from
+each release's nginx; the arm64 value of Ubuntu 24.04 was read from
+`nginx_1.24.0-2ubuntu7.23_arm64.deb` (`/usr/sbin/nginx`, the same value as
+amd64). The Debian 12 and 13 arm64 values are derived (LP64 Linux has the
+same sizes and configure finds the same features, so they equal amd64's);
+the arm64 CI jobs load the module into Debian's arm64 nginx, which is the
+check. **To update a value** (a failing build names the variable, or
+`scripts/test-deb` reports the nginx's value): on that release and
+architecture, `apt install nginx` and run
+`grep -a -o '8,4,8,[01]*' /usr/sbin/nginx`, or without a host,
+`apt-get download nginx` (`nginx-core` on Debian 12), `dpkg-deb -x` and
+the same `grep` on the extracted binary. If the value differs from the
+module's, the built-in configure flags differ too: compare `nginx -V`
+with the flags in `scripts/package-deb` and change both.
 
 The tree is upstream nginx, not the distribution's patched source. The
 patches to these versions are security fixes and paths, none of which
@@ -182,7 +207,76 @@ nginx.org file `scripts/check nginx-release` pins. The package does not
 create `/usr/lib/nginx/modules` on Ubuntu by itself; the module package
 ships the directory.
 
-### Why dpkg-deb, not debhelper
+### CI and releases
+
+`.github/workflows/packages.yml` runs on pull requests and pushes to
+`main` that touch the packages (`packaging/`, the package scripts,
+`crates/`, `connectors/nginx/`, `Cargo.lock`, the toolchain, the
+workflow), every night, by hand (`workflow_dispatch`) and for every tag
+`v*`.
+
+**Matrix.** One job per release (bookworm, trixie, noble) and
+architecture: amd64 on `ubuntu-24.04`, arm64 on `ubuntu-24.04-arm`
+(GitHub-hosted, as in `ci.yml`), building natively. Each job builds the
+release pair (with `testdata/model-bundle/valid/tiny.swm`, version from
+`scripts/package-deb --print-version`, a `~git` development version) and
+the capture pair (version `<base>~~git<commit>`, which sorts below the
+release pair), uploads both as the artifact `debs-<release>-<arch>` (kept
+7 days), then runs `scripts/test-deb-docker` three times: the release
+pair, the capture pair, and the capture pair upgraded to the release pair.
+The runners are cgroup v2 hosts, so the test container gets
+`--cgroupns=private`; if it does not boot, the script prints its console
+and failed units.
+
+**Cache.** `target/docker/` (Cargo's downloads and build, the nginx
+tarball and configured tree) is cached per release and architecture, keyed
+by the lock files and the toolchain. Only pushes to `main` (and nightly
+and manual runs on `main`) save it; pull requests restore it; tags neither
+restore nor save it, so a release is built from nothing cached. Docker
+image layers are not cached: the two images build in a few minutes, and
+caching them would need buildx options in the scripts.
+
+**Release, for a tag `vX.Y.Z`.** The matrix builds the release pair with
+the released model instead of the fixture: `scripts/fetch-model` reads
+`packaging/model.lock` (URL and SHA-256 of the released `builtin:general`
+bundle), downloads and checks it. The lock is empty until W13 publishes a
+model, and a tag build fails with that message until then. The tag must
+give the workspace version (`scripts/package-deb` maps an exact tag `vX`
+to `X`; the job fails otherwise). Then the `release` job, after every
+matrix job passed:
+
+1. collects the 12 release packages (3 releases, 2 architectures, 2
+   packages; capture packages are never published) and the model bundle;
+2. writes `SHA256SUMS` over the packages and the bundle;
+3. signs it keylessly: `cosign sign-blob --bundle SHA256SUMS.sigstore.json
+   SHA256SUMS` with cosign 3.1.6, then runs the `cosign verify-blob`
+   command of docs/install.md against the result;
+4. adds GitHub build provenance attestations for the packages and the
+   bundle (`actions/attest-build-provenance`);
+5. creates the GitHub release `vX.Y.Z` as a **draft** with the packages,
+   the bundle, `SHA256SUMS` and `SHA256SUMS.sigstore.json`. Publishing
+   it is a person's step.
+
+Only the `release` job has `id-token: write` (OIDC for Sigstore and the
+attestations), `attestations: write` and `contents: write`; the workflow
+default is `contents: read`. A pre-release is not a tag (git refuses `~`):
+build it by hand with `--version X.Y.Z~rcN`.
+
+**Signing design** ([decision 0014](decisions/0014-keyless-package-signing.md)).
+The signature is Sigstore keyless: Fulcio certifies the job's GitHub OIDC
+identity, `https://github.com/michalmedvecky/shrike-waf/.github/workflows/packages.yml@refs/tags/vX.Y.Z`,
+for a few minutes, and the signature is logged in Rekor. Operators check
+that identity and the issuer `https://token.actions.githubusercontent.com`
+(docs/install.md), or the attestations with `gh attestation verify`.
+There is no key to keep, rotate, leak or revoke, and no secret in the
+repository or CI; in exchange, trust rests on the protection of `v*` tags
+and of the workflow file, and on Sigstore's public instance.
+
+What only CI checks: the arm64 builds and tests, Debian 12 and 13 (Debian
+mirrors and nginx.org are not reachable from the agents' build host), the
+cgroup v2 path of `scripts/test-deb-docker`, and the release job.
+
+## Why dpkg-deb, not debhelper
 
 There is no `debian/` directory to keep, the Rust and nginx builds stay the
 ones `scripts/check` runs, and the maintainer scripts in `packaging/deb/`
@@ -312,7 +406,8 @@ no `capture.yaml`, the owners and modes of `/usr/share/shrike`, its
 `artifacts` directory (root, 0755), the model, the digest list and
 `/usr/lib/shrike/libonnxruntime.so.1.31.0` (root, 0644), and that
 `sha256sum -c ../builtin-artifacts.sha256` passes in the artifacts
-directory. It enables the module with a test server proxying to an
+directory. It checks that the module's signature equals the installed
+`/usr/sbin/nginx`'s. It enables the module with a test server proxying to an
 upstream, sends an SQL injection (query and form body), checks it passes,
 waits until `shrike_events_written_total` goes up, and finds the request
 in `GET /v1/events` (in the release build with an `sqli` finding) and in
@@ -411,20 +506,20 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
 
 ## Known limits
 
-- No signing, no checksums file, no CI job and no release upload yet (spec
-  13.2); amd64 only; nginx.org's nginx packages are not targeted.
-  docs/install.md says there is no public release and gives the planned
-  URL pattern (`releases/download/vX/`, `SHA256SUMS`); change it there if
-  the release job names files differently.
+- No release yet: `packaging/model.lock` is empty until W13, so a tag
+  fails. The release job has not run (no tag); its file names and verify
+  commands are those of docs/install.md "Get the packages", which says
+  there is no public release. nginx.org's nginx packages are not
+  targeted.
 - **Before a public release: per-crate licence notices (S6).**
   `/usr/share/doc/shrike/copyright` holds Shrike's licence and ONNX
   Runtime's, but not the notices of the Rust crates linked into `shriked`,
   `shrikectl` and the module (MIT, BSD and similar licences require their text to
   ship with binaries). To be generated (for example with `cargo about`)
   and installed before the first public release.
-- The release build was verified on Ubuntu 24.04 only; the Debian 12 and
-  13 release builds have not been built or tested (docs/install.md says
-  so).
+- By hand, the release build was verified on Ubuntu 24.04 amd64 only;
+  Debian 12 and 13 and arm64 are built and tested by the CI matrix
+  ([CI and releases](#ci-and-releases)).
 - `shriked` is not bit-for-bit reproducible: Cargo embeds paths of the
   build container (`/src`, the Cargo home) in panic messages. The build
   environment is pinned only in part: the toolchain, `rustup-init`, nginx

@@ -15,6 +15,11 @@ today; W15 extends it to every OS, architecture and nginx version of spec
 > approved the list of built-in digests in the review of #180. C9 remains
 > a draft until teams 1, 2 and 4 approve it.
 
+> **Proposed by team 1 on branch `team1-pkg-ci` (W15, #185 and #186;
+> needs team 5's approval, and the product owner's for the signing
+> design):** the architectures amd64 and arm64, the file names, and
+> "Release files and signing" below.
+
 Spec 13.1 is the source. How the packages are built and tested:
 [../packaging.md](../packaging.md).
 
@@ -39,6 +44,18 @@ Every `shrike-nginx-<version>` installs the same module path. That is
 fine while one Debian release has one nginx; when W15 builds several
 module packages for one OS (distribution and nginx.org versions), they
 need `Conflicts:` with each other or per-version file names.
+
+## Architectures and file names
+
+Every package is built for **amd64 and arm64** (Debian architecture
+names), on each release, natively. The contents and install behaviour are
+the same on both; `/usr/lib/shrike/libonnxruntime.so.1.31.0` is
+Microsoft's release for that architecture. On x86-64, `shriked` refuses to
+start on a CPU without AVX2 (spec 2.4); arm64 has no such check.
+
+A package file is named `<package>_<version>_<release>_<arch>.deb`, with
+the release's code name: for example `shrike_0.1.0_noble_arm64.deb` and
+`shrike-nginx-1.24.0_0.1.0_noble_arm64.deb`.
 
 ## Files
 
@@ -147,6 +164,26 @@ the path above.
   package's snippet, because a link to a missing file stops nginx, and
   says that `shrike` directives must be removed. Purge also takes
   `www-data` out of the group `shrike`.
+
+## Release files and signing
+
+The GitHub release `vX.Y.Z` holds, for a published version:
+
+| File | What |
+| --- | --- |
+| `<package>_<X.Y.Z>_<release>_<arch>.deb` | the release pairs: 3 releases, 2 architectures |
+| `<name>.swm` | the model bundle shipped as `builtin:general` (C6), named as `packaging/model.lock`'s URL |
+| `SHA256SUMS` | `sha256sum` output over the packages and the bundle |
+| `SHA256SUMS.sigstore.json` | Sigstore bundle: keyless signature of `SHA256SUMS` |
+
+The signature is keyless ([decision 0014](../decisions/0014-keyless-package-signing.md)):
+it verifies with `cosign verify-blob --bundle SHA256SUMS.sigstore.json
+--certificate-identity https://github.com/michalmedvecky/shrike-waf/.github/workflows/packages.yml@refs/tags/vX.Y.Z
+--certificate-oidc-issuer https://token.actions.githubusercontent.com
+SHA256SUMS`. Each package and the bundle also has a GitHub build
+provenance attestation from the same workflow run (`gh attestation
+verify`). Capture packages are never in a release. The release is made as
+a draft; a person publishes it.
 
 ## Process hardening
 
