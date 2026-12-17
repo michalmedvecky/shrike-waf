@@ -95,9 +95,10 @@ So a fresh install can switch the engine to block with one `PATCH` and
 roll back to revision 1.
 
 A file resource with the kind and name of an api-origin resource takes
-its place while the file defines it; the api-origin resource is kept,
-cannot be changed meanwhile, and is active again once no file defines
-that name. A rollback restores the shadowed resources of the target
+its place while the file defines it; the api-origin resource is kept
+and is active again once no file defines that name. Meanwhile a `PUT`
+or `DELETE` of that name addresses the file resource and is refused
+with `409` naming the file. A rollback restores the shadowed resources of the target
 revision.
 
 Request bodies must not contain unknown keys: the server rejects them
@@ -1718,7 +1719,7 @@ Immutable files addressed by digest, such as model bundles.
 
 **List artifacts.**
 
-Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`.
+Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
 
 Parameters:
 
@@ -3615,7 +3616,7 @@ Metadata of an immutable artifact.
 | --- | --- | --- | --- |
 | `ref` | [ArtifactRef](#schema-artifactref) | yes | How resources reference it. |
 | `digest` | [Digest](#schema-digest) | yes | A SHA-256 digest as `sha256:<64 lowercase hex digits>`. |
-| `builtin` | boolean | yes | True for packaged artifacts under `/usr/share/shrike/artifacts/`. |
+| `builtin` | boolean | yes | True for packaged artifacts under `/usr/share/shrike/artifacts/`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found. |
 | `size_bytes` | integer (int64) | yes | Minimum 0. |
 | `created_at` | [Timestamp](#schema-timestamp) | yes | When the artifact was uploaded or installed. |
 | `revisions` | array of [RevisionNumber](#schema-revisionnumber) | yes | Kept revisions that reference it. An uploaded artifact can be deleted only when this is empty. |

@@ -1,6 +1,9 @@
 #!/bin/sh
-# postinst of the shrike package (dev-docs/packaging.md).
+# postinst of the shrike package (dev-docs/packaging.md). scripts/package-deb
+# replaces the MAINTSCRIPT line (see shrike.preinst).
 set -e
+
+#MAINTSCRIPT#
 
 if [ "$1" = configure ]; then
     # The unprivileged system user and group of the daemon (spec 6.1). Kept
@@ -46,10 +49,14 @@ if [ "$1" = configure ]; then
 
     # Configuration: readable by the daemon, writable by root only, not
     # world-accessible (spec 12.1).
-    chown root:shrike /etc/shrike /etc/shrike/resources \
-        /etc/shrike/shriked.yaml /etc/shrike/resources/capture.yaml
+    # capture.yaml is shipped by the capture build only.
+    chown root:shrike /etc/shrike /etc/shrike/resources /etc/shrike/shriked.yaml
     chmod 0750 /etc/shrike /etc/shrike/resources
-    chmod 0640 /etc/shrike/shriked.yaml /etc/shrike/resources/capture.yaml
+    chmod 0640 /etc/shrike/shriked.yaml
+    if [ -e /etc/shrike/resources/capture.yaml ]; then
+        chown root:shrike /etc/shrike/resources/capture.yaml
+        chmod 0640 /etc/shrike/resources/capture.yaml
+    fi
 
     # The API token (spec 6.2): 256 random bits, hex, mode 0600, owned by
     # the daemon. Created here because the unit keeps /etc read-only for the

@@ -2,6 +2,15 @@
 //! `state_dir/artifacts/<64 hex digits>`, packaged artifacts under
 //! `/usr/share/shrike/artifacts/<name>`.
 //!
+//! A packaged artifact is served only when its SHA-256 equals the digest in
+//! the built-in digest list, `builtin-artifacts.sha256` next to the packaged
+//! directory (`/usr/share/shrike/builtin-artifacts.sha256`, contract C9).
+//! The list is in `sha256sum` format: one `<64 lowercase hex>  <name>` line
+//! per artifact. A missing list, a missing entry, a malformed line or a
+//! different digest is an error, never a reason to trust the file: the API
+//! does not list or find such a file and says why (`get`), and `list` logs
+//! the reason once at warn.
+//!
 //! The methods do file I/O and block; the server calls them on the blocking
 //! thread pool.
 
@@ -20,6 +29,13 @@ use crate::auth::{hex, random_bytes};
 
 /// The largest upload (C3: 256 MiB).
 pub const MAX_UPLOAD_BYTES: u64 = 256 << 20;
+
+/// File name of the built-in digest list, in the parent of the packaged
+/// artifact directory (C9).
+pub const BUILTIN_LIST_NAME: &str = "builtin-artifacts.sha256";
+
+/// The largest built-in digest list read.
+const MAX_LIST_BYTES: u64 = 64 << 10;
 
 /// Metadata of one artifact (C3 `Artifact`, without `revisions`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,11 +57,19 @@ pub struct Meta {
 pub struct Artifacts {
     uploads: PathBuf,
     builtin: PathBuf,
+    /// The built-in digest list.
+    builtin_list: PathBuf,
     /// Digests of packaged files, by path, valid while size and
     /// modification time are unchanged: hashing a model bundle on every
     /// list would be slow.
     digests: Mutex<HashMap<PathBuf, (u64, SystemTime, String)>>,
+    /// The last reason logged by `list` for each packaged file that fails
+    /// the digest list, so that each failure is logged once.
+    warned: Mutex<HashMap<String, String>>,
 }
+
+/// Appended to every error a reinstall fixes.
+const REINSTALL: &str = "reinstall the shrike package";
 
 fn is_hex64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -77,12 +101,15 @@ impl Artifacts {
         Artifacts {
             uploads: uploads.to_owned(),
             builtin: builtin.to_owned(),
+            builtin_list: builtin.parent().unwrap_or(builtin).join(BUILTIN_LIST_NAME),
             digests: Mutex::new(HashMap::new()),
+            warned: Mutex::new(HashMap::new()),
         }
     }
 
     /// Uses `uploads` (created with mode 0700 if missing) and `builtin`
-    /// (read only; may be missing).
+    /// (read only; may be missing). Packaged artifacts are checked against
+    /// [`BUILTIN_LIST_NAME`] in the parent of `builtin`.
     pub fn open(uploads: &Path, builtin: &Path) -> Result<Self, String> {
         fs::DirBuilder::new()
             .recursive(true)
@@ -92,22 +119,45 @@ impl Artifacts {
         Ok(Artifacts {
             uploads: uploads.to_owned(),
             builtin: builtin.to_owned(),
+            builtin_list: builtin.parent().unwrap_or(builtin).join(BUILTIN_LIST_NAME),
             digests: Mutex::new(HashMap::new()),
+            warned: Mutex::new(HashMap::new()),
         })
     }
 
     /// Every artifact, ordered by reference. Files that are not artifacts
-    /// (wrong names, temporary uploads) are skipped.
+    /// (wrong names, temporary uploads, packaged files that fail the
+    /// digest list) are skipped; the reason a packaged file fails is
+    /// logged once at warn.
     pub fn list(&self) -> io::Result<Vec<Meta>> {
         let mut out = Vec::new();
         match fs::read_dir(&self.builtin) {
             Ok(entries) => {
                 for e in entries.flatten() {
                     let name = e.file_name();
-                    if let Some(name) = name.to_str().filter(|n| is_label(n))
-                        && let Some(m) = self.builtin_meta(name)?
-                    {
-                        out.push(m);
+                    let Some(name) = name.to_str().filter(|n| is_label(n)) else {
+                        continue;
+                    };
+                    let warned = |reason: Option<&String>| {
+                        let mut w = self.warned.lock().unwrap_or_else(|e| e.into_inner());
+                        match reason {
+                            None => {
+                                w.remove(name);
+                            }
+                            Some(r) if w.get(name) != Some(r) => {
+                                tracing::warn!("artifact builtin:{name} is not listed: it {r}");
+                                w.insert(name.to_owned(), r.clone());
+                            }
+                            Some(_) => {}
+                        }
+                    };
+                    match self.builtin_meta(name)? {
+                        Some(Ok(m)) => {
+                            warned(None);
+                            out.push(m);
+                        }
+                        Some(Err(r)) => warned(Some(&r)),
+                        None => {}
                     }
                 }
             }
@@ -126,21 +176,96 @@ impl Artifacts {
         Ok(out)
     }
 
-    /// One artifact.
-    pub fn get(&self, reference: &ArtifactRef) -> io::Result<Option<Meta>> {
-        match reference {
-            ArtifactRef::Builtin(name) => self.builtin_meta(name),
-            ArtifactRef::Sha256(d) => self.upload_meta(&d.to_string()),
-        }
+    /// One artifact, or why it does not exist: `artifact <ref> does not
+    /// exist`, with the reason when a packaged file fails the digest list.
+    pub fn get(&self, reference: &ArtifactRef) -> io::Result<Result<Meta, String>> {
+        let missing = format!("artifact {reference} does not exist");
+        Ok(match reference {
+            ArtifactRef::Builtin(name) => match self.builtin_meta(name)? {
+                Some(Ok(m)) => Ok(m),
+                Some(Err(r)) => Err(format!("{missing}: it {r}")),
+                None => Err(missing),
+            },
+            ArtifactRef::Sha256(d) => self.upload_meta(&d.to_string())?.ok_or(missing),
+        })
     }
 
-    fn builtin_meta(&self, name: &str) -> io::Result<Option<Meta>> {
+    /// The digest the built-in list gives for `name`, as lowercase hex.
+    /// The error is a predicate naming the problem (C6 check 1), to follow
+    /// `artifact builtin:<name> `.
+    fn listed_digest(&self, name: &str) -> Result<String, String> {
+        let list = self.builtin_list.display();
+        let fail = |what: String| format!("cannot be verified: {what}; {REINSTALL}");
+        let file = match fs::File::open(&self.builtin_list) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(fail(format!("the built-in digest list {list} is missing")));
+            }
+            Err(e) => return Err(fail(format!("cannot read {list}: {e}"))),
+        };
+        let mut text = String::new();
+        file.take(MAX_LIST_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| fail(format!("cannot read {list}: {e}")))?;
+        if text.len() as u64 > MAX_LIST_BYTES {
+            return Err(fail(format!(
+                "{list} is larger than {MAX_LIST_BYTES} bytes"
+            )));
+        }
+        let mut found = None;
+        for (i, line) in text.lines().enumerate() {
+            if line.is_empty() {
+                continue;
+            }
+            // `sha256sum` format: digest, a space, ` ` or `*`, the name.
+            let parsed = line
+                .split_at_checked(64)
+                .filter(|(d, _)| is_hex64(d))
+                .and_then(|(d, rest)| {
+                    let n = rest
+                        .strip_prefix("  ")
+                        .or_else(|| rest.strip_prefix(" *"))?;
+                    is_label(n).then_some((d, n))
+                });
+            let Some((digest, entry)) = parsed else {
+                return Err(fail(format!(
+                    "line {} of {list} is not `<64 lowercase hex>  <name>`",
+                    i + 1
+                )));
+            };
+            if entry == name {
+                if found.is_some() {
+                    return Err(fail(format!("{list} lists it twice")));
+                }
+                found = Some(digest.to_owned());
+            }
+        }
+        found.ok_or_else(|| fail(format!("it is not listed in {list}")))
+    }
+
+    /// The predicate for a packaged file whose digest is `actual` while the
+    /// list has `listed`.
+    fn mismatch(&self, actual: &str, listed: &str) -> String {
+        format!(
+            "does not match the built-in digest list {}: its contents have digest sha256:{actual}, the list has sha256:{listed}; {REINSTALL}",
+            self.builtin_list.display()
+        )
+    }
+
+    /// A packaged file's metadata: `None` if there is no such file,
+    /// `Some(Err(predicate))` if it fails the digest list.
+    fn builtin_meta(&self, name: &str) -> io::Result<Option<Result<Meta, String>>> {
         let path = self.builtin.join(name);
         let md = match fs::metadata(&path) {
             Ok(m) if m.is_file() => m,
             Ok(_) => return Ok(None),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
+        };
+        // The list first: no file is hashed that could not be trusted.
+        let listed = match self.listed_digest(name) {
+            Ok(d) => d,
+            Err(r) => return Ok(Some(Err(r))),
         };
         let mtime = md.modified()?;
         let cached = self
@@ -161,13 +286,17 @@ impl Artifacts {
                 d
             }
         };
-        Ok(Some(Meta {
+        // Only a verified file is an artifact.
+        if listed != digest {
+            return Ok(Some(Err(self.mismatch(&digest, &listed))));
+        }
+        Ok(Some(Ok(Meta {
             reference: format!("builtin:{name}"),
             digest: format!("sha256:{digest}"),
             builtin: true,
             size: md.len(),
             created_at: mtime,
-        }))
+        })))
     }
 
     fn upload_meta(&self, hex: &str) -> io::Result<Option<Meta>> {
@@ -261,8 +390,15 @@ impl Artifacts {
 
 impl ArtifactStore for Artifacts {
     fn size(&self, reference: &ArtifactRef) -> Result<Option<u64>, StoreError> {
+        // The file first, then the list: a run with neither says "not found".
         match fs::metadata(self.path_of(reference)) {
-            Ok(m) if m.is_file() => Ok(Some(m.len())),
+            Ok(m) if m.is_file() => {
+                if let ArtifactRef::Builtin(name) = reference {
+                    self.listed_digest(name)
+                        .map_err(|r| StoreError::new(format!("artifact {reference} {r}")))?;
+                }
+                Ok(Some(m.len()))
+            }
             Ok(_) => Err(StoreError::new(format!("artifact {reference} not found"))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 Err(StoreError::new(format!("artifact {reference} not found")))
@@ -286,6 +422,14 @@ impl ArtifactStore for Artifacts {
                 )));
             }
         };
+        // The file first, then the list: a run with neither says "not found".
+        let listed = match reference {
+            ArtifactRef::Builtin(name) => Some(
+                self.listed_digest(name)
+                    .map_err(|r| StoreError::new(format!("artifact {reference} {r}")))?,
+            ),
+            ArtifactRef::Sha256(_) => None,
+        };
         let mut contents = Vec::new();
         file.take(MAX_UPLOAD_BYTES + 1)
             .read_to_end(&mut contents)
@@ -303,6 +447,14 @@ impl ArtifactStore for Artifacts {
                 "artifact {reference} is damaged: its contents have digest sha256:{digest}"
             )));
         }
+        if let Some(expected) = listed
+            && expected != digest.to_string()
+        {
+            return Err(StoreError::new(format!(
+                "artifact {reference} {}",
+                self.mismatch(&digest.to_string(), &expected)
+            )));
+        }
         Ok(Artifact {
             digest,
             contents: contents.into(),
@@ -315,14 +467,119 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// SHA-256 of `abc`.
+    const ABC: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+    fn testdir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("shrike-api-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("builtin")).unwrap();
+        dir
+    }
+
+    /// Every way a packaged artifact fails the digest list is an error
+    /// naming the problem, from `size` and from `open`, and the file is
+    /// not listed by the API.
+    #[test]
+    fn builtin_digest_list() {
+        let dir = testdir("art-list");
+        fs::write(dir.join("builtin").join("general"), b"abc").unwrap();
+        let a = Artifacts::open(&dir.join("uploads"), &dir.join("builtin")).unwrap();
+        let general: ArtifactRef = "builtin:general".parse().unwrap();
+        let fails = |list: Option<String>, want: &str| {
+            match list {
+                Some(l) => fs::write(dir.join(BUILTIN_LIST_NAME), l).unwrap(),
+                None => {
+                    let _ = fs::remove_file(dir.join(BUILTIN_LIST_NAME));
+                }
+            }
+            let e = ArtifactStore::open(&a, &general).unwrap_err();
+            assert!(e.message().contains(want), "{e}");
+            assert!(e.message().starts_with("artifact builtin:general "), "{e}");
+            assert!(
+                e.message().ends_with("; reinstall the shrike package"),
+                "{e}"
+            );
+            if want != "does not match" {
+                let e = ArtifactStore::size(&a, &general).unwrap_err();
+                assert!(e.message().contains(want), "{e}");
+            }
+            // The API does not find it and says why.
+            let e = a.get(&general).unwrap().unwrap_err();
+            assert!(
+                e.starts_with("artifact builtin:general does not exist: it ") && e.contains(want),
+                "{e}"
+            );
+            assert!(e.ends_with("; reinstall the shrike package"), "{e}");
+            assert!(a.list().unwrap().is_empty());
+            // Logged once per reason.
+            let warned = a.warned.lock().unwrap().get("general").cloned().unwrap();
+            assert!(warned.contains(want), "{warned}");
+        };
+        let other = "0".repeat(64);
+        fails(None, "is missing");
+        fails(Some(format!("{other}  other\n")), "it is not listed in");
+        fails(Some(format!("{other}  other\nnonsense\n")), "line 2 of");
+        fails(
+            Some(format!("{}  general\n", ABC.to_uppercase())),
+            "line 1 of",
+        );
+        fails(Some(format!("{ABC} general\n")), "line 1 of");
+        fails(
+            Some(format!("{ABC}  general\n{ABC}  general\n")),
+            "lists it twice",
+        );
+        fails(Some("x".repeat(70 << 10)), "is larger than");
+        fails(Some(format!("{other}  general\n")), "does not match");
+        let e = ArtifactStore::open(&a, &general).unwrap_err();
+        assert!(e.message().contains(&format!("sha256:{ABC}")), "{e}");
+
+        // Both `sha256sum` separators are accepted.
+        for sep in ["  ", " *"] {
+            fs::write(dir.join(BUILTIN_LIST_NAME), format!("{ABC}{sep}general\n")).unwrap();
+            assert_eq!(
+                &*ArtifactStore::open(&a, &general).unwrap().contents,
+                b"abc"
+            );
+            assert_eq!(ArtifactStore::size(&a, &general).unwrap(), Some(3));
+            assert_eq!(
+                a.get(&general).unwrap().unwrap().digest,
+                format!("sha256:{ABC}")
+            );
+            assert_eq!(a.list().unwrap().len(), 1);
+            assert!(a.warned.lock().unwrap().is_empty());
+        }
+
+        // With neither the file nor the list (a dev run), the error is
+        // "not found", not a digest list problem.
+        let _ = fs::remove_file(dir.join(BUILTIN_LIST_NAME));
+        fs::remove_file(dir.join("builtin").join("general")).unwrap();
+        for e in [
+            ArtifactStore::size(&a, &general).unwrap_err(),
+            ArtifactStore::open(&a, &general).unwrap_err(),
+        ] {
+            assert_eq!(e.message(), "artifact builtin:general not found");
+        }
+        assert_eq!(
+            a.get(&general).unwrap().unwrap_err(),
+            "artifact builtin:general does not exist"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn upload_list_get_delete() {
-        let dir = std::env::temp_dir().join(format!("shrike-api-art-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = testdir("art");
         let builtin = dir.join("builtin");
-        fs::create_dir_all(&builtin).unwrap();
         fs::write(builtin.join("general"), b"abc").unwrap();
         fs::write(builtin.join("Not_A_Label"), b"x").unwrap();
+        // Listed with the wrong digest: not an artifact.
+        fs::write(builtin.join("other"), b"x").unwrap();
+        fs::write(
+            dir.join(BUILTIN_LIST_NAME),
+            format!("{ABC}  general\n{ABC} *other\n"),
+        )
+        .unwrap();
         let a = Artifacts::open(&dir.join("uploads"), &builtin).unwrap();
 
         let (tmp, mut f) = a.temp_file().unwrap();
@@ -341,14 +598,11 @@ mod tests {
         let list = a.list().unwrap();
         let refs: Vec<&str> = list.iter().map(|m| m.reference.as_str()).collect();
         assert_eq!(refs, ["builtin:general", &format!("sha256:{foo}")]);
-        assert_eq!(
-            list[0].digest,
-            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+        assert_eq!(list[0].digest, format!("sha256:{ABC}"));
         assert!(list[0].builtin);
 
         let r: ArtifactRef = format!("sha256:{foo}").parse().unwrap();
-        assert!(a.get(&r).unwrap().is_some());
+        assert!(a.get(&r).unwrap().is_ok());
         // Engines read the bytes through ArtifactStore, digest checked.
         assert_eq!(ArtifactStore::size(&a, &r).unwrap(), Some(3));
         let art = ArtifactStore::open(&a, &r).unwrap();
@@ -367,9 +621,12 @@ mod tests {
         fs::write(dir.join("uploads").join(foo), b"foo").unwrap();
         assert!(a.delete(foo).unwrap());
         assert!(!a.delete(foo).unwrap());
-        assert!(a.get(&r).unwrap().is_none());
+        assert_eq!(
+            a.get(&r).unwrap().unwrap_err(),
+            format!("artifact sha256:{foo} does not exist")
+        );
         let missing: ArtifactRef = "builtin:nope".parse().unwrap();
-        assert!(a.get(&missing).unwrap().is_none());
+        assert!(a.get(&missing).unwrap().is_err());
 
         let (tmp3, _) = a.temp_file().unwrap();
         a.clean_temp();

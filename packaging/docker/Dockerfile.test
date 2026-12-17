@@ -1,0 +1,26 @@
+# syntax=docker/dockerfile:1
+# A disposable host for scripts/test-deb: one distribution release booted
+# with systemd, with the distribution's nginx (dev-docs/packaging.md).
+# scripts/test-deb-docker builds and runs it.
+#
+#   BASE  debian:bookworm, debian:trixie or ubuntu:noble
+ARG BASE=debian:bookworm
+FROM ${BASE}
+
+# A proxy's CA, if the builder needs one for an https mirror, comes in as
+# the build secret `ca` and is not kept in the image.
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -s /run/secrets/ca ]; then \
+        echo 'Acquire::https::CAInfo "/run/secrets/ca";' >/etc/apt/apt.conf.d/99shrike-build-ca; fi \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+        systemd systemd-sysv dbus nginx curl adduser init-system-helpers procps passwd \
+    && rm -rf /var/lib/apt/lists/* /etc/apt/apt.conf.d/99shrike-build-ca \
+    && sed -i '/listen \[::\]:80/d' /etc/nginx/sites-available/default \
+    && rm -f /usr/sbin/policy-rc.d
+# The default site listens on IPv6 too, which containers often lack; the
+# test needs loopback IPv4 only. The base images' policy-rc.d stops
+# packages from starting services; the test needs a host that does.
+
+STOPSIGNAL SIGRTMIN+3
+CMD ["/sbin/init"]

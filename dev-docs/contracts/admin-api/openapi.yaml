@@ -74,9 +74,10 @@ info:
     roll back to revision 1.
 
     A file resource with the kind and name of an api-origin resource takes
-    its place while the file defines it; the api-origin resource is kept,
-    cannot be changed meanwhile, and is active again once no file defines
-    that name. A rollback restores the shadowed resources of the target
+    its place while the file defines it; the api-origin resource is kept
+    and is active again once no file defines that name. Meanwhile a `PUT`
+    or `DELETE` of that name addresses the file resource and is refused
+    with `409` naming the file. A rollback restores the shadowed resources of the target
     revision.
 
     Request bodies must not contain unknown keys: the server rejects them
@@ -1273,7 +1274,7 @@ paths:
     get:
       operationId: listArtifacts
       summary: List artifacts
-      description: Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`.
+      description: Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
       tags: [artifacts]
       parameters:
         - $ref: '#/components/parameters/Cursor'
@@ -3040,7 +3041,7 @@ components:
         digest:
           $ref: '#/components/schemas/Digest'
         builtin:
-          description: True for packaged artifacts under `/usr/share/shrike/artifacts/`.
+          description: True for packaged artifacts under `/usr/share/shrike/artifacts/`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
           type: boolean
         size_bytes:
           type: integer

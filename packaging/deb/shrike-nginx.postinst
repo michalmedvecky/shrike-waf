@@ -15,13 +15,13 @@ if [ "$1" = configure ]; then
     snippet=/usr/share/nginx/modules-available/mod-http-shrike.conf
     link=/etc/nginx/modules-enabled/50-mod-http-shrike.conf
     if [ "$(readlink "$link" 2>/dev/null)" = "$snippet" ]; then
-        echo "shrike-nginx: the module is enabled; run 'nginx -t && systemctl reload nginx' to load this version."
+        echo "shrike-nginx: the module is enabled; run 'sudo nginx -t && sudo systemctl reload nginx' to load this version."
     else
         cat <<EOF
 shrike-nginx: the module is installed, not enabled. To enable it:
-  ln -s $snippet $link
-  add 'shrike on;' to the http block of /etc/nginx/nginx.conf
-  nginx -t && systemctl reload nginx
+  sudo ln -s $snippet $link
+  echo 'shrike on;' | sudo tee /etc/nginx/conf.d/shrike.conf
+  sudo nginx -t && sudo systemctl reload nginx
 EOF
     fi
 fi

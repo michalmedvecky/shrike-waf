@@ -21,7 +21,7 @@ installs the lab, records, exports, uploads and destroys the server
 
 ```sh
 # The capture packages, built on Debian 12 (dev VM dev-d12):
-#   scripts/package-deb --out <dir>, then copy both .deb files to target/deb/
+#   scripts/package-deb --capture --out <dir>, then copy both .deb files to target/deb/
 export SHRIKE_INFRA_ENV_DIR=~/.config/shrike/hetzner/hetzner-shrike-dev
 export SHRIKE_SSH_ALLOWED_CIDRS=203.0.113.7/32   # your public address
 scripts/infra run benign                        # shows what it would do

@@ -705,7 +705,7 @@ type ApplyRequest struct {
 
 // Artifact Metadata of an immutable artifact.
 type Artifact struct {
-	// Builtin True for packaged artifacts under `/usr/share/shrike/artifacts/`.
+	// Builtin True for packaged artifacts under `/usr/share/shrike/artifacts/`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
 	Builtin bool `json:"builtin"`
 
 	// CreatedAt When the artifact was uploaded or installed.
@@ -2945,7 +2945,7 @@ type ClientInterface interface {
 
 	// ListArtifacts List artifacts
 	//
-	// Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`.
+	// Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
 	//
 	// Corresponds with GET /v1/artifacts (the `ListArtifacts` operationId).
 	ListArtifacts(ctx context.Context, params *ListArtifactsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -3515,7 +3515,7 @@ func (c *Client) ApplyResources(ctx context.Context, params *ApplyResourcesParam
 
 // ListArtifacts List artifacts
 //
-// Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`.
+// Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
 //
 // Corresponds with GET /v1/artifacts (the `ListArtifacts` operationId).
 func (c *Client) ListArtifacts(ctx context.Context, params *ListArtifactsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -6789,7 +6789,7 @@ type ClientWithResponsesInterface interface {
 
 	// ListArtifactsWithResponse List artifacts
 	//
-	// Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`.
+	// Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
@@ -11072,7 +11072,7 @@ func (c *ClientWithResponses) ApplyResourcesWithResponse(ctx context.Context, pa
 
 // ListArtifactsWithResponse List artifacts
 //
-// Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`.
+// Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
 //
 // Returns a wrapper object for the known response body format(s).
 //

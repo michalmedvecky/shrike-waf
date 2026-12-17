@@ -1,0 +1,10 @@
+#!/bin/sh
+# preinst of the shrike package. scripts/package-deb replaces the
+# MAINTSCRIPT line: in the release build it removes the capture build's
+# /etc/shrike/resources/capture.yaml on upgrade (C9), as a daemon without
+# the no-op engine would reject it.
+set -e
+
+#MAINTSCRIPT#
+
+exit 0

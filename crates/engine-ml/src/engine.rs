@@ -9,9 +9,9 @@ use serde_json::Value;
 use shrike_core::prefilter::Prefilter;
 use shrike_core::window::{SEQUENCE_LENGTH, windows};
 use shrike_core::{
-    ArtifactRef, ConfigError, Counter, Decision, Engine, EngineCx, EngineDeps, EngineError,
-    EngineErrorKind, EngineFactory, Field, Finding, Health, Histogram, Outcome, Phase, PhaseSet,
-    Reason, Score, Transaction, Verdict, async_trait,
+    ConfigError, Counter, Decision, Engine, EngineCx, EngineDeps, EngineError, EngineErrorKind,
+    EngineFactory, Field, Finding, Health, Histogram, Outcome, Phase, PhaseSet, Reason, Score,
+    Transaction, Verdict, async_trait,
 };
 
 use crate::bundle::{self, BundleError, CLASSES, Code, ThresholdPair};
@@ -108,18 +108,10 @@ impl MlEngine {
     /// the workers and registers the metrics.
     pub fn build(spec: &Value, deps: &EngineDeps) -> Result<MlEngine, ConfigError> {
         let config = MlConfig::parse(spec)?;
-        // C6 check 1. No bundle is packaged yet (W13), and the list of
-        // built-in digests is owed by C9.
-        if let ArtifactRef::Builtin(name) = &config.model {
-            return Err(BundleError::new(
-                Code::Artifact,
-                format!(
-                    "builtin:{name}: no built-in model is shipped yet; upload a bundle and reference it as sha256:<digest>"
-                ),
-            )
-            .into_config_error());
-        }
-        // C6 check 2 before the bytes are read, when the store knows the size.
+        // C6 check 1 is the store's: it opens `sha256:` and `builtin:`
+        // references alike and checks the digest (a builtin's against the
+        // packaged list); the engine never trusts a packaged file itself.
+        // Check 2 before the bytes are read, when the store knows the size.
         match deps.artifacts.size(&config.model) {
             Ok(Some(n)) if n > bundle::MAX_BUNDLE_BYTES as u64 => {
                 return Err(BundleError::new(

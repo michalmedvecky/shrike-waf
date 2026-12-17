@@ -1143,10 +1143,8 @@ async fn get_artifact(st: &State, r: ArtifactRef) -> Result<Resp> {
     .await?
     .map_err(|e| Problem::internal(format!("cannot read artifact {shown}: {e}")))?;
     match found {
-        Some(v) => Ok(json_response(200, &v)),
-        None => Err(Problem::not_found(format!(
-            "artifact {shown} does not exist"
-        ))),
+        Ok(v) => Ok(json_response(200, &v)),
+        Err(detail) => Err(Problem::not_found(detail)),
     }
 }
 
@@ -1157,10 +1155,9 @@ async fn delete_artifact(st: &State, r: ArtifactRef) -> Result<Resp> {
     let b = Arc::clone(&st.backend);
     let s = shown.clone();
     let outcome = blocking(move || -> std::io::Result<Result<()>> {
-        let Some(m) = a.get(&r)? else {
-            return Ok(Err(Problem::not_found(format!(
-                "artifact {s} does not exist"
-            ))));
+        let m = match a.get(&r)? {
+            Ok(m) => m,
+            Err(detail) => return Ok(Err(Problem::not_found(detail))),
         };
         if m.builtin {
             return Ok(Err(Problem::new(

@@ -4,14 +4,21 @@ The `ml` engine scores each request field with a small attack classifier
 and reports, or blocks, requests whose score is high. It runs on the CPU
 inside `shriked`; nothing leaves the host.
 
-> **No model is packaged yet.** The packages will ship one as
-> `builtin:general`. Until then an engine config with
-> `model: builtin:general` is refused with
-> `bundle.artifact: builtin:general: no built-in model is shipped yet`, and
-> the built-in defaults (`ml-default`, Policy and Site `default`) are not
-> created; the daemon logs a line saying so at every start (a warning
-> unless a Site `default` exists). To use the engine now, upload a model
-> bundle as below.
+The packages ship a model as `builtin:general`, and the `ml-default`
+config the daemon creates on its first start uses it: nothing to
+configure. The daemon uses the packaged file only when its SHA-256 equals
+the digest in `/usr/share/shrike/builtin-artifacts.sha256`, installed with
+it. If the file or that list is missing or changed, an engine config with
+`model: builtin:general` is refused with a message that starts with
+`bundle.artifact: artifact builtin:general` and names the problem, and the
+built-in defaults are not created; the daemon logs a line saying so at
+every start (a warning unless a Site `default` exists), and
+`GET /v1/artifacts/builtin:general` answers 404 with the same reason.
+To find out whether the packaged files were changed, run
+`cd /usr/share/shrike/artifacts && sha256sum -c ../builtin-artifacts.sha256`
+(or `dpkg --verify shrike`); to restore them, run
+`sudo apt install --reinstall shrike` and `sudo systemctl restart shriked`.
+To use another model, upload a bundle as below.
 
 ## Use an uploaded model bundle
 
