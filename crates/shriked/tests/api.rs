@@ -1966,18 +1966,34 @@ async fn labels_on_a_withheld_form_field_say_what_to_write() {
         .await;
     assert_eq!(r.status, 422, "{}", r.text());
     let p = r.json();
-    let err = &p["errors"][0];
-    assert_eq!(err["path"], "/create_exception", "{p}");
-    let msg = err["message"].as_str().unwrap();
+    let errors = p["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 2, "{p}");
+    assert!(
+        errors.iter().all(|e| e["path"] == "/create_exception"),
+        "{p}"
+    );
     let lower = id.to_ascii_lowercase();
+    let hint = errors[0]["message"].as_str().unwrap();
     for part in [
-        format!("PUT /v1/exceptions/event-{lower}"),
+        format!("shrikectl events label {id} legit --create-exception=false"),
+        "replacing <the field's name> with the field's real name".to_owned(),
+        "any POST /login request".to_owned(),
+    ] {
+        assert!(hint.contains(&part), "{part}: {hint}");
+    }
+    let msg = errors[1]["message"].as_str().unwrap();
+    for part in [
+        format!("PUT /v1/exceptions/event-{lower},"),
         r#""path":{"kind":"exact","value":"/login"}"#.to_owned(),
         r#""method":"POST""#.to_owned(),
         format!(r#""field":{{"kind":"{kind}","name":"<the field's name>"}}"#),
-        "any POST /login request".to_owned(),
     ] {
         assert!(msg.contains(&part), "{part}: {msg}");
+    }
+    // Neither the withheld value nor its placeholder is echoed back.
+    let text = r.text();
+    for leak in ["SECRET-MARKER", "__redacted_15__"] {
+        assert!(!text.contains(leak), "{leak}: {text}");
     }
     let after = api.get(&format!("/v1/events/{id}")).await;
     assert_eq!(after.json()["label"], "none");

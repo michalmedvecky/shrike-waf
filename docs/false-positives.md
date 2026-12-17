@@ -90,7 +90,7 @@ still inspected, and so is `name` on every other path.
 | Value | Meaning |
 | --- | --- |
 | `created` | Exceptions were created, one per flagged field. |
-| `no_findings` | Nothing to derive: the event has no findings Shrike can turn into an exception. The label is still set. When the only flagged field name shows as `__redacted_<n>__`, the call fails with `422` instead, changes nothing, and its message gives the exception to write by hand (below) with the field's real name. |
+| `no_findings` | Nothing to derive: the event has no findings Shrike can turn into an exception. The label is still set. When the only flagged field names show as `__redacted_<n>__`, the call fails with `422` instead and changes nothing: the first entry of `errors` says what to do, and one more entry per field kind gives the exception to write by hand (below); replace `<the field's name>` with the field's real name. If the path also contains `.` or `..` segments, you get `no_findings` without this help, as no `match.path` can match such a path. |
 | `not_requested` | The call had no `create_exception: true`. |
 | `path_not_matchable` | The path contains `.` or `..` segments, so no exception could match it. Write one by hand (below). |
 
@@ -148,9 +148,11 @@ Give at least one of `path`, `method` and `field`. List exceptions with
 
 Label the event again with anything other than `legit` and
 `create_exception`, for example `{"label": "none"}`. This removes the
-exceptions the label created, unless you edited them since. Or delete the
-exception, or roll back to an earlier revision
-([Configure](configure.md#revisions-and-rollback)).
+exceptions the label created, unless you edited them since. An exception
+you wrote by hand, for example after the `422` above, is not the label's
+and stays: delete it with `DELETE $API/v1/exceptions/<name>` (for
+example `event-<id>`). Or delete the exceptions the label created, or roll
+back to an earlier revision ([Configure](configure.md#revisions-and-rollback)).
 
 ## Next
 

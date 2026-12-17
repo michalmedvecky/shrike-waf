@@ -136,6 +136,11 @@ operator-owned exceptions and removal).
   is committed, and if that fails the old label, its `ETag` and the
   bookkeeping are put back (C3). Findings on names at the 1024-byte cut
   are not derived either (they are stored uncut only under
-  `events.redaction: none`).
+  `events.redaction: none`). When placeholder-named fields are all that
+  could be derived and the path is matchable, the call is a `422` at
+  `/create_exception` that changes nothing: `errors[0]` says why and what
+  to do (also with `shrikectl`), and one more entry per field kind gives
+  the exception to `PUT` by hand with the real name (`names_not_stored`,
+  issue #166).
 - Without an event store (none configured, or it could not open) every
   event operation answers `500` saying so.
