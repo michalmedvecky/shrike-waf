@@ -58,17 +58,25 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    enrolment token. The daemon sends no `Origin` header: the control plane
    refuses one with `403` `forbidden-origin`, as C3 does.
 5. **WebSocket over HTTP/1.1.** The upgrade and bulk requests use
-   HTTP/1.1 (the daemon offers ALPN `http/1.1` only; the control plane
-   offers no `h2`). No extensions (no `permessage-deflate`). The message
+   HTTP/1.1 (the daemon offers ALPN `http/1.1` only and accepts a server
+   that selects no ALPN protocol; the control plane offers no `h2`). A
+   proxy in front of the control plane that drops the `Upgrade` and
+   `Connection` headers, or speaks only `h2` to it, turns the upgrade into
+   a plain request, which gets `400`. No extensions (no `permessage-deflate`). The message
    limit applies to each frame and to the reassembled message before
    buffering; over it, the link closes with `1009`.
 6. **Versions.** The daemon offers `Sec-WebSocket-Protocol` values highest
    first (`shrike-link.1`); the control plane picks the highest it speaks
    or answers `426` `unsupported-link-version` (daemon retries hourly). A
    `503` on the upgrade is honoured with its `Retry-After` and reported as
-   `control_plane_error`; a `429` `slow-down` (repeated `401` from one
-   source address, the enrolment limit) is honoured with its `Retry-After`
-   and reported as `rate_limited`.
+   `control_plane_error`. A `429` `slow-down` answers only a request whose
+   credential is not valid, after repeated `401` from one source address
+   (the enrolment limit): a valid credential is never refused by it, so
+   one bad instance behind a NAT or load balancer does not lock out the
+   others. It is honoured with its `Retry-After`, then the usual backoff,
+   and reported as `rate_limited` without changing `state`; the message
+   names the earlier `401`. The control plane never answers `hello` with
+   `busy`: under load it refuses at the upgrade with `503`.
 
 ## Enrolment and the credential
 
@@ -150,14 +158,17 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
     (renaming re-enrols the fleet); a path prefix is not supported.
 12. **Clones.** A copied `state_dir` (or a backup restored elsewhere)
     copies the credential; each new link supersedes the other (`4002`).
-    The control plane supersedes only after the new link's valid `hello`,
-    and counts a supersede toward the limit only when the replaced link
-    answers the `4002` close handshake, so a half-open link left by a
-    network flap is never taken for a clone. Past the supersede limit the
+    The control plane supersedes only after the new link's valid `hello`;
+    from then on the new link is the active one. It counts a supersede
+    toward the limit only when the replaced link answers the `4002` close
+    handshake within the close wait ("Limits"), so a half-open link left by
+    a network flap is never taken for a clone; the daemon therefore answers
+    a close frame rather than dropping the socket. Past the supersede limit the
     control plane marks the instance `conflict` (sticky: it closes every
     link with `4009` after the upgrade until the instance is re-enrolled or
-    the operator clears it, and shows both source addresses and `hello`
-    names). The daemon sets `conflict`, retries hourly; the
+    the operator clears it, and shows both source addresses and the `name`
+    each link sent in `hello`; clones usually share the name, so the
+    addresses tell them apart). The daemon sets `conflict`, retries hourly; the
     copy is enrolled as a new instance. (No rotation in v1.)
 13. **Bad state files.** An unparsable or unreadable `credential.json` is
     logged at `error`, renamed `credential.json.corrupt` and treated as
@@ -190,11 +201,13 @@ capabilities are ignored.
 a bundle and sends pending labels. The daemon pings; either side drops,
 without a close frame, a link silent for the silence limit. The control
 plane shows the instance online while linked, and the clock offset from
-`status.time`. The control plane does not ping: its pongs are frames for
-the daemon's silence limit. Above its inbound limits either side answers
-`error` `busy`; `4003` is only for a protocol error. A daemon that gets
-`error` for a message that expects no answer (for example `status`) logs
-it and keeps the link.
+`status.time`. The control plane does not ping: its pongs reset the
+daemon's silence timer. Above its inbound limits either side answers
+`error` `busy`; `4003` is only for a protocol error. The control plane
+never answers an answer type (`config_result`, `event_label_ack`,
+`api_response`, `error`) with `busy`. A daemon that gets `error` for a
+message that expects no answer (for example `status`) logs it, keeps the
+link and does not resend.
 
 | Close code | Sent by | Meaning | Daemon's reaction |
 | --- | --- | --- | --- |
@@ -399,7 +412,7 @@ messages say what failed, where and what to do):
 | `token_file_permissions` | Token file readable by others, or unreadable | the `chown shrike:shrike` and `chmod 0600` named, restart |
 | `token_invalid`, `token_expired`, `token_used` | `enrolment-rejected` `reason` | create a new token, write it, restart |
 | `secret_mismatch` | The control plane's best guess (rule 7): a retry sent another secret because the state directory was reset during enrolment, or the token was spent by another instance with the same name | create a new token, write it, restart |
-| `rate_limited` | `429` on enrolment or on the upgrade | none; retried after `Retry-After` |
+| `rate_limited` | `429` on enrolment, or on the upgrade after `401` from this source address | none; retried after `Retry-After` |
 | `control_plane_error` | `5xx` on enrolment or on the upgrade (the control plane's `500` or `503`, or a proxy's `502` or `504`) | none; retried (`Retry-After`, else backoff) |
 | `egress_blocked` | `connect()` refused locally with `EPERM`/`EACCES` (unit IP filter) | enable the drop-in (snippet line 1), restart |
 | `network` | Resolve, connect or read failed | check the route; retried |
@@ -408,7 +421,7 @@ messages say what failed, where and what to do):
 | `credential_rejected` | `401` or `4001` | re-enrol with a token for this instance |
 | `unsupported_link_version` | `426` | upgrade the control plane |
 | `conflict` | `4009`: clones | enrol the copy as a new instance; clear on the control plane |
-| `protocol` | 3xx, bad message, `4003` | report a bug |
+| `protocol` | 3xx, bad message, `4003`; `400` on the upgrade, whose message names the likely cause: a proxy that drops the upgrade headers or speaks only `h2` | for `400`, fix the proxy; otherwise report a bug |
 
 **Metrics** (planned C8; no label value comes from the control plane's
 free text):
@@ -416,7 +429,7 @@ free text):
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `shrike_control_plane_connected` | gauge | | 1 while the link is up (after `hello_ack`) |
-| `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `egress_blocked`, `tls`, `proxy`, `rejected`, `unsupported_link_version`, `control_plane_error`, `protocol` | Connection attempts; a 3xx is `protocol` |
+| `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `egress_blocked`, `tls`, `proxy`, `rejected`, `unsupported_link_version`, `control_plane_error`, `rate_limited`, `protocol` | Connection attempts; a 3xx and a `400`, `403` or `405` on the upgrade are `protocol` |
 | `shrike_control_plane_last_contact_timestamp_seconds` | gauge | | Last frame received from the control plane |
 | `shrike_control_plane_deliveries_total` | counter | `outcome` | Offers answered, by `config_result` outcome |
 | `shrike_control_plane_event_batches_total` | counter | `result`: `ok`, `slowed`, `error` | Batch uploads |
@@ -456,7 +469,7 @@ Stated here only; `openapi.yaml` repeats those that bound a shape.
 | Unanswered inbound `event_label`; running `api_request` | 16; 4 |
 | Link memory, whole process (queues, batches, inline bodies, bundle) | 64 MiB; larger bodies are streamed |
 | Backoff: first after start; first after a CP close or `503`; cap | 0 to 1 s; 0 to 30 s; 60 s |
-| Supersedes before `conflict` | more than 3 in 10 min |
+| Supersedes before `conflict`; close wait for the replaced link's `4002` handshake | more than 3 in 10 min; 10 s |
 | Token file; logged peer text (`error.message`, detail, `last_error`); close reason; `caller` | 512 B; 512 B; 123 B; 256 B |
 | Failed enrolments per source address | bucket of 10, refilled at 1 per 6 s |
 | Bundle | 4 MiB |
