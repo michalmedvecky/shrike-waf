@@ -21,6 +21,7 @@ and `start` is then 0.
 import array
 import gzip
 import hashlib
+import os
 import sys
 import zlib
 
@@ -30,6 +31,18 @@ from . import records
 from .stage import StageError, sha256_file
 
 SUFFIX = ".tokens.gz"
+# Experiment #190 option 1 (not for merge; the engine does not do this): with SHRIKE_KEY_PREFIX=1 a parameter
+# value is windowed as `<normalised name>=<value>`, so the model sees which parameter holds it. The prefilter
+# still decides on the value alone: a value it clears stays cleared.
+KEY_PREFIX = os.environ.get("SHRIKE_KEY_PREFIX") == "1"
+PARAM_KINDS = frozenset(("query", "form", "json", "multipart"))
+
+
+def key_prefixed(kind, name, decoded):
+    """The bytes windowed for a field under the #190 experiment: the value, or `name=value` for a parameter."""
+    if not KEY_PREFIX or kind not in PARAM_KINDS:
+        return decoded
+    return name.lower()[:32] + b"=" + decoded
 # Spec 9.1 default `max_windows`; the budget is the engine's config, so
 # the reports only count the requests above it, for calibration to see.
 DEFAULT_MAX_WINDOWS = 32
@@ -144,12 +157,15 @@ class TokenTable:
         self._raw.close()
         self.stats["table_rows"] = self.rows
 
-    def add(self, kind, decoded):
+    def add(self, kind, decoded, name=b""):
         """[start, count]: the rows of the field's windows, written on first use."""
-        key = int.from_bytes(hashlib.blake2b(kind.encode() + b"\0" + decoded, digest_size=16).digest(), "little")
+        windowed = key_prefixed(kind, name, decoded)
+        key = int.from_bytes(hashlib.blake2b(kind.encode() + b"\0" + windowed, digest_size=16).digest(), "little")
         ref = self._index.get(key)
         if ref is None:
             seqs = shrike_core.tokens(kind, decoded, self.prefilter)
+            if seqs and windowed != decoded:
+                seqs = shrike_core.tokens(kind, windowed, self.prefilter) or seqs
             ref = (self.rows << 8 | len(seqs)) if seqs else 0
             if seqs:
                 a = array.array("H")
@@ -166,7 +182,7 @@ class TokenTable:
         """(field entries of a record, total windows); fields are (kind, name, decoded)."""
         entries, total = [], 0
         for kind, name, decoded in fields:
-            start, count = self.add(kind, decoded)
+            start, count = self.add(kind, decoded, name)
             e = records.put_bytes(records.put_bytes({"kind": kind}, "name", name), "decoded", decoded)
             e["windows"] = [start, count]
             entries.append(e)
