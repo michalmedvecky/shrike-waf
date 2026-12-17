@@ -41,14 +41,43 @@ pub fn valid_site(name: &[u8]) -> bool {
 
 /// First reconnect delay after a connection to the daemon is lost (spec 8.4).
 pub const BACKOFF_MIN_MS: usize = 100;
-/// Longest reconnect delay (spec 8.4).
-pub const BACKOFF_MAX_MS: usize = 5000;
+/// Longest reconnect delay (spec 8.4): inspection resumes at most about this
+/// long after the daemon is back, however long it was away.
+pub const BACKOFF_MAX_MS: usize = 1000;
 
 /// The delay after `current`: doubled, capped at [`BACKOFF_MAX_MS`].
 pub fn next_backoff(current: usize) -> usize {
     current
         .saturating_mul(2)
         .clamp(BACKOFF_MIN_MS, BACKOFF_MAX_MS)
+}
+
+/// A Unix time in seconds, displayed as an RFC 3339 UTC time
+/// (`2026-12-17T09:30:00Z`), for log lines.
+pub struct Rfc3339(pub i64);
+
+impl core::fmt::Display for Rfc3339 {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let days = self.0.div_euclid(86_400);
+        let secs = self.0.rem_euclid(86_400);
+        // Civil date from days since 1970-01-01 (H. Hinnant's algorithm).
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let day = doy - (153 * mp + 2) / 5 + 1;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        let year = yoe + era * 400 + i64::from(month <= 2);
+        write!(
+            f,
+            "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+            secs / 3600,
+            secs / 60 % 60,
+            secs % 60
+        )
+    }
 }
 
 /// An IPv4 socket address from the raw fields of `sockaddr_in`: the address
@@ -109,7 +138,17 @@ mod tests {
             d = next_backoff(d);
             seen.push(d);
         }
-        assert_eq!(seen, [100, 200, 400, 800, 1600, 3200, 5000, 5000]);
+        assert_eq!(seen, [100, 200, 400, 800, 1000, 1000, 1000, 1000]);
+    }
+
+    #[test]
+    fn rfc3339_times() {
+        let t = |s| Rfc3339(s).to_string();
+        assert_eq!(t(0), "1970-01-01T00:00:00Z");
+        assert_eq!(t(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(t(1_798_018_199), "2026-12-23T09:29:59Z");
+        assert_eq!(t(4_107_542_399), "2100-02-28T23:59:59Z");
+        assert_eq!(t(-1), "1969-12-31T23:59:59Z");
     }
 
     #[test]

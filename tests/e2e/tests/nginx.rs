@@ -758,9 +758,23 @@ fn ping_is_answered_and_shutting_down_reconnects() {
     s.nginx.finish();
 }
 
-/// Spec 11.2 case 2: the daemon is stopped before nginx starts.
+/// The error log lines that contain `text`.
+fn log_lines(s: &Setup, text: &str) -> Vec<String> {
+    s.nginx
+        .error_log()
+        .lines()
+        .filter(|l| l.contains(text))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Spec 11.2 case 2: the daemon is stopped before nginx starts. Also spec
+/// 14.3 step 6: nginx's log shows the fail mode at its default level
+/// (`error`), and blocking resumes about 1 s after the daemon is back,
+/// even after an outage long enough for the backoff to reach its cap.
 #[test]
 fn daemon_down_at_start_serves_under_the_fail_mode_then_recovers() {
+    let started = Instant::now();
     let mut s = setup_with("down", &Conf::default(), PeerConfig::default(), false);
     for i in 0..5 {
         let r = get(&s, &format!("/d{i}"), &[("x-shrike-test", "block")]);
@@ -773,18 +787,48 @@ fn daemon_down_at_start_serves_under_the_fail_mode_then_recovers() {
     }
     assert_eq!(field(&s.nginx.access_line("/d0"), 1), "fail_open");
     assert_eq!(field(&s.nginx.access_line("/d0"), 4), "unavailable");
-    thread::sleep(Duration::from_secs(2));
+    let down = log_lines(&s, "cannot connect to the daemon");
+    assert_eq!(down.len(), 1, "logged once per outage: {down:?}");
+    assert!(down[0].contains("[error]"), "{}", down[0]);
+
+    // The fail-mode summary is written by the first fail-mode request at
+    // least 10 s after the worker started.
+    thread::sleep((started + Duration::from_secs(11)).saturating_duration_since(Instant::now()));
+    assert_eq!(get(&s, "/d5", &[("x-shrike-test", "block")]).status, 200);
+    let summary = log_lines(&s, "shrike: fail mode applied to");
+    assert_eq!(summary.len(), 1, "{summary:?}");
+    let line = &summary[0];
+    assert!(line.contains("[error]"), "{line}");
+    let sock = s.dir.join("shriked.sock");
+    let tail = format!(
+        " (daemon at unix:{}): 0 timeout, 6 unavailable, 0 overloaded, 0 error",
+        sock.display()
+    );
+    let (head, rest) = line.split_once(" requests since ").expect("since");
+    assert!(head.ends_with("applied to 6"), "{line}");
+    let (since, rest) = rest.split_at(20);
+    assert_eq!(rest, tail, "{line}");
+    let shape: String = since
+        .chars()
+        .map(|c| if c.is_ascii_digit() { '9' } else { c })
+        .collect();
+    assert_eq!(shape, "9999-99-99T99:99:99Z", "RFC 3339 UTC: {line}");
+
     let restarted = Instant::now();
     s.peer.restart().expect("restart peer");
-    // Backoff is at most 5 s.
-    let deadline = restarted + Duration::from_secs(5) + slack();
+    // Backoff is at most 1 s (spec 8.4).
+    let deadline = restarted + Duration::from_secs(1) + slack();
     while get(&s, "/back", &[("x-shrike-test", "block")]).status != 403 {
         assert!(
             Instant::now() < deadline,
-            "blocking resumed within 5 s of the daemon's start"
+            "blocking resumed within 1 s of the daemon's start"
         );
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(20));
     }
+    let back = log_lines(&s, "s unreachable");
+    assert_eq!(back.len(), 1, "{back:?}");
+    assert!(back[0].contains("[error]"), "{}", back[0]);
+    assert!(back[0].contains("ready (max streams"), "{}", back[0]);
     s.nginx.finish();
 }
 
@@ -824,11 +868,12 @@ fn daemon_killed_under_load() {
     thread::sleep(Duration::from_millis(1500));
     let restarted = Instant::now();
     s.peer.restart().expect("restart");
-    let deadline = restarted + Duration::from_secs(5) + slack();
+    // Backoff is at most 1 s (spec 8.4).
+    let deadline = restarted + Duration::from_secs(1) + slack();
     while get(&s, "/resumed", &[("x-shrike-test", "block")]).status != 403 {
         assert!(
             Instant::now() < deadline,
-            "service resumed within 5 s of the restart"
+            "service resumed within 1 s of the restart"
         );
         thread::sleep(Duration::from_millis(50));
     }

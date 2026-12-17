@@ -119,13 +119,29 @@ Each of these is behaviour operators should find in the docs.
   bytes, C2) plus a 4 MiB send buffer; a request that does not fit gets the
   fail mode, counted as `overloaded`. Per request: the body sent, at most
   1 MiB, copied once.
-- Lost connections reconnect with backoff from 100 ms to 5 s. Handshake and
-  partial frames time out after 5 s. Fail-mode counts are logged at most
-  every 10 s per worker, at `warn`.
-- A daemon that cannot be reached is logged once per outage and connection,
-  at `warn` (`shrike: connection N cannot connect to the daemon at ...`),
-  and again when it is back (`... ready ... after Ns unreachable`). nginx's
-  own line for each failed attempt is not logged.
+- Lost connections reconnect with backoff from 100 ms to 1 s (spec 8.4),
+  so inspection resumes at most about 1 s after the daemon is back, also
+  after a long outage (spec 14.3 step 6 allows 5 s, daemon start
+  included). A connect attempt to a local socket once a second per
+  connection costs nothing, and the outage is logged once. Handshake and
+  partial frames time out after 5 s.
+- Inspection being off is logged at `error`, nginx's default `error_log`
+  level, so a stock install shows it (X7 M2). Each line is rate-limited:
+  - once per outage and connection:
+    `shrike: connection N cannot connect to the daemon at ADDR: ERR;
+    requests get the fail mode until it is reachable (is shriked running?
+    see shrike_socket)`; nginx's own line for each failed attempt is not
+    logged;
+  - when it is back: `shrike: connection N to the daemon at ADDR ready
+    (max streams M) after Ns unreachable`;
+  - at most every 10 s per worker, when a request got the fail mode:
+    `shrike: fail mode applied to N requests since TIME (daemon at ADDR):
+    a timeout, b unavailable, c overloaded, d error`. TIME is the RFC 3339
+    UTC time of the previous line (or of the worker's start): the line is
+    written by the first fail-mode request after 10 s, so after a quiet
+    spell the count covers a longer time than 10 s.
+  A connection that closes while it was ready is logged at `warn`: it
+  reconnects at once, and the lines above report a longer outage.
 
 ## What the daemon (W5) must do for the module
 

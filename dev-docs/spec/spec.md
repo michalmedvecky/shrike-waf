@@ -504,7 +504,8 @@ The operator's whole configuration is one line, `shrike on;` in the `http` block
 ### 8.4 Failure handling
 
 - No verdict within `shrike_timeout`: apply the fail mode, send ABORT, and count it.
-- No connection to the daemon: apply the fail mode immediately without waiting, and reconnect in the background with exponential backoff from 100 ms to 5 s.
+- No connection to the daemon: apply the fail mode immediately without waiting, and reconnect in the background with exponential backoff from 100 ms to 1 s, so that inspection resumes within about a second of the daemon's return (14.3 step 6).
+- The module logs at `error`, rate-limited, when it cannot reach the daemon, when the daemon is ready again, and how many requests got the fail mode: nginx's default `error_log` level is `error`, and inspection being off is something the operator must act on.
 - A stream ERROR or `OVERLOADED`: apply the fail mode.
 - In fail mode `closed` the module answers 503.
 - A reload or restart of nginx or of the daemon MUST NOT cause requests to hang. Each case is an end-to-end test.
