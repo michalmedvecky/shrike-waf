@@ -19,6 +19,11 @@ checks below, block mode and rollback, upgrade, removal and purge, in a
 container of that distribution with its own nginx. On x86-64 the daemon
 needs a CPU with AVX2; arm64 has no such requirement.
 
+## Before you start
+
+- Root through `sudo`, and the distribution's own nginx
+  (`sudo apt install nginx`; nginx.org's packages are not supported).
+
 ## Get the packages
 
 **There is no public release yet, and no trained model.** The model that
@@ -36,26 +41,26 @@ names the model a package contains (the fixture is named `fixture`).
 Once released, each version `V` will be attached to the GitHub release
 `vV`: the packages, named `<package>_<V>_<distribution>_<architecture>.deb`,
 the model bundle, a checksum file `SHA256SUMS` and its signature
-`SHA256SUMS.sigstore.json`. Set the version, your distribution and
-architecture, and your nginx version from the table (Ubuntu 24.04 shown),
-then download the pair and the checksums and check them:
+`SHA256SUMS.sigstore.json`. With the distribution's nginx installed, set
+the version; the distribution, architecture and nginx version come from
+the host:
 
 ```sh
 V=0.1.0                                               # the version you install
 R=$(. /etc/os-release && echo "$VERSION_CODENAME")    # noble, bookworm or trixie
 A=$(dpkg --print-architecture)                        # amd64 or arm64
-N=1.24.0                                              # your nginx: 1.24.0, 1.22.1 or 1.26.3
+N=$(dpkg-query -W -f '${Version}' nginx | cut -d- -f1)  # 1.24.0, 1.22.1 or 1.26.3
 base=https://github.com/michalmedvecky/shrike-waf/releases/download/v$V
 curl -fLO "$base/shrike_${V}_${R}_${A}.deb" \
      -fLO "$base/shrike-nginx-${N}_${V}_${R}_${A}.deb" \
      -fLO "$base/SHA256SUMS" \
      -fLO "$base/SHA256SUMS.sigstore.json"
-sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-Each file you downloaded must print `OK`.
+`N` must be one of the nginx versions of the table; if it is not, your
+nginx is not the distribution's and the module will not load.
 
-Then check that `SHA256SUMS` was signed by this repository's release
+First check that `SHA256SUMS` was signed by this repository's release
 workflow for the tag `vV`. The signature is keyless (Sigstore): there is
 no public key to fetch, the command names the identity instead. With
 [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 3
@@ -68,21 +73,24 @@ cosign verify-blob --bundle SHA256SUMS.sigstore.json \
     SHA256SUMS
 ```
 
-It must print `Verified OK`. Together with the `OK` lines above, this shows
-the packages are the ones the release workflow built from the tag. With
-the GitHub CLI instead of cosign, check each package's build provenance:
+It must print `Verified OK`. Then check the downloaded files against it:
 
 ```sh
-gh attestation verify "shrike_${V}_${R}_${A}.deb" --repo michalmedvecky/shrike-waf \
-    --signer-workflow michalmedvecky/shrike-waf/.github/workflows/packages.yml
-gh attestation verify "shrike-nginx-${N}_${V}_${R}_${A}.deb" --repo michalmedvecky/shrike-waf \
-    --signer-workflow michalmedvecky/shrike-waf/.github/workflows/packages.yml
+sha256sum -c --ignore-missing SHA256SUMS
 ```
 
-## Before you start
+Each file you downloaded must print `OK`. Together, the two checks show
+the packages are the ones the release workflow built from the tag. With
+the GitHub CLI instead of cosign and `sha256sum`, check each package's
+build provenance, from the same workflow and tag:
 
-- Root through `sudo`, and the distribution's own nginx
-  (`sudo apt install nginx`; nginx.org's packages are not supported).
+```sh
+for f in "shrike_${V}_${R}_${A}.deb" "shrike-nginx-${N}_${V}_${R}_${A}.deb"; do
+    gh attestation verify "$f" --repo michalmedvecky/shrike-waf \
+        --signer-workflow michalmedvecky/shrike-waf/.github/workflows/packages.yml \
+        --source-ref "refs/tags/v$V"
+done
+```
 
 ## 1. Install
 
