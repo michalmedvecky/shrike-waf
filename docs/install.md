@@ -82,7 +82,7 @@ The daemon starts at once. Check it:
 ```sh
 systemctl is-active shriked                 # prints: active
 curl http://127.0.0.1:7480/healthz          # prints: ok
-sudo shrikectl status                       # shriked ..., ml-default (ml): ready
+sudo shrikectl status                       # lists: ml-default (ml): ready
 ```
 
 `shrikectl` is the command line client of the admin API, installed with
