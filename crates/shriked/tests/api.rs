@@ -1317,6 +1317,11 @@ async fn event_endpoints() {
         ("path=/index", 3),
         ("path=/caf%E9", 1),
         ("path=/other", 0),
+        ("flag=would_block", 0),
+        ("flag=unredacted", 0),
+        ("config=e", 4),
+        ("config=other", 0),
+        ("flag=would_block&config=e", 0),
         ("since=1h", 4),
         (
             "since=2000-01-01T00:00:00Z&until=2000-01-02T00:00:00.000Z",
@@ -1335,6 +1340,9 @@ async fn event_endpoints() {
         "label=maybe",
         "client=not-an-ip",
         "client=198.51.100.0/33",
+        "flag=would_blok",
+        "flag=",
+        "config=Not_A_Name",
         "since=yesterday",
         "until=0h",
         "cursor=",
@@ -1387,13 +1395,17 @@ async fn event_endpoints() {
     let s = summary("group_by=reason").await;
     assert_eq!(s["group_by"], "reason");
     assert_eq!(s["total"], 4);
-    assert_eq!(s["groups"], json!([{"key": "noop.pass", "count": 4}]));
+    assert_eq!(
+        s["groups"],
+        json!([{"key": "noop.pass", "count": 4, "clients": 1}])
+    );
     assert_eq!(s["other_count"], 0);
     assert!(s["since"].as_str().unwrap().ends_with('Z'));
     let s = summary("group_by=path").await;
     assert_eq!(
         s["groups"],
-        json!([{"key": "/index.html", "count": 3}, {"key_base64": "L2NhZuk=", "count": 1}])
+        json!([{"key": "/index.html", "count": 3, "clients": 1},
+               {"key_base64": "L2NhZuk=", "count": 1, "clients": 1}])
     );
     let s = summary("group_by=path&limit=1").await;
     assert_eq!(
@@ -1401,9 +1413,35 @@ async fn event_endpoints() {
         (json!(4), json!(1))
     );
     let s = summary("group_by=client").await;
-    assert_eq!(s["groups"], json!([{"key": "198.51.100.7", "count": 4}]));
+    assert_eq!(
+        s["groups"],
+        json!([{"key": "198.51.100.7", "count": 4, "clients": 1}])
+    );
     let s = summary("group_by=site&site=default").await;
-    assert_eq!(s["groups"], json!([{"key": "default", "count": 3}]));
+    assert_eq!(
+        s["groups"],
+        json!([{"key": "default", "count": 3, "clients": 1}])
+    );
+    let s = summary("group_by=field").await;
+    assert_eq!(s["group_by"], "field");
+    assert_eq!(
+        s["groups"],
+        json!([{"field": {"kind": "query", "name": "q"}, "count": 3, "clients": 1},
+               {"field": {"kind": "query", "name": "x"}, "count": 1, "clients": 1}])
+    );
+    let s = summary("group_by=path,field&config=e").await;
+    assert_eq!(
+        s["groups"],
+        json!([{"path": "/index.html", "field": {"kind": "query", "name": "q"},
+                "count": 3, "clients": 1},
+               {"path_base64": "L2NhZuk=", "field": {"kind": "query", "name": "x"},
+                "count": 1, "clients": 1}])
+    );
+    let s = summary("group_by=path%2Cfield&flag=would_block").await;
+    assert_eq!(
+        (s["total"].clone(), s["groups"].clone()),
+        (json!(0), json!([]))
+    );
     let s = summary("group_by=site&since=2000-01-01T00:00:00Z&until=2000-01-02T00:00:00Z").await;
     assert_eq!(s["since"], "2000-01-01T00:00:00.000Z");
     assert_eq!(s["until"], "2000-01-02T00:00:00.000Z");
@@ -1411,6 +1449,9 @@ async fn event_endpoints() {
     for q in [
         "",
         "group_by=label",
+        "group_by=field,path",
+        "group_by=reason,field",
+        "group_by=site&flag=blocked",
         "group_by=site&limit=0",
         "group_by=site&cursor=x",
     ] {
@@ -1740,6 +1781,72 @@ async fn set_policy(api: &Api, configs: &[&str]) {
         )
         .await;
     assert_eq!(r.status, 200, "{}", r.text());
+}
+
+/// The would-block preflight of `shrikectl set-mode block` (issue #176): with
+/// two configs in detect mode, `flag=would_block&config=` counts only the
+/// named config's own blocks, by path and field, with client counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn would_block_by_config_path_and_field() {
+    let env = Env::start(|_| {}).await;
+    let api = env.api.clone();
+    let r = api
+        .send(
+            "PUT",
+            "/v1/engine-configs/blocker",
+            &json!({"kind": "EngineConfig", "name": "blocker", "engine": "noop",
+                    "spec": {"verdict": "block", "marker": "SECRET-MARKER"}}),
+        )
+        .await;
+    assert_eq!(r.status, 201, "{}", r.text());
+    marker_config(&api, "e").await;
+    set_policy(&api, &["blocker", "e"]).await;
+    let mut c = Connector::connect(&env.config.connector.socket).await;
+    assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
+    for stream in 1..=2 {
+        event_of(c.get(stream, "default").await);
+    }
+    // `blocker` blocks every request (in detect mode): one without the
+    // marker has no finding.
+    event_of(c.get_target(3, "default", b"/clean").await);
+    assert!(env.events.flush(Duration::from_secs(10)));
+
+    let count = |q: &str| {
+        let api = api.clone();
+        let q = q.to_owned();
+        async move {
+            let r = api.get(&format!("/v1/events?{q}")).await;
+            assert_eq!(r.status, 200, "{q}: {}", r.text());
+            r.json()["items"].as_array().unwrap().len()
+        }
+    };
+    for (q, n) in [
+        ("flag=would_block", 3),
+        ("flag=would_block&config=blocker", 3),
+        ("flag=would_block&config=e", 0),
+        ("config=e", 3),
+        ("flag=sampled", 0),
+    ] {
+        assert_eq!(count(q).await, n, "{q}");
+    }
+    let r = api
+        .get("/v1/events/summary?group_by=path,field&flag=would_block&config=blocker")
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    let s = r.json();
+    assert_eq!(s["group_by"], "path,field");
+    assert_eq!(s["total"], 3);
+    assert_eq!(
+        s["groups"],
+        json!([{"path": "/index.html", "field": {"kind": "query", "name": "q"},
+                "count": 2, "clients": 1},
+               {"path": "/clean", "field": null, "count": 1, "clients": 1}])
+    );
+    let r = api
+        .get("/v1/events/summary?group_by=reason&flag=would_block&config=e")
+        .await;
+    assert_eq!(r.json()["total"], 0);
+    env.stop().await;
 }
 
 /// The client loop of a UI or CLI: a relative `since`, paging until the

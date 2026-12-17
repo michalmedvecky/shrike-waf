@@ -352,6 +352,8 @@ fn list(
         label: parse(filters.label.as_deref())?,
         client: filters.client.clone(),
         path: filters.path.clone(),
+        flag: None,
+        config: None,
         cursor,
         limit,
     };
@@ -398,6 +400,8 @@ fn summary(
         label: parse(filters.label.as_deref())?,
         client: filters.client.clone(),
         path: filters.path.clone(),
+        flag: None,
+        config: None,
         limit,
     };
     let report = api.call(|c| c.get_event_summary(group_by, &params))?;

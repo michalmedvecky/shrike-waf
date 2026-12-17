@@ -110,15 +110,24 @@ operator-owned exceptions and removal).
   of the first page (so `since=1h` keeps its window while paging), and a
   digest of the filters as sent; it is refused with other filters. A page
   ends at `limit` or at the 8 MiB memory budget (`PAGE_BUDGET`), whichever
-  comes first; reading stops at the budget. Rows are read without headers
-  and body, on the store's read-only connection.
+  comes first; reading stops at the budget. A page also ends after 2 s
+  (`READ_BUDGET`), possibly empty, with a cursor after the last row read.
+  Rows are read without headers and body, on the store's read-only
+  connection.
 - **Get** (`GET /v1/events/{id}`): the stored record with the `ETag` the
   store keeps for it (it changes only with the label). The id must be the
   canonical upper-case ULID.
 - **Summary** (`GET /v1/events/summary`): `since` defaults to `24h` and
   `until` to now; both are returned resolved. Keys are cut to their first
   512 bytes; at most `limit` groups. A `path` key that is not UTF-8 is
-  `key_base64`.
+  `key_base64`. `group_by=field` and `path,field` return `field` (and
+  `path` or `path_base64`) instead of `key`; every group has `clients`,
+  the count of distinct client addresses (never the addresses, except
+  as the keys of `group_by=client`). A summary that does not finish
+  within `SUMMARY_BUDGET` (10 s) is `422 query-too-broad`.
+- **Filters**: besides the C3 list, `flag` (only the five C7 flags, so a
+  typo is a `400`, not an empty preflight) and `config`; see
+  `crates/shrike-events/README.md` for their cost.
 - **Label** (`POST /v1/events/{id}/label`): under the store's labelling
   lock (label calls are serialised), `If-Match` is checked against the
   event's `ETag` (`412`). With `legit` and `create_exception`, one

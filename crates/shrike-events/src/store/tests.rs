@@ -5,7 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use shrike_core::{BodyState, LocationKind, NORMALISER_VERSION, TransactionId};
+use shrike_core::{BodyState, LocationKind, Mode, NORMALISER_VERSION, TransactionId};
 
 use super::*;
 use crate::redact::Redactor;
@@ -245,11 +245,15 @@ fn summary_groups() {
         [
             Group {
                 key: Vec::new(),
-                count: 5
+                field: None,
+                count: 5,
+                clients: 1,
             },
             Group {
                 key: b"ml.sqli".to_vec(),
-                count: 4
+                field: None,
+                count: 4,
+                clients: 1,
             }
         ]
     );
@@ -616,6 +620,216 @@ fn list_items_are_read_without_headers_and_body() {
     assert_eq!(listed.to_list_item_json(), full.to_list_item_json());
 }
 
+/// One engine decision for [`flagged_row`]: config, mode, verdict, and
+/// findings as (kind, name, class, score).
+type Dec<'a> = (
+    &'a str,
+    Mode,
+    Verdict,
+    Vec<(LocationKind, &'a [u8], &'a str, f64)>,
+);
+
+/// A row with the given decisions at `/f{n % 2}`, from `client`. The
+/// `would_block` flag follows the decisions, as the pipeline sets it.
+fn flagged_row(n: u8, client: Option<&str>, decisions: Vec<Dec<'_>>, sampled: bool) -> Queued {
+    use shrike_core::pipeline::EngineRecord;
+    use shrike_core::{Decision, FieldRef, Finding, Phase, Reason, Score};
+    let mut id = [0u8; 16];
+    id[5] = 9;
+    id[15] = n;
+    let t = tx(
+        &format!("/f{}?q=1", n % 2),
+        &[("Host", "x")],
+        b"",
+        BodyState::None,
+    );
+    let mut rep = report(vec![]);
+    rep.would_block = decisions
+        .iter()
+        .any(|d| d.1 == Mode::Detect && d.2 == Verdict::Block);
+    rep.records = decisions
+        .into_iter()
+        .map(|(config, mode, verdict, findings)| {
+            let mut d = Decision::new(
+                verdict,
+                Score::new(0.5).unwrap(),
+                Reason::from_static("ml.sqli"),
+                "",
+            );
+            d.findings = findings
+                .into_iter()
+                .map(|(kind, name, class, score)| {
+                    Finding::new(
+                        FieldRef::new(kind, name.to_vec()).unwrap(),
+                        if class == "budget" {
+                            Finding::BUDGET_CLASS
+                        } else {
+                            "sqli"
+                        },
+                        Score::new(score).unwrap(),
+                        0..1,
+                    )
+                    .unwrap()
+                })
+                .collect();
+            EngineRecord {
+                config: Arc::from(config),
+                engine: "ml",
+                mode,
+                phase: Phase::RequestBody,
+                duration: std::time::Duration::from_micros(10),
+                decision: Some(d),
+                failure: None,
+            }
+        })
+        .collect();
+    let mut r = Redactor::new(&[], 8192).event(&t, &rep, sampled);
+    r.event.id = TransactionId::from_bytes(id);
+    r.event.time_ms = 5_000 + i64::from(n);
+    r.event.client = client.map(|c| std::net::SocketAddr::new(c.parse().unwrap(), 1000));
+    Queued::new(&r, NORMALISER_VERSION)
+}
+
+#[test]
+fn flag_config_field_and_clients() {
+    use LocationKind::{Cookie, Header, Query};
+    use Mode::{Block, Detect};
+    use Verdict::{Block as B, Pass};
+    let dir = TempDir::new("fields");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let a = "203.0.113.1";
+    let b = "203.0.113.2";
+    let rows = vec![
+        // 0: a would-block of ml-a on q; ml-b passes.
+        flagged_row(
+            0,
+            Some(a),
+            vec![
+                (
+                    "ml-a",
+                    Detect,
+                    B,
+                    vec![(Query, b"q", "sqli", 0.9), (Cookie, b"s", "sqli", 0.5)],
+                ),
+                ("ml-b", Detect, Pass, vec![]),
+            ],
+            false,
+        ),
+        // 1: a would-block of ml-b only; ml-a's header (any case) scores
+        // highest.
+        flagged_row(
+            1,
+            Some(b),
+            vec![
+                (
+                    "ml-a",
+                    Detect,
+                    Pass,
+                    vec![(Header, b"X-Token", "sqli", 0.95)],
+                ),
+                ("ml-b", Detect, B, vec![(Cookie, b"s", "sqli", 0.8)]),
+            ],
+            false,
+        ),
+        // 2: ml-a blocks in block mode (no would_block); a budget finding
+        // scores higher but is not a detection.
+        flagged_row(
+            2,
+            Some(a),
+            vec![(
+                "ml-a",
+                Block,
+                B,
+                vec![
+                    (Query, b"big", "budget", 1.0),
+                    (Header, b"x-token", "sqli", 0.7),
+                ],
+            )],
+            true,
+        ),
+        // 3: no findings, no client; a non-UTF-8 name on ml-b.
+        flagged_row(3, None, vec![("ml-a", Detect, Pass, vec![])], false),
+        flagged_row(
+            4,
+            Some(b),
+            vec![("ml-b", Detect, B, vec![(Query, b"\xff", "sqli", 0.9)])],
+            false,
+        ),
+    ];
+    w.insert(&rows).unwrap();
+    let ids = |f: Filter| -> Vec<u8> { ids(&s.list(&f, None, 100).unwrap()) };
+    let f = |flag: Option<&str>, config: Option<&str>| Filter {
+        flag: flag.map(str::to_owned),
+        config: config.map(str::to_owned),
+        ..Filter::default()
+    };
+    assert_eq!(ids(f(Some("would_block"), None)), [4, 1, 0]);
+    assert_eq!(ids(f(Some("sampled"), None)), [2]);
+    assert_eq!(ids(f(Some("unredacted"), None)), Vec::<u8>::new());
+    assert_eq!(ids(f(None, Some("ml-b"))), [4, 1, 0]);
+    assert_eq!(ids(f(None, Some("ml-a"))), [3, 2, 1, 0]);
+    assert_eq!(ids(f(None, Some("ml"))), Vec::<u8>::new(), "exact names");
+    // With a config, would_block is that config's own detect-mode block.
+    assert_eq!(ids(f(Some("would_block"), Some("ml-a"))), [0]);
+    assert_eq!(ids(f(Some("would_block"), Some("ml-b"))), [4, 1]);
+    assert_eq!(ids(f(Some("sampled"), Some("ml-b"))), Vec::<u8>::new());
+
+    let field = |kind: &str, name: &[u8]| {
+        Some(GroupField {
+            kind: kind.into(),
+            name: name.to_vec(),
+        })
+    };
+    let g = |key: &[u8], field: Option<GroupField>, count: u64, clients: u64| Group {
+        key: key.to_vec(),
+        field,
+        count,
+        clients,
+    };
+    let sum = s.summary(GroupBy::Field, &Filter::default(), 10).unwrap();
+    assert_eq!(sum.total, 5);
+    assert_eq!(
+        sum.groups,
+        [
+            // Header names fold to lower case: events 1 and 2.
+            g(b"", field("header", b"x-token"), 2, 2),
+            g(b"", None, 1, 0),
+            g(b"", field("query", b"q"), 1, 1),
+            g(b"", field("query", b"\xff"), 1, 1),
+        ]
+    );
+    // With a config, only its findings: event 1 is ml-b's cookie. Ties
+    // sort by key (the field's JSON text), a missing field first.
+    let sum = s
+        .summary(GroupBy::Field, &f(None, Some("ml-b")), 10)
+        .unwrap();
+    assert_eq!(
+        sum.groups,
+        [
+            g(b"", None, 1, 1),
+            g(b"", field("cookie", b"s"), 1, 1),
+            g(b"", field("query", b"\xff"), 1, 1),
+        ]
+    );
+    let sum = s
+        .summary(GroupBy::PathField, &f(Some("would_block"), None), 2)
+        .unwrap();
+    assert_eq!(sum.total, 3);
+    assert_eq!(
+        sum.groups,
+        [
+            g(b"/f0", field("query", b"q"), 1, 1),
+            g(b"/f0", field("query", b"\xff"), 1, 1),
+        ]
+    );
+    assert_eq!(sum.other_count, 1);
+    // Distinct clients in every dimension; events without one add none.
+    let sum = s.summary(GroupBy::Site, &Filter::default(), 10).unwrap();
+    assert_eq!(sum.groups, [g(b"default", None, 5, 2)]);
+    let sum = s.summary(GroupBy::Path, &Filter::default(), 10).unwrap();
+    assert_eq!(sum.groups, [g(b"/f0", None, 3, 2), g(b"/f1", None, 2, 1)]);
+}
+
 #[test]
 fn long_reads_count_every_row() {
     let dir = TempDir::new("chunks");
@@ -753,4 +967,161 @@ fn restoring_a_label_restores_its_etag() {
         s.restore_label(id, Label::None, "W/\"x\"", &[]),
         Err(LabelError::PreconditionFailed)
     ));
+}
+
+#[test]
+fn header_names_in_base64_fold_to_lower_case() {
+    use LocationKind::Header;
+    use Mode::Detect;
+    use Verdict::Block as B;
+    let dir = TempDir::new("b64fold");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let a = "203.0.113.1";
+    w.insert(&[
+        flagged_row(
+            0,
+            Some(a),
+            vec![("ml", Detect, B, vec![(Header, b"X-\xffA", "sqli", 0.9)])],
+            false,
+        ),
+        flagged_row(
+            1,
+            Some(a),
+            vec![("ml", Detect, B, vec![(Header, b"x-\xffa", "sqli", 0.9)])],
+            false,
+        ),
+        // Not a header: the case stays.
+        flagged_row(
+            2,
+            Some(a),
+            vec![(
+                "ml",
+                Detect,
+                B,
+                vec![(LocationKind::Query, b"Q\xff", "sqli", 0.9)],
+            )],
+            false,
+        ),
+    ])
+    .unwrap();
+    let sum = s.summary(GroupBy::Field, &Filter::default(), 10).unwrap();
+    let got: Vec<(String, Vec<u8>, u64)> = sum
+        .groups
+        .into_iter()
+        .map(|g| {
+            let f = g.field.unwrap();
+            (f.kind, f.name, g.count)
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("header".to_owned(), b"x-\xffa".to_vec(), 2),
+            ("query".to_owned(), b"Q\xff".to_vec(), 1),
+        ]
+    );
+    assert_eq!(lower_base64("not base64!"), "not base64!");
+}
+
+#[test]
+fn summary_total_is_zero_without_matches() {
+    let dir = TempDir::new("sumzero");
+    let (mut w, s) = open(&dir, 1 << 30);
+    w.insert(&[row(1, 1000, "203.0.113.7", true)]).unwrap();
+    for by in [GroupBy::Reason, GroupBy::Field, GroupBy::PathField] {
+        let f = Filter {
+            site: Some("none".into()),
+            ..Filter::default()
+        };
+        let sum = s.summary(by, &f, 10).unwrap();
+        assert_eq!((sum.total, sum.groups.len(), sum.other_count), (0, 0, 0));
+    }
+}
+
+/// Rows `0..n`, one second apart, with unique ids in their columns; only
+/// every `every`-th is sampled.
+fn rare_rows(n: usize, every: usize) -> Vec<Queued> {
+    (0..n)
+        .map(|i| {
+            let mut q = flagged_row(
+                (i % 256) as u8,
+                Some("203.0.113.1"),
+                vec![(
+                    "ml",
+                    Mode::Detect,
+                    Verdict::Block,
+                    vec![(LocationKind::Query, b"q", "sqli", 0.9)],
+                )],
+                i % every == 0,
+            );
+            q.time_ms = 10_000 + i as i64 * 1000;
+            q.id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            q
+        })
+        .collect()
+}
+
+#[test]
+fn a_list_page_ends_at_the_time_budget_with_a_cursor_at_the_last_row_read() {
+    let dir = TempDir::new("listbudget");
+    let (mut w, s) = open(&dir, 1 << 30);
+    let n = 50;
+    w.insert(&rare_rows(n, 7)).unwrap();
+    // No time at all: every page reads exactly one row, matching or not,
+    // and the cursor resumes after it, so the pages still find every
+    // match once, in order, and end.
+    let s = s.with_read_budget(std::time::Duration::ZERO);
+    let f = Filter {
+        flag: Some("sampled".into()),
+        ..Filter::default()
+    };
+    let mut found = Vec::new();
+    let mut pages = 0;
+    let mut empty = 0;
+    let mut cursor = None;
+    loop {
+        let (p, read) = s
+            .list_counted(&f, "", cursor.as_deref(), 100, PAGE_BUDGET)
+            .unwrap();
+        assert!(read <= 1, "read {read} rows");
+        pages += 1;
+        empty += usize::from(p.items.is_empty());
+        found.extend(ids(&p));
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    // The record's id ends in the row number (the column id differs).
+    let want: Vec<u8> = (0..n as u8).rev().filter(|i| i % 7 == 0).collect();
+    assert_eq!(found, want);
+    // One page per row, and a last, empty one: the budget ended the page
+    // of the oldest row before the store could see it was the last.
+    assert_eq!(pages, n + 1);
+    assert_eq!(
+        empty,
+        n + 1 - want.len(),
+        "pages without a match carry a cursor"
+    );
+}
+
+#[test]
+fn a_summary_over_its_time_budget_is_an_error_and_list_still_reads() {
+    let dir = TempDir::new("sumbudget");
+    let (mut w, s) = open(&dir, 1 << 30);
+    w.insert(&rare_rows(4000, 3)).unwrap();
+    let s = s.with_read_budget(std::time::Duration::from_millis(1));
+    let f = Filter {
+        flag: Some("sampled".into()),
+        ..Filter::default()
+    };
+    assert!(matches!(
+        s.summary(GroupBy::PathField, &f, 10),
+        Err(StoreError::OverBudget)
+    ));
+    // The list connection is another one, and a page cut by the budget
+    // carries a cursor.
+    let p = s.list(&Filter::default(), None, 10).unwrap();
+    assert!(!p.items.is_empty());
+    assert!(p.next_cursor.is_some());
 }

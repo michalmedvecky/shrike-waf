@@ -546,10 +546,27 @@ func liveSteps(f *fixtures) []step {
 					} `json:"items"`
 				}
 				r.decode(t, &events)
-				for _, g := range []string{"reason", "path", "client", "site"} {
-					expect(t, c.do(t, call{op: "getEventSummary", query: url.Values{"group_by": {g}, "since": {"24h"}}}), 200)
+				for _, g := range []string{"reason", "path", "client", "site", "field", "path,field"} {
+					r := c.do(t, call{op: "getEventSummary", query: url.Values{"group_by": {g}, "since": {"24h"}}})
+					expect(t, r, 200)
+					checkClientCounts(t, g, r)
 				}
-				expectProblem(t, c.do(t, call{op: "getEventSummary", query: url.Values{"group_by": {"ct_bogus"}}}),
+				// The would-block preflight of shrikectl (issue #176).
+				expect(t, c.do(t, call{op: "listEvents", query: url.Values{"limit": {"1"},
+					"flag": {"would_block"}, "config": {c.name("cfg")}}}), 200)
+				r = c.do(t, call{op: "getEventSummary", query: url.Values{"group_by": {"path,field"},
+					"flag": {"would_block"}, "config": {c.name("cfg")}, "since": {"7d"}}})
+				expect(t, r, 200)
+				checkClientCounts(t, "path,field", r)
+				for _, q := range []url.Values{
+					{"group_by": {"ct_bogus"}},
+					{"group_by": {"field,path"}},
+					{"group_by": {"reason"}, "flag": {"ct_bogus"}},
+					{"group_by": {"reason"}, "config": {"CT_Not_A_Name"}},
+				} {
+					expectProblem(t, c.do(t, call{op: "getEventSummary", query: q}), 400, "bad-request")
+				}
+				expectProblem(t, c.do(t, call{op: "listEvents", query: url.Values{"flag": {"ct_bogus"}}}),
 					400, "bad-request")
 				missing := map[string]string{"id": "7ZZZZZZZZZZZZZZZZZZZZZZZZZ"}
 				expectProblem(t, c.do(t, call{op: "getEvent", path: missing}), 404, "not-found")
@@ -671,5 +688,28 @@ func (f *fixtures) create(t *testing.T, c *client) {
 	expect(t, r, 200)
 	if !t.Failed() {
 		f.state = fixturesCreated
+	}
+}
+
+// checkClientCounts checks what the schema cannot: a summary group counts
+// at most as many distinct clients as events, and only group_by=client
+// carries addresses.
+func checkClientCounts(t *testing.T, groupBy string, r *result) {
+	t.Helper()
+	var s struct {
+		GroupBy string `json:"group_by"`
+		Groups  []struct {
+			Count   int  `json:"count"`
+			Clients *int `json:"clients"`
+		} `json:"groups"`
+	}
+	r.decode(t, &s)
+	if s.GroupBy != groupBy {
+		t.Errorf("summary group_by %q, asked for %q", s.GroupBy, groupBy)
+	}
+	for i, g := range s.Groups {
+		if g.Clients == nil || *g.Clients > g.Count {
+			t.Errorf("group_by=%s group %d: clients %v with count %d", groupBy, i, g.Clients, g.Count)
+		}
 	}
 }

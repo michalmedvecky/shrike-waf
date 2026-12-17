@@ -282,6 +282,7 @@ var problemTypes = map[string]struct {
 	"payload-too-large":      {413, "The request body is too large"},
 	"unsupported-media-type": {415, "The content type is not supported"},
 	"validation-failed":      {422, "The configuration is invalid"},
+	"query-too-broad":        {422, "The query reads too much of the event store"},
 	"rate-limited":           {429, "Too many failed authentication attempts"},
 	"internal-error":         {500, "Internal error"},
 	"unavailable":            {503, "The daemon cannot serve verdicts"},

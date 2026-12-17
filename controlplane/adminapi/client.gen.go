@@ -166,10 +166,12 @@ func (e EngineHealthState) Valid() bool {
 
 // Defines values for EventSummaryReportGroupBy.
 const (
-	EventSummaryReportGroupByClient EventSummaryReportGroupBy = "client"
-	EventSummaryReportGroupByPath   EventSummaryReportGroupBy = "path"
-	EventSummaryReportGroupByReason EventSummaryReportGroupBy = "reason"
-	EventSummaryReportGroupBySite   EventSummaryReportGroupBy = "site"
+	EventSummaryReportGroupByClient    EventSummaryReportGroupBy = "client"
+	EventSummaryReportGroupByField     EventSummaryReportGroupBy = "field"
+	EventSummaryReportGroupByPath      EventSummaryReportGroupBy = "path"
+	EventSummaryReportGroupByPathfield EventSummaryReportGroupBy = "path,field"
+	EventSummaryReportGroupByReason    EventSummaryReportGroupBy = "reason"
+	EventSummaryReportGroupBySite      EventSummaryReportGroupBy = "site"
 )
 
 // Valid indicates whether the value is a known member of the EventSummaryReportGroupBy enum.
@@ -177,7 +179,11 @@ func (e EventSummaryReportGroupBy) Valid() bool {
 	switch e {
 	case EventSummaryReportGroupByClient:
 		return true
+	case EventSummaryReportGroupByField:
+		return true
 	case EventSummaryReportGroupByPath:
+		return true
+	case EventSummaryReportGroupByPathfield:
 		return true
 	case EventSummaryReportGroupByReason:
 		return true
@@ -572,12 +578,41 @@ func (e Verdict) Valid() bool {
 	}
 }
 
+// Defines values for FlagFilter.
+const (
+	FlagFilterBodyWithheld FlagFilter = "body_withheld"
+	FlagFilterPartialParse FlagFilter = "partial_parse"
+	FlagFilterSampled      FlagFilter = "sampled"
+	FlagFilterUnredacted   FlagFilter = "unredacted"
+	FlagFilterWouldBlock   FlagFilter = "would_block"
+)
+
+// Valid indicates whether the value is a known member of the FlagFilter enum.
+func (e FlagFilter) Valid() bool {
+	switch e {
+	case FlagFilterBodyWithheld:
+		return true
+	case FlagFilterPartialParse:
+		return true
+	case FlagFilterSampled:
+		return true
+	case FlagFilterUnredacted:
+		return true
+	case FlagFilterWouldBlock:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GroupBy.
 const (
-	GroupByClient GroupBy = "client"
-	GroupByPath   GroupBy = "path"
-	GroupByReason GroupBy = "reason"
-	GroupBySite   GroupBy = "site"
+	GroupByClient    GroupBy = "client"
+	GroupByField     GroupBy = "field"
+	GroupByPath      GroupBy = "path"
+	GroupByPathfield GroupBy = "path,field"
+	GroupByReason    GroupBy = "reason"
+	GroupBySite      GroupBy = "site"
 )
 
 // Valid indicates whether the value is a known member of the GroupBy enum.
@@ -585,7 +620,11 @@ func (e GroupBy) Valid() bool {
 	switch e {
 	case GroupByClient:
 		return true
+	case GroupByField:
+		return true
 	case GroupByPath:
+		return true
+	case GroupByPathfield:
 		return true
 	case GroupByReason:
 		return true
@@ -626,12 +665,41 @@ func (e PutEngineConfigParamsIfNoneMatch) Valid() bool {
 	}
 }
 
+// Defines values for ListEventsParamsFlag.
+const (
+	ListEventsParamsFlagBodyWithheld ListEventsParamsFlag = "body_withheld"
+	ListEventsParamsFlagPartialParse ListEventsParamsFlag = "partial_parse"
+	ListEventsParamsFlagSampled      ListEventsParamsFlag = "sampled"
+	ListEventsParamsFlagUnredacted   ListEventsParamsFlag = "unredacted"
+	ListEventsParamsFlagWouldBlock   ListEventsParamsFlag = "would_block"
+)
+
+// Valid indicates whether the value is a known member of the ListEventsParamsFlag enum.
+func (e ListEventsParamsFlag) Valid() bool {
+	switch e {
+	case ListEventsParamsFlagBodyWithheld:
+		return true
+	case ListEventsParamsFlagPartialParse:
+		return true
+	case ListEventsParamsFlagSampled:
+		return true
+	case ListEventsParamsFlagUnredacted:
+		return true
+	case ListEventsParamsFlagWouldBlock:
+		return true
+	default:
+		return false
+	}
+}
+
 // Defines values for GetEventSummaryParamsGroupBy.
 const (
-	GetEventSummaryParamsGroupByClient GetEventSummaryParamsGroupBy = "client"
-	GetEventSummaryParamsGroupByPath   GetEventSummaryParamsGroupBy = "path"
-	GetEventSummaryParamsGroupByReason GetEventSummaryParamsGroupBy = "reason"
-	GetEventSummaryParamsGroupBySite   GetEventSummaryParamsGroupBy = "site"
+	GetEventSummaryParamsGroupByClient    GetEventSummaryParamsGroupBy = "client"
+	GetEventSummaryParamsGroupByField     GetEventSummaryParamsGroupBy = "field"
+	GetEventSummaryParamsGroupByPath      GetEventSummaryParamsGroupBy = "path"
+	GetEventSummaryParamsGroupByPathfield GetEventSummaryParamsGroupBy = "path,field"
+	GetEventSummaryParamsGroupByReason    GetEventSummaryParamsGroupBy = "reason"
+	GetEventSummaryParamsGroupBySite      GetEventSummaryParamsGroupBy = "site"
 )
 
 // Valid indicates whether the value is a known member of the GetEventSummaryParamsGroupBy enum.
@@ -639,11 +707,42 @@ func (e GetEventSummaryParamsGroupBy) Valid() bool {
 	switch e {
 	case GetEventSummaryParamsGroupByClient:
 		return true
+	case GetEventSummaryParamsGroupByField:
+		return true
 	case GetEventSummaryParamsGroupByPath:
+		return true
+	case GetEventSummaryParamsGroupByPathfield:
 		return true
 	case GetEventSummaryParamsGroupByReason:
 		return true
 	case GetEventSummaryParamsGroupBySite:
+		return true
+	default:
+		return false
+	}
+}
+
+// Defines values for GetEventSummaryParamsFlag.
+const (
+	GetEventSummaryParamsFlagBodyWithheld GetEventSummaryParamsFlag = "body_withheld"
+	GetEventSummaryParamsFlagPartialParse GetEventSummaryParamsFlag = "partial_parse"
+	GetEventSummaryParamsFlagSampled      GetEventSummaryParamsFlag = "sampled"
+	GetEventSummaryParamsFlagUnredacted   GetEventSummaryParamsFlag = "unredacted"
+	GetEventSummaryParamsFlagWouldBlock   GetEventSummaryParamsFlag = "would_block"
+)
+
+// Valid indicates whether the value is a known member of the GetEventSummaryParamsFlag enum.
+func (e GetEventSummaryParamsFlag) Valid() bool {
+	switch e {
+	case GetEventSummaryParamsFlagBodyWithheld:
+		return true
+	case GetEventSummaryParamsFlagPartialParse:
+		return true
+	case GetEventSummaryParamsFlagSampled:
+		return true
+	case GetEventSummaryParamsFlagUnredacted:
+		return true
+	case GetEventSummaryParamsFlagWouldBlock:
 		return true
 	default:
 		return false
@@ -1056,21 +1155,40 @@ type Event struct {
 	Time Timestamp `json:"time"`
 }
 
-// EventGroup One group of a summary. Exactly one of `key` (valid UTF-8) and
+// EventGroup One group of a summary. Its key depends on `group_by`. For `reason`,
+// `path`, `client` and `site`, exactly one of `key` (valid UTF-8) and
 // `key_base64` (any other bytes, conventions "Binary data") is
-// present; only `group_by=path` can produce `key_base64`.
+// present; only `path` can produce `key_base64`. For `field`, the
+// group has `field` and no key. For `path,field`, it has exactly one
+// of `path` and `path_base64` (like `key` and `key_base64` of
+// `group_by=path`), and `field`, and never `key` or `key_base64`.
 type EventGroup struct {
-	Count int `json:"count"`
+	// Clients Distinct client addresses (`client.address`, without the port)
+	// among the group's events. Events without a client address add
+	// none.
+	Clients int `json:"clients"`
+	Count   int `json:"count"`
+
+	// Field The finding field, for `group_by=field` and `path,field`;
+	// `null` for events without a finding.
+	Field *FieldRef `json:"field"`
 
 	// Key The value of the grouping dimension.
 	Key *string `json:"key,omitempty"`
 
 	// KeyBase64 The value of the grouping dimension, when its bytes are not valid UTF-8.
 	KeyBase64 *[]byte `json:"key_base64,omitempty"`
+
+	// Path The path, for `group_by=path,field`.
+	Path *string `json:"path,omitempty"`
+
+	// PathBase64 The path, for `group_by=path,field`, when its bytes are not valid UTF-8.
+	PathBase64 *[]byte `json:"path_base64,omitempty"`
 }
 
 // EventList A page of events. The server may return fewer than `limit` items with
-// a non-null `next_cursor` to keep a page within its memory budget.
+// a non-null `next_cursor` to keep a page within its memory budget or
+// its time budget (2 s); a page cut by the time budget may be empty.
 type EventList struct {
 	Items []EventListItem `json:"items"`
 
@@ -1530,6 +1648,9 @@ type PolicyList struct {
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -1544,6 +1665,7 @@ type PolicyList struct {
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -1824,6 +1946,11 @@ type ArtifactRefPath = ArtifactRef
 // ClientFilter defines model for ClientFilter.
 type ClientFilter = string
 
+// ConfigFilter An RFC 1123 label, used for resource and site names.
+//
+// Examples: default
+type ConfigFilter = Name
+
 // ConfigPath An RFC 1123 label, used for resource and site names.
 //
 // Examples: default
@@ -1851,6 +1978,9 @@ type EngineKindPath = EngineKind
 //
 // Examples: 01JDZ3K7Q4R8S6T2V9W5X1Y0AB
 type EventIdPath = Ulid
+
+// FlagFilter defines model for FlagFilter.
+type FlagFilter string
 
 // GroupBy defines model for GroupBy.
 type GroupBy string
@@ -1905,6 +2035,9 @@ type Until = TimeFilter
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -1919,6 +2052,7 @@ type Until = TimeFilter
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -1928,6 +2062,9 @@ type ArtifactConflict = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -1942,6 +2079,7 @@ type ArtifactConflict = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -1951,6 +2089,9 @@ type BadRequest = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -1965,6 +2106,7 @@ type BadRequest = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -1974,6 +2116,9 @@ type DeleteConflict = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -1988,6 +2133,7 @@ type DeleteConflict = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -1997,6 +2143,9 @@ type ForbiddenOrigin = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2011,6 +2160,7 @@ type ForbiddenOrigin = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2020,6 +2170,9 @@ type InternalError = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2034,6 +2187,7 @@ type InternalError = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2043,6 +2197,9 @@ type NotFound = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2057,6 +2214,7 @@ type NotFound = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2066,6 +2224,9 @@ type PayloadTooLarge = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2080,15 +2241,19 @@ type PayloadTooLarge = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
 type PreconditionFailed = Problem
 
-// RateLimited Problem details (RFC 9457). `type` is one of the URNs below, `title`
+// QueryTooBroad Problem details (RFC 9457). `type` is one of the URNs below, `title`
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2103,6 +2268,34 @@ type PreconditionFailed = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
+// | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
+// | `urn:shrike:problem:internal-error` | 500 | Internal error |
+// | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
+type QueryTooBroad = Problem
+
+// RateLimited Problem details (RFC 9457). `type` is one of the URNs below, `title`
+// is fixed per type, `detail` says what failed, where and what to do.
+// Extension members appear only with the types that use them. Clients
+// treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
+//
+// | type | status | title |
+// | --- | --- | --- |
+// | `urn:shrike:problem:bad-request` | 400 | The request is malformed |
+// | `urn:shrike:problem:unauthorized` | 401 | Authentication is required |
+// | `urn:shrike:problem:forbidden-origin` | 403 | Cross-origin requests are refused |
+// | `urn:shrike:problem:not-found` | 404 | The resource does not exist |
+// | `urn:shrike:problem:method-not-allowed` | 405 | The method is not allowed here |
+// | `urn:shrike:problem:read-only` | 409 | The resource is read-only through the API |
+// | `urn:shrike:problem:in-use` | 409 | The resource is in use |
+// | `urn:shrike:problem:precondition-failed` | 412 | The resource has changed |
+// | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
+// | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
+// | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2112,6 +2305,9 @@ type RateLimited = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2126,6 +2322,7 @@ type RateLimited = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2153,6 +2350,9 @@ type ResourceWritten = WriteResult
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2167,6 +2367,7 @@ type ResourceWritten = WriteResult
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2176,6 +2377,9 @@ type Unauthorized = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2190,6 +2394,7 @@ type Unauthorized = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2199,6 +2404,9 @@ type Unavailable = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2213,6 +2421,7 @@ type Unavailable = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2222,6 +2431,9 @@ type UnsupportedMediaType = Problem
 // is fixed per type, `detail` says what failed, where and what to do.
 // Extension members appear only with the types that use them. Clients
 // treat an unknown `type` like the generic error of its status code.
+// `README.md` also registers client-only types (such as
+// `daemon-unreachable`) that clients use for their own failures; a
+// server never sends them.
 //
 // | type | status | title |
 // | --- | --- | --- |
@@ -2236,6 +2448,7 @@ type UnsupportedMediaType = Problem
 // | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 // | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 // | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+// | `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 // | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
@@ -2359,6 +2572,21 @@ type ListEventsParams struct {
 	// percent-encoded.
 	Path *PathFilter `form:"path,omitempty" json:"path,omitempty"`
 
+	// Flag Only events with this flag in `flags`. With `config`, `would_block`
+	// instead means that the decision of that EngineConfig itself was a
+	// `block` in `detect` mode, so a would-block preflight for one config
+	// does not count blocks another config would have made. A value not
+	// listed here is a `400`. With `group_by=field` or `path,field`, send
+	// `config` together with `flag=would_block`: without it, an event
+	// counts under its top finding of any config, which may be one that
+	// did not block.
+	Flag *ListEventsParamsFlag `form:"flag,omitempty" json:"flag,omitempty"`
+
+	// Config Only events with at least one decision of this EngineConfig
+	// (`decisions[].config`). It also narrows `flag=would_block` (see
+	// `flag`) and the findings `group_by=field` considers.
+	Config *ConfigFilter `form:"config,omitempty" json:"config,omitempty"`
+
 	// Cursor Opaque cursor from a previous page's `next_cursor`. Valid only with
 	// the same filters it was issued for; anything else is a `400`.
 	Cursor *Cursor `form:"cursor,omitempty" json:"cursor,omitempty"`
@@ -2368,6 +2596,9 @@ type ListEventsParams struct {
 	// `null`; follow `next_cursor` until it is `null`.
 	Limit *Limit `form:"limit,omitempty" json:"limit,omitempty"`
 }
+
+// ListEventsParamsFlag defines parameters for ListEvents.
+type ListEventsParamsFlag string
 
 // GetEventSummaryParams defines parameters for GetEventSummary.
 type GetEventSummaryParams struct {
@@ -2384,6 +2615,18 @@ type GetEventSummaryParams struct {
 	// - `client`: `client.address` (without port); the empty string when
 	//   there is no client address.
 	// - `site`: the event's `site`.
+	// - `field`: the field of the event's highest-scoring finding (the
+	//   first in the record on a tie), among the decisions of the
+	//   `config` filter's EngineConfig when it is given, else among all
+	//   decisions. Findings of class `budget` (a field the engine could
+	//   not inspect) are left out. Header names are folded to ASCII lower
+	//   case. An event without such a finding counts in a group whose
+	//   `field` is `null`.
+	// - `path,field`: by `path`, then by `field` as above.
+	//
+	// For a would-block view by field, send `config` with
+	// `flag=would_block`; without `config`, the grouped field can come
+	// from a config that did not block.
 	GroupBy GetEventSummaryParamsGroupBy `form:"group_by" json:"group_by"`
 
 	// Since Only events at or after this point: an RFC 3339 time, or a duration
@@ -2425,6 +2668,21 @@ type GetEventSummaryParams struct {
 	// percent-encoded.
 	Path *PathFilter `form:"path,omitempty" json:"path,omitempty"`
 
+	// Flag Only events with this flag in `flags`. With `config`, `would_block`
+	// instead means that the decision of that EngineConfig itself was a
+	// `block` in `detect` mode, so a would-block preflight for one config
+	// does not count blocks another config would have made. A value not
+	// listed here is a `400`. With `group_by=field` or `path,field`, send
+	// `config` together with `flag=would_block`: without it, an event
+	// counts under its top finding of any config, which may be one that
+	// did not block.
+	Flag *GetEventSummaryParamsFlag `form:"flag,omitempty" json:"flag,omitempty"`
+
+	// Config Only events with at least one decision of this EngineConfig
+	// (`decisions[].config`). It also narrows `flag=would_block` (see
+	// `flag`) and the findings `group_by=field` considers.
+	Config *ConfigFilter `form:"config,omitempty" json:"config,omitempty"`
+
 	// Limit Maximum number of items (or groups) to return. A value above 1000 is
 	// a `400`. A page may hold fewer items while `next_cursor` is not
 	// `null`; follow `next_cursor` until it is `null`.
@@ -2433,6 +2691,9 @@ type GetEventSummaryParams struct {
 
 // GetEventSummaryParamsGroupBy defines parameters for GetEventSummary.
 type GetEventSummaryParamsGroupBy string
+
+// GetEventSummaryParamsFlag defines parameters for GetEventSummary.
+type GetEventSummaryParamsFlag string
 
 // LabelEventParams defines parameters for LabelEvent.
 type LabelEventParams struct {
@@ -3054,6 +3315,10 @@ type ClientInterface interface {
 	// including the decisions and their findings; read one event with
 	// `GET /v1/events/{id}` for headers and body.
 	//
+	// A page reads for at most 2 s (the time budget, see "Pagination"):
+	// then it holds the events found so far, possibly none, and a
+	// `next_cursor` that resumes after the last event read.
+	//
 	// Corresponds with GET /v1/events (the `ListEvents` operationId).
 	ListEvents(ctx context.Context, params *ListEventsParams, reqEditors ...RequestEditorFn) (*http.Response, error)
 
@@ -3064,8 +3329,16 @@ type ClientInterface interface {
 	// most `limit` groups are returned; the events in the remaining groups
 	// are counted in `other_count`. `since` defaults to `24h`. Keys longer
 	// than 512 bytes are grouped by their first 512 bytes, which is the
-	// `key` returned. The counts are one consistent snapshot of the
-	// store.
+	// `key` (or `path`) returned; field names are not cut (they are at
+	// most 1024 bytes). Every group also counts the distinct client
+	// addresses of its events (`clients`); the addresses themselves are
+	// only in `group_by=client`. The counts are one consistent snapshot
+	// of the store.
+	//
+	// A summary reads for at most 10 s (the time budget). One that needs
+	// longer is a `422` (`query-too-broad`): narrow `since` and `until`,
+	// or add filters. The budget keeps a broad summary from holding up
+	// the daemon's other event reads.
 	//
 	// Corresponds with GET /v1/events/summary (the `GetEventSummary` operationId).
 	GetEventSummary(ctx context.Context, params *GetEventSummaryParams, reqEditors ...RequestEditorFn) (*http.Response, error)
@@ -3734,6 +4007,10 @@ func (c *Client) GetEngineSchema(ctx context.Context, kind EngineKindPath, reqEd
 // including the decisions and their findings; read one event with
 // `GET /v1/events/{id}` for headers and body.
 //
+// A page reads for at most 2 s (the time budget, see "Pagination"):
+// then it holds the events found so far, possibly none, and a
+// `next_cursor` that resumes after the last event read.
+//
 // Corresponds with GET /v1/events (the `ListEvents` operationId).
 func (c *Client) ListEvents(ctx context.Context, params *ListEventsParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
 	req, err := NewListEventsRequest(c.Server, params)
@@ -3754,8 +4031,16 @@ func (c *Client) ListEvents(ctx context.Context, params *ListEventsParams, reqEd
 // most `limit` groups are returned; the events in the remaining groups
 // are counted in `other_count`. `since` defaults to `24h`. Keys longer
 // than 512 bytes are grouped by their first 512 bytes, which is the
-// `key` returned. The counts are one consistent snapshot of the
-// store.
+// `key` (or `path`) returned; field names are not cut (they are at
+// most 1024 bytes). Every group also counts the distinct client
+// addresses of its events (`clients`); the addresses themselves are
+// only in `group_by=client`. The counts are one consistent snapshot
+// of the store.
+//
+// A summary reads for at most 10 s (the time budget). One that needs
+// longer is a `422` (`query-too-broad`): narrow `since` and `until`,
+// or add filters. The budget keeps a broad summary from holding up
+// the daemon's other event reads.
 //
 // Corresponds with GET /v1/events/summary (the `GetEventSummary` operationId).
 func (c *Client) GetEventSummary(ctx context.Context, params *GetEventSummaryParams, reqEditors ...RequestEditorFn) (*http.Response, error) {
@@ -5178,6 +5463,30 @@ func NewListEventsRequest(server string, params *ListEventsParams) (*http.Reques
 
 		}
 
+		if params.Flag != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "flag", *params.Flag, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.Config != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "config", *params.Config, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
 		if params.Cursor != nil {
 
 			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "cursor", *params.Cursor, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
@@ -5363,6 +5672,30 @@ func NewGetEventSummaryRequest(server string, params *GetEventSummaryParams) (*h
 		if params.Path != nil {
 
 			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "path", *params.Path, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.Flag != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "flag", *params.Flag, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
+				return nil, err
+			} else {
+				for _, qp := range strings.Split(queryFrag, "&") {
+					rawQueryFragments = append(rawQueryFragments, qp)
+				}
+			}
+
+		}
+
+		if params.Config != nil {
+
+			if queryFrag, err := runtime.StyleParamWithOptions("form", true, "config", *params.Config, runtime.StyleParamOptions{ParamLocation: runtime.ParamLocationQuery, Type: "string", Format: ""}); err != nil {
 				return nil, err
 			} else {
 				for _, qp := range strings.Split(queryFrag, "&") {
@@ -6914,6 +7247,10 @@ type ClientWithResponsesInterface interface {
 	// including the decisions and their findings; read one event with
 	// `GET /v1/events/{id}` for headers and body.
 	//
+	// A page reads for at most 2 s (the time budget, see "Pagination"):
+	// then it holds the events found so far, possibly none, and a
+	// `next_cursor` that resumes after the last event read.
+	//
 	// Returns a wrapper object for the known response body format(s).
 	//
 	// Corresponds with GET /v1/events (the `ListEvents` operationId).
@@ -6926,8 +7263,16 @@ type ClientWithResponsesInterface interface {
 	// most `limit` groups are returned; the events in the remaining groups
 	// are counted in `other_count`. `since` defaults to `24h`. Keys longer
 	// than 512 bytes are grouped by their first 512 bytes, which is the
-	// `key` returned. The counts are one consistent snapshot of the
-	// store.
+	// `key` (or `path`) returned; field names are not cut (they are at
+	// most 1024 bytes). Every group also counts the distinct client
+	// addresses of its events (`clients`); the addresses themselves are
+	// only in `group_by=client`. The counts are one consistent snapshot
+	// of the store.
+	//
+	// A summary reads for at most 10 s (the time budget). One that needs
+	// longer is a `422` (`query-too-broad`): narrow `since` and `until`,
+	// or add filters. The budget keeps a broad summary from holding up
+	// the daemon's other event reads.
 	//
 	// Returns a wrapper object for the known response body format(s).
 	//
@@ -8639,6 +8984,8 @@ type ListEventsResponse struct {
 	ApplicationproblemJSON401 *Unauthorized
 	// ApplicationproblemJSON403 the response for an HTTP 403 `application/problem+json` response
 	ApplicationproblemJSON403 *ForbiddenOrigin
+	// ApplicationproblemJSON422 the response for an HTTP 422 `application/problem+json` response
+	ApplicationproblemJSON422 *QueryTooBroad
 	// ApplicationproblemJSON429 the response for an HTTP 429 `application/problem+json` response
 	ApplicationproblemJSON429 *RateLimited
 	// ApplicationproblemJSON500 the response for an HTTP 500 `application/problem+json` response
@@ -8667,6 +9014,11 @@ func (r ListEventsResponse) GetApplicationproblemJSON401() *Unauthorized {
 // GetApplicationproblemJSON403 returns the response for an HTTP 403 `application/problem+json` response
 func (r ListEventsResponse) GetApplicationproblemJSON403() *ForbiddenOrigin {
 	return r.ApplicationproblemJSON403
+}
+
+// GetApplicationproblemJSON422 returns the response for an HTTP 422 `application/problem+json` response
+func (r ListEventsResponse) GetApplicationproblemJSON422() *QueryTooBroad {
+	return r.ApplicationproblemJSON422
 }
 
 // GetApplicationproblemJSON429 returns the response for an HTTP 429 `application/problem+json` response
@@ -8729,6 +9081,8 @@ type GetEventSummaryResponse struct {
 	ApplicationproblemJSON401 *Unauthorized
 	// ApplicationproblemJSON403 the response for an HTTP 403 `application/problem+json` response
 	ApplicationproblemJSON403 *ForbiddenOrigin
+	// ApplicationproblemJSON422 the response for an HTTP 422 `application/problem+json` response
+	ApplicationproblemJSON422 *QueryTooBroad
 	// ApplicationproblemJSON429 the response for an HTTP 429 `application/problem+json` response
 	ApplicationproblemJSON429 *RateLimited
 	// ApplicationproblemJSON500 the response for an HTTP 500 `application/problem+json` response
@@ -8757,6 +9111,11 @@ func (r GetEventSummaryResponse) GetApplicationproblemJSON401() *Unauthorized {
 // GetApplicationproblemJSON403 returns the response for an HTTP 403 `application/problem+json` response
 func (r GetEventSummaryResponse) GetApplicationproblemJSON403() *ForbiddenOrigin {
 	return r.ApplicationproblemJSON403
+}
+
+// GetApplicationproblemJSON422 returns the response for an HTTP 422 `application/problem+json` response
+func (r GetEventSummaryResponse) GetApplicationproblemJSON422() *QueryTooBroad {
+	return r.ApplicationproblemJSON422
 }
 
 // GetApplicationproblemJSON429 returns the response for an HTTP 429 `application/problem+json` response
@@ -11263,6 +11622,10 @@ func (c *ClientWithResponses) GetEngineSchemaWithResponse(ctx context.Context, k
 // including the decisions and their findings; read one event with
 // `GET /v1/events/{id}` for headers and body.
 //
+// A page reads for at most 2 s (the time budget, see "Pagination"):
+// then it holds the events found so far, possibly none, and a
+// `next_cursor` that resumes after the last event read.
+//
 // Returns a wrapper object for the known response body format(s).
 //
 // Corresponds with GET /v1/events (the `ListEvents` operationId).
@@ -11281,8 +11644,16 @@ func (c *ClientWithResponses) ListEventsWithResponse(ctx context.Context, params
 // most `limit` groups are returned; the events in the remaining groups
 // are counted in `other_count`. `since` defaults to `24h`. Keys longer
 // than 512 bytes are grouped by their first 512 bytes, which is the
-// `key` returned. The counts are one consistent snapshot of the
-// store.
+// `key` (or `path`) returned; field names are not cut (they are at
+// most 1024 bytes). Every group also counts the distinct client
+// addresses of its events (`clients`); the addresses themselves are
+// only in `group_by=client`. The counts are one consistent snapshot
+// of the store.
+//
+// A summary reads for at most 10 s (the time budget). One that needs
+// longer is a `422` (`query-too-broad`): narrow `since` and `until`,
+// or add filters. The budget keeps a broad summary from holding up
+// the daemon's other event reads.
 //
 // Returns a wrapper object for the known response body format(s).
 //
@@ -13104,6 +13475,13 @@ func ParseListEventsResponse(rsp *http.Response) (*ListEventsResponse, error) {
 		}
 		response.ApplicationproblemJSON403 = &dest
 
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest QueryTooBroad
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
+
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
 		var dest RateLimited
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
@@ -13187,6 +13565,13 @@ func ParseGetEventSummaryResponse(rsp *http.Response) (*GetEventSummaryResponse,
 			return nil, err
 		}
 		response.ApplicationproblemJSON403 = &dest
+
+	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 422:
+		var dest QueryTooBroad
+		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
+			return nil, err
+		}
+		response.ApplicationproblemJSON422 = &dest
 
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 429:
 		var dest RateLimited

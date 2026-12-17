@@ -13,8 +13,8 @@ use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use shrike_core::{Action, FieldRef, Finding, LocationKind, Reason, TransactionId, base64};
 use shrike_events::{
-    ClientFilter, EventStore, Filter, GroupBy, Label, LabelError, LabelException, PAGE_BUDGET,
-    StoreError, StoredEvent, time,
+    ClientFilter, EventStore, Filter, Group, GroupBy, Label, LabelError, LabelException,
+    PAGE_BUDGET, StoreError, StoredEvent, time,
 };
 
 use crate::backend::{Backend, LabelChange, LabelWritten};
@@ -22,11 +22,11 @@ use crate::handlers::{
     IfMatch, Query, Resp, Result, allow, blocking, if_match, invalid, is_name, read_json, response,
     with_etag, write_error, write_result,
 };
-use crate::problem::Problem;
+use crate::problem::{Problem, ProblemType};
 use crate::server::State;
 
 /// The filters of `GET /v1/events` and the summary (C3).
-const FILTERS: [&str; 10] = [
+const FILTERS: [&str; 12] = [
     "since",
     "until",
     "site",
@@ -37,6 +37,28 @@ const FILTERS: [&str; 10] = [
     "label",
     "client",
     "path",
+    "flag",
+    "config",
+];
+
+/// The values of the `flag` filter (C3 `FlagFilter`, the C7 flags). Only
+/// these: a misspelt flag would match nothing and read as "no events".
+const FLAGS: [&str; 5] = [
+    "partial_parse",
+    "would_block",
+    "sampled",
+    "body_withheld",
+    "unredacted",
+];
+
+/// The values of `group_by` (C3 `GroupBy`).
+const GROUP_BY: [(&str, GroupBy); 6] = [
+    ("reason", GroupBy::Reason),
+    ("path", GroupBy::Path),
+    ("client", GroupBy::Client),
+    ("site", GroupBy::Site),
+    ("field", GroupBy::Field),
+    ("path,field", GroupBy::PathField),
 ];
 
 /// The summary's default range (C3 `getEventSummary`).
@@ -115,6 +137,10 @@ fn store_error(e: StoreError) -> Problem {
     match e {
         StoreError::BadCursor => Problem::bad_request(
             "invalid query parameter cursor: it was not issued for these filters; start again without cursor",
+        ),
+        StoreError::OverBudget => Problem::new(
+            ProblemType::QueryTooBroad,
+            "the event store could not answer within its time budget; narrow since and until, or add filters such as site or config".to_owned(),
         ),
         StoreError::Db(e) => {
             tracing::error!(error = %e, "reading the event store failed");
@@ -209,6 +235,22 @@ fn filter(q: &Query, now: i64) -> Result<Filter> {
         }
         f.path = Some(v.to_vec());
     }
+    if let Some(v) = q.get("flag") {
+        if !FLAGS.contains(&v) {
+            return Err(bad(
+                "flag",
+                v,
+                &format!("is not one of {}", FLAGS.join(", ")),
+            ));
+        }
+        f.flag = Some(v.to_owned());
+    }
+    if let Some(v) = q.get("config") {
+        if !is_name(v) {
+            return Err(bad("config", v, "is not an EngineConfig name"));
+        }
+        f.config = Some(v.to_owned());
+    }
     Ok(f)
 }
 
@@ -259,23 +301,14 @@ fn missing(id: TransactionId) -> Problem {
 }
 
 async fn summary(st: &State, q: &Query) -> Result<Resp> {
-    let group_by = match q.get("group_by") {
-        None => {
-            return Err(Problem::bad_request(
-                "query parameter group_by is required: one of reason, path, client, site",
-            ));
-        }
-        Some("reason") => GroupBy::Reason,
-        Some("path") => GroupBy::Path,
-        Some("client") => GroupBy::Client,
-        Some("site") => GroupBy::Site,
-        Some(v) => {
-            return Err(bad(
-                "group_by",
-                v,
-                "is not one of reason, path, client, site",
-            ));
-        }
+    let names = GROUP_BY.map(|(n, _)| n).join(", ");
+    let Some(name) = q.get("group_by") else {
+        return Err(Problem::bad_request(format!(
+            "query parameter group_by is required: one of {names}"
+        )));
+    };
+    let Some(&(_, group_by)) = GROUP_BY.iter().find(|(n, _)| *n == name) else {
+        return Err(bad("group_by", name, &format!("is not one of {names}")));
     };
     let store = store(st)?;
     let now = time::now_ms();
@@ -294,12 +327,8 @@ async fn summary(st: &State, q: &Query) -> Result<Resp> {
     let groups: Vec<Value> = s
         .groups
         .into_iter()
-        .map(|g| match String::from_utf8(g.key) {
-            Ok(k) => json!({"key": k, "count": g.count}),
-            Err(e) => json!({"key_base64": base64::encode(e.as_bytes()), "count": g.count}),
-        })
+        .map(|g| summary_group(group_by, g))
         .collect();
-    let name = q.get("group_by").unwrap_or_default();
     let body = json!({
         "group_by": name,
         "since": time::format_ms(since),
@@ -312,6 +341,44 @@ async fn summary(st: &State, q: &Query) -> Result<Resp> {
         200,
         serde_json::to_vec(&body).unwrap_or_default(),
     ))
+}
+
+/// One `EventGroup` (C3): `key` (or `key_base64`) for one dimension;
+/// `field` for `field`; `path` (or `path_base64`) and `field` for
+/// `path,field`. Every group has `count` and `clients`.
+fn summary_group(group_by: GroupBy, g: Group) -> Value {
+    let mut m = Map::new();
+    let mut text = |name: &str, bytes: Vec<u8>| match String::from_utf8(bytes) {
+        Ok(k) => m.insert(name.into(), k.into()),
+        Err(e) => m.insert(
+            format!("{name}_base64"),
+            base64::encode(e.as_bytes()).into(),
+        ),
+    };
+    match group_by {
+        GroupBy::Field => {}
+        GroupBy::PathField => {
+            text("path", g.key);
+        }
+        _ => {
+            text("key", g.key);
+        }
+    }
+    if matches!(group_by, GroupBy::Field | GroupBy::PathField) {
+        let field = g.field.map(|f| {
+            let mut o = Map::new();
+            o.insert("kind".into(), f.kind.into());
+            match String::from_utf8(f.name) {
+                Ok(n) => o.insert("name".into(), n.into()),
+                Err(e) => o.insert("name_base64".into(), base64::encode(e.as_bytes()).into()),
+            };
+            Value::Object(o)
+        });
+        m.insert("field".into(), field.unwrap_or(Value::Null));
+    }
+    m.insert("count".into(), g.count.into());
+    m.insert("clients".into(), g.clients.into());
+    Value::Object(m)
 }
 
 /// `LabelRequest` (C3), checked: the label and `create_exception`.
@@ -900,5 +967,18 @@ mod tests {
             let errors = p.extra["errors"].as_array().unwrap();
             assert_eq!(errors[0]["path"], path, "{body}");
         }
+    }
+
+    #[test]
+    fn a_read_over_budget_is_query_too_broad() {
+        let p = store_error(StoreError::OverBudget);
+        assert_eq!(p.kind, ProblemType::QueryTooBroad);
+        assert_eq!(p.kind.parts().1, 422);
+        assert!(
+            p.detail
+                .contains("within its time budget; narrow since and until"),
+            "{}",
+            p.detail
+        );
     }
 }

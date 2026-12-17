@@ -24,6 +24,7 @@ pub use queue::{Counters, Recorder, Settings};
 pub use record::{Event, Label};
 pub use redact::{Redacted, Redactor};
 pub use store::{
-    ClientFilter, EventPage, EventStore, Filter, Group, GroupBy, LabelError, LabelException,
-    OpenError, PAGE_BUDGET, StoreError, StoredEvent, Summary, db_path,
+    ClientFilter, EventPage, EventStore, Filter, Group, GroupBy, GroupField, LabelError,
+    LabelException, OpenError, PAGE_BUDGET, READ_BUDGET, SUMMARY_BUDGET, StoreError, StoredEvent,
+    Summary, db_path,
 };

@@ -75,15 +75,28 @@ are synchronous, so call them from `spawn_blocking`.
 
 | C3 operation | Call |
 | --- | --- |
-| `GET /v1/events` | `list_page(&Filter, sent, cursor, limit, budget) -> EventPage` (newest first, `next_cursor`; `StoreError::BadCursor` for a cursor from other filters; `list` is the same with no `sent` and `PAGE_BUDGET`) |
+| `GET /v1/events` | `list_page(&Filter, sent, cursor, limit, budget) -> EventPage` (newest first, `next_cursor`; `StoreError::BadCursor` for a cursor from other filters; `list` is the same with no `sent` and `PAGE_BUDGET`; a page also ends at `READ_BUDGET`, possibly empty, with a cursor) |
 | `GET /v1/events/{id}` | `get(id) -> Option<StoredEvent>` (event, `etag`, `label_exceptions`, `decoded_path`, `normaliser_version`) |
-| `GET /v1/events/summary` | `summary(GroupBy, &Filter, limit) -> Summary` |
+| `GET /v1/events/summary` | `summary(GroupBy, &Filter, limit) -> Summary` (`StoreError::OverBudget` past `READ_BUDGET`) |
 | `POST /v1/events/{id}/label` | `labelling()` (a lock held for the whole label call), `set_label(id, Label, if_match, &[LabelException]) -> etag` (`LabelError::NotFound`, `PreconditionFailed`) |
 | label bookkeeping | `label_exceptions(id)` |
 
 `Filter` holds the C3 filters (`since_ms`, `until_ms`, `site`, `action`,
 `engine`, `reason`, `label`, `min_score`, `client` as a `ClientFilter`
-prefix, `path` as decoded bytes); `time::parse_filter` reads C3 times.
+prefix, `path` as decoded bytes, `flag`, `config`); `time::parse_filter`
+reads C3 times. `flag` and `config` have no column: they are `EXISTS`
+over `json_each` of the stored record (`flags`, `decisions[].config`);
+both together with `would_block` mean that config's own `detect`-mode
+`block`. A summary group carries `clients` (`count(DISTINCT client_ip)`)
+and, for `GroupBy::Field` and `PathField`, a `GroupField` (kind and name
+bytes) of each event's highest-scoring non-`budget` finding, chosen by a
+correlated subquery that runs once per row (the field is one
+`json_object`, so SQLite does not repeat the subquery per column).
+Header names fold to ASCII lower case in SQL, also those stored as
+`name_base64` (not UTF-8): `shrike_lower_base64`, a function registered on
+the read connections (rusqlite feature `functions`), so names that differ
+only in case form one group. The total is `sum(count(*)) OVER ()` in the
+grouped query, so the filters run once.
 
 Paging: a cursor carries the position, the resolved `since` and `until`
 of the first page, and a digest of the filters as the client sent them
@@ -93,12 +106,32 @@ A page ends at `limit` or once its items add up to `budget` bytes
 (`PAGE_BUDGET`, 8 MiB, for the API), whichever comes first; rows are
 pulled one at a time and reading stops there, so a page never holds more
 than the budget plus two items. List rows are read without headers and
-body (`json_remove` in SQL). List and summary run on a second, read-only
-connection, so a long read never holds up `get` or `set_label` (WAL lets
-it read beside the writer). The summary is one `GROUP BY` in one read
-transaction, with keys cut to `SUMMARY_KEY_BYTES` (512) and at most
-`limit` (1000) groups returned: SQLite groups in its bounded cache and
-temporary files (`temp_store = FILE`), not in the daemon's memory.
+body (`json_remove` in SQL).
+
+Time budget (C3 point 25): a list page reads for at most `READ_BUDGET`
+(2 s), a summary for at most `SUMMARY_BUDGET` (10 s, on its own
+connection, so it never holds up list pages). A JSON-filtered scan of a
+large store takes seconds (below): 2 s keeps list pages responsive, and
+10 s covers every summary of the benchmark with room for a full default
+store (about 2.4 times the benchmark). A list page returns every row of its time window in index order and
+evaluates the other filters as a column, so the store always knows the
+last row read, matching or not: past the budget the page ends with the
+items found so far (possibly none) and a cursor after that row, and a
+rare filter pages through a large range in bounded steps. The deadline is
+checked after each row; an interrupt (`sqlite3_interrupt`, as for the
+integrity check at start) at the budget plus 500 ms stops a single step
+that hangs. A summary is one statement and cannot be resumed: it is
+interrupted at the budget and returns `StoreError::OverBudget`, which the
+API sends as `422 query-too-broad` ("narrow since and until"). List runs
+on one read-only connection and summaries on another, so a list page
+never waits behind a summary (WAL lets both read beside the writer). The
+summary is one `GROUP BY` statement (one snapshot), with keys cut to
+`SUMMARY_KEY_BYTES` (512) and at most `limit` (1000) groups returned:
+SQLite groups in its bounded cache and temporary files
+(`temp_store = FILE`), not in the daemon's memory; the JSON filters and
+the field dimensions are bounded the same way. A byte pre-search (`instr`)
+for the flag or config name was tried and dropped: it halved the time
+when few records matched and added 40% when most did.
 `restore_label` puts a label back with its version, for a label call
 whose exception change failed.
 `Event::to_json()` and `to_list_item_json()` give the C3 `Event` and
@@ -113,7 +146,9 @@ whose exception change failed.
   overflow lines), and a randomised test: 4000 generated requests put a
   secret beside attack data that engines flag, and no stored byte (target,
   headers, prefix, decoded path, finding names, evidence) holds it.
-- `src/store/tests.rs`: filters, cursor, summary, labels and ETags,
+- `src/store/tests.rs`: filters, cursor, summary, the time budget (a
+  list page per row read, an interrupted summary), header names in base64,
+  labels and ETags,
   retention by age and size, permissions, corrupt (one kept) and too-new
   (untouched) databases, open errors that are not corruption.
 - `src/queue.rs` (unit tests): a writer panic and a stalled shutdown, both
@@ -126,6 +161,41 @@ whose exception change failed.
 - `tests/export.rs`: the manifest, chained exports, failures.
 
 ## Benchmark
+
+### Event reads
+
+`cargo bench -p shrike-events --bench summary` builds a store of
+generated events (`SHRIKE_BENCH_EVENTS`, default 200 000, over 24 hours:
+300 paths, 5000 clients, two configs with one to three findings each, a
+third would-block for `ml-b`, one in 2000 `sampled`) and times every
+summary dimension with and without `flag=would_block` and `config=ml-b`,
+and list pages with the rare flag `sampled`, without a time budget
+(median of three). "cut" marks a summary over `SUMMARY_BUDGET` (none at this size): with
+the default budget that call is a `422 query-too-broad`.
+
+200 000 events, 1451 bytes of record each (290 MB of records, 435 MB
+database file), release build, one core of a shared 4-core Intel Xeon
+at 2.30 GHz, 2026-12-17:
+
+| summary `group_by` | plain | `flag` | `config` | `flag` and `config` |
+| --- | --- | --- | --- | --- |
+| `reason` | 0.17 s | 0.57 s | 1.16 s | 1.38 s |
+| `path` | 0.24 s | 0.56 s | 1.19 s | 1.41 s |
+| `client` | 0.21 s | 0.56 s | 1.17 s | 1.40 s |
+| `site` | 0.21 s | 0.55 s | 1.17 s | 1.40 s |
+| `field` | 3.44 s | 1.63 s | 3.50 s | 2.23 s |
+| `path,field` | 3.51 s | 1.69 s | 3.59 s | 2.22 s |
+
+List, `limit=100`: `flag=sampled` (100 matches in the whole store) 0.59 s
+for the one page that scans every row; `flag` and `config` (a third
+match) 4 ms. Distinct client counting is in every row above. Time grows
+with the rows in range and their record bytes, since every candidate
+record's JSON is parsed. Extrapolated, not measured: a full default
+store (1 GiB, about 2.4 times this file) takes about 2.4 times these
+figures: the slowest summary, about 8.6 s, stays within the 10 s
+summary budget. A larger store or slower disk needs a narrower `since`.
+
+### Redaction
 
 `cargo bench -p shrike-events --bench redaction` times `Redactor::event`
 with the request's view already built (the engines build it first).

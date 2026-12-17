@@ -4,7 +4,7 @@
 
 > This page is generated from the OpenAPI contract [`dev-docs/contracts/admin-api/openapi.yaml`](../dev-docs/contracts/admin-api/openapi.yaml) by `scripts/generate-api-docs`. Do not edit it by hand: change the contract and regenerate.
 
-API version 1.2.0. Local admin API of shriked, also served through the control plane gateway.
+API version 1.3.0. Local admin API of shriked, also served through the control plane gateway.
 
 - Server: `http://127.0.0.1:7480`: The daemon's default listen address (`api.listen` in `shriked.yaml`).
 - Authentication: HTTP `bearer` (The token from `api.token_file` (generated on first start, 256 bits). Not needed when the daemon runs with `api.auth: none`.)
@@ -147,7 +147,11 @@ maximum 1000) and return `{"items": [...], "next_cursor": "..."}`.
 than `limit` while `next_cursor` is not `null`: the server cuts pages at
 a fixed memory budget (events with many findings are large; for
 `GET /v1/events` the budget is 8 MiB of list items, and a page holds at
-least one item). Clients stop only when `next_cursor` is `null`. A
+least one item). An event page also ends after a time budget of 2 s,
+with the items found so far, possibly none, and a `next_cursor` after
+the last event it read: with a filter that rarely matches, a client
+pages through a large range in bounded steps. Clients stop only when
+`next_cursor` is `null`; an empty page with a cursor is not the end. A
 cursor is valid only with the same filters it was issued for; an event
 cursor also keeps the time window of its first page, so a relative
 `since` does not move while paging.
@@ -1929,6 +1933,10 @@ and combine with AND. Items carry everything but headers and body,
 including the decisions and their findings; read one event with
 `GET /v1/events/{id}` for headers and body.
 
+A page reads for at most 2 s (the time budget, see "Pagination"):
+then it holds the events found so far, possibly none, and a
+`next_cursor` that resumes after the last event read.
+
 Parameters:
 
 - `since` (query, optional): [TimeFilter](#schema-timefilter); pattern `^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})|[1-9][0-9]{0,8}(s|m|h|d))$`.
@@ -1980,6 +1988,23 @@ Parameters:
   decoding of the query string, so a non-UTF-8 prefix can be sent
   percent-encoded.
 
+- `flag` (query, optional): string, one of `partial_parse`, `would_block`, `sampled`, `body_withheld`, `unredacted`.
+
+  Only events with this flag in `flags`. With `config`, `would_block`
+  instead means that the decision of that EngineConfig itself was a
+  `block` in `detect` mode, so a would-block preflight for one config
+  does not count blocks another config would have made. A value not
+  listed here is a `400`. With `group_by=field` or `path,field`, send
+  `config` together with `flag=would_block`: without it, an event
+  counts under its top finding of any config, which may be one that
+  did not block.
+
+- `config` (query, optional): [Name](#schema-name); max length 63; pattern `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`.
+
+  Only events with at least one decision of this EngineConfig
+  (`decisions[].config`). It also narrows `flag=would_block` (see
+  `flag`) and the findings `group_by=field` considers.
+
 - `cursor` (query, optional): string; min length 1; max length 1024.
 
   Opaque cursor from a previous page's `next_cursor`. Valid only with
@@ -1999,6 +2024,7 @@ Responses:
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
 | `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
+| `422` | [QueryTooBroad](#response-querytoobroad): `query-too-broad` | `application/problem+json`: [Problem](#schema-problem) |
 | `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
@@ -2079,12 +2105,20 @@ Counts the events that match the filters (the same filters as
 most `limit` groups are returned; the events in the remaining groups
 are counted in `other_count`. `since` defaults to `24h`. Keys longer
 than 512 bytes are grouped by their first 512 bytes, which is the
-`key` returned. The counts are one consistent snapshot of the
-store.
+`key` (or `path`) returned; field names are not cut (they are at
+most 1024 bytes). Every group also counts the distinct client
+addresses of its events (`clients`); the addresses themselves are
+only in `group_by=client`. The counts are one consistent snapshot
+of the store.
+
+A summary reads for at most 10 s (the time budget). One that needs
+longer is a `422` (`query-too-broad`): narrow `since` and `until`,
+or add filters. The budget keeps a broad summary from holding up
+the daemon's other event reads.
 
 Parameters:
 
-- `group_by` (query, required): string, one of `reason`, `path`, `client`, `site`.
+- `group_by` (query, required): string, one of `reason`, `path`, `client`, `site`, `field`, `path,field`.
 
   The dimension to group by. Each event counts in exactly one group.
 
@@ -2099,6 +2133,18 @@ Parameters:
   - `client`: `client.address` (without port); the empty string when
     there is no client address.
   - `site`: the event's `site`.
+  - `field`: the field of the event's highest-scoring finding (the
+    first in the record on a tie), among the decisions of the
+    `config` filter's EngineConfig when it is given, else among all
+    decisions. Findings of class `budget` (a field the engine could
+    not inspect) are left out. Header names are folded to ASCII lower
+    case. An event without such a finding counts in a group whose
+    `field` is `null`.
+  - `path,field`: by `path`, then by `field` as above.
+
+  For a would-block view by field, send `config` with
+  `flag=would_block`; without `config`, the grouped field can come
+  from a config that did not block.
 
 - `since` (query, optional): [TimeFilter](#schema-timefilter); pattern `^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})|[1-9][0-9]{0,8}(s|m|h|d))$`.
 
@@ -2149,6 +2195,23 @@ Parameters:
   decoding of the query string, so a non-UTF-8 prefix can be sent
   percent-encoded.
 
+- `flag` (query, optional): string, one of `partial_parse`, `would_block`, `sampled`, `body_withheld`, `unredacted`.
+
+  Only events with this flag in `flags`. With `config`, `would_block`
+  instead means that the decision of that EngineConfig itself was a
+  `block` in `detect` mode, so a would-block preflight for one config
+  does not count blocks another config would have made. A value not
+  listed here is a `400`. With `group_by=field` or `path,field`, send
+  `config` together with `flag=would_block`: without it, an event
+  counts under its top finding of any config, which may be one that
+  did not block.
+
+- `config` (query, optional): [Name](#schema-name); max length 63; pattern `^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$`.
+
+  Only events with at least one decision of this EngineConfig
+  (`decisions[].config`). It also narrows `flag=would_block` (see
+  `flag`) and the findings `group_by=field` considers.
+
 - `limit` (query, optional): integer; default `100`; minimum 1; maximum 1000.
 
   Maximum number of items (or groups) to return. A value above 1000 is
@@ -2163,10 +2226,11 @@ Responses:
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
 | `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
+| `422` | [QueryTooBroad](#response-querytoobroad): `query-too-broad` | `application/problem+json`: [Problem](#schema-problem) |
 | `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
-Response example (`200`):
+Response example (`200`), By reason:
 
 ```json
 {
@@ -2177,14 +2241,54 @@ Response example (`200`):
   "groups": [
     {
       "key": "ml.sqli",
-      "count": 1102
+      "count": 1102,
+      "clients": 37
     },
     {
       "key": "ml.xss",
-      "count": 180
+      "count": 180,
+      "clients": 12
     }
   ],
   "other_count": 8
+}
+```
+
+Response example (`200`), Would-block events of one config by path and field:
+
+```json
+{
+  "group_by": "path,field",
+  "since": "2026-12-10T09:20:00.000Z",
+  "until": "2026-12-17T09:20:00.000Z",
+  "total": 214,
+  "groups": [
+    {
+      "path": "/search",
+      "field": {
+        "kind": "query",
+        "name": "q"
+      },
+      "count": 180,
+      "clients": 41
+    },
+    {
+      "path": "/login",
+      "field": {
+        "kind": "form",
+        "name": "password"
+      },
+      "count": 30,
+      "clients": 2
+    },
+    {
+      "path": "/health",
+      "field": null,
+      "count": 3,
+      "clients": 1
+    }
+  ],
+  "other_count": 1
 }
 ```
 
@@ -2873,6 +2977,29 @@ Example:
 }
 ```
 
+<a id="response-querytoobroad"></a>
+
+### QueryTooBroad
+
+`urn:shrike:problem:query-too-broad`: the event read did not finish
+within its time budget (10 s). Narrow `since` and `until`, or add
+filters such as `site` or `config`, and send it again.
+
+Body: `application/problem+json`: [Problem](#schema-problem).
+
+Problem types: `query-too-broad`
+
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:query-too-broad",
+  "title": "The query reads too much of the event store",
+  "status": 422,
+  "detail": "the event store could not answer within its time budget; narrow since and until, or add filters such as site or config"
+}
+```
+
 <a id="response-ratelimited"></a>
 
 ### RateLimited
@@ -3420,7 +3547,8 @@ A page of artifacts.
 ### EventList
 
 A page of events. The server may return fewer than `limit` items with
-a non-null `next_cursor` to keep a page within its memory budget.
+a non-null `next_cursor` to keep a page within its memory budget or
+its time budget (2 s); a page cut by the time budget may be empty.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
@@ -3793,7 +3921,7 @@ Event counts grouped by one dimension.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
-| `group_by` | string, one of `reason`, `path`, `client`, `site` | yes |  |
+| `group_by` | string, one of `reason`, `path`, `client`, `site`, `field`, `path,field` | yes |  |
 | `since` | [Timestamp](#schema-timestamp) | yes | The start of the range, resolved to a time. |
 | `until` | [Timestamp](#schema-timestamp) | yes | The end of the range (exclusive), resolved to a time. |
 | `total` | integer | yes | Matching events. Each counts in exactly one group, so the counts of `groups` plus `other_count` equal this.<br>Minimum 0. |
@@ -3804,15 +3932,23 @@ Event counts grouped by one dimension.
 
 ### EventGroup
 
-One group of a summary. Exactly one of `key` (valid UTF-8) and
+One group of a summary. Its key depends on `group_by`. For `reason`,
+`path`, `client` and `site`, exactly one of `key` (valid UTF-8) and
 `key_base64` (any other bytes, conventions "Binary data") is
-present; only `group_by=path` can produce `key_base64`.
+present; only `path` can produce `key_base64`. For `field`, the
+group has `field` and no key. For `path,field`, it has exactly one
+of `path` and `path_base64` (like `key` and `key_base64` of
+`group_by=path`), and `field`, and never `key` or `key_base64`.
 
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `key` | string | no | The value of the grouping dimension. |
 | `key_base64` | string (base64) | no | The value of the grouping dimension, when its bytes are not valid UTF-8. |
+| `path` | string | no | The path, for `group_by=path,field`. |
+| `path_base64` | string (base64) | no | The path, for `group_by=path,field`, when its bytes are not valid UTF-8. |
+| `field` | [FieldRef](#schema-fieldref) or null | no | The finding field, for `group_by=field` and `path,field`; `null` for events without a finding. |
 | `count` | integer | yes | Minimum 0. |
+| `clients` | integer | yes | Distinct client addresses (`client.address`, without the port) among the group's events. Events without a client address add none.<br>Minimum 0. |
 
 Further validation rules (`not`) are stated in the description above and defined in the contract.
 
@@ -3824,6 +3960,9 @@ Problem details (RFC 9457). `type` is one of the URNs below, `title`
 is fixed per type, `detail` says what failed, where and what to do.
 Extension members appear only with the types that use them. Clients
 treat an unknown `type` like the generic error of its status code.
+`README.md` also registers client-only types (such as
+`daemon-unreachable`) that clients use for their own failures; a
+server never sends them.
 
 | type | status | title |
 | --- | --- | --- |
@@ -3838,6 +3977,7 @@ treat an unknown `type` like the generic error of its status code.
 | `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |
 | `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |
 | `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |
+| `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |
 | `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |
 | `urn:shrike:problem:internal-error` | 500 | Internal error |
 | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |

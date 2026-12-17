@@ -894,18 +894,29 @@ pub mod types {
         #[doc = "When the daemon received the request headers."]
         pub time: Timestamp,
     }
-    #[doc = "One group of a summary. Exactly one of `key` (valid UTF-8) and\n`key_base64` (any other bytes, conventions \"Binary data\") is\npresent; only `group_by=path` can produce `key_base64`.\n"]
+    #[doc = "One group of a summary. Its key depends on `group_by`. For `reason`,\n`path`, `client` and `site`, exactly one of `key` (valid UTF-8) and\n`key_base64` (any other bytes, conventions \"Binary data\") is\npresent; only `path` can produce `key_base64`. For `field`, the\ngroup has `field` and no key. For `path,field`, it has exactly one\nof `path` and `path_base64` (like `key` and `key_base64` of\n`group_by=path`), and `field`, and never `key` or `key_base64`.\n"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct EventGroup {
+        #[doc = "Distinct client addresses (`client.address`, without the port)\namong the group's events. Events without a client address add\nnone.\n"]
+        pub clients: u64,
         pub count: u64,
+        #[doc = "The finding field, for `group_by=field` and `path,field`;\n`null` for events without a finding.\n"]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub field: ::std::option::Option<FieldRef>,
         #[doc = "The value of the grouping dimension."]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub key: ::std::option::Option<::std::string::String>,
         #[doc = "The value of the grouping dimension, when its bytes are not valid UTF-8."]
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub key_base64: ::std::option::Option<::std::string::String>,
+        #[doc = "The path, for `group_by=path,field`."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub path: ::std::option::Option<::std::string::String>,
+        #[doc = "The path, for `group_by=path,field`, when its bytes are not valid UTF-8."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub path_base64: ::std::option::Option<::std::string::String>,
     }
-    #[doc = "A page of events. The server may return fewer than `limit` items with\na non-null `next_cursor` to keep a page within its memory budget.\n"]
+    #[doc = "A page of events. The server may return fewer than `limit` items with\na non-null `next_cursor` to keep a page within its memory budget or\nits time budget (2 s); a page cut by the time budget may be empty.\n"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct EventList {
         pub items: ::std::vec::Vec<EventListItem>,
@@ -994,6 +1005,10 @@ pub mod types {
         Client,
         #[serde(rename = "site")]
         Site,
+        #[serde(rename = "field")]
+        Field,
+        #[serde(rename = "path,field")]
+        PathField,
     }
     impl ::std::fmt::Display for EventSummaryReportGroupBy {
         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
@@ -1002,6 +1017,8 @@ pub mod types {
                 Self::Path => f.write_str("path"),
                 Self::Client => f.write_str("client"),
                 Self::Site => f.write_str("site"),
+                Self::Field => f.write_str("field"),
+                Self::PathField => f.write_str("path,field"),
             }
         }
     }
@@ -1013,6 +1030,8 @@ pub mod types {
                 "path" => Ok(Self::Path),
                 "client" => Ok(Self::Client),
                 "site" => Ok(Self::Site),
+                "field" => Ok(Self::Field),
+                "path,field" => Ok(Self::PathField),
                 _ => Err("invalid value".into()),
             }
         }
@@ -2315,7 +2334,7 @@ pub mod types {
         pub items: ::std::vec::Vec<Policy>,
         pub next_cursor: NextCursor,
     }
-    #[doc = "Problem details (RFC 9457). `type` is one of the URNs below, `title`\nis fixed per type, `detail` says what failed, where and what to do.\nExtension members appear only with the types that use them. Clients\ntreat an unknown `type` like the generic error of its status code.\n\n| type | status | title |\n| --- | --- | --- |\n| `urn:shrike:problem:bad-request` | 400 | The request is malformed |\n| `urn:shrike:problem:unauthorized` | 401 | Authentication is required |\n| `urn:shrike:problem:forbidden-origin` | 403 | Cross-origin requests are refused |\n| `urn:shrike:problem:not-found` | 404 | The resource does not exist |\n| `urn:shrike:problem:method-not-allowed` | 405 | The method is not allowed here |\n| `urn:shrike:problem:read-only` | 409 | The resource is read-only through the API |\n| `urn:shrike:problem:in-use` | 409 | The resource is in use |\n| `urn:shrike:problem:precondition-failed` | 412 | The resource has changed |\n| `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |\n| `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |\n| `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |\n| `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |\n| `urn:shrike:problem:internal-error` | 500 | Internal error |\n| `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |\n"]
+    #[doc = "Problem details (RFC 9457). `type` is one of the URNs below, `title`\nis fixed per type, `detail` says what failed, where and what to do.\nExtension members appear only with the types that use them. Clients\ntreat an unknown `type` like the generic error of its status code.\n`README.md` also registers client-only types (such as\n`daemon-unreachable`) that clients use for their own failures; a\nserver never sends them.\n\n| type | status | title |\n| --- | --- | --- |\n| `urn:shrike:problem:bad-request` | 400 | The request is malformed |\n| `urn:shrike:problem:unauthorized` | 401 | Authentication is required |\n| `urn:shrike:problem:forbidden-origin` | 403 | Cross-origin requests are refused |\n| `urn:shrike:problem:not-found` | 404 | The resource does not exist |\n| `urn:shrike:problem:method-not-allowed` | 405 | The method is not allowed here |\n| `urn:shrike:problem:read-only` | 409 | The resource is read-only through the API |\n| `urn:shrike:problem:in-use` | 409 | The resource is in use |\n| `urn:shrike:problem:precondition-failed` | 412 | The resource has changed |\n| `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |\n| `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |\n| `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |\n| `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |\n| `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |\n| `urn:shrike:problem:internal-error` | 500 | Internal error |\n| `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |\n"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Problem {
         pub detail: ::std::string::String,
@@ -3222,6 +3241,10 @@ pub struct ListEventsParams {
     pub client: Option<String>,
     /// The `path` query parameter.
     pub path: Option<String>,
+    /// The `flag` query parameter.
+    pub flag: Option<String>,
+    /// The `config` query parameter.
+    pub config: Option<String>,
     /// The `cursor` query parameter.
     pub cursor: Option<String>,
     /// The `limit` query parameter.
@@ -3251,6 +3274,10 @@ pub struct GetEventSummaryParams {
     pub client: Option<String>,
     /// The `path` query parameter.
     pub path: Option<String>,
+    /// The `flag` query parameter.
+    pub flag: Option<String>,
+    /// The `config` query parameter.
+    pub config: Option<String>,
     /// The `limit` query parameter.
     pub limit: Option<u64>,
 }
@@ -3677,6 +3704,8 @@ impl<T: crate::Transport> crate::Client<T> {
         query.push("label", params.label.as_ref());
         query.push("client", params.client.as_ref());
         query.push("path", params.path.as_ref());
+        query.push("flag", params.flag.as_ref());
+        query.push("config", params.config.as_ref());
         query.push("cursor", params.cursor.as_ref());
         query.push("limit", params.limit.as_ref());
         self.call(
@@ -3711,6 +3740,8 @@ impl<T: crate::Transport> crate::Client<T> {
         query.push("label", params.label.as_ref());
         query.push("client", params.client.as_ref());
         query.push("path", params.path.as_ref());
+        query.push("flag", params.flag.as_ref());
+        query.push("config", params.config.as_ref());
         query.push("limit", params.limit.as_ref());
         self.call(
             "GET",

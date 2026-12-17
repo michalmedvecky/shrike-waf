@@ -27,6 +27,8 @@ pub enum ProblemType {
     UnsupportedMediaType,
     /// 422.
     ValidationFailed,
+    /// 422, an event read over its time budget.
+    QueryTooBroad,
     /// 429.
     RateLimited,
     /// 500.
@@ -68,6 +70,11 @@ impl ProblemType {
             ProblemType::ValidationFailed => {
                 ("validation-failed", 422, "The configuration is invalid")
             }
+            ProblemType::QueryTooBroad => (
+                "query-too-broad",
+                422,
+                "The query reads too much of the event store",
+            ),
             ProblemType::RateLimited => (
                 "rate-limited",
                 429,
