@@ -16,7 +16,7 @@ import (
 	"strings"
 	"time"
 
-	_ "modernc.org/sqlite" // the "sqlite" driver, pure Go
+	"modernc.org/sqlite" // the "sqlite" driver, pure Go
 )
 
 //go:embed migrations/*.sql
@@ -28,8 +28,8 @@ type SQLite struct{ db *sql.DB }
 var _ Store = (*SQLite)(nil)
 
 // Open opens (creating it 0600 if needed) the database at path and applies
-// every pending migration. A database written by a newer shrike-cp is
-// refused rather than guessed at.
+// every pending migration. A database file that group or others may read
+// or write is refused, as is one written by a newer shrike-cp.
 func Open(path string) (*SQLite, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, fmt.Errorf("database_file: %w", err)
@@ -38,13 +38,23 @@ func Open(path string) (*SQLite, error) {
 	if err != nil {
 		return nil, fmt.Errorf("database_file: %w", err)
 	}
+	fi, err := f.Stat()
 	f.Close()
+	if err != nil {
+		return nil, fmt.Errorf("database_file: %w", err)
+	}
+	if perm := fi.Mode().Perm(); perm&0o077 != 0 {
+		return nil, fmt.Errorf("database_file: %s has mode %04o, so group or others can read or write it "+
+			"(it holds credential hashes): run chmod 0600 %s", path, perm, path)
+	}
 	q := url.Values{}
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "journal_mode(WAL)")
 	q.Set("_txlock", "immediate") // writers queue at BEGIN, not on upgrade
-	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+	// A URI filename, so the path is escaped: '?', '#' and '%' in it stay
+	// part of the name.
+	dsn := "file:" + (&url.URL{Path: path}).EscapedPath() + "?" + q.Encode()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -52,11 +62,37 @@ func Open(path string) (*SQLite, error) {
 	// (the CLI) wait on busy_timeout.
 	db.SetMaxOpenConns(1)
 	s := &SQLite{db: db}
+	if err := s.walMode(context.Background()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("database %s: %w", path, err)
+	}
 	if err := s.migrate(context.Background()); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("database %s: %w", path, err)
 	}
 	return s, nil
+}
+
+// walMode switches the database to WAL (a lasting property of the file).
+// Two processes opening a new database at once can make the switch fail
+// with SQLITE_BUSY without waiting on busy_timeout (SQLite does not wait
+// where waiting could deadlock), so it is retried for up to 5 s.
+const sqliteBusy = 5 // SQLITE_BUSY, the primary result code
+
+func (s *SQLite) walMode(ctx context.Context) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var mode string
+		err := s.db.QueryRowContext(ctx, "PRAGMA journal_mode = WAL").Scan(&mode)
+		if err == nil && mode != "wal" {
+			err = fmt.Errorf("journal_mode is %s, not wal", mode)
+		}
+		var se *sqlite.Error
+		if err == nil || !errors.As(err, &se) || se.Code()&0xff != sqliteBusy || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 }
 
 // Close closes the database.
@@ -84,36 +120,42 @@ func migrationFiles() ([]string, error) {
 }
 
 // migrate applies each migration above PRAGMA user_version in its own
-// transaction, which also sets the new version.
+// transaction, which also sets the new version. The version is read again
+// inside each transaction (BEGIN IMMEDIATE holds the write lock), so two
+// processes opening a new database at once apply each migration once.
 func (s *SQLite) migrate(ctx context.Context) error {
 	names, err := migrationFiles()
 	if err != nil {
 		return err
 	}
-	var current int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
-		return err
-	}
-	if current > len(names) {
-		return fmt.Errorf("schema version %d is newer than this shrike-cp knows (%d): run the newer shrike-cp", current, len(names))
-	}
-	for i := current; i < len(names); i++ {
-		body, err := migrations.ReadFile("migrations/" + names[i])
-		if err != nil {
-			return err
-		}
-		err = s.tx(ctx, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, string(body)); err != nil {
-				return fmt.Errorf("migration %s: %w", names[i], err)
+	for {
+		done := false
+		err := s.tx(ctx, func(tx *sql.Tx) error {
+			var current int
+			if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
+				return err
 			}
-			_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", i+1))
+			if current > len(names) {
+				return fmt.Errorf("schema version %d is newer than this shrike-cp knows (%d): run the newer shrike-cp", current, len(names))
+			}
+			if current == len(names) {
+				done = true
+				return nil
+			}
+			body, err := migrations.ReadFile("migrations/" + names[current])
+			if err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+				return fmt.Errorf("migration %s: %w", names[current], err)
+			}
+			_, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", current+1))
 			return err
 		})
-		if err != nil {
+		if err != nil || done {
 			return err
 		}
 	}
-	return nil
 }
 
 func (s *SQLite) tx(ctx context.Context, fn func(*sql.Tx) error) error {
@@ -158,15 +200,15 @@ func (s *SQLite) CreateToken(ctx context.Context, t NewToken) (Token, error) {
 			}
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO enrolment_tokens
-			(id, token_sha256, instance_id, uses_allowed, name_hint, created_at, expires_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?)`,
-			id, t.Hash, inst, t.UsesAllowed, t.NameHint, ms(t.CreatedAt), ms(t.ExpiresAt))
+			(id, token_sha256, instance_id, uses_allowed, created_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?)`,
+			id, t.Hash, inst, t.UsesAllowed, ms(t.CreatedAt), ms(t.ExpiresAt))
 		return err
 	})
 	if err != nil {
 		return Token{}, err
 	}
-	return Token{ID: id, InstanceID: t.InstanceID, UsesAllowed: t.UsesAllowed, NameHint: t.NameHint,
+	return Token{ID: id, InstanceID: t.InstanceID, UsesAllowed: t.UsesAllowed,
 		CreatedAt: fromMS(ms(t.CreatedAt)), ExpiresAt: fromMS(ms(t.ExpiresAt))}, nil
 }
 
@@ -174,7 +216,7 @@ func (s *SQLite) CreateToken(ctx context.Context, t NewToken) (Token, error) {
 func (s *SQLite) Tokens(ctx context.Context) ([]Token, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT t.id, COALESCE(t.instance_id, ''), t.uses_allowed,
 		(SELECT COUNT(*) FROM token_uses u WHERE u.token_id = t.id),
-		t.name_hint, t.created_at, t.expires_at, t.revoked_at
+		t.created_at, t.expires_at, t.revoked_at
 		FROM enrolment_tokens t ORDER BY t.created_at DESC, t.id DESC`)
 	if err != nil {
 		return nil, err
@@ -185,7 +227,7 @@ func (s *SQLite) Tokens(ctx context.Context) ([]Token, error) {
 		var t Token
 		var created, expires int64
 		var revoked sql.NullInt64
-		if err := rows.Scan(&t.ID, &t.InstanceID, &t.UsesAllowed, &t.Uses, &t.NameHint, &created, &expires, &revoked); err != nil {
+		if err := rows.Scan(&t.ID, &t.InstanceID, &t.UsesAllowed, &t.Uses, &created, &expires, &revoked); err != nil {
 			return nil, err
 		}
 		t.CreatedAt, t.ExpiresAt, t.RevokedAt = fromMS(created), fromMS(expires), fromNullMS(revoked)
@@ -214,8 +256,22 @@ func (s *SQLite) RevokeToken(ctx context.Context, id string, now time.Time) erro
 
 // RevokeInstance implements Store.
 func (s *SQLite) RevokeInstance(ctx context.Context, id string, now time.Time) error {
-	return s.exec(ctx, `UPDATE instances SET secret_sha256 = NULL, revoked_at = COALESCE(revoked_at, ?)
-		WHERE id = ?`, ms(now), id)
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE instances SET secret_sha256 = NULL, revoked_at = COALESCE(revoked_at, ?)
+			WHERE id = ?`, ms(now), id)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return ErrNotFound
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE enrolment_tokens SET revoked_at = ?
+			WHERE instance_id = ? AND revoked_at IS NULL
+			AND NOT EXISTS (SELECT 1 FROM token_uses u WHERE u.token_id = enrolment_tokens.id)`, ms(now), id)
+		return err
+	})
 }
 
 // CredentialHash implements Store.

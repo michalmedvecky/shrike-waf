@@ -26,7 +26,9 @@ type Store interface {
 	Enrol(ctx context.Context, e Enrolment) (Enrolled, error)
 	// Instances lists every instance, oldest first.
 	Instances(ctx context.Context) ([]Instance, error)
-	// RevokeInstance deletes the instance's credential hash; its history
+	// RevokeInstance deletes the instance's credential hash and, in the
+	// same transaction, revokes its unused re-enrolment tokens, so that a
+	// token created before the revoke cannot restore it. Its history
 	// stays. Revoking twice is not an error.
 	RevokeInstance(ctx context.Context, id string, now time.Time) error
 	// CredentialHash is the SHA-256 of an active instance's secret, or
@@ -42,8 +44,7 @@ var ErrNotFound = errors.New("not found")
 type NewToken struct {
 	Hash        []byte
 	InstanceID  string // "" for new instances
-	UsesAllowed int
-	NameHint    string
+	UsesAllowed int    // 1 when InstanceID is set
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 }
@@ -54,7 +55,6 @@ type Token struct {
 	InstanceID  string
 	UsesAllowed int
 	Uses        int
-	NameHint    string
 	CreatedAt   time.Time
 	ExpiresAt   time.Time
 	RevokedAt   *time.Time

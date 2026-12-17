@@ -22,6 +22,8 @@ type Server struct {
 	log   *slog.Logger
 	now   func() time.Time
 	fails *limiter
+	// onShutdown runs when ServeTLS starts shutting down (OnShutdown).
+	onShutdown []func()
 }
 
 // Store is what the server needs from the store (store.Store has it).
@@ -34,6 +36,12 @@ type Store interface {
 func New(st Store, log *slog.Logger) *Server {
 	return &Server{store: st, log: log, now: time.Now, fails: newLimiter()}
 }
+
+// OnShutdown registers f to run, in its own goroutine, when ServeTLS
+// starts shutting down. http.Server.Shutdown does not close hijacked
+// connections: the WebSocket link registers here to close each open link
+// with 1001 (C10). Call it before ServeTLS.
+func (s *Server) OnShutdown(f func()) { s.onShutdown = append(s.onShutdown, f) }
 
 // Handler routes every request. Tests serve it over plain HTTP with
 // httptest; production serves it only through ServeTLS.
@@ -48,20 +56,24 @@ func (s *Server) Handler() http.Handler {
 
 // ServeTLS serves on addr with the certificate and key files until ctx
 // ends, then shuts down gracefully. TLS 1.3 only (C10, Transport rule 2).
-// There is deliberately no plain-HTTP variant.
+// There is deliberately no plain-HTTP variant. A renewed certificate is
+// picked up without a restart (certReloader).
 func (s *Server) ServeTLS(ctx context.Context, addr, certFile, keyFile string) error {
-	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	certs, err := newCertReloader(certFile, keyFile, s.log)
 	if err != nil {
 		return err
 	}
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           s.Handler(),
-		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: certs.get},
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       2 * time.Minute,
 		MaxHeaderBytes:    16 << 10,
 		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelDebug),
+	}
+	for _, f := range s.onShutdown {
+		srv.RegisterOnShutdown(f)
 	}
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {

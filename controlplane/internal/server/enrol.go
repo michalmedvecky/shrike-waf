@@ -38,9 +38,9 @@ type enrolRequest struct {
 	Commit  *string            `json:"commit"`
 }
 
-// enrol serves POST /v1/enrol. Every refusal except 429 takes one token
-// from the source's bucket of failures; a full bucket answers 429 before
-// anything else is read.
+// enrol serves POST /v1/enrol. Every refusal except 429 and 500 takes one
+// token from the source's bucket of failures; an empty bucket answers 429
+// before anything else is read.
 func (s *Server) enrol(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		w.Header().Set("Allow", http.MethodPost)
@@ -49,7 +49,8 @@ func (s *Server) enrol(w http.ResponseWriter, r *http.Request) {
 	}
 	source := sourceAddr(r)
 	now := s.now()
-	if wait := s.fails.wait(source, now); wait > 0 {
+	key, wait := s.fails.take(source, now)
+	if wait > 0 {
 		secs := int((wait + time.Second - 1) / time.Second)
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		s.problem(w, http.StatusTooManyRequests, "rate-limited",
@@ -57,12 +58,34 @@ func (s *Server) enrol(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	status, typ, detail, reason := s.tryEnrol(w, r, source, now)
+	// A success, and a store failure (not the source's fault), give the
+	// reserved token back.
+	if status == http.StatusCreated || status == http.StatusInternalServerError {
+		s.fails.refund(key, s.now())
+	}
 	if status == http.StatusCreated {
 		return
 	}
-	s.fails.fail(source, now)
-	s.log.Info("enrolment refused", "source", source, "status", status, "reason", reason, "detail", detail)
+	if status != http.StatusInternalServerError {
+		s.log.Info("enrolment refused", "source", source, "status", status, "reason", reason, "detail", detail)
+	}
 	s.problem(w, status, typ, detail, reason)
+}
+
+// maxPeerText bounds peer-supplied text quoted in a detail, which is also
+// logged.
+const maxPeerText = 64
+
+// clip cuts s to maxPeerText bytes, on a rune boundary, marking the cut.
+func clip(s string) string {
+	if len(s) <= maxPeerText {
+		return s
+	}
+	i := maxPeerText
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i] + "..."
 }
 
 // tryEnrol answers 201 itself, or returns the problem to send.
@@ -70,9 +93,10 @@ func (s *Server) tryEnrol(w http.ResponseWriter, r *http.Request, source string,
 	media, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || media != "application/json" {
 		return http.StatusUnsupportedMediaType, "unsupported-media-type",
-			fmt.Sprintf("Content-Type %q: send application/json", r.Header.Get("Content-Type")), ""
+			fmt.Sprintf("Content-Type %q: send application/json", clip(r.Header.Get("Content-Type"))), ""
 	}
-	_ = http.NewResponseController(w).SetReadDeadline(now.Add(10 * time.Second))
+	// The real clock: s.now may be a test's.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(10 * time.Second))
 	body, err := io.ReadAll(io.LimitReader(r.Body, maxEnrolBody+1))
 	if err != nil {
 		return http.StatusBadRequest, "bad-request", "cannot read the request body", ""
@@ -140,7 +164,7 @@ func parseEnrol(body []byte) (enrolRequest, string) {
 	// encoding/json matches keys case-insensitively; the contract does not.
 	for k := range keys {
 		if !enrolKeys[k] {
-			return req, fmt.Sprintf("%s: unknown key", k)
+			return req, fmt.Sprintf("%q: unknown key", clip(k))
 		}
 	}
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -160,7 +184,7 @@ func parseEnrol(body []byte) (enrolRequest, string) {
 	case !creds.WellFormedSecret(*req.Secret):
 		return req, "secret: must be 43 base64url characters"
 	case !name.MatchString(*req.Name):
-		return req, fmt.Sprintf("name: %q must be an RFC 1123 label", *req.Name)
+		return req, fmt.Sprintf("name: %q must be an RFC 1123 label", clip(*req.Name))
 	case utf8.RuneCountInString(*req.Version) > 64:
 		return req, "version: must be at most 64 characters"
 	case utf8.RuneCountInString(*req.Commit) > 64:

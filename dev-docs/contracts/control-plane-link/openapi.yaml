@@ -97,6 +97,11 @@ paths:
         same instance id. A token created for an existing instance re-enrols
         that instance: its old credential stops working and its open link
         is closed with `4001`.
+
+        The control plane itself sends only the `500` and `503` listed. The
+        daemon retries any `5xx` (C10 enrolment rule 7), so a `502` or
+        `504` from a reverse proxy in front of the control plane keeps it
+        enrolling.
       security:
         - enrolmentToken: []
       requestBody:

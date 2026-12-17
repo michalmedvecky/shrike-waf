@@ -3,14 +3,17 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/creds"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
@@ -241,7 +244,7 @@ func TestEnrolTokenWithSeveralUses(t *testing.T) {
 func TestReenrolmentRevokesTheOldCredential(t *testing.T) {
 	f := newFixture(t)
 	first := f.post(src, f.token(1, time.Hour, ""), "application/json", body(secret(1), "web-01"))
-	tok := f.token(5, time.Hour, first.InstanceID) // the store does not check uses; the CLI does
+	tok := f.token(1, time.Hour, first.InstanceID) // single use: the schema allows nothing else
 	again := f.post("192.0.2.11", tok, "application/json", body(secret(2), "web-01"))
 	if again.status != 201 || again.InstanceID != first.InstanceID {
 		t.Fatalf("got %+v", again)
@@ -320,15 +323,212 @@ func TestAuthenticate(t *testing.T) {
 func TestLimiterIsBounded(t *testing.T) {
 	l := newLimiter()
 	for i := 0; i < maxSources+10; i++ {
-		l.fail(fmt.Sprintf("10.%d.%d.%d", i>>16, i>>8&255, i&255), t0)
+		l.take(fmt.Sprintf("10.%d.%d.%d", i>>16, i>>8&255, i&255), t0)
 	}
 	if len(l.buckets) > maxSources {
 		t.Fatalf("%d buckets", len(l.buckets))
 	}
 	// Later, every bucket has refilled and is dropped for new sources.
-	l.fail("192.0.2.1", t0.Add(time.Minute))
+	l.take("192.0.2.1", t0.Add(time.Minute))
 	if len(l.buckets) > 2 { // the new source and the overflow bucket
 		t.Fatalf("%d buckets after the sweep", len(l.buckets))
+	}
+}
+
+// fill gives the limiter maxSources-1 sources, each with one failure, so
+// that none is dropped by a sweep.
+func fill(l *limiter, at time.Time) {
+	for i := 0; i < maxSources-1; i++ {
+		l.take(fmt.Sprintf("10.%d.%d.%d", i>>16, i>>8&255, i&255), at)
+	}
+}
+
+func TestLimiterOverflow(t *testing.T) {
+	l := newLimiter()
+	fill(l, t0)
+	// New sources now share the overflow bucket: 10 failures, then 429.
+	for i := 0; i < failBurst; i++ {
+		if key, wait := l.take(fmt.Sprintf("192.0.2.%d", i), t0); key != overflow || wait != 0 {
+			t.Fatalf("new source %d: %q %v", i, key, wait)
+		}
+	}
+	if _, wait := l.take("198.51.100.1", t0); wait != failRefill {
+		t.Fatalf("an empty overflow bucket: wait %v", wait)
+	}
+	if l.buckets[overflow].tokens != 0 {
+		t.Fatalf("overflow bucket at %v", l.buckets[overflow].tokens)
+	}
+	// A source with its own bucket is not affected.
+	if _, wait := l.take("10.0.0.1", t0); wait != 0 {
+		t.Fatalf("a known source waits %v", wait)
+	}
+	// The full map is swept at most once per refill period.
+	swept := l.lastSweep
+	l.take("198.51.100.2", t0.Add(time.Second))
+	if l.lastSweep != swept {
+		t.Error("the map was swept again within the refill period")
+	}
+}
+
+func TestLimiterNeverGoesNegative(t *testing.T) {
+	for _, source := range []string{src, "overflow source"} {
+		l := newLimiter()
+		if source != src {
+			fill(l, t0)
+		}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		passed := 0
+		for i := 0; i < 100; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if _, wait := l.take(source, t0); wait == 0 {
+					mu.Lock()
+					passed++
+					mu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		key, _ := l.take(source, t0)
+		if key == "" {
+			key = source
+			if source != src {
+				key = overflow
+			}
+		}
+		if passed != failBurst || l.buckets[key].tokens != 0 {
+			t.Fatalf("%s: %d requests passed, bucket at %v", source, passed, l.buckets[key].tokens)
+		}
+		// One refill period later the source may try once again, not
+		// after paying off a debt.
+		if _, wait := l.take(source, t0.Add(failRefill)); wait != 0 {
+			t.Fatalf("%s: still waits %v after one refill period", source, wait)
+		}
+	}
+}
+
+func TestLimiterRefund(t *testing.T) {
+	l := newLimiter()
+	for i := 0; i < 3*failBurst; i++ {
+		key, wait := l.take(src, t0)
+		if wait != 0 {
+			t.Fatalf("request %d waits %v although every one was refunded", i, wait)
+		}
+		l.refund(key, t0)
+	}
+	if b := l.buckets[src]; b.tokens != failBurst {
+		t.Fatalf("bucket at %v", b.tokens)
+	}
+}
+
+// failingStore fails every enrolment as a broken database would.
+type failingStore struct{ Store }
+
+func (failingStore) Enrol(context.Context, store.Enrolment) (store.Enrolled, error) {
+	return store.Enrolled{}, errors.New("disk I/O error")
+}
+
+func TestStoreFailureDoesNotCountAgainstTheSource(t *testing.T) {
+	f := newFixture(t)
+	f.srv.store = failingStore{f.st}
+	for i := 0; i < 3*failBurst; i++ {
+		if a := f.post(src, creds.NewToken(), "application/json", body(secret(1), "web-01")); a.status != 500 {
+			t.Fatalf("request %d: %d", i, a.status)
+		}
+	}
+}
+
+func TestConcurrentEnrolmentOnASingleUseToken(t *testing.T) {
+	f := newFixture(t)
+	tok := f.token(1, time.Hour, "")
+	var wg sync.WaitGroup
+	statuses := make([]int, 20)
+	for i := range statuses {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r := httptest.NewRequest(http.MethodPost, "/v1/enrol", strings.NewReader(body(secret(i), fmt.Sprintf("web-%02d", i))))
+			r.RemoteAddr = fmt.Sprintf("192.0.2.%d:40000", i)
+			r.Header.Set("Content-Type", "application/json")
+			r.Header.Set("Authorization", "Bearer "+tok)
+			w := httptest.NewRecorder()
+			f.srv.Handler().ServeHTTP(w, r)
+			statuses[i] = w.Code
+		}()
+	}
+	wg.Wait()
+	created := 0
+	for _, s := range statuses {
+		switch s {
+		case 201:
+			created++
+		case 401:
+		default:
+			t.Errorf("status %d", s)
+		}
+	}
+	if created != 1 {
+		t.Fatalf("%d enrolments with a single-use token: %v", created, statuses)
+	}
+}
+
+func TestReenrolmentRestoresARevokedInstance(t *testing.T) {
+	f := newFixture(t)
+	first := f.post(src, f.token(1, time.Hour, ""), "application/json", body(secret(1), "web-01"))
+	if err := f.st.RevokeInstance(context.Background(), first.InstanceID, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	tok := f.token(1, time.Hour, first.InstanceID) // created after the revoke
+	again := f.post(src, tok, "application/json", body(secret(2), "web-01"))
+	if again.status != 201 || again.InstanceID != first.InstanceID || !f.authenticates(first.InstanceID, secret(2)) {
+		t.Fatalf("got %+v", again)
+	}
+	if instances, _ := f.st.Instances(context.Background()); instances[0].RevokedAt != nil {
+		t.Error("the instance is still revoked")
+	}
+	// The daemon lost the answer and repeats the call: same instance, no
+	// new use.
+	f.clock = f.clock.Add(2 * time.Hour)
+	repeat := f.post(src, tok, "application/json", body(secret(2), "web-01"))
+	if repeat.status != 201 || repeat.InstanceID != first.InstanceID || !f.authenticates(first.InstanceID, secret(2)) {
+		t.Fatalf("repeat after re-enrolment: %+v", repeat)
+	}
+	for _, tk := range mustTokens(f) {
+		if tk.Uses != 1 {
+			t.Errorf("token %s: %d uses", tk.ID, tk.Uses)
+		}
+	}
+}
+
+func TestRevokeStopsAnEarlierReenrolmentToken(t *testing.T) {
+	f := newFixture(t)
+	first := f.post(src, f.token(1, time.Hour, ""), "application/json", body(secret(1), "web-01"))
+	tok := f.token(1, time.Hour, first.InstanceID) // created before the revoke
+	if err := f.st.RevokeInstance(context.Background(), first.InstanceID, f.clock); err != nil {
+		t.Fatal(err)
+	}
+	if a := f.post(src, tok, "application/json", body(secret(2), "web-01")); a.status != 401 || a.Reason != "invalid" {
+		t.Fatalf("got %+v", a)
+	}
+	if f.authenticates(first.InstanceID, secret(2)) {
+		t.Error("the revoked instance was restored")
+	}
+}
+
+func TestDetailClipsPeerText(t *testing.T) {
+	f := newFixture(t)
+	long := strings.Repeat("A", 10000)
+	for _, b := range []string{body(secret(1), long),
+		`{"` + long + `":1,"secret":"` + secret(1) + `","name":"a","labels":{},"version":"1","commit":"c"}`} {
+		a := f.post(src, f.token(1, time.Hour, ""), "application/json", b)
+		if a.status != 400 || len(a.Detail) > 200 {
+			t.Errorf("%d, detail of %d bytes", a.status, len(a.Detail))
+		}
+	}
+	if got := clip(strings.Repeat("é", 40)); len(got) > maxPeerText+3 || !utf8.ValidString(got) {
+		t.Errorf("clip: %q", got)
 	}
 }
 

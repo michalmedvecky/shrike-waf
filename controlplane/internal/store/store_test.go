@@ -4,8 +4,11 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -43,10 +46,12 @@ func TestOpenMigratesOnceAndKeepsData(t *testing.T) {
 	if _, err := s.CreateToken(context.Background(), NewToken{Hash: []byte("h"), UsesAllowed: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	s.Close()
-	if fi, err := os.Stat(path); err != nil || fi.Mode().Perm() != 0o600 {
-		t.Fatalf("database file mode: %v %v", fi.Mode(), err)
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Fatalf("%s mode: %v %v", p, fi.Mode(), err)
+		}
 	}
+	s.Close()
 	s, err = Open(path) // nothing to apply; the data stays
 	if err != nil {
 		t.Fatal(err)
@@ -133,5 +138,180 @@ func TestNewID(t *testing.T) {
 	// The first ten characters are the time: 1734426930123 ms.
 	if a[:10] != "01JF9YDAYB" {
 		t.Errorf("time part %s", a[:10])
+	}
+}
+
+func TestOpenRefusesAFileOthersCanRead(t *testing.T) {
+	path := t.TempDir() + "/cp.db"
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	for _, mode := range []os.FileMode{0o640, 0o604, 0o620} {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := Open(path); err == nil || !strings.Contains(err.Error(), "chmod 0600 "+path) {
+			t.Errorf("mode %04o: %v", mode, err)
+		}
+	}
+}
+
+func TestOpenPathWithURICharacters(t *testing.T) {
+	dir := t.TempDir() + "/a?b#c%41 d"
+	s, err := Open(dir + "/cp.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := os.Stat(dir + "/cp.db"); err != nil {
+		t.Fatalf("the database is not at the path given: %v", err)
+	}
+}
+
+func TestConcurrentOpenOfANewDatabase(t *testing.T) {
+	for round := 0; round < 5; round++ {
+		path := t.TempDir() + "/cp.db"
+		var wg sync.WaitGroup
+		errs := make([]error, 4)
+		for i := range errs {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				s, err := Open(path)
+				if err == nil {
+					s.Close()
+				}
+				errs[i] = err
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+		}
+	}
+}
+
+// enrolment is a valid enrolment with token hash tok and secret hash sec.
+func enrolment(tok, sec, name string, now time.Time) Enrolment {
+	return Enrolment{TokenHash: []byte(tok), SecretHash: []byte(sec), Name: name, Labels: map[string]string{},
+		Source: "192.0.2.1", Now: now}
+}
+
+func TestConcurrentEnrolmentThroughTwoHandles(t *testing.T) {
+	path := t.TempDir() + "/cp.db"
+	a, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := Open(path) // like the CLI next to the server
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	ctx, now := context.Background(), time.Now()
+	if _, err := a.CreateToken(ctx, NewToken{Hash: []byte("t"), UsesAllowed: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	errs := make([]error, 40)
+	for i := range errs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			s := a
+			if i%2 == 1 {
+				s = b
+			}
+			_, errs[i] = s.Enrol(ctx, enrolment("t", fmt.Sprint("s", i), fmt.Sprint("web-", i), now))
+		}()
+	}
+	wg.Wait()
+	ok := 0
+	for _, err := range errs {
+		var rej *Rejected
+		switch {
+		case err == nil:
+			ok++
+		case !errors.As(err, &rej):
+			t.Errorf("not a rejection: %v", err)
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("%d enrolments with a single-use token", ok)
+	}
+}
+
+func TestReenrolmentTokensAreSingleUse(t *testing.T) {
+	s, err := Open(t.TempDir() + "/cp.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, now := context.Background(), time.Now()
+	if _, err := s.CreateToken(ctx, NewToken{Hash: []byte("t"), UsesAllowed: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	in, err := s.Enrol(ctx, enrolment("t", "s", "web-01", now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = s.CreateToken(ctx, NewToken{Hash: []byte("r"), InstanceID: in.InstanceID, UsesAllowed: 2, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
+	if err == nil || !strings.Contains(err.Error(), "CHECK constraint failed") {
+		t.Fatalf("a 2-use re-enrolment token: %v", err)
+	}
+}
+
+func TestRevokeInstanceRevokesItsUnusedTokens(t *testing.T) {
+	s, err := Open(t.TempDir() + "/cp.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, now := context.Background(), time.Now()
+	create := func(hash, instance string) {
+		t.Helper()
+		if _, err := s.CreateToken(ctx, NewToken{Hash: []byte(hash), InstanceID: instance, UsesAllowed: 1,
+			CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create("t1", "")
+	create("t2", "")
+	x, _ := s.Enrol(ctx, enrolment("t1", "s1", "web-01", now))
+	y, _ := s.Enrol(ctx, enrolment("t2", "s2", "web-02", now))
+	create("x-used", x.InstanceID)
+	if _, err := s.Enrol(ctx, enrolment("x-used", "s3", "web-01", now)); err != nil {
+		t.Fatal(err)
+	}
+	create("x-unused", x.InstanceID)
+	create("y-unused", y.InstanceID)
+	create("new", "")
+	if err := s.RevokeInstance(ctx, x.InstanceID, now); err != nil {
+		t.Fatal(err)
+	}
+	tokens, err := s.Tokens(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revoked := map[bool]int{}
+	for _, tk := range tokens {
+		r := tk.RevokedAt != nil
+		revoked[r]++
+		if r != (tk.InstanceID == x.InstanceID && tk.Uses == 0) {
+			t.Errorf("token for %q with %d uses: revoked %v", tk.InstanceID, tk.Uses, r)
+		}
+	}
+	if revoked[true] != 1 {
+		t.Fatalf("%d tokens revoked, want 1", revoked[true])
+	}
+	// The repeat of the used token's enrolment is refused too, since the
+	// instance is revoked.
+	if _, err := s.Enrol(ctx, enrolment("x-unused", "s4", "web-01", now)); err == nil {
+		t.Fatal("an unused re-enrolment token restored a revoked instance")
 	}
 }

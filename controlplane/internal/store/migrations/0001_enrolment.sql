@@ -19,10 +19,11 @@ CREATE TABLE enrolment_tokens (
     token_sha256 BLOB NOT NULL UNIQUE,
     instance_id  TEXT REFERENCES instances (id), -- set: re-enrols that instance
     uses_allowed INTEGER NOT NULL CHECK (uses_allowed >= 1),
-    name_hint    TEXT NOT NULL,
     created_at   INTEGER NOT NULL,
     expires_at   INTEGER NOT NULL,
-    revoked_at   INTEGER
+    revoked_at   INTEGER,
+    -- C10 enrolment rule 1: a token for an existing instance is single use.
+    CHECK (instance_id IS NULL OR uses_allowed = 1)
 ) STRICT;
 
 CREATE TABLE token_uses (

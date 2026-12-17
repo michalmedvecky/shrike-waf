@@ -28,7 +28,7 @@ configuration delivery, event upload and the gateway come in later changes.
 
 ```sh
 shrike-cp serve [--config /etc/shrike-cp/shrike-cp.yaml]
-shrike-cp token create [--uses 1] [--expires 24h] [--name-hint web] [--instance ID] [--output json]
+shrike-cp token create [--uses 1] [--expires 24h] [--instance ID] [--output json]
 shrike-cp token list [--output json]
 shrike-cp token revoke ID
 shrike-cp instance list [--output json]
@@ -37,7 +37,12 @@ shrike-cp instance revoke ID
 
 `token create` prints the token once, with the enrolment snippet to run on
 the instance; only its SHA-256 is stored. `--instance` makes a single-use
-token that re-enrols an existing instance and revokes its old credential.
+token that re-enrols an existing instance and revokes its old credential;
+`instance revoke` also revokes the instance's unused re-enrolment tokens.
+
+The `--output json` shapes of `token` and `instance` are the CLI's own for
+now. They will change to the fleet API's shapes when that API lands in the
+admin API contract (C3); do not treat them as stable.
 
 **Administration needs a shell on the control plane host.** The `token`
 and `instance` commands work directly on the local database; there is no
@@ -47,6 +52,10 @@ answered only someone who can already read the database can issue tokens
 or revoke instances.
 
 TLS is required: `serve` has no plain-HTTP mode and accepts TLS 1.3 only.
+`serve` and `token create` refuse to run without a certificate at
+`tls.cert_file`, saying where to put it; `external_url` defaults to the
+certificate's first DNS name. A renewed certificate is picked up without
+a restart.
 The configuration keys, their defaults and how to run it locally are in
 [dev-docs/control-plane.md](../dev-docs/control-plane.md).
 

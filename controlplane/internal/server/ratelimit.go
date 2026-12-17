@@ -20,15 +20,18 @@ const (
 const overflow = "overflow"
 
 type bucket struct {
-	tokens float64
+	tokens float64 // never below 0
 	at     time.Time
 }
 
 // limiter counts failures per source; a source without a bucket has a
-// full one.
+// full one. Each request reserves a token before it runs (take) and gets
+// it back if it did not fail (refund), so concurrent requests can never
+// take more than the bucket holds.
 type limiter struct {
-	mu      sync.Mutex
-	buckets map[string]*bucket
+	mu        sync.Mutex
+	buckets   map[string]*bucket
+	lastSweep time.Time
 }
 
 func newLimiter() *limiter { return &limiter{buckets: map[string]*bucket{}} }
@@ -43,30 +46,18 @@ func refill(b *bucket, now time.Time) {
 	}
 }
 
-// wait is how long source must wait for one token; 0 when it has one.
-func (l *limiter) wait(source string, now time.Time) time.Duration {
+// take reserves one token for a request from source. It returns the
+// bucket's key, to refund, or how long to wait when the bucket is empty.
+func (l *limiter) take(source string, now time.Time) (string, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	b, ok := l.buckets[source]
+	key := source
+	b, ok := l.buckets[key]
 	if !ok {
-		if b, ok = l.buckets[overflow]; !ok || len(l.buckets) < maxSources-1 {
-			return 0
-		}
-	}
-	refill(b, now)
-	if b.tokens >= 1 {
-		return 0
-	}
-	return time.Duration((1 - b.tokens) * float64(failRefill))
-}
-
-// fail takes one token from source's bucket.
-func (l *limiter) fail(source string, now time.Time) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	b, ok := l.buckets[source]
-	if !ok {
-		if len(l.buckets) >= maxSources {
+		// Drop full buckets when the map is full, at most once per refill
+		// period: a scan finds nothing new sooner, and it holds the lock.
+		if len(l.buckets) >= maxSources-1 && now.Sub(l.lastSweep) >= failRefill {
+			l.lastSweep = now
 			for k, v := range l.buckets {
 				if refill(v, now); v.tokens >= failBurst {
 					delete(l.buckets, k)
@@ -74,15 +65,30 @@ func (l *limiter) fail(source string, now time.Time) {
 			}
 		}
 		if len(l.buckets) >= maxSources-1 { // one place kept for overflow
-			source = overflow
+			key = overflow
 		}
-		if b, ok = l.buckets[source]; !ok {
+		if b, ok = l.buckets[key]; !ok {
 			b = &bucket{tokens: failBurst, at: now}
-			l.buckets[source] = b
+			l.buckets[key] = b
 		}
 	}
 	refill(b, now)
+	if b.tokens < 1 {
+		return "", time.Duration((1 - b.tokens) * float64(failRefill))
+	}
 	b.tokens--
+	return key, 0
+}
+
+// refund returns the token take reserved under key, for a request that
+// did not fail.
+func (l *limiter) refund(key string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if b, ok := l.buckets[key]; ok {
+		refill(b, now)
+		b.tokens = min(b.tokens+1, failBurst)
+	}
 }
 
 // sourceAddr is the TCP peer's address; IPv6 addresses count per /64, the
