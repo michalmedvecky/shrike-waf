@@ -1,0 +1,193 @@
+name: Packages
+
+# The Debian and Ubuntu package pairs (dev-docs/packaging.md, "CI and
+# releases"): built and install-tested for each release and architecture,
+# and, for a tag vX.Y.Z, signed and put in a draft GitHub release.
+on:
+  pull_request:
+    # Keep in step with push.paths below.
+    paths:
+      - packaging/**
+      - scripts/package-deb*
+      - scripts/test-deb*
+      - scripts/fetch-onnxruntime
+      - scripts/fetch-model
+      - connectors/nginx/**
+      - crates/**
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/packages.yml
+  push:
+    branches: [main]
+    # Paths do not apply to tags: every tag v* runs.
+    tags: ["v*"]
+    paths:
+      - packaging/**
+      - scripts/package-deb*
+      - scripts/test-deb*
+      - scripts/fetch-onnxruntime
+      - scripts/fetch-model
+      - connectors/nginx/**
+      - crates/**
+      - Cargo.lock
+      - rust-toolchain.toml
+      - .github/workflows/packages.yml
+  schedule:
+    - cron: "41 2 * * *" # nightly: new base images and distribution updates
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  packages:
+    name: ${{ matrix.release }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [bookworm, trixie, noble]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      RELEASE: ${{ matrix.release }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Cargo's downloads and build, the nginx tarball and configured tree,
+      # in target/docker/ (scripts/package-deb-docker). Written by main only
+      # and never read by a tag: a release builds from nothing cached.
+      - name: restore the build cache
+        if: github.ref_type != 'tag'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/docker
+          key: packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: packages-${{ matrix.release }}-${{ matrix.arch }}-
+      - name: version
+        run: |
+          version="$(scripts/package-deb --print-version)"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME gives version $version; a release tag is vX.Y.Z with X.Y.Z the workspace version"
+            exit 1
+          fi
+          # The capture build of the same commit sorts below the release
+          # build (a ~~ before a ~), so the upgrade test upgrades.
+          capture="${version%%~git*}~~git$(git rev-parse --short=10 HEAD)"
+          echo "release $version, capture $capture"
+          echo "VERSION=$version" >>"$GITHUB_ENV"
+          echo "CAPTURE_VERSION=$capture" >>"$GITHUB_ENV"
+      # A tag ships the released model of packaging/model.lock (fails while
+      # it names none); anything else the test fixture.
+      - name: model bundle
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            model="$(scripts/fetch-model "$RUNNER_TEMP/model")"
+          else
+            model=testdata/model-bundle/valid/tiny.swm
+          fi
+          echo "MODEL=$model" >>"$GITHUB_ENV"
+      - name: build the release pair
+        run: scripts/package-deb-docker "$RELEASE" --model "$MODEL" --version "$VERSION" --out "target/deb/$RELEASE/release"
+      - name: build the capture pair
+        run: scripts/package-deb-docker "$RELEASE" --capture --version "$CAPTURE_VERSION" --out "target/deb/$RELEASE/capture"
+      - name: save the build cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/docker
+          key: packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debs-${{ matrix.release }}-${{ matrix.arch }}
+          path: target/deb/${{ matrix.release }}/
+          if-no-files-found: error
+          retention-days: 7
+      # scripts/test-deb in a systemd container of the release; the runners
+      # are cgroup v2 hosts (--cgroupns=private).
+      - name: test the release pair
+        run: |
+          d="target/deb/$RELEASE"
+          scripts/test-deb-docker "$RELEASE" "$d"/release/shrike_*.deb "$d"/release/shrike-nginx-*.deb
+      - name: test the capture pair
+        run: |
+          d="target/deb/$RELEASE"
+          scripts/test-deb-docker "$RELEASE" "$d"/capture/shrike_*.deb "$d"/capture/shrike-nginx-*.deb
+      - name: test the upgrade from the capture pair to the release pair
+        run: |
+          d="target/deb/$RELEASE"
+          scripts/test-deb-docker "$RELEASE" "$d"/capture/shrike_*.deb "$d"/capture/shrike-nginx-*.deb \
+            "$d"/release/shrike_*.deb "$d"/release/shrike-nginx-*.deb
+
+  # Spec 13.2 and decision 0014: SHA256SUMS over the release packages and
+  # the model, signed keylessly with Sigstore (the workflow's GitHub OIDC
+  # identity; no key exists to keep), build provenance attestations, and a
+  # draft release: publishing it stays a person's step.
+  release:
+    name: draft release
+    if: github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write # the draft release
+      id-token: write # the OIDC token for Sigstore and the attestations
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: debs-*
+          path: ${{ runner.temp }}/debs
+      - name: collect the release packages and the model
+        run: |
+          mkdir dist
+          # The release pairs only: capture builds are never published.
+          cp "$RUNNER_TEMP"/debs/debs-*/release/*.deb dist/
+          n="$(find dist -name '*.deb' | wc -l)"
+          if [ "$n" -ne 12 ]; then
+            echo "::error::expected 12 packages (3 releases, 2 architectures, 2 packages), found $n"
+            ls -l dist
+            exit 1
+          fi
+          scripts/fetch-model dist >/dev/null
+          ls -l dist
+      - name: SHA256SUMS
+        working-directory: dist
+        run: sha256sum -- *.deb *.swm >SHA256SUMS && cat SHA256SUMS
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: sign SHA256SUMS (keyless) and check the signature as docs/install.md does
+        working-directory: dist
+        run: |
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS >/dev/null
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/packages.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.deb
+            dist/*.swm
+      - name: draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+            --title "Shrike ${GITHUB_REF_NAME#v}" \
+            --notes "Draft made by the packages workflow (run $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID). Install and verify: docs/install.md." \
+            dist/*
