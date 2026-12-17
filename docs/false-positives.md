@@ -27,6 +27,9 @@ curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?path=/contact&min_scor
   | jq -c '.items[] | {id, time, findings: [.decisions[].decision.findings[]? | {field, class, score}]}'
 ```
 
+Or shorter, one line per event with the flagged field:
+`sudo shrikectl events list --path /contact --min-score 0.5 --limit 5`.
+
 ```text
 {"id":"01MA20VJ2RSYNZM2Q3FJ84Z7EP","time":"2026-12-17T12:50:25.496Z","findings":[{"field":{"kind":"form","name":"name"},"class":"sqli","score":0.9894968150183558}]}
 ```
@@ -50,6 +53,14 @@ If it looks right, send the same call without `?dry_run=true`:
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/$ID/label" \
   --json '{"label": "legit", "create_exception": true}'
+```
+
+Or with `shrikectl`, which creates the exceptions by default and prints
+them with the undo command:
+
+```sh
+sudo shrikectl events label $ID legit --dry-run
+sudo shrikectl events label $ID legit
 ```
 
 Expected (formatted here):
@@ -111,6 +122,10 @@ curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/summary?group_by=reaso
 200
 {"group_by":"reason","groups":[],"other_count":0,"since":"2026-12-17T12:50:28.000Z","total":0,"until":"2026-12-17T12:50:29.932Z"}
 ```
+
+With `shrikectl`, the last call is
+`sudo shrikectl events summary --group-by reason --path /contact --since $T`;
+it prints `no events` and `total 0 events from ...`.
 
 `"total":0`: nothing was flagged. On the internal capture package the
 request is stored anyway, so the answer is

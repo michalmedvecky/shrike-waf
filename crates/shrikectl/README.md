@@ -34,7 +34,8 @@ sudo shrikectl events label 01JDZ3K7Q4R8S6T2V9W5X1Y0AB legit   # adds exceptions
   only records the label); the output lists them and the undo (`label
   <id> none`). `--dry-run` previews; `--yes` is accepted and does nothing
   (a label asks no question, design section 6).
-- Human views escape control characters in request data. Table times are
+- Human views escape control characters and bidi and zero-width format
+  characters in request data. Table times are
   `HH:MM:SSZ` in UTC (design section 4 asks for local time; that needs a
   time zone library, left for later). Lines are cut to `COLUMNS` when the
   shell exports it, and left whole otherwise.

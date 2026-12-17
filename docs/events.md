@@ -54,6 +54,14 @@ Newest first:
 curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?since=1h&limit=20"
 ```
 
+Or shorter, as a table, with `shrikectl` (it finds the address and token
+itself; its filters are the ones below, written `--min-score` for
+`min_score`):
+
+```sh
+sudo shrikectl events list --since 1h --limit 20
+```
+
 Filters, all optional and combined:
 
 | Filter | Example | Meaning |
@@ -88,6 +96,8 @@ reason `ml.benign`; add `&min_score=0.5` to the URL to hide them.
 curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/summary?group_by=reason&since=24h"
 ```
 
+Or: `sudo shrikectl events summary --group-by reason --since 24h`.
+
 ```json
 {"group_by":"reason","groups":[{"count":3,"key":"ml.sqli"},{"count":1,"key":"ml.xss"}],"other_count":0,"since":"2026-12-16T12:50:30.296Z","total":4,"until":"2026-12-17T12:50:30.296Z"}
 ```
@@ -104,6 +114,9 @@ which is usually a false positive.
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" $API/v1/events/01MA20V3XDSYNG8TG7FR3J5ZJH
 ```
+
+Or: `sudo shrikectl events show 01MA20V3XDSYNG8TG7FR3J5ZJH`, which also
+decodes the body.
 
 The list leaves out headers and body; this call has them. An SQL injection
 in a query parameter, shortened:
