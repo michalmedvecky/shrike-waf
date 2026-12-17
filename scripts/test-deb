@@ -121,7 +121,7 @@ check_release() {
 # Sends an SQL injection with a fresh marker path through nginx to the
 # upstream: it must pass (detect mode). Waits until the event store has
 # committed one more event, then finds it through GET /v1/events. After a
-# daemon restart the module reconnects with a backoff of up to 5 s and lets
+# daemon restart the module reconnects with a backoff of up to 1 s and lets
 # requests pass uninspected meanwhile, so this tries for 15 s.
 request_recorded() {
     i=0
@@ -139,6 +139,7 @@ request_recorded() {
     echo "$events" | grep -q "\"target\":\"$marker?" || fail "GET /v1/events does not list $marker"
     if [ "$release" = yes ]; then
         echo "$events" | grep -q '"class":"sqli"' || fail "the event of $marker has no sqli finding: $events"
+        echo "findings: $(printf '%s' "$events" | grep -o '"findings":\[[^]]*\]' | head -n 1)"
     fi
     echo "event recorded for $marker"
 }
@@ -192,14 +193,17 @@ check_installed
 request_recorded
 
 step "reload checks the files first, as the shrike user in the sandbox"
-res=/etc/shrike/resources/capture.yaml
-cp -p "$res" "$res.test-backup"
-sed -i 's/^policy: capture$/policy: nowhere/' "$res"
+# A file of its own, so that this works in both builds (the release build
+# ships no resource file).
+res=/etc/shrike/resources/test-reload.yaml
+printf 'kind: Site\nname: test-reload\npolicy: nowhere\n' >"$res"
+chown root:shrike "$res"
+chmod 0640 "$res"
 ! systemctl reload shriked 2>/dev/null || fail "systemctl reload succeeded with an invalid file"
 journalctl -u shriked --since "1 min ago" | grep -q 'Policy "nowhere" does not exist' ||
     fail "the journal does not show the check's error"
 systemctl is-active --quiet shriked || fail "shriked stopped after a refused reload"
-mv "$res.test-backup" "$res"
+rm -f "$res"
 systemctl reload shriked || fail "systemctl reload failed with valid files"
 check_installed
 

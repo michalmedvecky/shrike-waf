@@ -83,9 +83,13 @@ done
 docker exec "$c" mkdir /root/t
 docker cp scripts/test-deb "$c:/root/t/test-deb"
 set --
-# Split on spaces: checked above.
+n=0
+# Split on spaces: checked above. Each package goes to a directory of its
+# own: a capture and a release package of one commit have the same file name.
 for f in $debs; do
-    docker cp "$f" "$c:/root/t/"
-    set -- "$@" "$(basename "$f")"
+    n=$((n + 1))
+    docker exec "$c" mkdir "/root/t/$n"
+    docker cp "$f" "$c:/root/t/$n/"
+    set -- "$@" "$n/$(basename "$f")"
 done
 docker exec -w /root/t "$c" sh test-deb "$@"
