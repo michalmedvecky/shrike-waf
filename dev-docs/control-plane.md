@@ -362,7 +362,7 @@ raw test clients). That is the goroutines (the HTTP connection's, the
 watch timer's), the library's buffers and the session. Run it with:
 
 ```sh
-go test -run - -bench LinkIdleMemory -benchtime 2000x ./internal/server
+go test -run '^$' -bench LinkIdleMemory -benchtime 2000x ./internal/server
 ```
 
 **The cap.** `DefaultMaxLinks` 4096 bounds idle memory to about
