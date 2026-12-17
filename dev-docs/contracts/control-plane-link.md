@@ -1,703 +1,480 @@
 # C10 (draft): daemon to control plane link
 
-Status: **draft** for M5 (plan item C10, issue #33). Owner: team 3.
-Consumers: team 1 (implements the daemon side in `shriked`), team 4 (docs,
-dashboard, provider through the gateway), team 5 (deployment tests). It
-needs approval from those leads before it counts as a contract.
+Status: **draft** for M5 (C10, issue #33), revision 2 after review round
+1 (PR #163). Owner: team 3. Consumers: team 1 (daemon side), team 4 (docs,
+dashboard, provider), team 5 (packaging, deployment tests); a contract once
+their leads approve it.
 
-Spec 15.5 is the source. This page fixes how a `shriked` instance enrols
-with `shrike-cp`, the transport and messages of the link, how configuration,
-events and tunnelled API calls travel over it, the `control_plane` block of
-`shriked.yaml`, and the planned changes to C3, C4 and C8 that come with it.
-Resource shapes are C3 ([`admin-api/openapi.yaml`](admin-api/openapi.yaml)),
-event records are C7 ([events.md](events.md)), configuration keys follow C4
-([daemon-config.md](daemon-config.md)), metric names follow C8
-([metrics.md](metrics.md)).
-
-Points marked **(fixed)** were set by the team 3 lead; each carries its
-reason. Everything else is this draft's proposal.
+Spec 15.5 is the source. This page holds the rules. **Shapes** (HTTPS
+requests and responses, problem types, one schema per WebSocket message)
+are in [`control-plane-link/openapi.yaml`](control-plane-link/openapi.yaml),
+which is normative for shapes; the two must not disagree. Resources and
+events are C3, event records C7, keys C4, metrics C8, packaging C9. Reasons
+for the transport, the credential, one-way labels and the control plane's
+cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md).
 
 ## Principles
 
-1. **Never in the request path (fixed).** The link runs in its own task. No
-   link state, message or failure can change or delay a verdict. An
-   instance that cannot reach the control plane keeps serving its last
-   configuration indefinitely. Reason: spec 15.5 and principle 4; the
-   control plane is a management tool, not a dependency of traffic.
-2. **Outbound only (fixed).** The daemon opens every connection; the
-   control plane never connects to an instance. Reason: no inbound port on
-   the WAF host, and it works behind NAT and firewalls (spec 15.5).
-3. **One credential per instance.** Everything the daemon sends after
-   enrolment is authenticated with it. Revoking it cuts the instance off
-   and nothing else.
-4. **Request data goes only to the configured control plane** (spec 12.2
-   rule 2): to the origin in `control_plane.url`, over TLS that the daemon
-   verified. The daemon follows no HTTP redirect on any link request, so a
-   redirect cannot send the credential or events elsewhere.
-5. **Bounded.** Every buffer, queue, message, batch and concurrent call of
-   the link has a fixed limit (spec 6.1). The limits are in "Fixed limits".
+1. **Never in the request path.** The link runs on its own thread with its
+   own current-thread runtime, like the observer (`dev-docs/daemon.md`).
+   CPU-heavy steps (TLS, gzip, hashing, parsing, store reads) run there or
+   on a bounded blocking pool, never on the request runtime. No link state
+   or failure changes or delays a verdict; an unreachable control plane
+   leaves the last configuration serving. Acceptance: the P3 latency gates
+   (spec 11.4) hold while the link drains a large event backlog at the
+   byte rate and fetches and hashes a maximum-size artifact.
+   Failure tests (spec 11.2 style), each with traffic still served: control
+   plane down; black-holed (SYN drop); slow-drip bulk responses;
+   maximum-size frames back to back; proxy refusing; certificate failure;
+   disk full during an artifact fetch.
+2. **Outbound only**: the control plane never connects to an instance.
+3. **One credential per instance**; revoking it cuts off that instance only.
+4. **Data goes only to the configured control plane** (spec 12.2 rule 2)
+   over TLS the daemon verified. No redirect is followed: a 3xx is an error.
+5. **Bounded.** Every queue, message, batch and concurrent call has a limit,
+   and the link has one memory bound ("Limits").
+6. **Delivered configuration cannot run code.** Nothing deliverable may make
+   the daemon execute code, open a connection or read a file outside its
+   artifact stores (spec 12.1); engines enforce this for their config (for
+   ModSecurity from M3: no `Include`, `exec`, `SecRemoteRules`,
+   `@pmFromFile` outside the store). A compromised control plane can change
+   WAF policy everywhere; it cannot get a shell.
 
 ## Transport
 
-**(fixed)** One WebSocket (RFC 6455) over HTTPS to
-`wss://<control plane>/v1/link`, port 443 unless the URL names another.
-Control messages are JSON text frames. Bulk data (config set bundles,
-artifacts, event batches, large tunnel responses) goes over plain HTTPS
-requests to the same origin with the same credential, not through the
-socket. Reason: the socket stays small, so a heartbeat never waits behind a
-100 MiB model; bulk transfers are resumable (HTTP `Range`), bounded per
-request, and can be retried on their own.
-
-1. **TLS 1.3 only (fixed).** The control plane's certificate is verified
-   against the system CA store, or only against the CAs in
-   `control_plane.ca_file` when it is set (it replaces the system store, so
-   a private CA does not widen trust). There is no option to turn TLS or
-   verification off. Reason: the link carries configuration that decides
-   what traffic passes, and request data.
-2. **Proxies (fixed).** When the daemon's environment sets `HTTPS_PROXY`
-   (or `https_proxy`), the daemon reaches the control plane through that
-   HTTP proxy with `CONNECT host:port`; `NO_PROXY` is honoured. TLS runs
-   end to end through the tunnel, so the proxy sees neither the credential
-   nor the data. Proxy userinfo in the variable is sent as `Basic`
-   `Proxy-Authorization`. Only `http://` proxy URLs are accepted. Reason:
-   many WAF hosts reach the internet only through a proxy. See open point 3.
-3. **Authentication.** Every request, the WebSocket upgrade included,
-   carries `Authorization: Bearer <credential>`. Enrolment uses the
-   enrolment token instead.
-4. **Versioning.** The daemon offers the WebSocket subprotocols it speaks
-   in `Sec-WebSocket-Protocol`, highest first (version 1:
-   `shrike-link.1`). The control plane selects the highest it speaks. With
-   no common version it refuses the upgrade with `426` and a problem
-   `urn:shrike:problem:unsupported-link-version`; the daemon logs an error
-   and retries hourly (an upgrade is needed, not a retry storm).
-5. **Timeouts.** TCP, proxy, TLS and upgrade together: 10 s. `hello_ack`
-   within 10 s of `hello`. The daemon sends a WebSocket ping every 15 s; a
-   link that delivers no frame for 30 s is closed and reconnected. An
-   HTTPS bulk request that makes no progress for 60 s is aborted.
-
-### Why not gRPC
-
-A bidirectional gRPC stream would give typed messages and flow control,
-but:
-
-- **dependencies**: `tonic`, `prost` and a code generator in the daemon, and
-  protobuf tooling in every team, for about a dozen message types;
-- **proxies**: gRPC needs HTTP/2 end to end. Corporate proxies, TLS
-  inspecting middleboxes and many load balancers in front of a control
-  plane downgrade or break it; WebSocket over HTTP/1.1 passes nearly all of
-  them, and `CONNECT` covers the rest;
-- **debuggability**: JSON frames can be read in a proxy log, with `websocat`,
-  or in the control plane's debug log without a schema; the HTTPS bulk
-  endpoints work with `curl`.
-
-The JSON shapes reuse C3 schemas, so they are already specified and
-generated for Rust and Go.
+1. **One WebSocket** (RFC 6455) to `wss://<host>[:port]/v1/link` carries
+   JSON control messages. Bulk data (bundles, artifacts, event batches,
+   large tunnel bodies) goes over HTTPS to the same origin.
+2. **TLS 1.3 only**, verified against the system CA store or only against
+   `control_plane.ca_file` when set; the name checked is the host of
+   `control_plane.url` (an IP SAN for an IP literal). It cannot be turned
+   off.
+3. **Proxy.** With `control_plane.proxy` set, connections use `CONNECT`
+   through it, TLS end to end. No proxy authentication in v1; no
+   environment variable (`HTTPS_PROXY`, `NO_PROXY`) is read.
+4. **Authentication.** Every request, the upgrade included, carries
+   `Authorization: Bearer <instance id>.<secret>`; enrolment carries the
+   enrolment token.
+5. **WebSocket.** No extensions (no `permessage-deflate`). The message
+   limit applies to each frame and to the reassembled message before
+   buffering; over it, the link closes with `1009`.
+6. **Versions.** The daemon offers `Sec-WebSocket-Protocol` values highest
+   first (`shrike-link.1`); the control plane picks the highest it speaks
+   or answers `426` `unsupported-link-version` (daemon retries hourly). A
+   `503` on the upgrade is honoured with its `Retry-After`.
 
 ## Enrolment and the credential
 
-**(fixed)** The operator gives the daemon `control_plane.url` and a
-one-time enrolment token in a file (`control_plane.enrolment_token_file`),
-so no secret lives in `shriked.yaml`. The daemon exchanges it once for a
-per-instance credential stored under `state_dir`.
-
-### Credential: a bearer secret generated by the daemon
-
-The credential is `<instance id>.<secret>`: the instance id is a ULID the
-control plane assigns (canonical upper case), the secret is 256 random bits
-from the operating system, base64url without padding (43 characters). The
-control plane stores only `SHA-256(secret)` and compares in constant time.
-A plain hash is enough because the secret has full entropy.
-
-**The daemon generates the secret**, not the control plane. It is written
-to `state_dir` before it is sent, so a lost enrolment response can be
-retried (rule 4 below), and the plain secret never exists on the control
-plane's disk.
-
-**Why not mTLS with a client certificate issued by the control plane.**
-mTLS proves possession of a key that never leaves the host, which is
-stronger than a bearer secret. It was not chosen because:
-
-- the control plane would run a CA: issuing, renewing before expiry, and
-  revocation lists, which is more moving parts than a hashed secret
-  (principle 1);
-- control planes are commonly deployed behind a TLS-terminating load
-  balancer or Kubernetes ingress, where the client certificate is lost or
-  must be forwarded in a header the control plane then has to trust;
-- the bearer model is already the local API's model (spec 7.1), so team 1
-  and the docs have one mechanism to explain.
-
-The residual risk is a stolen secret from `state_dir`, which is mode 0700
-and owned by `shrike` (spec 12.1); rotation and revocation below limit its
-life. mTLS can be added later as a new capability without breaking
-version 1.
-
-### Rules
-
-1. **Files.** `state_dir/control-plane/credential.json` holds
-   `{url, instance_id, secret, enrolled_at}`, mode 0600, written to a
-   temporary file, `fsync`ed and renamed. The credential is bound to the
-   `url` it was issued by: if `control_plane.url` names another origin, the
-   stored credential is never sent there; the daemon enrols again with the
-   token (rule 6).
-2. **When the daemon enrols.** Only when it has no usable credential. It
-   then reads the token file (first line, trailing whitespace removed, at
-   most 512 bytes of printable ASCII). No credential and no token file: the
-   daemon logs an error naming the file, keeps serving, and tries again
-   hourly and at the next start.
-3. **The request.** `POST /v1/enrol` with
-   `Authorization: Bearer <enrolment token>` and the body
-   `{secret, name, labels, version, commit}` (`instance.name`,
-   `instance.labels`, daemon version). The answer is `201`
-   `{instance_id}`. The daemon then writes `credential.json` and opens the
-   link.
-4. **Idempotent retry.** The secret is generated and stored (as
-   `credential.pending.json`) before the request is sent. If the answer is
-   lost, the daemon repeats the request with the same token and secret; the
-   control plane answers `201` with the same instance id when the secret's
-   hash matches the one that used the token, and `401` otherwise.
-5. **The token (fixed, enforced by the control plane).** Single use,
-   expires (default 24 h, at most 7 days), and the control plane records
-   and shows which instance used it, when, and from which address. A token
-   may be created for an existing instance id, so that re-enrolment keeps
-   the instance's history; otherwise enrolment creates a new instance. An
-   invalid, expired or used token is `401` with a `detail` saying which;
-   the daemon logs the detail (at most 512 bytes) and retries hourly.
-6. **Re-enrolment.** Needed when the credential is lost, rejected, or the
-   URL changed. The operator writes a new token to the token file and
-   restarts the daemon (or waits for the hourly retry). The daemon cannot
-   delete the token file (it lives under `/etc`); the operator guide says to
-   remove it after enrolment.
-7. **Rotation.** Started by the control plane (its policy, for example
-   every 90 days, or an operator action):
-   1. the control plane sends `rotate_credential`;
-   2. the daemon generates a new secret, writes it to
-      `credential.next.json`, and answers `credential` with it;
-   3. the control plane stores the new hash beside the current one and
-      answers `credential_ack`;
-   4. the daemon renames `credential.next.json` over `credential.json` and
-      uses the new secret from then on;
-   5. the control plane accepts both secrets until the new one is first
-      used, then deletes the old hash. A pending hash never used is dropped
-      after 24 h or at the next rotation.
-
-   If the link breaks before step 4, the daemon deletes
-   `credential.next.json` and keeps the old secret, which is still valid.
-8. **Revocation.** Deleting or disabling the instance on the control plane
-   deletes its hash. An open link is closed with code `4001`; every later
-   request gets `401`.
-9. **A rejected credential (fixed).** On `401` or close code `4001` the
-   daemon stops retrying fast: it logs one error ("control plane
-   `<origin>` rejected this instance's credential; enrol it again"), sets
-   `shrike_control_plane_connected` to 0, keeps serving its configuration,
-   and tries again once an hour (a control plane restored from a backup may
-   accept it again). It does not delete the credential.
-10. **Cloned hosts.** A VM image or copy of `state_dir` copies the
-    credential. Two daemons with one credential supersede each other's link
-    (close code `4002`); the control plane shows the instance as flapping,
-    and the docs tell operators to re-enrol clones.
+1. **Token.** The control plane (UI or API) creates it and returns a
+   ready-to-paste snippet: write the token file, `systemctl reload
+   shriked`, `shrikectl status`. Format `shrk_enrol_` plus CSPRNG
+   base64url (the prefix lets secret scanners find it); the control plane
+   stores its hash only. Single use, expiring; the control plane records
+   which instance used it, when and from where. Failed enrolments are rate
+   limited per source address.
+2. **Token file** `control_plane.enrolment_token_file`: `shrike:shrike`
+   0600 (C9: nothing secret is readable by group `shrike`). The daemon
+   refuses one readable by group or others, with an error naming the
+   `chown` and `chmod` to run, and reads its first line, trailing
+   whitespace removed. A used token file may stay: it is spent.
+3. **Secret.** The daemon generates a random secret (shape: `openapi.yaml`
+   `EnrolRequest`). The control plane stores `SHA-256(secret)` only and
+   compares in constant time.
+4. **When the daemon enrols.** At start, at every reload (`SIGHUP`,
+   `POST /v1/reload`) and on the hourly retry it reads the token file, and
+   enrols when it has no credential for the configured origin or the file
+   holds another token than the one its credential came from
+   (`token_sha256`). A mistyped token, a clone and a rejected credential
+   are all fixed the same way: write a new token, `systemctl reload
+   shriked`. No credential and no token file: an error naming the file,
+   state `enrol_failed`, hourly retry. Traffic is served throughout.
+5. **The request.** The daemon first writes `credential.json` with
+   `instance_id: null`, the secret and `token_sha256`, then calls
+   `POST /v1/enrol` and rewrites the file with the returned id. A lost
+   answer (or a pending file at start) is retried with the same token and
+   secret and gets the same id; a new token gets a new secret.
+6. **Answers.** `400` (malformed), `401` `enrolment-rejected` with
+   `reason`, `429` with `Retry-After`: the daemon logs the detail, sets
+   `enrol_failed` and `last_error`, and retries hourly.
+7. **Re-enrolment** with a token created for an existing instance keeps
+   its history; the control plane replaces the old hash (revoking the old
+   credential) and closes its open link with `4001`.
+8. **Revocation.** Disabling or deleting the instance deletes its hash: an
+   open link is closed with `4001`, later requests get `401`.
+9. **Rejected credential** (`401`, `4001`): one error log, state
+   `credential_rejected`, serving continues, the credential is kept (a
+   control plane restored from backup may accept it) and retried hourly.
+10. **Origin binding.** The credential is sent only to the origin it was
+    issued for (scheme, lowercased host, explicit port). A changed
+    `control_plane.url` needs a new token, and resets `delivery.json`. The
+    operator guide says to choose a stable control plane host name before
+    enrolling: renaming it re-enrols the fleet.
+11. **Clones.** A copied `state_dir` copies the credential; each new link
+    supersedes the other (`4002`). Past the supersede limit the control
+    plane marks the instance `conflict` and closes both links with `4009`;
+    the daemon sets `conflict` and retries hourly. The operator enrols the
+    clone with a token for a new instance; `conflict` ends once a window
+    passes without a supersede. (No rotation in v1: re-enrol instead.)
 
 ## Messages
 
-**(fixed)** Every message is one JSON object in one text frame:
+Every message is one JSON text frame `{type, id, reply_to, body}`
+(`Envelope`, plus one `*Message` schema per type); `id` is a ULID unique
+per sender and connection. Receivers ignore unknown fields and answer an
+unknown `type` with `error` `unsupported`.
 
-```json
-{"type": "heartbeat", "id": "01JF8Z3W5V9Q4H2N6M7K8P0R1S", "reply_to": null, "body": {}}
-```
-
-- `type`: a name from the table below. `id`: a ULID, unique per sender and
-  connection. `reply_to`: the `id` of the request this answers, else
-  absent or `null`. `body`: the type's object.
-- Receivers ignore unknown fields. A message of an unknown `type` is
-  answered with `error` (`code: unsupported`), and the link stays up.
-  Senders use only types the peer announced in its capabilities.
-- At most 2 MiB per message; a larger one closes the link with code `1009`.
-- Bytes that may not be UTF-8 use `_base64` fields (conventions,
-  "Binary data").
-
-| Type | From | Kind | Body |
+| Type | From | Answer | Purpose |
 | --- | --- | --- | --- |
-| `hello` | daemon | first message | `instance_id`, `name`, `labels`, `version`, `commit`, `capabilities`, `revision`, `delivery` (digest of the active delivered bundle, or `null`), `events_cursor` |
-| `hello_ack` | CP | reply to `hello` | `instance_id`, `capabilities`, `events_cursor` (the CP's, or `null`), `time` |
-| `heartbeat` | daemon | notice, every 15 s and right after each activation | `time`, `status` (the C3 `Status` body of `GET /v1/status`), `link`: `{delivery, events_cursor, events_pending}` |
-| `config_offer` | CP | request | `digest` (`sha256:<hex>` of the bundle), `size_bytes`, `config_sets` (`[{name, version}]`), `dry_run` |
-| `config_result` | daemon | reply to `config_offer` | `outcome` (below), `revision`, `replaced`, `errors` (C3 `validation-failed` items) |
-| `event_label` | either | request | `id` (event), `label`, `labelled_at` |
-| `event_label_ack` | either | reply | `outcome`: `applied`, `older` (a newer label is kept), `not_found` |
-| `events_resync` | CP | notice | `events_cursor`: upload again from here |
-| `api_request` | CP | request | below |
-| `api_response` | daemon | reply | below |
-| `rotate_credential` | CP | request | `{}` |
-| `credential` | daemon | reply | `secret` |
-| `credential_ack` | CP | reply | `{}` |
-| `error` | either | reply | `code` (`unsupported`, `bad_request`, `busy`, `internal`), `message` |
+| `hello` | daemon | `hello_ack` | First message: identity, capabilities, active revision and delivery |
+| `hello_ack` | CP | | Capabilities, the event cursor, the CP's time |
+| `status` | daemon | | C3 `Status`, delivery and `events_pending`, on change and periodically |
+| `config_offer` | CP | `config_result` | A bundle to fetch and activate |
+| `event_label` | CP | `event_label_ack` | A label set on the control plane |
+| `api_request` | CP | `api_response` or `error` | A tunnelled admin API call |
+| `error` | either | | A request that cannot be served |
 
-Capabilities in version 1: `config`, `events`, `labels`, `api`. A daemon
-with `control_plane.api: false` does not announce `api`.
+Capabilities in v1: `config`, `events`, `labels`, `api`; a v1 daemon
+announces all four. A sender uses only types the peer announced.
 
-### Hello and liveness
+**Order and liveness.** `hello` comes first; anything else, or no
+`hello_ack` in time, closes the link with `4003`. Then the control plane
+may offer a bundle and sends pending labels. The daemon pings; either side
+drops a link that delivered no frame for the silence limit. The control
+plane shows the instance online while its link is open, and the offset
+between `status.time` and its own clock. Above the inbound limits the
+daemon answers `error` `busy`.
 
-1. The daemon sends `hello` first; anything else first closes the link
-   (`4003`). The control plane answers `hello_ack`, then sends a
-   `config_offer` if the instance's desired bundle differs from `delivery`,
-   and any `event_label` it holds for the instance.
-2. **Liveness rule (fixed interval 15 s).** The control plane shows an
-   instance `online` while its link is open. A link with no `heartbeat` for
-   45 s (three intervals) is closed by the control plane with `4008`, and
-   the instance is `offline` from then. The control plane keeps the last
-   heartbeat and shows `last_seen_at` and the clock offset between the
-   heartbeat's `time` and its own.
-3. A newer link for the same instance replaces the older one, which is
-   closed with `4002`.
-
-### Close codes
-
-| Code | Sent by | Meaning | Daemon's reaction |
+| Close code | Sent by | Meaning | Daemon's reaction |
 | --- | --- | --- | --- |
-| `1000` | either | Normal close | reconnect with backoff |
-| `1001` | either | Going away: daemon stopping, control plane restarting | reconnect with backoff |
-| `1009` | either | Message over 2 MiB | reconnect with backoff, log error |
-| `4001` | CP | Credential rejected or revoked | rule 9 above: hourly |
-| `4002` | CP | Superseded by a newer link of this instance | reconnect with backoff, log warn |
-| `4003` | either | Protocol error (bad first message, malformed JSON, broken envelope) | reconnect with backoff, log error |
-| `4008` | CP | No heartbeat for 45 s | reconnect with backoff |
+| `1000` | either | Normal close | backoff |
+| `1001` | either | Going away (stopping, restarting) | from the CP: the wider first wait, then backoff |
+| `1009` | either | Message over the limit | backoff, log error |
+| `4001` | CP | Credential rejected or revoked | hourly (enrolment rule 9) |
+| `4002` | CP | Superseded by a newer link of this instance | backoff, log warn |
+| `4003` | either | Protocol error, or `hello_ack` timeout | backoff, log error |
+| `4009` | CP | Instance in conflict (clones) | hourly (enrolment rule 11) |
 
-The close reason text is at most 123 bytes and is logged. Unknown codes are
-handled like `1000`.
+Unknown codes count as `1000`. Close reasons and `error.message` are the
+peer's free text: logged truncated, control characters replaced.
 
 ## Configuration delivery
 
-A **bundle** is what the control plane delivers: the complete set of
-control-plane resources and artifacts for one instance. When several
-config sets select an instance, the control plane merges them into one
-bundle and resolves their conflicts; the daemon never merges. Staged
-rollout (fixed) is the control plane's business: the daemon only sees
-offers.
+A **bundle** (schema `Bundle`) is every control-plane resource and
+`sha256:` artifact for one instance, each resource naming its config set.
+The control plane merges config sets, resolves their conflicts and runs
+staged rollout; the daemon only sees offers.
 
-```json
-{
-  "format": "shrike-bundle",
-  "format_version": 1,
-  "config_sets": [{"name": "prod-web", "version": 12}],
-  "resources": [{"kind": "Policy", "name": "edge", "...": "C3 Resource"}],
-  "artifacts": [{"ref": "sha256:<hex>", "size_bytes": 52428800}]
-}
-```
+1. **Fetch.** The daemon fetches `GET /v1/link/bundles/<digest>` and
+   checks its SHA-256, then each missing artifact from
+   `GET /v1/link/artifacts/<ref>`, streamed to `.upload-<random>.tmp` in
+   the artifact store, resumed with `Range` within the offer, verified and
+   renamed. If the fetch would leave less than the free-space minimum, it
+   answers `failed` naming bytes needed and free. Temporary files go when
+   an offer ends without activating, and at start (the existing crash
+   cleanup); fetches do not resume across restarts.
+2. **Scope** (control plane rule). An instance gets only bundles offered
+   to it and the artifacts they reference; anything else is `404`.
+3. **Validate exactly as spec 6.3.** The bundle replaces all control-plane
+   resources as one change set, validated with the file and api resources,
+   and activates atomically as one revision with cause `delivery`. Any
+   failure changes nothing.
+4. **Result.** `revision` is always the revision active afterwards.
+   Outcomes: `activated`; `unchanged`; `rejected` (validation; capped
+   `errors`, `path` into the bundle, plus `errors_omitted`); `failed`
+   (fetch, digest, disk; one error); `superseded`. Unknown outcomes read
+   as `failed`.
+5. **One offer at a time.** A new offer supersedes the running one; a
+   link break abandons it.
+6. **Re-offers** (control plane rule). After `hello` the control plane
+   offers the desired bundle if it differs from `delivery`, except a
+   digest it saw `rejected`: that is offered again only once the
+   instance's `revision` (in `hello` or `status`) differs from the one
+   rejected against, or on operator action. After `failed`, it re-offers
+   with backoff.
+7. **State.** The revision is written first, then
+   `state_dir/control-plane/delivery.json` (digest, config sets, owning
+   config set per kind and name); after a crash between the two, `hello`
+   reports the old digest, the offer returns, the answer is `unchanged`.
+   At start, delivered resources come from the newest revision.
+8. **Artifacts** fetched follow the deletion rule of uploaded ones (spec
+   6.6); the store does not track which were fetched.
 
-1. **Fetch.** On `config_offer` the daemon fetches
-   `GET /v1/link/bundles/<digest>` (at most 4 MiB, the C4 limit for a
-   YAML file) and checks its SHA-256 against the digest. Then it fetches
-   every `sha256:` artifact it does not already hold from
-   `GET /v1/link/artifacts/<ref>`, streaming to a temporary file under
-   `state_dir/artifacts/`, resuming with `Range` after a break, verifying
-   the digest, and renaming. An artifact is at most 256 MiB (the C3 upload
-   limit). `builtin:` references need no fetch.
-2. **Validate exactly as spec 6.3 (fixed).** The bundle's resources replace
-   all control-plane resources as one change set, validated together with
-   the file and api resources: references resolve, every engine config
-   builds. Only then it is activated, atomically, as one revision with
-   cause `delivery`. Any failure leaves the running configuration as it
-   was.
-3. **Result.** `config_result.outcome` is one of:
+### Origins and clashes
 
-   | Outcome | Meaning | Control plane does |
-   | --- | --- | --- |
-   | `activated` | New revision `revision` is active | marks the instance done |
-   | `unchanged` | The bundle is already active, or activating it changes nothing; `revision` is the active one | marks the instance done |
-   | `valid` | Answer to `dry_run: true`: it would activate | nothing changes on the instance |
-   | `rejected` | Validation failed; `errors` lists every failure (C3 `validation-failed` items, `path` a JSON pointer into the bundle) | shows the errors; does not offer the same digest again |
-   | `failed` | Fetch, digest or disk error; `errors` holds one item | may offer again |
-   | `superseded` | A newer offer arrived before this one finished | waits for the newer result |
+Delivered resources have origin `control_plane` and are read-only locally.
+Names stay unique per kind across the three origins.
 
-   `replaced` lists api-origin resources the activation took over (rule 4).
-4. **One offer at a time.** A new offer cancels the one in progress, whose
-   fetch stops and which is answered `superseded`. A link break abandons
-   the offer; the control plane offers again after the next `hello`.
-5. **State.** `state_dir/control-plane/delivery.json` records the digest
-   and config sets of the active bundle, so `hello` can report them after a
-   restart. At start, control-plane resources come from the newest
-   revision, like api resources (`dev-docs/daemon.md`).
-6. **Artifacts.** Fetched artifacts live with uploaded ones and follow
-   spec 6.6. The daemon deletes an artifact it fetched once no kept
-   revision and no offer in progress references it, so the store is
-   bounded by the 50 kept revisions.
+1. **Local writes** to a delivered resource, or a `PUT` creating one under
+   a delivered name, get `409` `read-only` naming the control plane and
+   config set, with the extension member `control_plane` `{url,
+   config_set}`.
+2. **Explicit sources take names from api.** A file or delivery defining a
+   name an api resource holds replaces it: listed in the revision's
+   `changes` and `config_result.replaced`, logged, kept in revisions. A
+   later delivery dropping the name does not restore it. (The defaults are
+   api-origin; this lets a config set define Site `default`.)
+3. **File versus control plane is rejected both ways**: a delivery naming
+   a file resource is `rejected` (naming the file); a start or reload
+   bringing a file resource under a delivered name fails as invalid.
+4. **Rollback** (spec 6.5) restores api resources only, leaving out (and
+   listing) those whose names a file or delivery now owns. The control
+   plane rolls back by offering an earlier bundle.
+5. **References cross origins.** A delivery that removes a resource
+   another references is `rejected`, naming the referrer.
+6. A delivery or detach that leaves no Site `default` logs a warning
+   (spec 6.3 rule 4).
 
-### Origins, precedence and clashes (fixed: origin `control-plane`)
+### Unassigned, unreachable, detached
 
-Delivered resources have origin `control-plane` and are read-only locally,
-like file resources. Names stay unique per kind across all three origins.
-
-1. **Local writes.** `PUT`, `PATCH` or `DELETE` of a control-plane resource
-   returns `409 read-only`, whose `detail` names the control plane and the
-   config set (`Policy "edge" is managed by the control plane
-   https://cp.example.com (config set "prod-web"); change it there`) and
-   whose extension member `control_plane` carries `{url, config_sets}`. A
-   `PUT` that would create a resource under a name the control plane owns
-   gets the same answer.
-2. **Local rollback** (spec 6.5) restores api resources only; the
-   control-plane resources stay as delivered. A rollback that would bring
-   back an api resource under a name the control plane now owns is
-   rejected with `422`, naming the clash. The control plane rolls back by
-   offering an earlier bundle.
-3. **File and control plane: rejected both ways.** A delivery that names a
-   resource defined in a file is `rejected` (the error names the file). A
-   reload or start that brings a file resource under a control-plane name
-   is rejected like any invalid change (at start the newest revision runs,
-   `dev-docs/daemon.md`). Reason: a file is root's explicit local intent,
-   the control plane is central intent; neither may silently override the
-   other.
-4. **Control plane over api: the delivery takes the name.** An api
-   resource with the name of a delivered one is replaced by it and listed
-   in `replaced`; its old content stays in the kept revisions. Reason: the
-   three defaults are api-origin (C3 README point 1), so every fresh
-   instance has Site `default`, and a config set that defines Site
-   `default` would otherwise be rejected everywhere.
-5. **References cross origins.** An api exception (for example one created
-   by labelling) may reference a delivered Site. A delivery that removes a
-   resource an api or file resource references is `rejected`, naming the
-   referrer.
-6. **File and api** are not changed by this contract. Issue #60 item R5
-   records that today a file silently replaces an api resource; rule 3's
-   "reject the change that introduces the clash" is the answer this draft
-   recommends for R5 too, so all three origins follow one rule.
-
-### Unassigned, gone, detached
-
-1. **Unassigned.** When no config set selects an instance any more, the
-   control plane offers nothing, and the instance keeps its delivered
-   resources. To remove them centrally, an operator assigns an empty config
-   set, which delivers an empty bundle.
-2. **Control plane gone.** The link retries forever with backoff; the
-   instance serves its last configuration.
-3. **Detach (explicit and local).** The operator removes the
-   `control_plane` block and restarts; the daemon keeps the delivered
-   resources and logs a warning at every start naming how many there are
-   and the command that removes them. `POST /v1/control-plane/detach`
-   (planned C3 addition, wrapped by `shrikectl control-plane detach`)
-   removes every control-plane resource in one revision with cause
-   `detach`, and deletes the credential, the cursor and `delivery.json`.
-   It is refused with `409` while a `control_plane` block is configured, is
-   validated like any change (it fails, naming the referrer, while an api
-   resource references a delivered one), and is not reachable through the
-   tunnel.
+1. **Unassigned:** delivered resources stay (an empty config set removes
+   them). **Unreachable:** retries for ever; the last configuration serves.
+2. **Detach:** with the block absent at start or reload and delivered
+   resources present, the daemon adopts them as api resources in one
+   revision with cause `detach` (logged at `warn`) and deletes
+   `delivery.json`. The credential stays, so re-attaching needs no token;
+   the next delivery takes the names back (rule 2).
 
 ## Event upload
 
-**(fixed)** Events go to the control plane as C7 records exactly as stored,
-already redacted under the instance's own settings: what
-`GET /v1/events/{id}` returns.
-
-1. **Order and cursor.** The daemon uploads events in commit order
-   (`stored_at`, then `id`; C7). The cursor is the last uploaded pair,
-   written as `<stored_at in ms>-<id>`, persisted in
-   `state_dir/control-plane/events-cursor` (temporary file and rename)
-   after the control plane accepted the batch. The writer's commit times
-   only grow (C7), so a batch committed later always sorts after the
-   cursor.
-2. **Which cursor.** After `hello_ack` the daemon starts from the smaller
-   of its own cursor and the control plane's. A control plane restored
-   from an older backup therefore gets the events again (deduplicated),
-   never a gap. `events_resync` moves the cursor back on request.
-3. **Batches.** `POST /v1/link/events`, `Content-Type:
-   application/x-ndjson`, `Content-Encoding: gzip`: one compact C3 `Event`
-   per line. At most 1000 events and 8 MiB before compression per batch,
-   one batch in flight, at most 5 batches per second. The response is
-   `200 {events_cursor, accepted, duplicates}`. `429` and `503` are
-   honoured with `Retry-After`; other errors back off like the link.
-4. **At least once.** A batch whose answer is lost is sent again. The
-   control plane deduplicates by event `id` within the instance.
-5. **Labels.** A label is part of the record at upload. Later label
-   changes travel as `event_label` in either direction; the later
-   `labelled_at` wins on both sides. A label pushed by the control plane
-   sets the label only: it never creates exceptions on the instance
-   (exceptions reach instances as config sets). An event retention has
-   deleted answers `not_found`; the control plane keeps its label.
-6. **Retention unchanged.** Uploading neither deletes nor keeps events
-   locally; the local store's size and age bounds (C4, C7) apply as
-   before. Events retention deleted before they were uploaded are never
-   uploaded; the backlog after an outage is therefore bounded by the local
-   store. `heartbeat.link.events_pending` (events after the cursor) lets the
-   control plane show the lag.
-7. **Reads.** The link reads through the store's read interface, in
-   chunks, like the export (C7), never through the writer, so upload
-   cannot stall event writing.
-8. Events with the flag `unredacted` (`events.redaction: none`, lab and
-   honeypot instances) are uploaded as stored, flag included.
+1. **Content.** One C3 `Event` per event as `GET /v1/events/{id}` returns
+   it (redacted under the instance's settings), with the C7 export
+   evidence rule: no evidence window on a finding whose field was redacted
+   or withheld. The client address is kept in full. Tunnelled event reads
+   follow the same rule. This is the default pending the product owner
+   (open point 2). `unredacted` events go as stored, flag included.
+2. **Control plane duties.** Events belong to the authenticated instance
+   whatever a record says, are deduplicated by `id` per instance, and get
+   the C7 export rules (address truncation included) when exported for
+   training.
+3. **Cursor.** Upload follows commit order (`stored_at`, then `id`; C7).
+   The cursor `<stored_at ms>-<id>` is the control plane's: sent in
+   `hello_ack` and after each batch, held by the daemon in memory only. It
+   compares as the pair (integer ms, ULID); `null` is before every event.
+   A cursor above the store's newest pair (store replaced, clock stepped
+   back) makes the daemon upload from `null`; deduplication absorbs it.
+4. **First link** uploads the whole stored history, events from before
+   enrolment included; the operator guide says so.
+5. **Batches.** `POST /v1/link/events`, gzip NDJSON, at least one event
+   even over the byte limit, one in flight, under the byte rate. `429` and
+   `503` wait `Retry-After` and resend; other errors back off like the
+   link. A batch whose answer is lost is resent (at least once).
+6. **Reads** use the store's read interface in chunks, like the export,
+   never the writer. `events_pending` may be approximate (never a scan).
+7. **Retention is unchanged**: events deleted before upload are never
+   uploaded, so the store bounds the backlog.
+8. **Labels go from control plane to instance only (v1).** The label at
+   upload is part of the record. A label set on the control plane is
+   queued there persistently and sent as `event_label` until acknowledged
+   (idempotent). It sets the label only: no exception is created, and
+   earlier exceptions and their bookkeeping stay (exceptions reach
+   instances as config sets). A deleted event answers `not_found`. Local
+   label changes after upload are not synced in v1.
 
 ## Tunnelled API calls (gateway)
 
-**(fixed)** The control plane's gateway serves
-`/v1/instances/{id}/api/<rest>` by sending `api_request` over the link. The
-daemon runs the call against its own local API handler in process, not over
-loopback HTTP, and returns the answer unchanged.
+The gateway serves `/v1/instances/{id}/api/<rest>` by sending
+`api_request`. The daemon runs it in process through the same router,
+handlers and state as its local listener (artifact write lock and
+preconditions included) and returns the answer unchanged.
 
-`api_request` body: `method`, `path` (`/v1/...` with the query string),
-`headers` (only `Content-Type`, `Accept`, `If-Match`, `If-None-Match`),
-`body_base64` (at most 1 MiB, the C3 JSON body limit), `caller` (who called
-the gateway, at most 256 bytes, for the daemon's log only).
+1. **Bodies.** Up to the inline limit, in `body_base64`. A larger request
+   body is announced as `body_fetch` and streamed from
+   `GET /v1/link/calls/<request id>/body` into the handler; a larger
+   response body is streamed to `PUT` on the same path and announced as
+   `body_upload`. Size and `sha256` are checked. The control plane serves
+   these only to the instance the call went to, while it is open, and
+   accepts the `PUT` once.
+2. **Authorization.** The link authenticates the control plane; the call
+   runs as an authenticated local call, without the token check, its rate
+   limit, or the `Origin` and `Host` checks. Who may use the gateway is
+   the control plane's decision. `caller` is a stable principal id, never
+   an e-mail address, for the daemon's log.
+3. **Paths.** Daemon and gateway check the operation the local router
+   resolves, not a string prefix; dot segments and encoded `/` or `.` are
+   `400`. Only `/v1/` operations are reachable. Event pages are cut at the
+   inline limit (C3 point 7 allows short pages).
+4. **Time.** Past the call limit the daemon answers `error` `timeout` but
+   does not cancel the handler, so the gateway's `504` means "outcome
+   unknown: read again and compare the `ETag`". Over the response limit:
+   `too_large` (gateway `502`); `busy`: gateway `503`.
+5. **Logging.** Tunnelled writes are logged at `info` with method, path,
+   `caller` and status, never a body.
 
-`api_response` body: `status`, `headers` (only `Content-Type`, `ETag`,
-`Location`, `Retry-After`), and either `body_base64` (up to 1 MiB) or
-`body_upload: {size_bytes, sha256}`, when the daemon has put a larger body
-(up to 16 MiB) to `PUT /v1/link/calls/<request id>/body`.
+## Reconnect, logs, metrics and status
 
-1. **Authorization.** The link authenticates the control plane; the call
-   runs as an authenticated local API call. The token check, the
-   failed-authentication rate limit and the `Origin` and `Host` checks
-   (C3), which defend against local processes and browsers, do not apply.
-   Who may call the gateway is the control plane's decision (open
-   point 1).
-2. **Paths.** `<rest>` must start with `v1/`; `/healthz` and `/metrics`
-   are therefore not reachable (metrics are scraped locally; health is in
-   the heartbeat). `/v1/control-plane/*` is refused with `403`: detaching
-   is local only. `POST /v1/artifacts` works up to the 1 MiB body limit
-   only; larger artifacts reach instances as config set artifacts.
-3. **Limits.** At most 4 calls run at once; a fifth is answered `error
-   busy` (the gateway returns `503`). The daemon answers within 30 s or
-   sends `error internal`; the gateway waits at most 35 s and then returns
-   `504`. A response body over 16 MiB is not sent (`error internal`,
-   gateway `502`).
-4. **Logging.** Every tunnelled write (`PUT`, `PATCH`, `POST`, `DELETE`) is
-   logged at `info` with method, path, `caller` and status, never the body.
-5. **Off switch (fixed: `control_plane.api`, default `true`).** With
-   `false`, the daemon does not announce `api` and answers every
-   `api_request` with `error unsupported` (gateway `403`). Default on
-   because the gateway is how the dashboard and the provider manage an
-   instance (spec 15.5, 15.7), and the control plane can already replace
-   every delivered resource, so the tunnel adds little power over the
-   instance. Operators who want delivery without remote reads of events
-   turn it off.
+**Backoff** (values in "Limits"). Full jitter: before attempt `n` (from 0)
+wait a random time up to `min(cap, 2^n s)`; `n` resets once a link stays
+up for the cap. The first attempt after start, and the first after a
+control plane `1001` or a `503` (added to `Retry-After`), use their own
+wider windows. `401`, `4001`, `426` and `4009` switch to hourly.
 
-## Reconnect, logs and metrics
+**Logs.** `info`: enrolled, link up, delivery activated, names taken from
+api. `warn`: link down (first time, then at most once a minute),
+superseded, detach. `error`: enrolment or credential rejected, token file
+permissions, unsupported version, conflict, delivery rejected (first error
+and count), certificate failure. Never: credential, token, event
+contents, tunnel bodies.
 
-**Backoff (fixed).** Exponential with full jitter: before attempt `n`
-(from 0), wait a random time from 0 to `min(60 s, 1 s × 2^n)`. `n` resets
-once a link has stayed up for 60 s. The first attempt after start waits a
-random 0 to 1 s, so a fleet restarted at once does not arrive at once. A
-rejected credential (`401`, `4001`) and an unsupported version (`426`)
-switch to one attempt per hour.
+**`Status.control_plane`** (planned C3) answers "did it work?" without
+logs: `state` (`enrolling`, `enrol_failed`, `connecting`, `connected`,
+`credential_rejected`, `version_unsupported`, `conflict`), `last_error`
+`{time, message}`, url, instance id, `last_contact_at`, config sets,
+`events_pending`. `shrikectl status` exits non-zero when the block is set
+and the state is not `connected`.
 
-**Logs** (conventions, "Logs"). `info`: enrolled (instance id), link up
-(control plane origin, link version), delivery activated (config sets,
-revision), credential rotated. `warn`: link down with the reason, the first
-time and then at most once a minute while it stays down; superseded.
-`error`: credential or enrolment token rejected, unsupported version,
-delivery rejected (first error and the count), certificate verification
-failed (the error, never certificate contents). Never logged: the
-credential, the enrolment token, event contents, tunnel bodies.
-
-**Metrics** (planned additions to C8; no label comes from the control
-plane's free text):
+**Metrics** (planned C8; no label value comes from the control plane's
+free text):
 
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
-| `shrike_control_plane_connected` | gauge | none | 1 while the link is up (after `hello_ack`). Alert on 0 for long. |
-| `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `tls`, `proxy`, `rejected`, `version`, `protocol` | Connection attempts by outcome. |
-| `shrike_control_plane_last_contact_timestamp_seconds` | gauge | none | When the daemon last received a frame from the control plane. |
-| `shrike_control_plane_deliveries_total` | counter | `outcome`: the `config_result` outcomes | Offers answered. |
-| `shrike_control_plane_events_uploaded_total` | counter | none | Events the control plane accepted (duplicates included). |
-| `shrike_control_plane_events_pending` | gauge | none | Events after the upload cursor, updated every 15 s. |
-| `shrike_control_plane_api_calls_total` | counter | `result`: `ok`, `busy`, `refused`, `timeout`, `too_large` | Tunnelled calls; `ok` is any status from the local handler. |
+| `shrike_control_plane_connected` | gauge | | 1 while the link is up (after `hello_ack`) |
+| `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `tls`, `proxy`, `rejected`, `version`, `protocol` | Connection attempts; a 3xx is `protocol` |
+| `shrike_control_plane_last_contact_timestamp_seconds` | gauge | | Last frame received from the control plane |
+| `shrike_control_plane_deliveries_total` | counter | `outcome` | Offers answered, by `config_result` outcome |
+| `shrike_control_plane_event_batches_total` | counter | `result`: `ok`, `slowed`, `error` | Batch uploads |
+| `shrike_control_plane_events_uploaded_total` | counter | | Events accepted (duplicates included) |
+| `shrike_control_plane_events_pending` | gauge | | Events after the cursor |
+| `shrike_control_plane_api_calls_total` | counter | `result`: `ok`, `busy`, `timeout`, `too_large`, `bad_request` | Tunnelled calls; `ok` is any status from the handler |
 
 ## `shriked.yaml`: the `control_plane` block
 
-Absent block (the default): no link, nothing outbound, as in the MVP
-(spec 6.1). The block's keys, in the C4 style:
+Absent (the default): no link, nothing outbound (spec 6.1).
 
 | Key | Default | Rule |
 | --- | --- | --- |
-| `control_plane` | `null` | an object; `null` or absent means no link |
-| `control_plane.url` | none: required when the block is present, because it identifies the control plane (like `name` in resources) | `https://host` or `https://host:port`; no path, query, fragment or userinfo |
-| `control_plane.enrolment_token_file` | `/etc/shrike/enrolment-token` | absolute path; read only while the instance has no usable credential |
+| `control_plane` | `null` | object; `null` or absent means no link (and detach, above) |
+| `control_plane.url` | none; required in the block | `https://host` or `https://host:port`; no path, query, fragment or userinfo |
+| `control_plane.enrolment_token_file` | `/etc/shrike/enrolment-token` | absolute path |
 | `control_plane.ca_file` | `null` | absolute path to PEM CA certificates; when set, only these are trusted |
-| `control_plane.api` | `true` | `false` turns the tunnel off |
+| `control_plane.proxy` | `null` | `http://host:port`; no userinfo, path or query |
 
-The link's state lives in `state_dir/control-plane/` (directory 0700,
-files 0600): `credential.json`, the transient `credential.pending.json`
-and `credential.next.json`, `delivery.json`, `events-cursor`.
+State: `state_dir/control-plane/` (0700; files 0600, written via a
+`fsync`ed temporary file and rename): `credential.json` (`url`,
+`instance_id`, `secret`, `token_sha256`, `enrolled_at`), `delivery.json`.
 
-## Fixed limits
+## Limits
+
+Each value is stated here only; `openapi.yaml` repeats those that bound a
+shape.
 
 | Limit | Value |
 | --- | --- |
-| Connect, proxy, TLS and upgrade | 10 s |
-| `hello_ack` after `hello` | 10 s |
-| Heartbeat interval; CP closes after silence of | 15 s; 45 s |
-| WebSocket ping interval; daemon closes after silence of | 15 s; 30 s |
-| Message size | 2 MiB |
-| Outbound message queue in the daemon | 64 messages; heartbeats are dropped first when full |
-| Backoff | 1 s to 60 s, full jitter; hourly after a rejection |
-| Bundle size | 4 MiB |
-| Artifact size | 256 MiB |
-| Event batch | 1000 events or 8 MiB uncompressed; one in flight; at most 5 per second |
-| Tunnel | 4 concurrent calls; request body 1 MiB; response body 16 MiB (inline up to 1 MiB); 30 s |
+| Connect, proxy, TLS and upgrade; `hello_ack` after `hello` | 10 s; 10 s |
+| Ping interval; silence before a side drops the link | 15 s; 45 s |
+| `status` | on change, at most once per 5 s, at least every 60 s |
+| Message (frame and reassembled) | 2 MiB |
+| Daemon outbound queue | 8 MiB; only the newest `status` is kept |
+| Unanswered inbound `event_label`; running `api_request` | 16; 4 |
+| Link memory, whole process (queues, batches, inline bodies, bundle) | 64 MiB; larger bodies are streamed |
+| Backoff: first after start; first after a CP close or `503`; cap | 0 to 1 s; 0 to 30 s; 60 s |
+| Supersedes before `conflict` | more than 3 in 10 min |
+| Token file; logged peer text (`error.message`, detail, `last_error`); close reason; `caller` | 512 B; 512 B; 123 B; 256 B |
+| Failed enrolments per source address | bucket of 10, refilled at 1 per 6 s |
+| Bundle | 4 MiB |
+| Artifact | 256 MiB (C3 upload limit) |
+| Free space left on the artifact store's file system after a fetch | 1 GiB |
+| Re-offer after `failed` | 1 min to 1 h backoff |
+| `config_result.errors` | 100 items |
+| Event batch | 1000 events or 8 MiB uncompressed; one in flight; gzip level 1 |
+| Event upload rate | 8 MiB/s uncompressed |
+| Tunnel inline body; request body; response body | 1 MiB; 256 MiB; 16 MiB |
+| Tunnel call: daemon answers within; gateway waits | 30 s; 35 s |
 | HTTPS bulk request without progress | 60 s |
+| Enrolment token: entropy, lifetime; instance secret | at least 128 bits, 24 h default and 7 days at most; 256 bits |
 
 ## Versioning
 
-1. The link version is the WebSocket subprotocol (`shrike-link.<n>`).
-   Within a version, new message types, fields, outcomes and close codes
-   are additive: receivers ignore unknown fields, answer unknown types with
-   `error unsupported`, and treat unknown outcomes as `failed` and unknown
-   close codes as `1000`. New behaviour is announced as a capability.
-   Anything else needs a new version.
-2. A control plane release speaks the link versions of every daemon
-   release it supports, at least the current and the previous one, so
-   operators upgrade the control plane first, then instances in any order.
-3. The bundle has its own `format_version`; the HTTPS endpoints are under
-   `/v1/`, and `/v1/enrol` is frozen across link versions.
+1. The link version is the subprotocol `shrike-link.<n>`. New message
+   types, fields, outcomes, close codes and problem types are additive
+   within a version (new behaviour behind a capability); anything else is
+   a new version.
+2. A control plane speaks the link versions of every daemon release it
+   supports, at least current and previous: upgrade it first, then
+   instances in any order.
+3. The bundle has its own `format_version`; `/v1/enrol` is frozen.
+4. **Downgrade.** A pre-M5 `shriked` treats an unknown origin or cause as
+   a corrupt revision, so it will not start on a `state_dir` with
+   `control_plane` resources or `delivery`/`detach` revisions. Team 4
+   puts this in the upgrade guide.
 
 ## Planned changes to other contracts
 
-Not made in this pull request; each lands with M5 through its owner's
-process.
+Not made here; each lands with M5 through its owner's process.
 
-- **C3** (all additive in responses, so they stay in `/v1`):
-  - `Origin` gains `control-plane` (open point 2);
-  - `RevisionSummary.cause` gains `delivery` and `detach`;
-  - the `read-only` problem gains the extension member `control_plane`
-    (`{url, config_sets}`);
-  - `Status` gains an optional `control_plane` object: origin, instance id,
-    `connected`, `last_contact_at`, delivered config sets, events pending;
-  - new operation `POST /v1/control-plane/detach` (`409` while the block
-    is configured);
-  - the gateway's own problem types (`instance-offline`, `busy`,
-    `timeout`) belong to the control plane API, written beside C3 in M5.
-- **C4:** the `control_plane` block above (a pointer is in
-  [daemon-config.md](daemon-config.md)).
+- **C3** (additive): `Origin` gains `control_plane`; `cause` gains
+  `delivery` and `detach`; `read-only` gains the extension
+  `control_plane`; `Status` gains the optional `control_plane` object;
+  tunnelled event reads drop evidence of redacted fields. Gateway problem
+  types, beside C3 in M5, provisionally `urn:shrike:problem:`
+  `instance-offline` (503), `busy` (503), `timeout` (504, outcome
+  unknown), `upstream-too-large` (502).
+- **Generated clients** (teams 3 and 4): the `shrike-admin-client` enums
+  (`Origin`, `cause`) are closed today, against the C3 README's "accept
+  unknown enum values"; they are opened before the new values ship.
+- **C4:** the block above (pointer in [daemon-config.md](daemon-config.md)).
+- **C7:** none (no label time needed; upload reuses the export rule).
 - **C8:** the metrics above.
+- **C9** (team 5 approves): the unit's `IPAddressDeny=any` /
+  `IPAddressAllow=localhost` blocks the link and a non-loopback resolver.
+  The package ships a drop-in, off by default, that opens
+  `IPAddressAllow`; the docs give one command to enable it. The base unit
+  and its `systemd-analyze security` score (spec 12.3) do not change. The
+  install docs give one `install -m 0600 -o shrike -g shrike` line for the
+  token file.
 
 ## Sequences
 
 ### First enrolment
 
 ```text
-operator   CP: create enrolment token T (24 h); write T to /etc/shrike/enrolment-token
-operator   shriked.yaml: control_plane.url: https://cp.example.com; restart shriked
-daemon     no credential.json -> generate secret S, write credential.pending.json
+operator   CP: create token T; paste the snippet: token file (0600 shrike), control_plane.url, systemctl reload shriked
+daemon     no credential for the origin -> secret S; write credential.json {instance_id: null, S, sha256(T)}
 daemon  -> CP  POST /v1/enrol  Bearer T  {secret: S, name, labels, version, commit}
-CP         T valid and unused -> new instance 01JF..; store SHA-256(S); mark T used by 01JF..
+CP         T valid and unused -> new instance 01JF..; store SHA-256(S); mark T used
 CP      -> daemon  201 {instance_id: 01JF..}
-daemon     write credential.json {url, instance_id, secret S}; delete pending file
+daemon     rewrite credential.json with 01JF..
 daemon  -> CP  GET /v1/link  Upgrade  Bearer 01JF...S  Sec-WebSocket-Protocol: shrike-link.1
-daemon  -> CP  hello {instance_id, name, labels, capabilities, revision: 3, delivery: null, events_cursor: null}
+daemon  -> CP  hello {instance_id, capabilities, revision: 3, delivery: null}
 CP      -> daemon  hello_ack {events_cursor: null}
-daemon  -> CP  heartbeat {status}            (every 15 s from now)
-daemon     starts event upload from the oldest stored event
+daemon  -> CP  status {...}; uploads every stored event from the oldest
+operator   shrikectl status -> control_plane.state: connected (exit 0)
 ```
 
-### Normal reconnect
+### Config rollout with a validation failure
 
 ```text
-CP         restarts; closes links with 1001
-daemon     shrike_control_plane_connected 0; warn "control plane link down: going away"
-daemon     wait random(0, 1 s); connect fails (CP still starting); wait random(0, 2 s); ...
-daemon  -> CP  GET /v1/link  Upgrade  Bearer 01JF...S
-daemon  -> CP  hello {revision: 9, delivery: sha256:ab.., events_cursor: 1734..-01JG..}
-CP      -> daemon  hello_ack {events_cursor: 1734..-01JG..}
-CP         desired bundle is sha256:ab.. -> no offer
-daemon     resumes event upload from the cursor; heartbeats
-```
-
-### Config set rollout to one instance, with a validation failure
-
-```text
-operator   CP: config set prod-web version 12, assigned to env=prod; stage 1 = web-01
-CP      -> daemon  config_offer {id: A, digest: sha256:c1.., config_sets: [prod-web v12], dry_run: false}
+operator   CP: config set prod-web v12 for env=prod; stage 1 = web-01
+CP      -> daemon  config_offer {id: A, digest: sha256:c1.., config_sets: [prod-web v12]}
 daemon  -> CP  GET /v1/link/bundles/sha256:c1..       (digest verified)
-daemon  -> CP  GET /v1/link/artifacts/sha256:9f..     (model, 80 MiB, Range-resumed, verified)
-daemon     validate with file and api resources: Policy "edge" references EngineConfig "crs-strict", which is not in the bundle
+daemon  -> CP  GET /v1/link/artifacts/sha256:9f..     (80 MiB, free space checked, verified)
+daemon     validate with file and api resources: Policy "edge" references EngineConfig "crs-strict", absent
 daemon  -> CP  config_result {reply_to: A, outcome: rejected, revision: 9,
-                 errors: [{path: "/resources/1/engines/0/config", kind: Policy, name: edge,
+                 errors: [{path: "/resources/1/resource/engines/0/config", kind: Policy, name: edge,
                            message: "EngineConfig \"crs-strict\" does not exist"}]}
-CP         stage 1 failed -> rollout stops; shows the error; instance still on revision 9
-operator   CP: fixes the set -> version 13
+CP         stage 1 failed -> rollout stops; shows the error; sha256:c1.. not offered again at revision 9
+operator   CP: fixes the set -> v13
 CP      -> daemon  config_offer {id: B, digest: sha256:d2..}
-daemon     fetch (artifact already held), validate, activate revision 10 (cause delivery)
+daemon     fetch (artifact held), validate, activate revision 10 (cause delivery)
 daemon  -> CP  config_result {reply_to: B, outcome: activated, revision: 10, replaced: []}
-daemon  -> CP  heartbeat {status: {revision: 10, engines: [...]}}
-CP         hold time without errors passes -> offers sha256:d2.. to the rest of env=prod
-```
-
-### Event upload after a 6 h outage
-
-```text
-CP         unreachable for 6 h; instance serves revision 10; events keep being stored
-daemon     backoff 1, 2, 4 ... 60 s; warn once a minute; events_pending grows to 180000
-daemon  -> CP  hello {events_cursor: C0}; hello_ack {events_cursor: C0}
-loop       daemon reads 1000 events after the cursor (one read chunk)
-daemon  -> CP  POST /v1/link/events  (gzip NDJSON, 1000 events, < 8 MiB raw)
-CP      -> daemon  200 {events_cursor: C1, accepted: 1000, duplicates: 0}
-daemon     persist C1; next batch; at most 5 per second -> backlog gone in about 36 s
-           (link drops at C57: the batch after C57 is sent again after reconnect; CP counts duplicates)
-           (events retention deleted during the outage were never uploaded; the store bounds the backlog)
-```
-
-### A gateway call
-
-```text
-client  -> CP  PATCH /v1/instances/01JF../api/v1/policies/edge/engines/ml-default  {"mode":"block"}  If-Match: "e1"
-CP         authenticates the client (token or SSO); instance online, api capability present
-CP      -> daemon  api_request {id: R, method: PATCH, path: /v1/policies/edge/engines/ml-default,
-                    headers: {Content-Type, If-Match: "e1"}, body_base64, caller: "token:ci-deploy"}
-daemon     local API handler in process: Policy "edge" has origin api -> applied, revision 11
-daemon     log info: tunnelled PATCH /v1/policies/edge/engines/ml-default caller token:ci-deploy status 200
-daemon  -> CP  api_response {reply_to: R, status: 200, headers: {Content-Type, ETag: "e2"}, body_base64}
-CP      -> client  200, the same headers and body
-           (had "edge" been delivered: 409 read-only naming the control plane, relayed unchanged)
+daemon  -> CP  status {status: {revision: 10, ...}}
+CP         hold time passes without errors -> offers sha256:d2.. to the rest of env=prod
 ```
 
 ## Open points
 
-For the product owner, and for the leads where noted.
-
-1. **Roles and single sign-on (spec 16.2, needed before M5).** The link and
-   the daemon know no callers: the daemon trusts the control plane fully,
-   and `caller` is for logs only. Any role (a read-only role beside the
-   full one is the usual minimum) and SSO are enforced by the control plane
-   in front of the gateway and its fleet endpoints. The PO needs to decide
-   whether roles exist and which; this contract does not change either way.
-2. **`control-plane` or `control_plane`.** Spec 15.5 and the lead's design
-   say `control-plane`; the conventions require enum values in
-   `snake_case`, and the C3 README already lists this as open. This draft
-   writes `control-plane` as instructed; I recommend `control_plane`, which
-   also matches the config block and the metric names. The new revision
-   causes (`delivery`, `detach`) avoid the question.
-3. **`HTTPS_PROXY` versus the conventions.** The conventions say the daemon
-   reads no environment variable except `NOTIFY_SOCKET`. Honouring
-   `HTTPS_PROXY` breaks that rule, and under systemd it is set through a
-   unit override rather than in `shriked.yaml`. The alternative is a key,
-   `control_plane.proxy` (default `null`). Team 4 (conventions) and the
-   lead to choose; the transport is the same either way.
-4. **Clash rules change spec 6.3 rule 2.** Spec 6.3 says the file wins a
-   name clash. This draft rejects a clash between file and control plane
-   in both directions and lets the control plane take a name from an api
-   resource (reasons above). Needs the architect and the PO (spec 14.4),
-   and the team 1 lead for the matching answer to #60 R5.
-5. **"Labels set centrally" was read as event labels.** Spec 15.5 says
-   "labels set centrally are pushed back to the instance" in its Events
-   paragraph, so `event_label` carries event labels. Instance labels stay
-   in `shriked.yaml` (spec 7.3.7: nothing remote changes that file); the
-   control plane may keep its own extra labels for selectors, on its side
-   only. If the lead meant instance labels pushed to the daemon, that
-   needs a decision on which source wins and a C4 change.
-6. **What uploaded events contain.** "As stored" includes full client
-   addresses and the evidence windows of redacted fields, which C7 product
-   owner decisions 1 and 4 keep out of exports. The CP is the operator's
-   own infrastructure and its API is like the local one, so this draft
-   uploads them; the CP must then apply the C7 export rules when it exports
-   a labelled set for training. The PO to confirm, and to say whether an
-   operator may keep events local while linked (a key such as
-   `control_plane.events`, left out here as an unrequested knob).
-7. **Detach removes; it could adopt instead.** Removing delivered resources
-   may leave an instance without a `default` Site, which allows every
-   request (spec 6.3 rule 4). Turning them into api resources keeps
-   protection and hands ownership to the local operator. This draft
-   follows the lead's "removes" and logs a warning when the result has no
-   `default` Site.
-8. **A required key inside an optional block.** The conventions say a
-   missing key means its default, with no "required unless".
-   `control_plane.url` has no sensible default; this draft treats it like
-   an identifying field. Team 4 to confirm.
-9. **Tunnel response cap.** The local API has no response size limit;
-   16 MiB covers an 8 MiB event page and every realistic revision. A larger
-   answer fails at the gateway with `502`.
+1. **Roles and SSO** (spec 16.2): enforced by the control plane, outside
+   this contract; product owner, before M5.
+2. **Event privacy** (product owner): default above (C7 export evidence
+   rule, full client address, since the control plane is the operator's
+   infrastructure and central hostile marking needs it). To confirm, and
+   to say whether a control plane not run by the operator changes it.
+3. **Deviations** (product owner and architect):
+   - spec 6.3 rule 2 (file wins): files and deliveries take names from
+     api; file versus control plane is rejected. Also proposed for #60 R5;
+   - spec 15.5: origin `control_plane`, not `control-plane`; token in a
+     file, not the block; uploads drop redacted evidence but keep the
+     address; labels flow one way;
+   - spec 15.5 and 15.7 (answer unchanged): event pages cut at the inline
+     limit, oversize responses fail (`502`), `504` is outcome unknown;
+   - conventions: `control_plane.url` is required inside an optional
+     block; team 4 records it as an exception, not a precedent.

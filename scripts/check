@@ -2,7 +2,7 @@
 # Runs the checks CI runs.
 #
 # Usage: scripts/check [fmt|lint|test|nostd|deny|golden|python|all]
-#        scripts/check openapi    (admin API lint; needs Node.js and npm)
+#        scripts/check openapi    (admin API and link contract lint; needs Node.js and npm)
 #        scripts/check manifest   (training data manifest; needs Python 3 with PyYAML)
 #        scripts/check pipeline   (training pipeline end to end on fixtures; needs
 #                                  Python 3.10 or later with training/requirements.lock)
@@ -198,15 +198,17 @@ manifest() {
     python3 -I -B -m unittest discover -s training/tests -t training/tests
 }
 openapi() {
-    # Lints the admin API contract (C3). Needs Node.js and npm, so it is not
-    # part of `all`, which covers the Rust workspace. The whole dependency
-    # tree is pinned in tools/openapi/package-lock.json; install scripts are
-    # not run.
+    # Lints the admin API contract (C3) and the control plane link contract
+    # (C10). Needs Node.js and npm, so it is not part of `all`, which covers
+    # the Rust workspace. The whole dependency tree is pinned in
+    # tools/openapi/package-lock.json; install scripts are not run.
     npm ci --prefix tools/openapi --ignore-scripts --no-audit --no-fund --silent
-    REDOCLY_TELEMETRY=off REDOCLY_SUPPRESS_UPDATE_NOTICE=true \
-        tools/openapi/node_modules/.bin/redocly lint \
-        --config dev-docs/contracts/admin-api/redocly.yaml \
-        dev-docs/contracts/admin-api/openapi.yaml
+    for c in admin-api control-plane-link; do
+        REDOCLY_TELEMETRY=off REDOCLY_SUPPRESS_UPDATE_NOTICE=true \
+            tools/openapi/node_modules/.bin/redocly lint \
+            --config "dev-docs/contracts/$c/redocly.yaml" \
+            "dev-docs/contracts/$c/openapi.yaml"
+    done
 }
 
 clients() {
