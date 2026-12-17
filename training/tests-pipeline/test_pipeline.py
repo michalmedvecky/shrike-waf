@@ -18,6 +18,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zlib
 import urllib.parse
 
@@ -943,7 +944,12 @@ class AttackLabSplit(AttackLabBase):
         self.assertEqual(side["recon_requests"], {"requests": 0, "per_tool": {}})
         self.assertEqual(side["relabelled_requests"], {})
         # Issue #153: the same request labelled xss, with nothing an XSS payload needs in any field, is payload-free:
-        # counted and set apart, not scored with the attacks. One `<` anywhere makes it an attack again.
+        # counted and set apart, not scored with the attacks. One `<` anywhere makes it an attack again. The fixture's
+        # tool is sqlmap, which sends a payload in every request and is never set aside (labels.PAYLOAD_TOOLS): the
+        # set-aside checks run with that list empty, and the rule itself is checked after them.
+        no_payload_tools = unittest.mock.patch.object(labels, "PAYLOAD_TOOLS", frozenset())
+        no_payload_tools.start()
+        self.addCleanup(no_payload_tools.stop)
         for r in test:
             if r["id"].endswith("sqlmap/s0"):
                 r["label"] = "xss"
@@ -979,6 +985,12 @@ class AttackLabSplit(AttackLabBase):
         self.assertEqual(side["set_aside_requests"]["payload_free"]["per_class"],
                          {"cmdi": {"requests": 1, "per_tool": {"sqlmap": 1}}})
         self.assertEqual(aside["payload_free"].current, [("cmdi", None)])
+        # The same payload-free request from sqlmap is never set aside: an attack on both bases.
+        no_payload_tools.stop()
+        side, aside = {}, {r: evaluate.Set(r) for r in labels.SET_ASIDE}
+        attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side, aside)
+        self.assertEqual((attacks.label, attacks.tool), (["cmdi"], ["sqlmap"]))
+        self.assertEqual(side["set_aside_requests"]["payload_free"]["requests"], 0)
 
     def test_xss_set_aside_rule(self):
         def rec(*fields, label="xss", payload_fields=None):
@@ -1178,9 +1190,11 @@ class LabelRules(unittest.TestCase):
         for fields in cases:
             self.assertIsNone(P(*fields), fields)
         # Still payload-free: an ordinary id field, a page name, a lab Referer, Basic admin:admin, a random token.
-        for fields in ([("query_name", b"_fields"), ("query", b"id")], [("query_name", b"page"), ("query", b"home.php")],
+        for fields in ([("query_name", b"_fields"), ("query", b"id")],
+                       [("query_name", b"page"), ("query", b"home.php")],
                        [("header", b"http://mutillidae.lab.test/", "Referer")],
-                       [("header", b"Basic YWRtaW46YWRtaW4=", "Authorization")], [("query", b"3NKSb3POXtKVLLd9x5bBvDJvvJI")]):
+                       [("header", b"Basic YWRtaW46YWRtaW4=", "Authorization")],
+                       [("query", b"3NKSb3POXtKVLLd9x5bBvDJvvJI")]):
             self.assertEqual(P(*fields), "payload_free", fields)
 
     def test_payload_tools_never_set_aside(self):
