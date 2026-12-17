@@ -226,19 +226,21 @@ Names stay unique per kind across the three origins.
    with the extension `control_plane` and a fixed detail: `Site "default"
    is managed by the control plane https://cp.example (config set
    prod-web): change it there`.
-2. **Explicit sources take names from api.** A file or delivery defining a
-   name an api resource holds replaces it: in the revision's `changes` as
-   operation `replaced` with the new `origin`, in `config_result.replaced`,
-   logged at `info`, kept in revisions. A later delivery dropping the name
-   does not restore it. (The defaults are api-origin; this lets a config
-   set define Site `default`.)
+2. **Explicit sources shadow api.** A file or delivery defining a name an
+   api resource holds takes its place while it defines it, as C3 states
+   for files ("Resources and writes"): the api resource is kept in the
+   revision, cannot be changed meanwhile, and is active again once no file
+   or delivery defines the name. The change is in the revision's `changes`
+   as operation `replaced` with the new `origin`, in
+   `config_result.replaced`, and logged at `info`. (The defaults are
+   api-origin; this lets a config set define Site `default`.)
 3. **File versus control plane is rejected both ways**: a delivery naming
    a file resource is `rejected` (naming the file); a start or reload
    bringing a file resource under a delivered name fails as invalid.
-4. **Rollback** (spec 6.5) restores api resources only, leaving out those
-   whose names a file or delivery now owns: listed in the result's
-   `skipped` and logged at `info`. The control plane rolls back by
-   offering an earlier bundle.
+4. **Rollback** (spec 6.5) restores api resources only, including the
+   target revision's shadowed ones; those whose names a file or delivery
+   now owns stay shadowed: listed in the result's `skipped` and logged at
+   `info`. The control plane rolls back by offering an earlier bundle.
 5. **References cross origins.** A delivery that removes a resource
    another references is `rejected`, naming the referrer.
 6. No Site `default` after a delivery or detach: a warning (spec 6.3).
@@ -251,7 +253,8 @@ Names stay unique per kind across the three origins.
    present, the daemon adopts them as api resources in one revision with
    cause `detach` (logged at `warn`) and deletes `delivery.json`. The
    credential stays, so re-attaching needs no token; the next delivery
-   takes the names back (Origins rule 2).
+   shadows the adopted resources again (Origins rule 2). Api resources the
+   delivery shadowed are replaced by the adopted ones of the same name.
 
 ## Event upload
 
