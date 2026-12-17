@@ -112,7 +112,7 @@ It creates and writes nothing: no state directory, no revision, no
 socket, no event store. Revisions are read with
 `RevisionStore::read_latest`, which does not create or prune the
 directory, and artifacts with `Artifacts::read_only`. Run it as a user
-that can read `state_dir` (usually `sudo shriked --check`): a revisions
+that can read `state_dir` (usually `sudo -u shrike shriked --check`, the service account): a revisions
 directory it cannot look into is an error (`cannot read
 /var/lib/shrike/revisions: Permission denied`), never a silent check
 against the defaults.
