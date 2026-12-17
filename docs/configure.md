@@ -124,6 +124,7 @@ To run the ML engine instead, as the other pages assume:
    {"changes":[{"kind":"EngineConfig","name":"capture","operation":"deleted"},{"kind":"Policy","name":"capture","operation":"deleted"},{"kind":"Site","name":"default","operation":"deleted"}],"dry_run":false,"revision":2}
    ```
 
+   Note the `revision` in the answer: you need it to go back.
    From now until step 3, no site is configured and requests pass
    uninspected. Do step 3 right away.
 
@@ -141,9 +142,19 @@ To run the ML engine instead, as the other pages assume:
 
 The package still stores every request as an event, not only flagged
 ones (`events.clean_sample_ratio: 1.0` in `/etc/shrike/shriked.yaml`). The
-pages show how to filter those out. To go back to capture mode, roll back to
-the revision of step 2 (this also removes exceptions created since), move
-`capture.yaml.off` back to `capture.yaml` and reload.
+pages show how to filter those out.
+
+To go back to capture mode, put the file back first and reload. The file
+wins at once, so there is no moment without a site:
+
+```sh
+sudo mv /etc/shrike/resources/capture.yaml.off /etc/shrike/resources/capture.yaml
+curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/v1/reload
+```
+
+Then roll back to the revision that step 2 printed (`"revision"` in its
+answer), which removes Policy `default` and EngineConfig `ml-default`. This
+also removes exceptions created since.
 
 ## Resources
 
