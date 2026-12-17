@@ -2048,6 +2048,23 @@ async fn ml_engine_from_an_uploaded_bundle() {
                 && message.contains(want),
             "{message}"
         );
+        // The admin API does not list or find the file, and says why.
+        let r = api.get("/v1/artifacts/builtin:general").await;
+        assert_eq!(r.status, 404, "{}", r.text());
+        let detail = r.json()["detail"].as_str().unwrap().to_owned();
+        assert!(
+            detail.starts_with("artifact builtin:general does not exist: it ")
+                && detail.contains(want)
+                && detail.ends_with("; reinstall the shrike package"),
+            "{detail}"
+        );
+        let r = api
+            .req("DELETE", "/v1/artifacts/builtin:general", &[], None)
+            .await;
+        assert_eq!(r.status, 404, "{}", r.text());
+        assert_eq!(r.json()["detail"], detail.as_str());
+        let r = api.get("/v1/artifacts").await;
+        assert!(!r.text().contains("builtin:general"), "{}", r.text());
     }
     std::fs::remove_file(&list).unwrap();
     let r = put_builtin().await;

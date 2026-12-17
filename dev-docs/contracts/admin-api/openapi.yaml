@@ -1273,7 +1273,7 @@ paths:
     get:
       operationId: listArtifacts
       summary: List artifacts
-      description: Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`.
+      description: Packaged (`builtin:<name>`) and uploaded (`sha256:<digest>`) artifacts, ordered by `ref`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
       tags: [artifacts]
       parameters:
         - $ref: '#/components/parameters/Cursor'
@@ -3040,7 +3040,7 @@ components:
         digest:
           $ref: '#/components/schemas/Digest'
         builtin:
-          description: True for packaged artifacts under `/usr/share/shrike/artifacts/`.
+          description: True for packaged artifacts under `/usr/share/shrike/artifacts/`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found.
           type: boolean
         size_bytes:
           type: integer

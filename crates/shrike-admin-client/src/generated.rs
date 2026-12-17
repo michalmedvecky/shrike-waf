@@ -72,7 +72,7 @@ pub mod types {
     #[doc = "Metadata of an immutable artifact."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Artifact {
-        #[doc = "True for packaged artifacts under `/usr/share/shrike/artifacts/`."]
+        #[doc = "True for packaged artifacts under `/usr/share/shrike/artifacts/`. A packaged file whose SHA-256 is not the one in the built-in digest list (C9) is not listed and is not found."]
         pub builtin: bool,
         #[doc = "When the artifact was uploaded or installed."]
         pub created_at: Timestamp,

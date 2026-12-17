@@ -12,8 +12,10 @@ it. If the file or that list is missing or changed, an engine config with
 `model: builtin:general` is refused with a message that starts with
 `bundle.artifact: artifact builtin:general` and names the problem, and the
 built-in defaults are not created; the daemon logs a line saying so at
-every start (a warning unless a Site `default` exists). Reinstall the
-`shrike` package. To use another model, upload a bundle as below.
+every start (a warning unless a Site `default` exists), and
+`GET /v1/artifacts/builtin:general` answers 404 with the same reason.
+Reinstall the `shrike` package. To use another model, upload a bundle as
+below.
 
 ## Use an uploaded model bundle
 

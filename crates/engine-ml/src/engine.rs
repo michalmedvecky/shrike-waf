@@ -110,8 +110,8 @@ impl MlEngine {
         let config = MlConfig::parse(spec)?;
         // C6 check 1 is the store's: it opens `sha256:` and `builtin:`
         // references alike and checks the digest (a builtin's against the
-        // packaged list). Check 2 before the bytes are read, when the store
-        // knows the size.
+        // packaged list); the engine never trusts a packaged file itself.
+        // Check 2 before the bytes are read, when the store knows the size.
         match deps.artifacts.size(&config.model) {
             Ok(Some(n)) if n > bundle::MAX_BUNDLE_BYTES as u64 => {
                 return Err(BundleError::new(
