@@ -10,7 +10,9 @@
 # name of the URL's last path segment. Fails with a message, and downloads
 # nothing, while packaging/model.lock names no bundle (before W13's first
 # release). scripts/package-deb refuses a test fixture for a release
-# version, so a fixture named here fails the build too.
+# version, so a fixture named here fails the build too. A lock with more
+# than one url= or sha256= line is refused; a failed download leaves no
+# file behind.
 set -eu
 
 [ "$#" -eq 1 ] || { echo "usage: scripts/fetch-model DIR" >&2; exit 2; }
@@ -18,6 +20,12 @@ case "$1" in /*) dir="$1" ;; *) dir="$PWD/$1" ;; esac
 cd "$(dirname "$0")/.."
 lock=packaging/model.lock
 
+for key in url sha256; do
+    if [ "$(grep -c "^$key=" "$lock")" -gt 1 ]; then
+        echo "scripts/fetch-model: $lock has more than one $key= line" >&2
+        exit 1
+    fi
+done
 url="$(sed -n 's/^url=//p' "$lock")"
 sha="$(sed -n 's/^sha256=//p' "$lock")"
 if [ -z "$url" ] && [ -z "$sha" ]; then
@@ -41,13 +49,16 @@ fi
 
 mkdir -p "$dir"
 file="$dir/$name"
+# The partial download goes on any failure (curl, checksum, a signal).
+trap 'rm -f "$file.part"' EXIT
+trap 'exit 1' HUP INT TERM
 echo "scripts/fetch-model: downloading $url" >&2
 curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
     --retry 3 --output "$file.part" "$url"
 if ! echo "$sha  $file.part" | sha256sum -c --status; then
     echo "scripts/fetch-model: $name has SHA-256 $(sha256sum "$file.part" | cut -d' ' -f1), $lock pins $sha" >&2
-    rm -f "$file.part"
     exit 1
 fi
 mv "$file.part" "$file"
+trap - EXIT
 echo "$file"
