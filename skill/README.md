@@ -23,16 +23,26 @@ mkdir -p ~/.claude/skills && cp -r skill/shrike ~/.claude/skills/
 ```
 
 Then give the agent's user access to `shrikectl`, redacted only, with the
-sudoers drop-in (the skill's `procedures/install.md` asks for it). If the
-agent's user has full passwordless `sudo` instead, also deny it, in the
-agent's own permission settings: reading `/var/lib/shrike`,
-`/var/log/nginx`, `/etc/shrike/api-token`, and running `sqlite3` and
-`shriked events export`.
+sudoers drop-in (the skill's `procedures/install.md` asks for it; the file
+ships with a later package). If the agent's user has full passwordless
+`sudo` instead, also deny it, in the agent's own permission settings:
+
+- reading `/var/lib/shrike`, `/var/log/nginx` or `/etc/shrike/api-token`
+  (`cat`, `tail`, `head`, `grep`, `less`, `zcat`, ...);
+- `journalctl` (the `shriked` and `nginx` units);
+- `sqlite3` and `shriked events export`;
+- `curl` to `127.0.0.1:7480` other than `/healthz`;
+- `shrikectl` without `--output redacted` right after it.
+
+In Claude Code these go in `permissions.deny`. Prefix rules cannot catch every
+spelling (the last item least of all); the sudoers drop-in is the real
+boundary.
 
 ## Status
 
-`shrikectl` lands in steps: `status` first, the other commands in later
-PRs. Procedures mark each command that is not available yet with
-*(not yet)*; the agent then says so and points the user to the operator
-guide in `docs/`. Learning to protective waits for the API (teams 2 and 3).
-The sudoers drop-in ships with a later `shrike` package.
+`shrikectl` today has `status`, `engines`, `events list|show|summary|label`,
+the resource nouns, `policies set-mode`, `apply -f`, `reload`, `revisions`
+and `artifacts`. Not yet: `events summary --group-by field` and two-level
+grouping, the `--flag` filter, a distinct-clients count, the sudoers
+drop-in, and learning to protective (teams 2 and 3). Procedures mark these
+*(not yet)* and give the command to use until then.

@@ -3,16 +3,27 @@
 1. Find the event.
    - The user has the transaction id from the block page: that is the
      event id.
-   - Otherwise ask when it happened, then *(not yet)*:
+   - Otherwise ask roughly when it happened, then:
 
      ```sh
      sudo shrikectl --output redacted events list --action block --since SINCE --until UNTIL
      ```
 
-     If the user types a client address, add `--client ADDRESS`. If
-     several events remain, ask the user to pick the id in a separate
-     terminal with the same command without `--output redacted`.
-2. Read it *(not yet)*:
+     If one event is listed, take its id. If several are, never ask for
+     the client's address or the URL. Ask the user to pick the id in a
+     separate terminal and type back only the id:
+
+     > Please run this in a separate terminal (not here, so addresses
+     > stay out of my context), and type back only the event id:
+     >
+     >     sudo shrikectl events list --action block --since SINCE --until UNTIL --client ADDRESS
+     >
+     > Replace ADDRESS with the client's IP address (or a range such as
+     > 203.0.113.0/24); you can also add `--path /some/prefix`.
+
+     If the user types an address or URL here anyway, do not use it or
+     repeat it; ask for the id.
+2. Read it:
 
    ```sh
    sudo shrikectl --output redacted events show ID
