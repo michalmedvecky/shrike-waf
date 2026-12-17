@@ -9,8 +9,8 @@
 #
 # Usage (as root, from this folder): ./setup DEB_DIR BASTION_IP
 #
-# DEB_DIR holds shrike_<version>_amd64.deb and
-# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb --capture on Debian 12).
+# DEB_DIR holds shrike_<version>_bookworm_amd64.deb and
+# shrike-nginx-1.22.1_<version>_bookworm_amd64.deb (scripts/package-deb --capture on Debian 12).
 # BASTION_IP is the bastion's private address: the lab's only route out, used
 # for image pulls during setup and removed at the end. Run once per server;
 # the servers are ephemeral (scripts/infra run attack).
@@ -35,11 +35,11 @@ dc() { docker-compose --project-directory "$LAB" -p lab -f "$LAB/compose.yaml" "
 . /etc/os-release
 [ "${VERSION_CODENAME:-}" = bookworm ] || die "needs Debian 12 (the internal .deb is built for it), not ${PRETTY_NAME:-?}"
 case "$bastion" in *[!0-9.]* | "") die "BASTION_IP must be an IPv4 address" ;; esac
-ls "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null ||
+ls "$debs"/shrike_*_bookworm_amd64.deb "$debs"/shrike-nginx-1.22.1_*_bookworm_amd64.deb >/dev/null ||
     die "no shrike packages in $debs"
 # The lab records with the capture build; a release build would record only
 # flagged requests.
-for d in "$debs"/shrike_*_amd64.deb; do
+for d in "$debs"/shrike_*_bookworm_amd64.deb; do
     dpkg-deb -c "$d" | grep -q ' \./etc/shrike/resources/capture\.yaml$' ||
         die "$d is not the capture build (no capture.yaml): build it with scripts/package-deb --capture"
 done
@@ -245,7 +245,7 @@ t="$(curl -s -o /dev/null -m 20 -w '%{time_total}' http://172.31.0.13/index.php)
 echo "  mutillidae index.php in ${t}s"
 
 log "Shrike capture packages (installed while the route is still open, for their dependencies)"
-apt-get install -y -q "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null
+apt-get install -y -q "$debs"/shrike_*_bookworm_amd64.deb "$debs"/shrike-nginx-1.22.1_*_bookworm_amd64.deb >/dev/null
 # Lab only (product owner decision 2026-12-09, contract C7): no redaction,
 # every request recorded. Synthetic, deliberately vulnerable apps only; never
 # on real traffic.
