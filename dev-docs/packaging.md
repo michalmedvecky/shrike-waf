@@ -300,7 +300,10 @@ that identity and the issuer `https://token.actions.githubusercontent.com`
 (docs/install.md), or the attestations with `gh attestation verify`.
 There is no key to keep, rotate, leak or revoke, and no secret in the
 repository or CI; in exchange, trust rests on the protection of `v*` tags
-and of the workflow file, and on Sigstore's public instance.
+and of the workflow file, and on Sigstore's public instance. A `v*` tag
+ruleset and branch protection on `main` must exist before the first
+signed tag (the decision's precondition); only the product owner, as
+repository admin, can set them.
 
 **CI results (per release × arch).** Filled from the summary lines of
 the pull request's run (`summary:` lines in each job's summary page);
@@ -564,6 +567,9 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
   commands are those of docs/install.md "Get the packages", which says
   there is no public release. nginx.org's nginx packages are not
   targeted.
+- **Before the first signed tag: a `v*` tag ruleset and branch
+  protection on `main`** ([decision 0014](decisions/0014-keyless-package-signing.md),
+  precondition), set by the product owner.
 - **Before a public release: per-crate licence notices (S6).**
   `/usr/share/doc/shrike/copyright` holds Shrike's licence and ONNX
   Runtime's, but not the notices of the Rust crates linked into `shriked`,

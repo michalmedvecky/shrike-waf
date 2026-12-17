@@ -15,10 +15,13 @@ today; W15 extends it to every OS, architecture and nginx version of spec
 > approved the list of built-in digests in the review of #180. C9 remains
 > a draft until teams 1, 2 and 4 approve it.
 
-> **Proposed by team 1 on branch `team1-pkg-ci` (W15, #185 and #186;
-> needs team 5's approval, and the product owner's for the signing
-> design):** the architectures amd64 and arm64, the file names, and
-> "Release files and signing" below.
+> **Proposed by team 1 on branch `team1-pkg-ci` (W15, #185 and #186):**
+> the architectures amd64 and arm64, the file names, and "Release files
+> and signing" below. Needs approval from the lead of every team that
+> depends on C9: team 1 (daemon, module), team 2 (the model bundle the
+> release ships), team 4 (`shrikectl`, the install docs' UX) and team 5
+> (owner of the packages, deployment tests); and the product owner's for
+> the signing design ([decision 0014](../decisions/0014-keyless-package-signing.md)).
 
 Spec 13.1 is the source. How the packages are built and tested:
 [../packaging.md](../packaging.md).
