@@ -420,22 +420,35 @@ class Tiny(unittest.TestCase):
         rows, expected = np.array(rows, dtype=np.int64), np.array(expected)
         single = np.array([s.run(["probabilities"], {"tokens": r[None]})[0][0] for r in rows], dtype=np.float64)
         self.assertLessEqual(float(np.abs(single - expected).max()), 1e-6)
-        # 2. The C6 check itself: batches of 32 windows, records mixed, within its 0.02 tolerance
-        # (bundlecheck.golden raises past it). Batched and one-window kernels are different code in ONNX
-        # Runtime's CPU provider and differ by more than float rounding on some x86-64 CPUs: the Tiny model
-        # gave 1.2e-7 on a Cascade Lake VM (AVX-512 VNNI) and 1.5e-4 on a GitHub-hosted x86-64 runner
-        # (PR #131, same fixtures, same code path). That drift is what C6's tolerance is for, so this test
-        # bounds it at 1e-4 (kept while the x86 runner drift is investigated), and names the window that drifts most.
+        # 2. The C6 check itself, on the session the engine builds: batches of 32 windows, records mixed,
+        # within its 0.02 tolerance (bundlecheck.golden raises past it).
         worst = bundlecheck.golden(model, parsed)
         batched = np.concatenate([s.run(["probabilities"], {"tokens": rows[i:i + bundlecheck.GOLDEN_BATCH]})[0]
                                   for i in range(0, len(rows), bundlecheck.GOLDEN_BATCH)]).astype(np.float64)
         drift = np.abs(batched - single).max(axis=1)
+        # 3. A row never depends on its batch (C6, "The model"). With graph optimisation on, ONNX Runtime
+        # 1.31 fuses each weight `DequantizeLinear` and its `MatMul` into `MatMulNBits`, whose default
+        # accuracy level (4) quantises the activations to int8 inside the kernel (issue #137). Its
+        # one-row and many-row int8 paths differ by CPU: 1.5e-4 on x86-64 with AVX2 only, about 1e-7
+        # with AVX-512 VNNI and on ARM64. So the model's own batch independence is checked on float
+        # activations (accuracy level 1, which runs the same graph in float), where it is float
+        # rounding on every CPU; and the int8 path's batch drift on the engine's session is bounded by
+        # that path's own distance from float, the error the int8 activations already bring. Neither
+        # bound replaces the 0.02 above, which is what a bundle must meet.
+        f = _float_activation_session(model)
+        f_single = np.array([f.run(["probabilities"], {"tokens": r[None]})[0][0] for r in rows], dtype=np.float64)
+        f_batched = np.concatenate([f.run(["probabilities"], {"tokens": rows[i:i + bundlecheck.GOLDEN_BATCH]})[0]
+                                    for i in range(0, len(rows), bundlecheck.GOLDEN_BATCH)]).astype(np.float64)
+        f_drift = float(np.abs(f_batched - f_single).max())
+        int8_error = float(np.abs(single - f_single).max())
         i = int(drift.argmax())
         note = (f"batched against one-window drift {drift[i]:.3g} at vector {where[i][0]!r} window {where[i][1]} "
                 f"({where[i][2]} tokens, batch row {i % bundlecheck.GOLDEN_BATCH}); golden worst {worst:.3g}; "
-                f"cpu {export.cpu_flags()}")
+                f"int8 activations against float {int8_error:.3g}; float batched against one-window "
+                f"{f_drift:.3g}; cpu {export.cpu_flags()}")
         print(f"golden check: {note}")
-        self.assertLessEqual(worst, 1e-4, note)
+        self.assertLessEqual(f_drift, 1e-6, note)
+        self.assertLessEqual(max(worst, float(drift.max())), max(int8_error, 1e-6), note)
         # Expected probabilities are ONNX Runtime's on one window per call.
         for r in recs[:3]:
             seqs = shrike_core.tokens(r["kind"], base64.b64decode(r["value_base64"]))
@@ -465,6 +478,21 @@ class Tiny(unittest.TestCase):
         (other / "train" / "weights.npz").write_bytes(b"changed")
         with self.assertRaises(StageError):
             export.run(self.manifest, other, log=lambda *_: None)
+
+
+def _float_activation_session(model):
+    """The engine's session settings (bundlecheck.session) with `MatMulNBits` at accuracy level 1 (float)."""
+    import onnxruntime as ort
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = 1
+    opts.inter_op_num_threads = 1
+    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+    opts.add_session_config_entry("session.load_model_format", "ONNX")
+    opts.add_session_config_entry("session.qdq_matmulnbits_accuracy_level", "1")
+    opts.log_severity_level = 3
+    return ort.InferenceSession(model, opts, providers=["CPUExecutionProvider"])
 
 
 class TinyTestAttacks(unittest.TestCase):
