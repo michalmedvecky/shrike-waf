@@ -67,7 +67,7 @@ use crate::transaction::{BodyState, Transaction};
 
 pub use exception::{
     Exception, ExceptionAction, ExceptionMatch, InvalidException, MAX_PATH_MATCH_BYTES, PathMatch,
-    PathMatchKind,
+    PathMatchKind, SKIP_ENGINE_WITH_FIELD,
 };
 
 /// The default transaction deadline (spec 3.6, `Site.deadline_ms`).
@@ -305,9 +305,8 @@ impl Site {
     /// Starts the pipeline for `tx`, whose headers arrived at `received`.
     ///
     /// Applies every exception whose path and method conditions hold:
-    /// `skip_engine` without a field skips its configs now; with a field it
-    /// skips them from the first phase whose view has that field;
-    /// `exclude_field` lists the field in the configs' excluded fields.
+    /// `skip_engine` skips its configs; `exclude_field` lists the field in
+    /// the configs' excluded fields.
     ///
     /// The run's revision is 0; the daemon uses [`Sites::start`], which
     /// records the configuration's revision.
@@ -319,7 +318,6 @@ impl Site {
         let mut entries: Vec<EntryState> = (0..self.policy.entries.len())
             .map(|_| EntryState::default())
             .collect();
-        let mut field_skips = Vec::new();
         if !self.exceptions.is_empty() {
             let method = &tx.request().method[..];
             let needs_path = self
@@ -331,7 +329,7 @@ impl Site {
             } else {
                 None
             };
-            for (i, se) in self.exceptions.iter().enumerate() {
+            for se in &self.exceptions {
                 let m = se.exception.matcher();
                 if !m.matches_request(method, path) {
                     continue;
@@ -340,7 +338,6 @@ impl Site {
                     (ExceptionAction::SkipEngine, None) => {
                         se.entries.iter().for_each(|&e| entries[e].skipped = true);
                     }
-                    (ExceptionAction::SkipEngine, Some(_)) => field_skips.push(i),
                     (ExceptionAction::ExcludeField, Some(field)) => {
                         for &e in &se.entries {
                             if !entries[e].excluded.contains(field) {
@@ -348,8 +345,12 @@ impl Site {
                             }
                         }
                     }
-                    // `Exception::new` rejects it.
-                    (ExceptionAction::ExcludeField, None) => {}
+                    // `Exception::new` rejects both (spec 6.4, issue #57). Should
+                    // that guarantee ever break, they inspect more, never less.
+                    (ExceptionAction::ExcludeField, None)
+                    | (ExceptionAction::SkipEngine, Some(_)) => {
+                        debug_assert!(false, "Exception::new admits an invalid exception");
+                    }
                 }
             }
         }
@@ -361,7 +362,6 @@ impl Site {
             deadline: received + self.deadline,
             paused: None,
             entries,
-            field_skips,
             records: Vec::with_capacity(self.policy.entries.len()),
             outcome: None,
             failure: None,
@@ -487,9 +487,6 @@ pub struct Run {
     /// When the deadline was paused for the body wait (after `NeedBody`).
     paused: Option<Instant>,
     entries: Vec<EntryState>,
-    /// Indices into `site.exceptions` of matched `skip_engine` exceptions
-    /// with a field condition.
-    field_skips: Vec<usize>,
     records: Vec<EngineRecord>,
     outcome: Option<Outcome>,
     failure: Option<FailureReason>,
@@ -709,7 +706,6 @@ impl Run {
             return;
         }
         let site = Arc::clone(&self.site);
-        self.apply_field_skips(&site, tx);
         for (i, entry) in site.policy.entries.iter().enumerate() {
             if entry.mode == Mode::Off || !entry.phases.contains(phase) || self.entries[i].skipped {
                 continue;
@@ -841,26 +837,6 @@ impl Run {
         let scratch = cx.into_scratch();
         self.entries[i].scratch = if panicked { None } else { scratch };
         result
-    }
-
-    /// Marks entries skipped by matched `skip_engine` exceptions whose field
-    /// is in the current view.
-    fn apply_field_skips(&mut self, site: &Site, tx: &Transaction) {
-        if self.field_skips.is_empty() {
-            return;
-        }
-        let fields = tx.parsed().fields();
-        for &x in &self.field_skips {
-            let se = &site.exceptions[x];
-            let Some(field) = &se.exception.matcher().field else {
-                continue;
-            };
-            if fields.iter().any(|f| field.matches(f)) {
-                se.entries
-                    .iter()
-                    .for_each(|&e| self.entries[e].skipped = true);
-            }
-        }
     }
 }
 

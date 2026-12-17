@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Shrike admin API
-  version: 1.0.0
+  version: 1.1.0
   summary: Local admin API of shriked, also served through the control plane gateway.
   license:
     name: Apache-2.0
@@ -919,7 +919,8 @@ paths:
       summary: Create or replace an exception
       description: |
         Replaces the whole resource. An exception without `match.field` must
-        use `action: skip_engine`. Unknown keys are rejected with `422`.
+        use `action: skip_engine`, and one with `match.field` must use
+        `action: exclude_field`. Unknown keys are rejected with `422`.
         Returns `201` when created and `200` when replaced.
       tags: [exceptions]
       parameters:
@@ -2525,7 +2526,11 @@ components:
         A scoped exemption (spec 6.4). `configs` holds EngineConfig names,
         the same names as `Policy.engines[].config` (spec 6.3 calls the
         field `engines`; renamed because `engine` means a kind). An
-        exception without `match.field` must use `action: skip_engine`.
+        exception without `match.field` must use `action: skip_engine`, and
+        one with `match.field` must use `action: exclude_field`: a field
+        condition on `skip_engine` would let any client skip inspection by
+        sending the field, so it is rejected with `422` at `match.field`
+        (use `exclude_field`, or a path or method condition).
       type: object
       required: [kind, name, site, configs, match, action]
       properties:
@@ -2582,6 +2587,21 @@ components:
         properties:
           action:
             const: skip_engine
+      # The converse: skip_engine takes no match.field (issue #57; spec 6.4
+      # allowed it).
+      not:
+        type: object
+        additionalProperties: true
+        required: [action, match]
+        properties:
+          action:
+            const: skip_engine
+          match:
+            type: object
+            additionalProperties: true
+            properties:
+              field: true
+            required: [field]
     ExceptionMatch:
       description: |
         Which requests (and fields) an exception matches. All given

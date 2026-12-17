@@ -182,6 +182,7 @@ func TestSelfRequestBodies(t *testing.T) {
 		{"putPolicy", policyBody("ct-x-pol", "ct-x-cfg", "detect")},
 		{"putSite", siteBody("ct-x-site", "ct-x-pol")},
 		{"putException", exceptionBody("ct-x-exc", "ct-x-site", "ct-x-cfg")},
+		{"putException", fieldException("exclude_field")},
 		{"patchPolicyEngineMode", map[string]any{"mode": "block"}},
 		{"applyResources", map[string]any{"resources": []any{siteBody("ct-x-site", "ct-x-pol"),
 			policyBody("ct-x-pol", "ct-x-cfg", "detect")}}},
@@ -199,6 +200,7 @@ func TestSelfRequestBodies(t *testing.T) {
 		{"patchPolicyEngineMode", map[string]any{"mode": "block", "ct_unknown_key": 1}},
 		{"applyResources", map[string]any{"resources": []any{}}},
 		{"labelEvent", map[string]any{"label": "ct_bogus"}},
+		{"putException", fieldException("skip_engine")},
 	}
 	for _, v := range invalid {
 		if err := s.ValidateValue(body(v.op), roundTrip(t, v.body)); err == nil {

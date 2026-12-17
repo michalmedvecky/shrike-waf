@@ -557,6 +557,12 @@ impl Resource {
                         "an exception without match.field must use action skip_engine",
                     ));
                 }
+                if m.field.is_some() && x.action == ExceptionAction::SkipEngine {
+                    issues.push(Issue::new(
+                        "/match/field",
+                        shrike_core::pipeline::SKIP_ENGINE_WITH_FIELD,
+                    ));
+                }
                 if x.reason.len() > MAX_REASON_BYTES {
                     issues.push(Issue::new("/reason", "reason is longer than 1024 bytes"));
                 }
@@ -717,6 +723,27 @@ mod tests {
                             "match": {"path": {"kind": "prefix", "value": "/health/"}, "method": "GET",
                                       "field": {"kind": "query", "name": "q"}},
                             "action": "exclude_field", "source_event": "01JF3Q8Z6V2K9X4T7R5N1M0B8C"}),
+        );
+        assert!(ok.is_empty(), "{ok:?}");
+        // skip_engine with a field condition is rejected (issue #57), also
+        // when a path or method condition is given.
+        for m in [
+            json!({"field": {"kind": "query", "name": "debug"}}),
+            json!({"path": {"kind": "prefix", "value": "/api/"}, "method": "POST",
+                   "field": {"kind": "query", "name": "debug"}}),
+        ] {
+            let i = bad(
+                json!({"kind": "Exception", "name": "x", "site": "s", "configs": ["c"],
+                               "match": m, "action": "skip_engine"}),
+            );
+            let paths: Vec<&str> = i.iter().map(|i| i.path.as_str()).collect();
+            assert_eq!(paths, ["/match/field"]);
+            assert!(i[0].message.contains("exclude_field"), "{}", i[0].message);
+        }
+        let ok = bad(
+            json!({"kind": "Exception", "name": "x", "site": "s", "configs": ["c"],
+                            "match": {"path": {"kind": "prefix", "value": "/api/"}, "method": "POST"},
+                            "action": "skip_engine"}),
         );
         assert!(ok.is_empty(), "{ok:?}");
     }

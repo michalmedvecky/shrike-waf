@@ -37,7 +37,9 @@ response fields, new enum values in responses, new problem types. Clients
 must therefore ignore unknown response fields and accept unknown enum values
 in responses. Anything else is breaking and needs `/v2`: removing or
 renaming a field or path, making an optional request field required,
-narrowing what a request accepts, changing a type or a meaning.
+narrowing what a request accepts, changing a type or a meaning. Until
+`v0.1.0` ships, breaking changes stay in `/v1`, raise the minor version of
+the document, and are listed under the departures below.
 
 To keep that promise for generated clients, response schemas are open (no
 `additionalProperties: false`); only request-only schemas (`ApplyRequest`,
@@ -246,6 +248,19 @@ the product owner and the architect.
 22. **Daemon limits**: `deadline_ms` 1 to 1000, `body.max_bytes` at most
     16 MiB, JSON request bodies at most 1 MiB, artifact uploads at most
     256 MiB.
+23. **`skip_engine` takes no field condition (PO; narrows 6.4, issue
+    #57).** 6.4 lets `match` combine `field` with either action. An
+    exception with `action: skip_engine` and `match.field` is rejected with
+    `422 validation-failed` at `match.field`: a client controls which fields
+    it sends, so "skip the engine when field X is present" would let any
+    client switch inspection off by adding X. "This field is noisy" is
+    `exclude_field`; skipping the configs needs a path or method condition.
+    This narrows what `PUT /v1/exceptions` and apply accept; it stays in
+    `/v1` because no release (`v0.1.0`) has shipped, and `info.version` went
+    to 1.1.0. Upgrade note for dev and lab state: delete such an exception
+    (or change it to `exclude_field`) before upgrading; otherwise the newest
+    revision cannot be activated at start and no configuration is active
+    (recover with `POST /v1/revisions/{n}/rollback` to an earlier revision).
 
 ### For the product owner and the architect
 
@@ -257,6 +272,7 @@ the product owner and the architect.
   point 1. Team 1 implements the seeding in W6; packaging (C9) installs the
   defaults file.
 - Host check only for a loopback listen address (12.1), point 19.
+- `skip_engine` with a field condition rejected (6.4), point 23.
 - Event additions from C7, point 14: `_base64` twins for `method`, `target`
   and header names (so `method` and `target` are no longer always present),
   the flag `body_withheld`, and the finding evidence fields. Approved by the

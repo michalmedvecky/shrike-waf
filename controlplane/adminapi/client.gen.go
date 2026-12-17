@@ -1195,7 +1195,11 @@ type EventSummaryReportGroupBy string
 // Exception A scoped exemption (spec 6.4). `configs` holds EngineConfig names,
 // the same names as `Policy.engines[].config` (spec 6.3 calls the
 // field `engines`; renamed because `engine` means a kind). An
-// exception without `match.field` must use `action: skip_engine`.
+// exception without `match.field` must use `action: skip_engine`, and
+// one with `match.field` must use `action: exclude_field`: a field
+// condition on `skip_engine` would let any client skip inspection by
+// sending the field, so it is rejected with `422` at `match.field`
+// (use `exclude_field`, or a path or method condition).
 type Exception struct {
 	// Action `skip_engine`: the configs are not called for matching requests. `exclude_field`: the matching field is hidden from the configs.
 	Action ExceptionAction `json:"action"`
@@ -3230,7 +3234,8 @@ type ClientInterface interface {
 	// PutExceptionWithBody Create or replace an exception
 	//
 	// Replaces the whole resource. An exception without `match.field` must
-	// use `action: skip_engine`. Unknown keys are rejected with `422`.
+	// use `action: skip_engine`, and one with `match.field` must use
+	// `action: exclude_field`. Unknown keys are rejected with `422`.
 	// Returns `201` when created and `200` when replaced.
 	//
 	// Takes any type of body and a specified content type.
@@ -3241,7 +3246,8 @@ type ClientInterface interface {
 	// PutException Create or replace an exception
 	//
 	// Replaces the whole resource. An exception without `match.field` must
-	// use `action: skip_engine`. Unknown keys are rejected with `422`.
+	// use `action: skip_engine`, and one with `match.field` must use
+	// `action: exclude_field`. Unknown keys are rejected with `422`.
 	// Returns `201` when created and `200` when replaced.
 	//
 	// Takes a body of the `application/json` content type.
@@ -3986,7 +3992,8 @@ func (c *Client) GetException(ctx context.Context, name NamePath, reqEditors ...
 // PutExceptionWithBody Create or replace an exception
 //
 // Replaces the whole resource. An exception without `match.field` must
-// use `action: skip_engine`. Unknown keys are rejected with `422`.
+// use `action: skip_engine`, and one with `match.field` must use
+// `action: exclude_field`. Unknown keys are rejected with `422`.
 // Returns `201` when created and `200` when replaced.
 //
 // Takes any type of body and a specified content type.
@@ -4007,7 +4014,8 @@ func (c *Client) PutExceptionWithBody(ctx context.Context, name NamePath, params
 // PutException Create or replace an exception
 //
 // Replaces the whole resource. An exception without `match.field` must
-// use `action: skip_engine`. Unknown keys are rejected with `422`.
+// use `action: skip_engine`, and one with `match.field` must use
+// `action: exclude_field`. Unknown keys are rejected with `422`.
 // Returns `201` when created and `200` when replaced.
 //
 // Takes a body of the `application/json` content type.
@@ -7094,7 +7102,8 @@ type ClientWithResponsesInterface interface {
 	// PutExceptionWithBodyWithResponse Create or replace an exception
 	//
 	// Replaces the whole resource. An exception without `match.field` must
-	// use `action: skip_engine`. Unknown keys are rejected with `422`.
+	// use `action: skip_engine`, and one with `match.field` must use
+	// `action: exclude_field`. Unknown keys are rejected with `422`.
 	// Returns `201` when created and `200` when replaced.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
@@ -7105,7 +7114,8 @@ type ClientWithResponsesInterface interface {
 	// PutExceptionWithResponse Create or replace an exception
 	//
 	// Replaces the whole resource. An exception without `match.field` must
-	// use `action: skip_engine`. Unknown keys are rejected with `422`.
+	// use `action: skip_engine`, and one with `match.field` must use
+	// `action: exclude_field`. Unknown keys are rejected with `422`.
 	// Returns `201` when created and `200` when replaced.
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
@@ -11487,7 +11497,8 @@ func (c *ClientWithResponses) GetExceptionWithResponse(ctx context.Context, name
 // PutExceptionWithBodyWithResponse Create or replace an exception
 //
 // Replaces the whole resource. An exception without `match.field` must
-// use `action: skip_engine`. Unknown keys are rejected with `422`.
+// use `action: skip_engine`, and one with `match.field` must use
+// `action: exclude_field`. Unknown keys are rejected with `422`.
 // Returns `201` when created and `200` when replaced.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
@@ -11504,7 +11515,8 @@ func (c *ClientWithResponses) PutExceptionWithBodyWithResponse(ctx context.Conte
 // PutExceptionWithResponse Create or replace an exception
 //
 // Replaces the whole resource. An exception without `match.field` must
-// use `action: skip_engine`. Unknown keys are rejected with `422`.
+// use `action: skip_engine`, and one with `match.field` must use
+// `action: exclude_field`. Unknown keys are rejected with `422`.
 // Returns `201` when created and `200` when replaced.
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).

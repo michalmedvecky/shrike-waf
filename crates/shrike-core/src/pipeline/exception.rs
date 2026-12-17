@@ -195,8 +195,9 @@ pub struct ExceptionMatch {
     pub path: Option<PathMatch>,
     /// The request method, compared exactly (C3: `^[A-Z]{1,16}$`).
     pub method: Option<Bytes>,
-    /// The field. With `skip_engine` it is a condition: the request must
-    /// have the field. With `exclude_field` it names the field to hide.
+    /// The field to hide. Only `exclude_field` takes one: a field condition
+    /// on `skip_engine` would let any client switch inspection off by
+    /// sending the field (issue #57).
     pub field: Option<FieldRef>,
 }
 
@@ -234,8 +235,9 @@ impl Exception {
     /// An exception named `name` for the engine configs `configs` (C3:
     /// `configs` holds EngineConfig names, at least one).
     ///
-    /// Fails when `configs` is empty, `matcher` has no condition, or the
-    /// exception has no field but uses `exclude_field` (spec 6.4).
+    /// Fails when `configs` is empty, `matcher` has no condition, the
+    /// exception has no field but uses `exclude_field` (spec 6.4), or it has
+    /// a field and uses `skip_engine` (C3, a departure from spec 6.4).
     ///
     /// It does not enforce the rest of the C3 schema (the `method` pattern,
     /// unique `configs`, the name): the daemon validates resources against
@@ -257,6 +259,9 @@ impl Exception {
             return Err(InvalidException(
                 "an exception without match.field must use action skip_engine",
             ));
+        }
+        if matcher.field.is_some() && action == ExceptionAction::SkipEngine {
+            return Err(InvalidException(SKIP_ENGINE_WITH_FIELD));
         }
         Ok(Exception {
             name: name.into(),
@@ -286,6 +291,12 @@ impl Exception {
         self.action
     }
 }
+
+/// The message for a `skip_engine` exception with a field condition.
+/// Shared with the daemon's resource validation so the two cannot drift.
+pub const SKIP_ENGINE_WITH_FIELD: &str = "match.field cannot be used with action skip_engine \
+     (a client could send the field to skip inspection): use action exclude_field \
+     to ignore this field, or remove match.field and skip by path or method";
 
 /// The error returned for an exception that breaks a rule of spec 6.4 or
 /// C3. The message names the offending key.
@@ -447,6 +458,68 @@ mod tests {
         assert_eq!(&*ok.configs()[0], "ml-default");
         assert_eq!(ok.action().to_string(), "skip_engine");
         assert!(ok.matcher().method.is_some());
+    }
+
+    #[test]
+    fn skip_engine_rejects_a_field_condition() {
+        let configs = vec![Arc::from("ml-default")];
+        let field = || Some(FieldRef::new(LocationKind::Query, &b"debug"[..]).unwrap());
+        let path = || Some(pm(PathMatchKind::Prefix, "/api/"));
+        let method = || Some(Bytes::from_static(b"POST"));
+        // Rejected alone and with path or method conditions.
+        for matcher in [
+            ExceptionMatch {
+                field: field(),
+                ..Default::default()
+            },
+            ExceptionMatch {
+                path: path(),
+                method: method(),
+                field: field(),
+            },
+        ] {
+            let err = Exception::new("a", configs.clone(), matcher, ExceptionAction::SkipEngine)
+                .unwrap_err();
+            let msg = err.to_string();
+            assert!(msg.contains("match.field"), "{msg}");
+            assert!(msg.contains("exclude_field"), "{msg}");
+        }
+        // Still valid: skip_engine on path or method, exclude_field on a field.
+        for matcher in [
+            ExceptionMatch {
+                path: path(),
+                ..Default::default()
+            },
+            ExceptionMatch {
+                method: method(),
+                ..Default::default()
+            },
+            ExceptionMatch {
+                path: path(),
+                method: method(),
+                field: None,
+            },
+        ] {
+            assert!(
+                Exception::new("a", configs.clone(), matcher, ExceptionAction::SkipEngine).is_ok()
+            );
+        }
+        for matcher in [
+            ExceptionMatch {
+                field: field(),
+                ..Default::default()
+            },
+            ExceptionMatch {
+                path: path(),
+                method: method(),
+                field: field(),
+            },
+        ] {
+            assert!(
+                Exception::new("a", configs.clone(), matcher, ExceptionAction::ExcludeField)
+                    .is_ok()
+            );
+        }
     }
 
     #[test]

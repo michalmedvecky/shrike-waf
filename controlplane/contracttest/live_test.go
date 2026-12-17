@@ -171,6 +171,15 @@ func exceptionBody(name, site, config string) map[string]any {
 		"action":  "skip_engine", "reason": "contract test"}
 }
 
+// fieldException is exceptionBody with a field condition and action.
+// skip_engine with a field is invalid (issue #57).
+func fieldException(action string) map[string]any {
+	b := exceptionBody("ct-x-exc", "ct-x-site", "ct-x-cfg")
+	b["match"].(map[string]any)["field"] = map[string]any{"kind": "query", "name": "ct_debug"}
+	b["action"] = action
+	return b
+}
+
 // Values for path parameters where any well-formed value will do.
 var placeholder = map[string]string{
 	"name": "ct-placeholder", "config": "ct-placeholder", "kind": "ct_placeholder",
@@ -414,6 +423,14 @@ func liveSteps(f *fixtures) []step {
 			entry := map[string]string{"name": c.name("pol"), "config": c.name("cfg")}
 			r = c.do(t, call{op: "patchPolicyEngineMode", path: entry, json: map[string]any{"mode": "block", "ct_unknown_key": 1}})
 			expectProblem(t, r, 422, "validation-failed")
+			// skip_engine with a field condition is a 422 at /match/field (issue #57).
+			exc := f.exception()
+			exc["match"].(map[string]any)["field"] = map[string]any{"kind": "query", "name": "ct_debug"}
+			r = c.do(t, call{op: "putException", path: map[string]string{"name": c.name("exc")}, json: exc})
+			expectProblem(t, r, 422, "validation-failed")
+			if !bytes.Contains(r.body, []byte(`"/match/field"`)) {
+				t.Errorf("the 422 does not name /match/field: %s", clip(r.body))
+			}
 			// A reference to nothing is a validation failure.
 			r = c.do(t, call{op: "putPolicy", path: pol, json: policyBody(c.name("pol"), c.name("missing"), "detect")})
 			expectProblem(t, r, 422, "validation-failed")

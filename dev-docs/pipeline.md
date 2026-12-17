@@ -198,32 +198,27 @@ path and method conditions once per transaction:
   without a `path` field (before the normaliser, W3) never matches a path
   condition.
 - `method` compares the request method exactly.
-- `skip_engine` without a field: the configs are not called in any phase,
-  leave no record and do not `observe`.
-- `skip_engine` with a field: the field is a condition. The configs are
-  skipped from the first phase whose view has a matching field; a field
-  that only appears in the body skips them for `request_body` only.
-  **Beware:** without a `path` condition, any request that carries the field
-  skips the engine on any path, so a client can add `?callback=` to skip it.
-  An operator who means "ignore this field" wants `exclude_field`. Whether
-  C3 should forbid or warn about this is an open question for team 3 and
-  the architect.
+- `skip_engine`: the configs are not called in any phase, leave no record
+  and do not `observe`. It takes no `field`: a field condition would let any
+  client skip the engine by sending the field (`?callback=`), so C3 forbids
+  it (issue #57, a departure from spec 6.4). "Ignore this field" is
+  `exclude_field`.
 - `exclude_field`: the field is listed in `EngineCx::excluded()` for the
   configs, in every phase and in `observe`. Engines skip those fields
   (`cx.is_excluded(field)`). The same field from two exceptions is listed
   once. Header names compare without regard to ASCII case (`FieldRef`).
 
 `Exception::new` rejects an exception without configs, without any
-condition, or without a field but with `exclude_field` (spec 6.4).
+condition, without a field but with `exclude_field` (spec 6.4), or with a
+field and `skip_engine` (C3, issue #57). The daemon's resource validation
+reports the last one as a 422 at `/match/field`.
 
 ### Observe (phase `log`)
 
 `Run::finish` returns an `Observer` holding every entry not in `off` mode
 that declared `log` and was not skipped by `skip_engine`, also when its
 `inspect` failed or never ran, together with the scratch state of its
-earlier calls (contract C1). An engine skipped by a field-conditioned
-`skip_engine` in `request_body`, after it inspected `request_headers`, is
-skipped: it gets no `observe` and its scratch is dropped. `Observer::run`
+earlier calls (contract C1). `Observer::run`
 calls `observe` in policy order with the final `Outcome` and returns the
 configs whose `observe` panicked. Run it on a runtime separate from the
 request path: `observe` may block. The pipeline puts no deadline on it.

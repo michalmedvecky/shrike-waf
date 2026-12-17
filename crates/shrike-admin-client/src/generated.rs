@@ -1031,7 +1031,7 @@ pub mod types {
             value.parse()
         }
     }
-    #[doc = "A scoped exemption (spec 6.4). `configs` holds EngineConfig names,\nthe same names as `Policy.engines[].config` (spec 6.3 calls the\nfield `engines`; renamed because `engine` means a kind). An\nexception without `match.field` must use `action: skip_engine`.\n"]
+    #[doc = "A scoped exemption (spec 6.4). `configs` holds EngineConfig names,\nthe same names as `Policy.engines[].config` (spec 6.3 calls the\nfield `engines`; renamed because `engine` means a kind). An\nexception without `match.field` must use `action: skip_engine`, and\none with `match.field` must use `action: exclude_field`: a field\ncondition on `skip_engine` would let any client skip inspection by\nsending the field, so it is rejected with `422` at `match.field`\n(use `exclude_field`, or a path or method condition).\n"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Exception {
         #[doc = "`skip_engine`: the configs are not called for matching requests. `exclude_field`: the matching field is hidden from the configs."]
