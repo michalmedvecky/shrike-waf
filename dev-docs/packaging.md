@@ -324,16 +324,17 @@ repository admin, can set them.
 
 **CI results (per release × arch).** Filled from the summary lines of
 the pull request's run (`summary:` lines in each job's summary page);
-the module signature is in the same line.
+the module signature is in the same line. PR #196, 2026-12-17, test
+fixture model; every module signature matched its nginx's.
 
 | Release | Arch | nginx | Release pair | Capture pair | Capture to release | Exposure | Run |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| bookworm | amd64 | | | | | | |
-| bookworm | arm64 | | | | | | |
-| trixie | amd64 | | | | | | |
-| trixie | arm64 | | | | | | |
-| noble | amd64 | | | | | | |
-| noble | arm64 | | | | | | |
+| bookworm | amd64 | 1.22.1-9+deb12u12 | pass | pass | pass | 0.9 | [50096420757](https://github.com/michalmedvecky/shrike-waf/actions/runs/50096420757) |
+| bookworm | arm64 | 1.22.1-9+deb12u12 | pass | pass | pass | 0.9 | [50096420757](https://github.com/michalmedvecky/shrike-waf/actions/runs/50096420757) |
+| trixie | amd64 | 1.26.3-3+deb13u12 | pass | pass | pass | 0.9 | [50096420757](https://github.com/michalmedvecky/shrike-waf/actions/runs/50096420757) |
+| trixie | arm64 | 1.26.3-3+deb13u12 | pass | pass | pass | 0.9 | [50096420757](https://github.com/michalmedvecky/shrike-waf/actions/runs/50096420757) |
+| noble | amd64 | 1.24.0-2ubuntu7.23 | pass | pass | pass | 0.9 | [50096420757](https://github.com/michalmedvecky/shrike-waf/actions/runs/50096420757) |
+| noble | arm64 | 1.24.0-2ubuntu7.23 | pass | pass | pass | 0.9 | [50096420757](https://github.com/michalmedvecky/shrike-waf/actions/runs/50096420757) |
 
 What only CI checks: the arm64 builds and tests, Debian 12 and 13 (Debian
 mirrors and nginx.org are not reachable from the agents' build host), the
