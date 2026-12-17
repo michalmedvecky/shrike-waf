@@ -40,14 +40,20 @@ prints the `ln -s` command, and `docs/install-internal-deb.md` has it.
   worker sees `overloaded` while the daemon still has spare capacity; leave
   it at 1 otherwise.
 - `$shrike_action` is `allow`, `block`, `fail_open` or `fail_closed`.
-  `$shrike_reason` is the verdict's reason, or the failure reason under a
-  fail mode: `timeout`, `unavailable` (no ready connection), `overloaded`
-  (daemon said OVERLOADED, or the connection's send buffer is full) or
-  `error` (stream ERROR or a protocol violation). These four words appear
-  only with `fail_open` or `fail_closed`; the daemon's reasons never use
-  them. `$shrike_id` is the ULID
-  of the transaction, `$shrike_score` the verdict's score. All are not
-  found (`-` in an access log) when the request was not inspected.
+  `$shrike_reason` is the reason the daemon sent in the VERDICT, with an
+  `allow` as with a `block`, or the failure reason under a fail mode:
+  `timeout`, `unavailable` (no ready connection), `overloaded` (daemon said
+  OVERLOADED, or the connection's send buffer is full) or `error` (stream
+  ERROR or a protocol violation). These four words appear only with
+  `fail_open` or `fail_closed`; the daemon's reasons never use them. When
+  the VERDICT carries an empty reason, `$shrike_reason` is not found (`-`
+  in an access log). Today `shriked` sends a reason only when an engine's
+  enforced verdict or a fail mode decided the request, so a request
+  allowed because no engine objected logs `allow -`, while its event
+  shows the engine's reason (such as `noop.pass`; issue #86).
+  `$shrike_id` is the ULID of the transaction, `$shrike_score` the
+  verdict's score. All are not found (`-` in an access log) when the
+  request was not inspected.
 
 ## Known limits (spec 8.5)
 
@@ -97,7 +103,8 @@ Each of these is behaviour operators should find in the docs.
    original verdict.
 8. **The block page.** On `BLOCK` the module answers the verdict's status
    (403 if it is not 400 to 599, or is 444) with a short built-in page that
-   shows the transaction id. An `error_page` for that status in the
+   shows the transaction id and asks the visitor to contact the site's
+   operator and quote it. An `error_page` for that status in the
    location replaces it. Under `satisfy any` a blocked request is not let
    through by access modules that run after this one (nginx's own, and
    dynamic modules loaded before it); a dynamic access module loaded after

@@ -359,7 +359,7 @@ unsafe fn block(r: *mut ngx_http_request_t, ctx: *mut Ctx, status: u16) -> ngx_i
 
 /// The built-in block page.
 fn block_page(status: u16, id: Option<&[u8; 16]>) -> Vec<u8> {
-    let mut p = Vec::with_capacity(256);
+    let mut p = Vec::with_capacity(512);
     p.extend_from_slice(b"<html>\n<head><title>Request blocked</title></head>\n<body>\n");
     p.extend_from_slice(b"<center><h1>Request blocked</h1></center>\n<center>Status ");
     p.extend_from_slice(status.to_string().as_bytes());
@@ -367,7 +367,14 @@ fn block_page(status: u16, id: Option<&[u8; 16]>) -> Vec<u8> {
         p.extend_from_slice(b", transaction id ");
         p.extend_from_slice(&util::ulid_text(id));
     }
-    p.extend_from_slice(b"</center>\n</body>\n</html>\n");
+    p.extend_from_slice(b"</center>\n");
+    if id.is_some() {
+        p.extend_from_slice(
+            b"<center>If you think this is a mistake, contact the operator of this site \
+              and quote the transaction id.</center>\n",
+        );
+    }
+    p.extend_from_slice(b"</body>\n</html>\n");
     p
 }
 

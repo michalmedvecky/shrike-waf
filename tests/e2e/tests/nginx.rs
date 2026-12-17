@@ -174,6 +174,13 @@ fn allow_forwards_the_request_fields() {
         ulid_text(&seen.verdict_id.expect("verdict id"))
     );
     assert_eq!(field(&line, 4), "test");
+
+    // An ALLOW with an empty reason: $shrike_reason is not found (issue #86).
+    let r = get(&s, "/noreason", &[("x-shrike-test", "allow,reason=")]);
+    assert_eq!(r.status, 200);
+    let line = s.nginx.access_line("/noreason");
+    assert_eq!(field(&line, 1), "allow");
+    assert_eq!(field(&line, 4), "-");
     s.nginx.finish();
 }
 
@@ -259,6 +266,12 @@ fn block_answers_the_verdict_status_with_the_transaction_id() {
     assert!(
         r.text().contains(&id),
         "block page shows the transaction id {id}: {}",
+        r.text()
+    );
+    assert!(
+        r.text()
+            .contains("contact the operator of this site and quote the transaction id"),
+        "block page tells the visitor what to do: {}",
         r.text()
     );
     assert_eq!(
