@@ -345,15 +345,16 @@ that host (its network allows the Ubuntu archive but not Debian's).
 
 | Package pair | Result |
 | --- | --- |
-| Release | All steps pass: `ml` only, defaults created in detect mode, `ml-default` ready with ONNX Runtime loaded under the unit's hardening, the packaged files' owners, modes and digests as C9, the injection passes with an `sqli` finding on the query parameter `id` (score 0.987), clean requests not recorded; block mode: the injection 403, a clean request 200; rollback to revision 1 restores detect mode; the changed model: 404 (`... does not match the built-in digest list ...; reinstall the shrike package`) and `PUT` 422 (`/spec/model: bundle.artifact: ...`), restored: 200, 201, `dpkg --verify` clean, ready after a restart; the reload with an invalid file refused while the daemon keeps running, exposure score 0.9, remove and purge as C9. |
+| Release | All steps pass: `ml` only, defaults created in detect mode, `ml-default` ready with ONNX Runtime loaded under the unit's hardening, the packaged files' owners, modes and digests as C9, the injection passes with an `sqli` finding on the query parameter `id` (score 0.987), clean requests not recorded, the cross-site scripting request recorded with an `xss` finding on `q` (score 0.994); block mode: the injection 403, a clean request 200; rollback to revision 1 restores detect mode; the false positive: the dry run lists one exception and creates none, the label creates it (query `id`, exact path), the request is then not recorded and answers 200 in block mode while the injection on another path answers 403, the rollback (to revision 3) removes it; the changed model: 404 (`... does not match the built-in digest list ...; reinstall the shrike package`) and `PUT` 422 (`/spec/model: bundle.artifact: ...`), restored: 200, 201, `dpkg --verify` clean, ready after a restart; the reload with an invalid file refused while the daemon keeps running, exposure score 0.9, remove and purge as C9. |
 | Capture | All steps pass, including the refused reload; exposure score 0.9. |
-| Capture, then release as the upgrade | All steps pass. The upgrade removes `capture.yaml`; at the next start no Site `default` exists, so the daemon creates the defaults: the release checks pass, the injection gets the same `sqli` finding, a clean request is not recorded (the release `shriked.yaml` replaced the capture one), and block mode and the rollback (to revision 2) work as in the release run. |
+| Capture, then release as the upgrade | All steps pass. The upgrade removes `capture.yaml`; at the next start no Site `default` exists, so the daemon creates the defaults: the release checks pass, the injection gets the same `sqli` finding, a clean request is not recorded (the release `shriked.yaml` replaced the capture one), and block mode, the rollback (to revision 2) and the false positive path (rollback to revision 4) work as in the release run. |
 
 Run on 2026-12-17 on branch `team1-release-deb` rebased onto
 `team1-builtin` (#167, #177 and the review changes of #180), packages
-from commit `c0d045f`, `scripts/test-deb` as committed after it: release `0.0.0~git20261217143846.c0d045f7f2`, capture built
-with `--version 0.0.0~~git20261217143846.c0d045f7f2` so that the release
-upgrades it (a `~~` sorts below `~`). Only the cgroup v1/hybrid path of
+from commit `5b879b5` with `scripts/test-deb` of that commit: release
+`0.0.0~git20261217145628.5b879b5b0e`, capture built with `--version
+0.0.0~~git20261217145628.5b879b5b0e` so that the release upgrades it (a
+`~~` sorts below `~`). Only the cgroup v1/hybrid path of
 `test-deb-docker` ran; the v2 path (`--cgroupns=private`) is untested.
 
 ### Results of the capture build (2026-12-09)
