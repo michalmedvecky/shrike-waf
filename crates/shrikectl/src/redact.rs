@@ -31,6 +31,10 @@ pub enum Rule {
     /// shown (a derived exception name without its field hash); `None`
     /// drops it.
     Map(fn(&Value) -> Option<Value>),
+    /// Shown whole. Only for documents compiled into the daemon (an
+    /// engine's config schema), which hold nothing from a client, the
+    /// application or the operator.
+    Verbatim,
 }
 
 /// Applies `rule` to `value`; `None` when nothing of it may be shown.
@@ -52,6 +56,7 @@ pub fn apply(value: &Value, rule: &Rule) -> Option<Value> {
         }
         (Rule::Placeholder(p), _) => Some(Value::String((*p).to_owned())),
         (Rule::Map(f), v) => f(v),
+        (Rule::Verbatim, v) => Some(v.clone()),
         _ => None,
     }
 }
@@ -150,6 +155,9 @@ mod tests {
         let decode = json!({"type": "urn:shrike:problem:unexpected-response", "title": "T",
                             "detail": "invalid value: string \"CANARY\""});
         assert!(!problem(&decode).to_string().contains("CANARY"));
+        let file =
+            json!({"type": "urn:shrike:problem:invalid-file", "title": "T", "detail": "CANARY"});
+        assert!(!problem(&file).to_string().contains("CANARY"));
     }
 
     static RULE: Rule = Rule::Object(&[

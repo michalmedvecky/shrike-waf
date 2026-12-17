@@ -7,13 +7,18 @@
 //! the whole command in-process.
 
 mod api;
+mod artifacts;
 mod cli;
+mod config;
 mod discovery;
 mod engines;
 mod events;
 mod problem;
 pub mod redact;
+mod resources;
 mod status;
+mod write;
+mod yaml;
 
 use std::ffi::OsString;
 use std::io::Write;
@@ -79,13 +84,26 @@ where
         }
     };
     let mode = cli.output.unwrap_or(Output::Human);
-    match execute(&cli, host, mode, out) {
+    let result = execute(
+        &cli,
+        host,
+        mode,
+        out,
+        &mut write::Terminal { err: &mut *err },
+    );
+    match result {
         Ok(()) => EXIT_OK,
         Err(f) => report(&f, mode, err),
     }
 }
 
-fn execute(cli: &cli::Cli, host: &Host, mode: Output, out: &mut dyn Write) -> Result<(), Failure> {
+fn execute(
+    cli: &cli::Cli,
+    host: &Host,
+    mode: Output,
+    out: &mut dyn Write,
+    prompt: &mut dyn write::Prompt,
+) -> Result<(), Failure> {
     let flags = discovery::Flags {
         endpoint: cli.endpoint.clone(),
         token_file: cli.token_file.clone(),
@@ -102,6 +120,38 @@ fn execute(cli: &cli::Cli, host: &Host, mode: Output, out: &mut dyn Write) -> Re
             engines::list(&api, mode, *limit, cursor.clone(), out)
         }
         cli::Command::Events(cmd) => events::run(&api, mode, cmd, out),
+        cli::Command::Engines(cli::EnginesCommand::Schema { kind }) => {
+            engines::schema(&api, mode, kind, out)
+        }
+        cli::Command::Sites(c) => resources::run(&api, resources::Kind::Site, c, mode, out, prompt),
+        cli::Command::Policies(resources::PolicyCommand::Common(c)) => {
+            resources::run(&api, resources::Kind::Policy, c, mode, out, prompt)
+        }
+        cli::Command::Policies(resources::PolicyCommand::SetMode {
+            mode: target,
+            policy,
+            config,
+            write,
+        }) => resources::set_mode(
+            &api,
+            *target,
+            policy,
+            config.as_deref(),
+            *write,
+            mode,
+            out,
+            prompt,
+        ),
+        cli::Command::EngineConfigs(c) => {
+            resources::run(&api, resources::Kind::EngineConfig, c, mode, out, prompt)
+        }
+        cli::Command::Exceptions(c) => {
+            resources::run(&api, resources::Kind::Exception, c, mode, out, prompt)
+        }
+        cli::Command::Apply { file, write } => config::apply(&api, file, *write, mode, out, prompt),
+        cli::Command::Reload { dry_run } => config::reload(&api, *dry_run, mode, out, prompt),
+        cli::Command::Revisions(c) => config::revisions(&api, c, mode, out, prompt),
+        cli::Command::Artifacts(c) => artifacts::run(&api, c, mode, out),
     }
 }
 

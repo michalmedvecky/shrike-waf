@@ -38,6 +38,12 @@ pub enum ClientProblem {
     UnexpectedResponse,
     /// The request could not be built.
     ClientError,
+    /// A change needs confirmation: declined, or no terminal and no
+    /// `--yes` (exit 3).
+    ConfirmationRequired,
+    /// A file given to `apply -f` or `artifacts upload` cannot be read or
+    /// is not YAML resources.
+    InvalidFile,
 }
 
 impl ClientProblem {
@@ -50,6 +56,8 @@ impl ClientProblem {
             Self::NotReady => "not-ready",
             Self::UnexpectedResponse => "unexpected-response",
             Self::ClientError => "client-error",
+            Self::ConfirmationRequired => "confirmation-required",
+            Self::InvalidFile => "invalid-file",
         }
     }
 
@@ -62,6 +70,8 @@ impl ClientProblem {
             Self::NotReady => "An engine is not ready",
             Self::UnexpectedResponse => "The response does not match the contract",
             Self::ClientError => "The request cannot be built",
+            Self::ConfirmationRequired => "The change was not confirmed",
+            Self::InvalidFile => "The file cannot be read",
         }
     }
 }
@@ -80,10 +90,10 @@ pub struct Failure {
 impl Failure {
     /// A failure on the client side; `message` is also the `detail`.
     pub fn client(kind: ClientProblem, message: String) -> Self {
-        let exit = if kind == ClientProblem::UsageError {
-            EXIT_USAGE
-        } else {
-            EXIT_ERROR
+        let exit = match kind {
+            ClientProblem::UsageError => EXIT_USAGE,
+            ClientProblem::ConfirmationRequired => EXIT_NOT_DONE,
+            _ => EXIT_ERROR,
         };
         let problem = json!({
             "type": format!("{PREFIX}{}", kind.name()),
@@ -284,6 +294,10 @@ mod tests {
             EXIT_ERROR
         );
         assert_eq!(problem("unauthorized", 401, "d").exit, EXIT_ERROR);
+        assert_eq!(
+            Failure::client(ClientProblem::ConfirmationRequired, "x".into()).exit,
+            EXIT_NOT_DONE
+        );
     }
 
     #[test]

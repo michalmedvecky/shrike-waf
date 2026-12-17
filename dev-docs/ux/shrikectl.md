@@ -369,6 +369,26 @@ Shared flows:
   model, that assistant uses the redacted view of
   [ai-skill.md](ai-skill.md#3-privacy-what-the-model-may-see).
 
+## 11a. As built (M2)
+
+The resource and write commands follow sections 3 to 7, with these
+differences; details in [crates/shrikectl/README.md](../../crates/shrikectl/README.md):
+
+- **Preflight of `set-mode block`** shows allowed events with a detection,
+  by reason, over 7 days, and says it is an upper bound, until the
+  would-block filter, `path,field` grouping and `clients` count of
+  section 9 exist (issue #176).
+- **`apply` and `revisions rollback` have no `If-Match`** in the API, so
+  for them "what you saw is what is changed" is not enforced; `set-mode`
+  and `delete` send it.
+- **What asks** for `apply`: a lower mode, a removed engine entry, a new
+  or changed `skip_engine` exception. A site moved to a weaker policy or a
+  less sensitive engine config does not ask.
+- **Redacted problems** keep only `type`, `title`, `status` and the
+  structure of `errors[]`; `detail` and messages become placeholders,
+  because a reload or rollback error can quote an exception derived from
+  an event.
+
 ## 12. Open questions for the product owner
 
 Ranked by how much M2 depends on the answer. The skill's questions are in
