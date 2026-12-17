@@ -101,7 +101,9 @@ impl Artifacts {
         Artifacts {
             uploads: uploads.to_owned(),
             builtin: builtin.to_owned(),
+            builtin_list: builtin.parent().unwrap_or(builtin).join(BUILTIN_LIST_NAME),
             digests: Mutex::new(HashMap::new()),
+            warned: Mutex::new(HashMap::new()),
         }
     }
 
