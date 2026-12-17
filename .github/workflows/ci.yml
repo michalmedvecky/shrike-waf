@@ -314,7 +314,7 @@ jobs:
           path: .cache/onnxruntime
           key: onnxruntime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-onnxruntime') }}
       - run: python3 -m pip install --require-hashes --only-binary ':all:' -r training/requirements.lock
-      - run: scripts/check pipeline
+      - run: cd training && python3 scripts/lat210.py && python3 scripts/lat210.py
       # The model bundle fixture's golden vectors match ONNX Runtime
       # (testdata/model-bundle/README.md).
       - run: python3 -m pip install --require-hashes --only-binary ':all:' -r testdata/model-bundle/requirements.lock
