@@ -1,0 +1,33 @@
+[package]
+name = "shrikectl"
+description = "Command line client of the Shrike admin API."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
+# - shrike-admin-client: the API client generated from the contract (0010),
+#   so the CLI cannot drift from the API.
+# - clap (no default features: no colour, no suggestions crate): the command
+#   tree, help and usage errors (dev-docs/ux/shrikectl.md section 8).
+# - serde, serde-saphyr: reading `api.*` from /etc/shrike/shriked.yaml (the
+#   same YAML crate shriked uses).
+# - serde_json: `--output json` and `--output redacted`, problem details.
+[dependencies]
+clap = { version = "4.6.10", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde-saphyr = { version = "3.0.0", default-features = false, features = ["deserialize"] }
+serde_json = "1.0.157"
+shrike-admin-client = { path = "../shrike-admin-client" }
+
+# The integration tests run a real daemon in-process (the `noop` engine).
+[dev-dependencies]
+shrike-api = { path = "../shrike-api" }
+shriked = { path = "../shriked" }
+tokio = { version = "1.54.1", default-features = false, features = ["rt", "rt-multi-thread", "macros"] }
+
+[lints]
+workspace = true
