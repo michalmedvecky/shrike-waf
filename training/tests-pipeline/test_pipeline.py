@@ -1357,7 +1357,8 @@ class HardNegatives(Base):
 
         urls = [hardneg.page_url(random.Random(i)) for i in range(20_000)]
         urls += [v for v in self._family_values("referers") if "://" in v]
-        self.assertGreater(len(urls), 21_000)
+        urls += [v for v in self._family_values("page_urls") if "://" in v]
+        self.assertGreater(len(urls), 23_000)
         pages = set(hardneg.SCRIPT_PAGES)
         seen = set()
         for u in urls:
@@ -1384,8 +1385,20 @@ class HardNegatives(Base):
     def test_no_family_puts_a_url_in_a_value(self):
         # Issue #139: parameter names are not model input, so a benign absolute URL in a query, form or JSON
         # value teaches every URL there as benign, open-redirect and SSRF targets included (0.5.0 lost 111
-        # nuclei probes such as `next=https://…`). URLs stay in the Referer and Origin headers only.
-        from shrike_training import hardneg
+        # nuclei probes such as `next=https://…`). URLs stay in the Referer and Origin headers, except in the
+        # page_urls family (#164), which pairs with attacks placed in the documented redirect and fetch
+        # parameters: there a URL is allowed only in PAGE_URL_FIELDS, which share no name with those
+        # parameters, and only as an ordinary page on an invented host.
+        from shrike_training import adapters, hardneg, probes
+
+        attack_names = {n.decode().lower() for kind, n in adapters.OPEN_REDIRECT_LOCATIONS if kind == "query"}
+        attack_names |= {n.decode().lower() for _label, locs, _k in adapters.REDIRECT_SSRF.placements.values()
+                         for kind, n in locs if kind == "query"}
+        self.assertEqual(len(attack_names), 19)  # the README's 19, `url` (SSRF) among them
+        self.assertFalse(attack_names & {n.lower() for n in hardneg.PAGE_URL_FIELDS})
+        probe_values = set(probes.referer_values())
+        probe_hosts = {h.lower() for h in probes.REFERER_HOSTS}
+        page_url_values = 0
 
         url = re.compile(r"^\s*(?:[a-z][a-z0-9+.-]*:)?(?://|/\\|\\\\)|^\s*[a-z][a-z0-9+.-]*://", re.I)
         headers = 0
@@ -1409,10 +1422,26 @@ class HardNegatives(Base):
                     values += list(walk(json.loads(body)))
                 elif ctype.startswith("application/x-www-form-urlencoded"):
                     values += [v for _k, v in urllib.parse.parse_qsl(body.decode())]
+                pairs = []
+                if "?" in target:
+                    pairs += urllib.parse.parse_qsl(target.split("?", 1)[1])
+                if ctype.startswith("application/x-www-form-urlencoded"):
+                    pairs += urllib.parse.parse_qsl(body.decode())
+                for k, _v in pairs if family == "page_urls" else ():
+                    self.assertNotIn(k.lower(), attack_names, (family, i))
                 for v in values:
+                    if family == "page_urls" and url.search(v):
+                        self.assertIn(v, [pv for pk, pv in pairs if pk in hardneg.PAGE_URL_FIELDS], (family, i))
+                        self.assertIn(urllib.parse.urlsplit(v).hostname.rsplit(".", 1)[1], hardneg.RESERVED_TLDS)
+                        page_url_values += 1
+                        continue
                     self.assertNotRegex(v, url, (family, i))
+                for v in values + [v for _k, v in hdrs]:
+                    self.assertNotIn(v, probe_values, (family, i))
+                    self.assertFalse([h for h in probe_hosts if h in v.lower()], (family, i))
                 headers += sum(1 for k, v in hdrs if k in ("Referer", "Origin") and "://" in v)
         self.assertGreater(headers, hardneg.COUNTS["referers"])  # every referers request keeps its Referer
+        self.assertEqual(page_url_values, hardneg.COUNTS["page_urls"])  # one page URL per page_urls request
 
     def test_etc_zones_are_invented(self):
         # 0.4.0 read `Etc/…` canaries as the traversal target `/etc`; the family teaches the area with invented

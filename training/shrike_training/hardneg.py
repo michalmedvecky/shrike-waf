@@ -70,6 +70,20 @@ templates and a seeded generator, never from captured traffic:
   backslash, `%`, `@`, `file:` or `data:`, and a query of one
   `word=alnum` pair at most.
 
+- `page_urls` (generator version 6, issue #164): ordinary page URLs (the
+  `referers` family's `page_url`: invented hosts under `.test` and
+  `.invalid`, common script and index pages) in ordinary query and form
+  fields where applications keep a page or a link (`PAGE_URL_FIELDS`:
+  `page_url`, `website`, `homepage`, ...), with a `Referer` and often an
+  `Origin` beside them. This reverses version 4's rule for these fields
+  only: #164 trains open-redirect and SSRF payloads in the redirect and
+  fetch parameters PayloadsAllTheThings documents, and the model then
+  blocked ordinary page URLs in a form field. The family never uses a
+  documented redirect or fetch parameter name (the 19 of the Open
+  Redirect README and `url`), and no value is copied or derived from the
+  evaluation's referer probes or a test or validation record; tests check
+  both, and that no value equals a probe value.
+
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
 occur anywhere in a request of any family (target, body, header names and
@@ -106,9 +120,10 @@ import urllib.parse
 
 from . import records
 
-GENERATOR_VERSION = 5
+GENERATOR_VERSION = 6
 SEED = 20261211
-COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000}
+COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
+          "page_urls": 1000}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -605,8 +620,34 @@ def referers(i):
     return _send(rng, path, [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS))], headers)
 
 
+# Fields where applications keep a page or a link the user gives. Never a redirect or fetch parameter that
+# adapters.PlacedPayloadList places attacks in (a test checks it).
+PAGE_URL_FIELDS = ("page_url", "current_url", "link", "website", "homepage", "permalink", "share_link",
+                   "profile_link", "blog", "site", "web", "source_page")
+
+
+def page_urls(i):
+    rng = _rng("page_urls", i)
+    host = _host(rng)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS[:2] + DAV_CLIENTS[:1])),
+               ("Referer", page_url(rng, host if rng.random() < 0.5 else None))]
+    if rng.random() < 0.5:
+        headers.append(("Origin", f"{rng.choice(('https', 'http'))}://{host}"))
+    values = [(rng.choice(PAGE_URL_FIELDS), page_url(rng))]
+    if rng.random() < 0.4:
+        values.append((rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS)))
+    path = rng.choice(("/profile", "/settings", "/comments", "/bookmarks", "/share", "/feedback", "/links",
+                       "/api/v1/pages"))
+    if rng.random() < 0.5:
+        query = "&".join(f"{k}={urllib.parse.quote(v, safe=rng.choice(('', ':/')))}" for k, v in values)
+        return "GET", f"{path}?{query}", headers, b"", "none"
+    body = urllib.parse.urlencode(values + [("csrf_token", token(rng))]).encode()
+    headers = headers + [("Content-Type", "application/x-www-form-urlencoded"), ("Content-Length", str(len(body)))]
+    return "POST", path, headers, body, "complete"
+
+
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
-            "referers": referers}
+            "referers": referers, "page_urls": page_urls}
 
 
 class HardNegatives:
