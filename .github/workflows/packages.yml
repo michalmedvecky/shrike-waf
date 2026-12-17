@@ -196,6 +196,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # Decision 0014: a release is signed only from a commit on main. Main's
+      # protection does not stop a tag on a commit that never went through
+      # main, so check it here, before anything is signed.
+      - name: the commit is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)"
+          case "$status" in
+            identical|behind) echo "$GITHUB_SHA is on main" ;;
+            *) echo "::error::$GITHUB_SHA is not on main (compare: $status); a release is signed only from main"; exit 1 ;;
+          esac
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: debs-*

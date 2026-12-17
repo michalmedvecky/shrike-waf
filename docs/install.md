@@ -80,9 +80,16 @@ sha256sum -c --ignore-missing SHA256SUMS
 ```
 
 Each file you downloaded must print `OK`. Together, the two checks show
-the packages are the ones the release workflow built from the tag. With
-the GitHub CLI instead of cosign and `sha256sum`, check each package's
-build provenance, from the same workflow and tag:
+the packages are the ones the release workflow built from the tag.
+
+With the GitHub CLI instead of cosign and `sha256sum`, check each
+package's build provenance, from the same workflow and tag. This needs a
+GitHub account (`gh auth login` first) and a recent `gh`: the `gh`
+packages of Debian 12 and Ubuntu 24.04 are too old to have `gh
+attestation`, so install it from GitHub's own apt repository
+([cli.github.com](https://github.com/cli/cli/blob/trunk/docs/install_linux.md)).
+If `gh attestation verify --help` does not list `--source-ref`, your `gh`
+is too old; use cosign instead.
 
 ```sh
 for f in "shrike_${V}_${R}_${A}.deb" "shrike-nginx-${N}_${V}_${R}_${A}.deb"; do

@@ -292,6 +292,23 @@ production" for `~rc`. The signing identity is
 Publishing such a draft (as a GitHub pre-release) is the product owner's
 call; it is for testers, never linked from `docs/`.
 
+*Testing a draft pre-release.* A draft has no public download URL, so
+the `releases/download/v$V` URLs of docs/install.md do not reach it. A
+tester with access to the repository's drafts (`gh auth login` first):
+
+```sh
+P=0.1.0~rc1                       # the prerelease_version of the run
+gh release download "internal-${P//\~/-}" --repo michalmedvecky/shrike-waf \
+    --pattern 'SHA256SUMS*' --pattern "*_${R}_${A}.deb"
+V="$P"                            # the package version keeps the ~
+```
+
+then follows docs/install.md from the signature check, with
+`@refs/heads/main` in place of `@refs/tags/v$V` in the cosign identity and
+`--source-ref refs/heads/main` for `gh attestation verify`. If GitHub
+renamed the `~` in the uploaded file names, `sha256sum -c` finds no file
+and fails; report it on #185 (it would need a name without `~`).
+
 **Signing design** ([decision 0014](decisions/0014-keyless-package-signing.md)).
 The signature is Sigstore keyless: Fulcio certifies the job's GitHub OIDC
 identity, `https://github.com/michalmedvecky/shrike-waf/.github/workflows/packages.yml@refs/tags/vX.Y.Z`,

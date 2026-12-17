@@ -28,6 +28,12 @@ Both are repository settings that only a repository admin (the product
 owner) can make. Until they exist, a signature proves only that someone
 with push access ran the workflow, and no `v*` tag is pushed.
 
+The product owner confirms both exist on the issue for the first
+release; the release manager checks that confirmation before pushing the
+tag. The workflow itself also refuses to sign a tag whose commit is not
+on `main`, since branch protection alone does not stop a tag on another
+commit.
+
 ## Decision
 
 - The release job of `.github/workflows/packages.yml`, run for a tag
