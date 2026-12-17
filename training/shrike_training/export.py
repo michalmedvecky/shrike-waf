@@ -106,9 +106,13 @@ def _runtime():
 
 
 def window_scores(model_bytes, table, batch=2048):
-    """1 - P(benign) of every row of a token table, from ONNX Runtime."""
+    """1 - P(benign) of every row of a token table, from ONNX Runtime with the engine's session config
+    (bundlecheck.SESSION_CONFIG; threads are ONNX Runtime's default, which does not change the numbers)."""
     ort = _runtime()
-    s = ort.InferenceSession(model_bytes, providers=["CPUExecutionProvider"])
+    opts = ort.SessionOptions()
+    for key, value in bundlecheck.SESSION_CONFIG:
+        opts.add_session_config_entry(key, value)
+    s = ort.InferenceSession(model_bytes, opts, providers=["CPUExecutionProvider"])
     out = np.zeros(len(table), dtype=np.float64)
     for i in range(0, len(table), batch):
         p = s.run(["probabilities"], {"tokens": table[i:i + batch].astype(np.int64)})[0]

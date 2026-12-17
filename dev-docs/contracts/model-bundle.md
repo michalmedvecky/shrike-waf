@@ -480,6 +480,25 @@ the CPU provider loads from memory:
 - The engine runs it with one intra-op thread per call (spec 9.2) and its
   own graph optimisation settings. The golden vectors are run on the very
   session that will serve traffic, so the check covers those settings.
+- **Session config (2026-12-17, #210).** Every session the engine builds,
+  and every session the training pipeline scores with (export's golden
+  vectors, calibrate, the golden check), sets these ONNX Runtime session
+  config entries and no others:
+
+  | Key | Value | Why |
+  | --- | --- | --- |
+  | `session.load_model_format` | `ONNX` | Step 14a: never load the bytes as an ORT-format model. |
+  | `session.qdq_matmulnbits_accuracy_level` | `1` | Activations stay float (below). |
+
+  With all graph optimisations, ONNX Runtime 1.31.0 fuses a weight
+  `DequantizeLinear` and its `MatMul` into `com.microsoft.MatMulNBits`. At
+  that kernel's default accuracy level (4) it quantises the activations to
+  int8 inside the kernel, with code that differs by CPU class (x86-64 with
+  AVX2 only, with AVX-512 VNNI, ARM64): the same window then scores
+  differently by machine, and on x86-64 with AVX2 only by batch size too
+  (#137). Level 1 computes in float32. It cost no measured latency (#210).
+  The list is `SESSION_CONFIG` in `crates/engine-ml/src/session.rs` and in
+  `training/shrike_training/bundlecheck.py`; a test checks they agree.
 - **ONNX Runtime version.** W12 pins the `ort` crate with an exact
   requirement (`=`, as it has no stable release) and one ONNX Runtime
   version, which must support the chosen opset: Microsoft's official
@@ -524,7 +543,8 @@ batching and the model's numbers (spec 9.3).
 
 What the `export` stage writes (spec 10.2): the expected probabilities from
 running the exported, quantised `model.onnx` in ONNX Runtime with the CPU
-provider, one window per call, with windows made by the `shrike-core`
+provider and the engine's session config ([The model](#the-model-modelonnx)),
+one window per call, with windows made by the `shrike-core`
 bindings, written as JSON numbers in their shortest round-trip form.
 
 **Both architectures.** Before bundling, `export` runs the golden check
@@ -534,18 +554,31 @@ x86-64 CPU; the reference machine class of spec 11.4 has AVX2) and on
 between the two, and vectors generated on one architecture must hold on
 the other.
 
-Clarification (2026-12-10, team 2): this paragraph first asked for x86-64
-"with AVX2 and without VNNI", because integer kernels differ there (on
-x86-64 without VNNI, u8s8 kernels can saturate; use `reduce_range` or s8s8
-weights there). ONNX Runtime 1.31.0 has no session option or environment
-variable that turns its VNNI kernels off (`session.x64quantprecision` only
-selects the AVX2 integer path's precision), so the check cannot be pinned
-to a non-VNNI path on a VNNI machine. The models so far quantise weights
-only (QDQ weights, float activations): their `DequantizeLinear` nodes fold
-into float weights and no integer kernel runs, so the CPU's VNNI support
-does not change their outputs. The machine's CPU flags are recorded with
-each check (`WORK/verify/<arch>.json`). A model with quantised activations
-must run the x86-64 check on a CPU without VNNI as well.
+Clarification (2026-12-10, team 2; corrected 2026-12-17, #210): this
+paragraph first asked for x86-64 "with AVX2 and without VNNI", because
+integer kernels differ there (on x86-64 without VNNI, u8s8 kernels can
+saturate; use `reduce_range` or s8s8 weights there). ONNX Runtime 1.31.0
+has no session option or environment variable that turns its VNNI kernels
+off (`session.x64quantprecision` only selects the AVX2 integer path's
+precision), so the check cannot be pinned to a non-VNNI path on a VNNI
+machine. The models so far quantise weights only (QDQ weights, float
+activations). The first version of this clarification said that their
+`DequantizeLinear` nodes fold into float weights and no integer kernel
+runs. That was wrong: at the engine's optimisation level, ONNX Runtime
+fuses them into `MatMulNBits`, which ran on int8 activations by default.
+On general 0.6.0 that moved probabilities by up to 0.0135 from the float
+graph, and the int8 code differs by CPU class. Since the session config
+above (accuracy level 1), no integer kernel runs for these models and the
+CPU's VNNI support does not change their outputs. The machine's CPU flags
+are recorded with each check (`WORK/verify/<arch>.json`). A model with
+quantised activations in the graph must run the x86-64 check on a CPU
+without VNNI as well.
+
+Bundles exported before the session config (general 0.6.0 and earlier)
+have vectors computed on int8 activations. They still pass the golden
+check under it (0.6.0: worst 0.0135 against 0.02), but their scores move
+by up to that much, so they are not re-released with it; the next export
+computes its vectors and calibrates under the pinned setting.
 
 The set must contain:
 

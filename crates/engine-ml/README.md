@@ -72,7 +72,11 @@ successful inference.
 One worker thread per configured worker (`runtime.workers`, `auto` = half
 the CPUs, 1 to 8), each with its own ONNX Runtime session (a session runs
 one call at a time) with one intra-op thread, built and golden-checked in
-parallel at build, all sharing the pre-packed weights. The queue holds 16
+parallel at build, all sharing the pre-packed weights. Every session sets
+the config entries of `session::SESSION_CONFIG` (C6, "The model"), among
+them `session.qdq_matmulnbits_accuracy_level` = `1`, so the fused
+`MatMulNBits` kernels compute on float activations and a window scores the
+same on every CPU class. The queue holds 16
 batches per worker (no setting): a waiting batch is bounded by its
 deadline and costs at most about 0.5 MB, and a deeper queue makes
 `overloaded` mean "cannot keep up", not "a few requests arrived together".

@@ -49,7 +49,7 @@ import numpy as np
 import onnxruntime as ort
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from shrike_training import adapters, data, records  # noqa: E402
+from shrike_training import adapters, bundlecheck, data, records  # noqa: E402
 
 WIDTH = 257
 
@@ -70,7 +70,10 @@ def _thresholds(work):
 
 
 def _scores(model_work, table):
-    sess = ort.InferenceSession(str(model_work / "export" / "model.onnx"))
+    opts = ort.SessionOptions()
+    for key, value in bundlecheck.SESSION_CONFIG:  # the engine's session config
+        opts.add_session_config_entry(key, value)
+    sess = ort.InferenceSession(str(model_work / "export" / "model.onnx"), opts)
     name = sess.get_inputs()[0].name
     return np.concatenate([1.0 - sess.run(None, {name: table[i:i + 8192].astype(np.int64)})[0][:, data.BENIGN]
                            for i in range(0, len(table), 8192)])
