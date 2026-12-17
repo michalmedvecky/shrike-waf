@@ -49,7 +49,7 @@ import numpy as np
 import onnxruntime as ort
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from shrike_training import adapters, bundlecheck, data, records  # noqa: E402
+from shrike_training import adapters, bundlecheck, data, labels, records  # noqa: E402
 
 WIDTH = 257
 
@@ -126,7 +126,11 @@ def compare(work, model_works, extra):
                 not_scored["payload-list values (evaluate places them into requests)"] += 1
                 continue
             else:
-                key = (_tool(rec) or rec["source"], rec["label"])
+                label, reason = labels.evaluation_label(rec, _tool(rec))
+                if reason:
+                    not_scored[f"{reason} (set aside, as in evaluate; issue #157)"] += 1
+                    continue
+                key = (_tool(rec) or rec["source"], label)
             s, partial = _request_score(rec, sc)
             a = agg[key]
             a[0] += 1
