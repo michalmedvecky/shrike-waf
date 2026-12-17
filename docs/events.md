@@ -1,7 +1,8 @@
 # Read events
 
 Shrike stores an event for every request an engine flags, and for every
-request it blocks or lets through because of a failure. This page shows
+request it blocks or lets through because of a failure. The internal
+capture package stores every request (below). This page shows
 how to check that traffic is inspected, find events, and read what an
 event says.
 
@@ -35,9 +36,15 @@ shrike_requests_total{site="default",action="fail_open"} 0
 `allow` grows with every request nginx sends to Shrike. If it stays at 0,
 nginx does not reach the daemon: see [Troubleshoot](troubleshoot.md).
 
-Requests without findings are not stored as events (unless you set
-`events.clean_sample_ratio`), so an empty event list is normal on quiet,
-clean traffic.
+Events are written in batches, up to about a second after the request:
+wait a second before you look for a request you just sent.
+
+Requests without findings are not stored as events, so an empty event
+list is normal on quiet, clean traffic. The exception is
+`events.clean_sample_ratio` in `shriked.yaml`: the internal capture
+package sets it to `1.0`, so there every request is an event, and clean
+ones have the flag `sampled`. To see only flagged requests there, add
+`min_score=0.5` to the calls below (see the table).
 
 ## List events
 
@@ -52,12 +59,12 @@ Filters, all optional and combined:
 | Filter | Example | Meaning |
 | --- | --- | --- |
 | `since`, `until` | `since=24h`, `since=2026-12-17T08:00:00Z` | Time range: a duration back from now, or a time. |
-| `path` | `path=/contact` | Decoded request path. |
+| `path` | `path=/contact` | The request target starts with this text, compared byte for byte, not decoded. `/contact` also matches `/contacts` and `/contact?x=1`, but not `/%63ontact`. |
 | `action` | `action=block` | `allow`, `block`, `fail_open`, `fail_closed`. |
-| `reason` | `reason=ml.sqli` | Reason of the deciding engine. |
-| `min_score` | `min_score=0.9` | Lowest score, 0 to 1. |
+| `reason` | `reason=ml.sqli` | Any engine flagged the request with this reason, whether or not that engine decided the action. |
+| `min_score` | `min_score=0.5` | Any engine scored the request at least this, 0 to 1. Clean requests score low, so `0.5` leaves them out. If you set the ML engine's `thresholds.detect` below 0.5, use that value instead. |
 | `site`, `client`, `engine`, `label` | `label=none` | Site name, client address, engine kind, label (`none`, `legit`, `attack`). |
-| `limit` | `limit=100` | At most 1000. When there are more, the answer has a `next_cursor`; pass it as `cursor=` for the next page. |
+| `limit` | `limit=100` | At most 1000, default 100. When there are more, the answer has a `next_cursor`; pass it as `cursor=` for the next page. |
 
 With `jq`, one line per event:
 
@@ -71,7 +78,9 @@ curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?since=1h" \
 {"id":"01MA20V3XDSYNG8TG7FR3J5ZJH","method":"GET","target":"/products?id=1'%20OR%20'1'='1","action":"allow","reason":"ml.sqli"}
 ```
 
-In detect mode `action` stays `allow`: the requests passed.
+In detect mode `action` stays `allow`: the requests passed. On the
+internal capture package the list also has the clean requests, with
+reason `ml.benign`; add `&min_score=0.5` to the URL to hide them.
 
 ## Counts by reason, path, client or site
 
@@ -83,8 +92,10 @@ curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/summary?group_by=reaso
 {"group_by":"reason","groups":[{"count":3,"key":"ml.sqli"},{"count":1,"key":"ml.xss"}],"other_count":0,"since":"2026-12-16T12:50:30.296Z","total":4,"until":"2026-12-17T12:50:30.296Z"}
 ```
 
-`group_by` is required: `reason`, `path`, `client` or `site`. `since`
-defaults to `24h`. The other filters of the list work here too.
+`group_by` is required: `reason`, `path`, `client` or `site`. With
+`group_by=reason`, events where no engine flagged anything count under the
+key `""`. `since` defaults to `24h`. The other filters of the list work
+here too.
 `group_by=path` is the quickest way to spot a page that is flagged often,
 which is usually a false positive.
 

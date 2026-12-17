@@ -18,11 +18,13 @@ API=http://127.0.0.1:7480
 
 ## 1. Find the event
 
-Filter by the page's path:
+Filter by the start of the page's path. `min_score=0.5` leaves out
+requests without findings, which the internal capture package also stores
+([Read events](events.md#list-events)):
 
 ```sh
-curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?path=/contact&limit=5" \
-  | jq -c '.items[] | {id, time, findings: [.decisions[].decision.findings[] | {field, class, score}]}'
+curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?path=/contact&min_score=0.5&limit=5" \
+  | jq -c '.items[] | {id, time, findings: [.decisions[].decision.findings[]? | {field, class, score}]}'
 ```
 
 ```text
@@ -94,21 +96,27 @@ still inspected, and so is `name` on every other path.
 
 ## 3. Check
 
-Send the same request again. It must create no new event:
+Send the same request again, wait a second for the event to be written,
+and count what was flagged since just before it:
 
 ```sh
+T=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 curl -s -o /dev/null -w '%{http_code}\n' --data-urlencode "name=Dara O'Brien" \
   --data-urlencode "message=Hello" http://localhost/contact
-curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/summary?group_by=path&path=/contact&since=1m"
+sleep 1
+curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/summary?group_by=reason&path=/contact&since=$T"
 ```
 
 ```text
 200
-{"group_by":"path","groups":[],"other_count":0,"since":"2026-12-17T12:50:28.932Z","total":0,"until":"2026-12-17T12:50:38.932Z"}
+{"group_by":"reason","groups":[],"other_count":0,"since":"2026-12-17T12:50:28.000Z","total":0,"until":"2026-12-17T12:50:29.932Z"}
 ```
 
-`"total":0`: nothing was flagged. An attack in another field of the same
-form is still found and stored.
+`"total":0`: nothing was flagged. On the internal capture package the
+request is stored anyway, so the answer is
+`"groups":[{"count":1,"key":""}]`; the empty key means no engine flagged
+it. A reason such as `ml.sqli` means the request is still flagged. An
+attack in another field of the same form is still found and stored.
 
 ## Write an exception by hand
 

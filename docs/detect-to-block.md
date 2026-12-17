@@ -15,18 +15,36 @@ API=http://127.0.0.1:7480
 ## Before you switch
 
 Every event with the flag `would_block` is a request that block mode would
-have refused. Look at what would have been blocked over the last days:
+have refused. Look at what would have been blocked over the last days.
+`min_score=0.5` leaves out requests without findings, which the internal
+capture package also stores:
 
 ```sh
-curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/summary?group_by=path&since=168h"
-curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?since=168h&limit=100" \
+curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/summary?group_by=path&since=168h&min_score=0.5"
+curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?since=168h&min_score=0.5&limit=100" \
   | jq -c '.items[] | select(.flags | index("would_block")) | {id, method, target}'
 ```
+
+The list shows at most 100 events. If the answer's `next_cursor` is not
+`null`, there are more: repeat the call with `&cursor=<next_cursor>`
+added, until it is `null`.
 
 For every legitimate request in the list, add an exception first
 ([Handle a false positive](false-positives.md)).
 
 ## Switch to block mode
+
+Note the current revision first, so that you can roll back to it:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" $API/v1/status | jq .revision
+```
+
+```text
+2
+```
+
+Then switch:
 
 ```sh
 curl -s -X PATCH -H "Authorization: Bearer $TOKEN" \
@@ -38,8 +56,6 @@ Expected:
 ```json
 {"changes":[{"kind":"Policy","name":"default","operation":"updated"}],"dry_run":false,"revision":3}
 ```
-
-Note the revision number before this one (here 2): you can roll back to it.
 
 This changes only the mode of `ml-default` in Policy `default`. It takes
 effect at once, without a restart.
@@ -54,7 +70,7 @@ curl -s -i "http://localhost/products?id=1'%20OR%20'1'='1"
 
 ```text
 HTTP/1.1 403 Forbidden
-Server: nginx/1.24.0 (Ubuntu)
+Server: nginx
 Content-Type: text/html
 Content-Length: 187
 
@@ -67,7 +83,8 @@ Content-Length: 187
 </html>
 ```
 
-The transaction id is the event id. When a user reports a block, ask for
+Some headers are left out here, and `Server` shows your own nginx
+version. The transaction id is the event id. When a user reports a block, ask for
 it and read the event:
 
 ```sh
@@ -121,7 +138,8 @@ Then `sudo nginx -t && sudo systemctl reload nginx`. Lines look like this:
 ```
 
 `$shrike_score` is the score in percent. Only flagged requests have an
-event; the id of a clean request matches none.
+event, so the id of a clean request matches none; on the internal capture
+package every request has one.
 
 ## Change the block page
 
@@ -138,7 +156,7 @@ curl -s -X PATCH -H "Authorization: Bearer $TOKEN" \
   $API/v1/policies/default/engines/ml-default --json '{"mode": "detect"}'
 ```
 
-Or roll back to the revision before the switch (here 2):
+Or roll back to the revision you noted before the switch (here 2):
 
 ```sh
 curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/v1/revisions/2/rollback
@@ -162,6 +180,8 @@ Rolling back to an older revision also removes exceptions created after
 it. Rolling back to revision 1, for example, restores detect mode and
 removes the exception for `/contact`.
 
-If the policy comes from a file in `/etc/shrike/resources/`, the `PATCH`
-answers `409`: change `mode` in the file and reload
+If the `PATCH` answers `404`, Policy `default` or EngineConfig
+`ml-default` does not exist; on the internal capture package see
+[Configure](configure.md#on-the-internal-capture-package). If the policy
+comes from a file in `/etc/shrike/resources/`, the `PATCH` answers `409`: change `mode` in the file and reload
 ([Configure](configure.md#change-resources-through-files)).

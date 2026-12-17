@@ -66,6 +66,11 @@ so these three cover all traffic.
 > curl -s -H "Authorization: Bearer $TOKEN" $API/v1/sites
 > ```
 >
+> If it lists a Site `default` with `"origin":"file"` and
+> `"policy":"capture"`, you run the internal capture package: follow
+> [On the internal capture package](#on-the-internal-capture-package)
+> instead.
+>
 > If `items` is empty, every request passes uninspected and `/healthz`
 > answers `503`. Upload a model bundle as described in
 > [The ML engine](ml-engine.md), then create the three resources with its
@@ -85,11 +90,66 @@ so these three cover all traffic.
 > {"changes":[{"kind":"EngineConfig","name":"ml-default","operation":"created"},{"kind":"Policy","name":"default","operation":"created"},{"kind":"Site","name":"default","operation":"created"}],"dry_run":false,"revision":1}
 > ```
 
+### On the internal capture package
+
+The [internal capture package](install-internal-deb.md) ships
+`/etc/shrike/resources/capture.yaml`. It defines Site `default` with a
+no-op engine that flags nothing. Resources from files win over the API, so
+while the file is there, an API change to Site `default` answers `409` and
+Policy `default` and EngineConfig `ml-default` do not exist (`404`).
+
+To run the ML engine instead, as the other pages assume:
+
+1. Upload a model bundle and note its digest
+   ([The ML engine](ml-engine.md#use-an-uploaded-model-bundle)):
+
+   ```sh
+   curl -s -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/octet-stream' \
+     --data-binary @model.swm $API/v1/artifacts
+   ```
+
+   The answer has `"ref":"sha256:<digest>"`.
+
+2. Move the capture file aside (only `*.yaml` and `*.yml` files are
+   read, so the copy is ignored) and reload:
+
+   ```sh
+   sudo mv /etc/shrike/resources/capture.yaml /etc/shrike/resources/capture.yaml.off
+   curl -s -X POST -H "Authorization: Bearer $TOKEN" $API/v1/reload
+   ```
+
+   Expected:
+
+   ```json
+   {"changes":[{"kind":"EngineConfig","name":"capture","operation":"deleted"},{"kind":"Policy","name":"capture","operation":"deleted"},{"kind":"Site","name":"default","operation":"deleted"}],"dry_run":false,"revision":2}
+   ```
+
+   From now until step 3, no site is configured and requests pass
+   uninspected. Do step 3 right away.
+
+3. Create the three resources with the digest from step 1, with the
+   `/v1/apply` call shown above. Expected: three `created` changes. Then
+   check:
+
+   ```sh
+   curl -s -H "Authorization: Bearer $TOKEN" $API/v1/status | jq -c '.engines'
+   ```
+
+   ```json
+   [{"config":"ml-default","engine":"ml","phases":["request_headers","request_body","log"],"state":"ready"}]
+   ```
+
+The package still stores every request as an event, not only flagged
+ones (`events.clean_sample_ratio: 1.0` in `/etc/shrike/shriked.yaml`). The
+pages show how to filter those out. To go back to capture mode, roll back to
+the revision of step 2 (this also removes exceptions created since), move
+`capture.yaml.off` back to `capture.yaml` and reload.
+
 ## Resources
 
 | Kind | What it does | Fields |
 | --- | --- | --- |
-| `Site` | Binds the site name nginx sends to a policy. | `policy`; `fail_mode` (`open` allows, `closed` answers 503 when the engines miss the deadline or fail; default `open`); `deadline_ms` (1 to 1000, default 20) |
+| `Site` | Binds the site name nginx sends to a policy. | `policy`; `fail_mode` (`open` allows, `closed` answers 503 when the engines miss the deadline or fail; default `open`); `deadline_ms` (1 to 1000, default 20). These apply inside the daemon. When nginx gets no answer from the daemon at all, nginx's own `shrike_fail_mode` and `shrike_timeout` (default 50ms) apply instead ([Troubleshoot](troubleshoot.md#the-daemon-is-down)). Keep `shrike_timeout` above `deadline_ms`, so that the Site decides first. |
 | `Policy` | Which engines run, in order, and how. | `engines`: a list of `{config, mode}`, mode `off`, `detect` or `block`; `block.status` (400 to 599, default 403); `body.inspect` (default `true`); `body.max_bytes` (default 131072) |
 | `EngineConfig` | Settings of one engine. | `engine` (the kind, `ml`); `spec`, see [The ML engine](ml-engine.md) |
 | `Exception` | Hides a field from an engine, or skips the engine, for matching requests. | `site`; `configs` (EngineConfig names); `match` (`path`, `method`, `field`); `action` (`exclude_field` or `skip_engine`); `reason`. See [Handle a false positive](false-positives.md). |
@@ -233,7 +293,7 @@ of the error in `journalctl -u shriked`.
 | `events.max_bytes` | `1073741824` (1 GiB) | Disk space for stored events. The oldest go first. |
 | `events.max_age_days` | `7` | How long events are kept. |
 | `events.capture_body_bytes` | `8192` | How much of each request body an event stores. |
-| `events.clean_sample_ratio` | `0.0` | Share of requests without findings that are stored too (0 to 1). |
+| `events.clean_sample_ratio` | `0.0` | Share of requests without findings that are stored too (0 to 1). The internal capture package sets `1.0`. |
 | `events.redact_names` | `[]` | Extra parameter and header names whose values are never stored, for example `[pin, iban]`. Names containing `pass`, `token`, `secret`, `card`, `session`, `cookie` and similar are always redacted. |
 | `api.listen` | `127.0.0.1:7480` | Admin API address. Keep it on loopback. |
 | `api.token_file` | `/etc/shrike/api-token` | Where the API token is. |

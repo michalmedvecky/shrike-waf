@@ -60,7 +60,14 @@ cannot open the daemon's socket: it must be in group `shrike`. Check with
 
 To block instead of failing open while the daemon is down, set
 `shrike_fail_mode closed;` in nginx. Requests then get `503` whenever
-Shrike cannot decide.
+nginx gets no verdict from the daemon.
+
+There are two fail modes. nginx's `shrike_fail_mode` and `shrike_timeout`
+(default 50ms) apply when nginx gets no answer from the daemon: it is
+down, unreachable or too slow. The Site's `fail_mode` and `deadline_ms`
+(default 20 ms) apply inside a running daemon, when an engine fails or
+misses the deadline ([Configure](configure.md#resources)). Set both to
+`closed` to block in both cases.
 
 ## Requests are not inspected
 
