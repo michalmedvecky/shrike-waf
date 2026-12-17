@@ -23,6 +23,7 @@ API version 1.0.0. Local admin API of shriked, also served through the control p
 - [artifacts](#tag-artifacts): Immutable files addressed by digest, such as model bundles.
 - [events](#tag-events): Recorded transactions, labelling and summaries.
 - [Shared responses](#shared-responses)
+- [Headers](#headers)
 - [Schemas](#schemas)
 
 ## Overview
@@ -164,10 +165,16 @@ Responses:
 | Status | Description | Body |
 | --- | --- | --- |
 | `200` | The daemon can serve verdicts. | `text/plain`: `ok` |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `503` | [Unavailable](#response-unavailable): `unavailable` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```text
+ok
+```
 
 <a id="op-getmetrics"></a>
 
@@ -185,10 +192,19 @@ Responses:
 | Status | Description | Body |
 | --- | --- | --- |
 | `200` | Metrics in Prometheus text format. | `text/plain`: string |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```text
+# TYPE shrike_requests_total counter
+shrike_requests_total{site="default",action="allow"} 1027
+# TYPE shrike_config_revision gauge
+shrike_config_revision 7
+```
 
 <a id="tag-status"></a>
 
@@ -207,10 +223,46 @@ Responses:
 | Status | Description | Body |
 | --- | --- | --- |
 | `200` | The daemon's status. | `application/json`: [Status](#schema-status) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "version": "0.1.0",
+  "commit": "2085538",
+  "instance": {
+    "name": "web-01",
+    "labels": {
+      "env": "prod"
+    }
+  },
+  "started_at": "2026-12-03T08:00:00.000Z",
+  "revision": 7,
+  "connectors": [
+    {
+      "kind": "unix",
+      "pid": 4123,
+      "connected_at": "2026-12-03T08:00:01.250Z",
+      "streams_in_flight": 3
+    }
+  ],
+  "engines": [
+    {
+      "config": "ml-default",
+      "engine": "ml",
+      "state": "ready",
+      "phases": [
+        "request_headers",
+        "request_body"
+      ]
+    }
+  ]
+}
+```
 
 <a id="tag-engines"></a>
 
@@ -243,10 +295,28 @@ Responses:
 | --- | --- | --- |
 | `200` | Engine kinds, ordered by kind. | `application/json`: [EngineList](#schema-enginelist) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "items": [
+    {
+      "kind": "ml",
+      "version": "0.1.0"
+    },
+    {
+      "kind": "noop",
+      "version": "0.1.0"
+    }
+  ],
+  "next_cursor": null
+}
+```
 
 <a id="op-getengineschema"></a>
 
@@ -270,11 +340,35 @@ Responses:
 | --- | --- | --- |
 | `200` | The JSON Schema document. | `application/json`: [EngineSchema](#schema-engineschema) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "model": {
+      "type": "string",
+      "default": "builtin:general"
+    },
+    "sensitivity": {
+      "enum": [
+        "low",
+        "medium",
+        "high"
+      ],
+      "default": "medium"
+    }
+  }
+}
+```
 
 <a id="tag-sites"></a>
 
@@ -307,10 +401,28 @@ Responses:
 | --- | --- | --- |
 | `200` | Sites of both origins, ordered by name. | `application/json`: [SiteList](#schema-sitelist) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "items": [
+    {
+      "kind": "Site",
+      "name": "default",
+      "origin": "api",
+      "policy": "default",
+      "fail_mode": "open",
+      "deadline_ms": 20
+    }
+  ],
+  "next_cursor": null
+}
+```
 
 <a id="op-getsite"></a>
 
@@ -328,13 +440,26 @@ Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | The site. | `application/json`: [Site](#schema-site)<br>header `ETag` |
+| `200` | The site. | `application/json`: [Site](#schema-site)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "kind": "Site",
+  "name": "default",
+  "origin": "api",
+  "policy": "default",
+  "fail_mode": "open",
+  "deadline_ms": 20
+}
+```
 
 <a id="op-putsite"></a>
 
@@ -374,21 +499,33 @@ Request body (required):
 
 - `application/json`: [Site](#schema-site)
 
+Request example:
+
+```json
+{
+  "kind": "Site",
+  "name": "shop",
+  "policy": "default",
+  "fail_mode": "open",
+  "deadline_ms": 20
+}
+```
+
 Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
-| `201` | [ResourceCreated](#response-resourcecreated) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
+| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
+| `201` | [ResourceCreated](#response-resourcecreated) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ReadOnly](#response-readonly): `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `412` | [PreconditionFailed](#response-preconditionfailed): `precondition-failed` | `application/problem+json`: [Problem](#schema-problem) |
 | `413` | [PayloadTooLarge](#response-payloadtoolarge): `payload-too-large` | `application/problem+json`: [Problem](#schema-problem) |
 | `415` | [UnsupportedMediaType](#response-unsupportedmediatype): `unsupported-media-type` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="op-deletesite"></a>
@@ -421,12 +558,12 @@ Responses:
 | --- | --- | --- |
 | `200` | [ResourceDeleted](#response-resourcedeleted) | `application/json`: [WriteResult](#schema-writeresult) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [DeleteConflict](#response-deleteconflict): `in-use`, `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `412` | [PreconditionFailed](#response-preconditionfailed): `precondition-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="tag-policies"></a>
@@ -460,10 +597,38 @@ Responses:
 | --- | --- | --- |
 | `200` | Policies of both origins, ordered by name. | `application/json`: [PolicyList](#schema-policylist) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "items": [
+    {
+      "kind": "Policy",
+      "name": "default",
+      "origin": "api",
+      "body": {
+        "inspect": true,
+        "max_bytes": 131072
+      },
+      "block": {
+        "status": 403
+      },
+      "engines": [
+        {
+          "config": "ml-default",
+          "mode": "detect"
+        }
+      ]
+    }
+  ],
+  "next_cursor": null
+}
+```
 
 <a id="op-getpolicy"></a>
 
@@ -481,13 +646,36 @@ Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | The policy. | `application/json`: [Policy](#schema-policy)<br>header `ETag` |
+| `200` | The policy. | `application/json`: [Policy](#schema-policy)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "kind": "Policy",
+  "name": "default",
+  "origin": "api",
+  "body": {
+    "inspect": true,
+    "max_bytes": 131072
+  },
+  "block": {
+    "status": 403
+  },
+  "engines": [
+    {
+      "config": "ml-default",
+      "mode": "detect"
+    }
+  ]
+}
+```
 
 <a id="op-putpolicy"></a>
 
@@ -528,21 +716,43 @@ Request body (required):
 
 - `application/json`: [Policy](#schema-policy)
 
+Request example:
+
+```json
+{
+  "kind": "Policy",
+  "name": "default",
+  "body": {
+    "inspect": true,
+    "max_bytes": 131072
+  },
+  "block": {
+    "status": 403
+  },
+  "engines": [
+    {
+      "config": "ml-default",
+      "mode": "block"
+    }
+  ]
+}
+```
+
 Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
-| `201` | [ResourceCreated](#response-resourcecreated) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
+| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
+| `201` | [ResourceCreated](#response-resourcecreated) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ReadOnly](#response-readonly): `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `412` | [PreconditionFailed](#response-preconditionfailed): `precondition-failed` | `application/problem+json`: [Problem](#schema-problem) |
 | `413` | [PayloadTooLarge](#response-payloadtoolarge): `payload-too-large` | `application/problem+json`: [Problem](#schema-problem) |
 | `415` | [UnsupportedMediaType](#response-unsupportedmediatype): `unsupported-media-type` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="op-deletepolicy"></a>
@@ -577,12 +787,12 @@ Responses:
 | --- | --- | --- |
 | `200` | [ResourceDeleted](#response-resourcedeleted) | `application/json`: [WriteResult](#schema-writeresult) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [DeleteConflict](#response-deleteconflict): `in-use`, `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `412` | [PreconditionFailed](#response-preconditionfailed): `precondition-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="op-patchpolicyenginemode"></a>
@@ -625,13 +835,21 @@ Request body (required):
 
 - `application/json`: [EngineModePatch](#schema-enginemodepatch)
 
+Request example:
+
+```json
+{
+  "mode": "block"
+}
+```
+
 Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
+| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ReadOnly](#response-readonly): `read-only` | `application/problem+json`: [Problem](#schema-problem) |
@@ -639,7 +857,7 @@ Responses:
 | `413` | [PayloadTooLarge](#response-payloadtoolarge): `payload-too-large` | `application/problem+json`: [Problem](#schema-problem) |
 | `415` | [UnsupportedMediaType](#response-unsupportedmediatype): `unsupported-media-type` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="tag-engine-configs"></a>
@@ -673,10 +891,30 @@ Responses:
 | --- | --- | --- |
 | `200` | Engine configs of both origins, ordered by name. | `application/json`: [EngineConfigList](#schema-engineconfiglist) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "items": [
+    {
+      "kind": "EngineConfig",
+      "name": "ml-default",
+      "origin": "api",
+      "engine": "ml",
+      "spec": {
+        "model": "builtin:general",
+        "sensitivity": "medium"
+      }
+    }
+  ],
+  "next_cursor": null
+}
+```
 
 <a id="op-getengineconfig"></a>
 
@@ -694,13 +932,28 @@ Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | The engine config. | `application/json`: [EngineConfig](#schema-engineconfig)<br>header `ETag` |
+| `200` | The engine config. | `application/json`: [EngineConfig](#schema-engineconfig)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "kind": "EngineConfig",
+  "name": "ml-default",
+  "origin": "api",
+  "engine": "ml",
+  "spec": {
+    "model": "builtin:general",
+    "sensitivity": "medium"
+  }
+}
+```
 
 <a id="op-putengineconfig"></a>
 
@@ -741,21 +994,35 @@ Request body (required):
 
 - `application/json`: [EngineConfig](#schema-engineconfig)
 
+Request example:
+
+```json
+{
+  "kind": "EngineConfig",
+  "name": "ml-strict",
+  "engine": "ml",
+  "spec": {
+    "model": "builtin:general",
+    "sensitivity": "high"
+  }
+}
+```
+
 Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
-| `201` | [ResourceCreated](#response-resourcecreated) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
+| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
+| `201` | [ResourceCreated](#response-resourcecreated) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ReadOnly](#response-readonly): `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `412` | [PreconditionFailed](#response-preconditionfailed): `precondition-failed` | `application/problem+json`: [Problem](#schema-problem) |
 | `413` | [PayloadTooLarge](#response-payloadtoolarge): `payload-too-large` | `application/problem+json`: [Problem](#schema-problem) |
 | `415` | [UnsupportedMediaType](#response-unsupportedmediatype): `unsupported-media-type` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="op-deleteengineconfig"></a>
@@ -790,12 +1057,12 @@ Responses:
 | --- | --- | --- |
 | `200` | [ResourceDeleted](#response-resourcedeleted) | `application/json`: [WriteResult](#schema-writeresult) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [DeleteConflict](#response-deleteconflict): `in-use`, `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `412` | [PreconditionFailed](#response-preconditionfailed): `precondition-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="tag-exceptions"></a>
@@ -829,10 +1096,42 @@ Responses:
 | --- | --- | --- |
 | `200` | Exceptions of both origins, ordered by name. | `application/json`: [ExceptionList](#schema-exceptionlist) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "items": [
+    {
+      "kind": "Exception",
+      "name": "event-01jdz3k7q4r8s6t2v9w5x1y0ab-query-8e35c2cd",
+      "origin": "api",
+      "site": "default",
+      "configs": [
+        "ml-default"
+      ],
+      "match": {
+        "path": {
+          "kind": "exact",
+          "value": "/search"
+        },
+        "field": {
+          "kind": "query",
+          "name": "q"
+        }
+      },
+      "action": "exclude_field",
+      "reason": "labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+      "source_event": "01JDZ3K7Q4R8S6T2V9W5X1Y0AB"
+    }
+  ],
+  "next_cursor": null
+}
+```
 
 <a id="op-getexception"></a>
 
@@ -850,13 +1149,36 @@ Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | The exception. | `application/json`: [Exception](#schema-exception)<br>header `ETag` |
+| `200` | The exception. | `application/json`: [Exception](#schema-exception)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "kind": "Exception",
+  "name": "health-check",
+  "origin": "api",
+  "site": "default",
+  "configs": [
+    "ml-default"
+  ],
+  "match": {
+    "path": {
+      "kind": "prefix",
+      "value": "/health/"
+    },
+    "method": "GET"
+  },
+  "action": "skip_engine",
+  "reason": "load balancer probes"
+}
+```
 
 <a id="op-putexception"></a>
 
@@ -895,21 +1217,43 @@ Request body (required):
 
 - `application/json`: [Exception](#schema-exception)
 
+Request example:
+
+```json
+{
+  "kind": "Exception",
+  "name": "health-check",
+  "site": "default",
+  "configs": [
+    "ml-default"
+  ],
+  "match": {
+    "path": {
+      "kind": "prefix",
+      "value": "/health/"
+    },
+    "method": "GET"
+  },
+  "action": "skip_engine",
+  "reason": "load balancer probes"
+}
+```
+
 Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
-| `201` | [ResourceCreated](#response-resourcecreated) | `application/json`: [WriteResult](#schema-writeresult)<br>header `ETag` |
+| `200` | [ResourceWritten](#response-resourcewritten) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
+| `201` | [ResourceCreated](#response-resourcecreated) | `application/json`: [WriteResult](#schema-writeresult)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ReadOnly](#response-readonly): `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `412` | [PreconditionFailed](#response-preconditionfailed): `precondition-failed` | `application/problem+json`: [Problem](#schema-problem) |
 | `413` | [PayloadTooLarge](#response-payloadtoolarge): `payload-too-large` | `application/problem+json`: [Problem](#schema-problem) |
 | `415` | [UnsupportedMediaType](#response-unsupportedmediatype): `unsupported-media-type` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="op-deleteexception"></a>
@@ -942,12 +1286,12 @@ Responses:
 | --- | --- | --- |
 | `200` | [ResourceDeleted](#response-resourcedeleted) | `application/json`: [WriteResult](#schema-writeresult) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ReadOnly](#response-readonly): `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `412` | [PreconditionFailed](#response-preconditionfailed): `precondition-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="tag-config"></a>
@@ -985,20 +1329,105 @@ Request body (required):
 
 - `application/json`: [ApplyRequest](#schema-applyrequest)
 
+Request example:
+
+```json
+{
+  "resources": [
+    {
+      "kind": "EngineConfig",
+      "name": "ml-strict",
+      "engine": "ml",
+      "spec": {
+        "model": "builtin:general",
+        "sensitivity": "high"
+      }
+    },
+    {
+      "kind": "Policy",
+      "name": "strict",
+      "engines": [
+        {
+          "config": "ml-strict",
+          "mode": "block"
+        }
+      ]
+    },
+    {
+      "kind": "Site",
+      "name": "shop",
+      "policy": "strict"
+    }
+  ]
+}
+```
+
 Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
 | `200` | The change set was activated, or validated when `dry_run=true`. | `application/json`: [WriteResult](#schema-writeresult) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ReadOnly](#response-readonly): `read-only` | `application/problem+json`: [Problem](#schema-problem) |
 | `413` | [PayloadTooLarge](#response-payloadtoolarge): `payload-too-large` | `application/problem+json`: [Problem](#schema-problem) |
 | `415` | [UnsupportedMediaType](#response-unsupportedmediatype): `unsupported-media-type` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`), Activated as revision 8:
+
+```json
+{
+  "revision": 8,
+  "dry_run": false,
+  "changes": [
+    {
+      "kind": "EngineConfig",
+      "name": "ml-strict",
+      "operation": "created"
+    },
+    {
+      "kind": "Policy",
+      "name": "strict",
+      "operation": "created"
+    },
+    {
+      "kind": "Site",
+      "name": "shop",
+      "operation": "created"
+    }
+  ]
+}
+```
+
+Response example (`200`), Validated only; revision 7 stays active:
+
+```json
+{
+  "revision": 7,
+  "dry_run": true,
+  "changes": [
+    {
+      "kind": "EngineConfig",
+      "name": "ml-strict",
+      "operation": "created"
+    },
+    {
+      "kind": "Policy",
+      "name": "strict",
+      "operation": "created"
+    },
+    {
+      "kind": "Site",
+      "name": "shop",
+      "operation": "created"
+    }
+  ]
+}
+```
 
 <a id="op-reloadresources"></a>
 
@@ -1025,11 +1454,27 @@ Responses:
 | Status | Description | Body |
 | --- | --- | --- |
 | `200` | The files were re-read. A new revision exists only if something changed. | `application/json`: [WriteResult](#schema-writeresult) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "revision": 9,
+  "dry_run": false,
+  "changes": [
+    {
+      "kind": "Policy",
+      "name": "default",
+      "operation": "updated"
+    }
+  ]
+}
+```
 
 <a id="op-listrevisions"></a>
 
@@ -1058,10 +1503,46 @@ Responses:
 | --- | --- | --- |
 | `200` | Revisions, newest first. | `application/json`: [RevisionList](#schema-revisionlist) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "items": [
+    {
+      "revision": 8,
+      "time": "2026-12-03T09:12:44.512Z",
+      "cause": "rollback",
+      "source_revision": 1,
+      "changes": [
+        {
+          "kind": "Policy",
+          "name": "default",
+          "operation": "updated"
+        }
+      ]
+    },
+    {
+      "revision": 7,
+      "time": "2026-12-03T09:02:10.003Z",
+      "cause": "write",
+      "source_revision": null,
+      "changes": [
+        {
+          "kind": "Policy",
+          "name": "default",
+          "operation": "updated"
+        }
+      ]
+    }
+  ],
+  "next_cursor": null
+}
+```
 
 <a id="op-getrevision"></a>
 
@@ -1083,11 +1564,77 @@ Responses:
 | --- | --- | --- |
 | `200` | The revision with its snapshot. A revision never changes. | `application/json`: [Revision](#schema-revision) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "revision": 1,
+  "time": "2026-12-03T08:00:00.120Z",
+  "cause": "start",
+  "source_revision": null,
+  "changes": [
+    {
+      "kind": "EngineConfig",
+      "name": "ml-default",
+      "operation": "created"
+    },
+    {
+      "kind": "Policy",
+      "name": "default",
+      "operation": "created"
+    },
+    {
+      "kind": "Site",
+      "name": "default",
+      "operation": "created"
+    }
+  ],
+  "resources": [
+    {
+      "kind": "EngineConfig",
+      "name": "ml-default",
+      "origin": "api",
+      "engine": "ml",
+      "spec": {
+        "model": "builtin:general",
+        "sensitivity": "medium"
+      }
+    },
+    {
+      "kind": "Policy",
+      "name": "default",
+      "origin": "api",
+      "body": {
+        "inspect": true,
+        "max_bytes": 131072
+      },
+      "block": {
+        "status": 403
+      },
+      "engines": [
+        {
+          "config": "ml-default",
+          "mode": "detect"
+        }
+      ]
+    },
+    {
+      "kind": "Site",
+      "name": "default",
+      "origin": "api",
+      "policy": "default",
+      "fail_mode": "open",
+      "deadline_ms": 20
+    }
+  ]
+}
+```
 
 <a id="op-rollbackrevision"></a>
 
@@ -1124,12 +1671,28 @@ Responses:
 | --- | --- | --- |
 | `200` | The snapshot was activated. | `application/json`: [WriteResult](#schema-writeresult) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "revision": 8,
+  "dry_run": false,
+  "changes": [
+    {
+      "kind": "Policy",
+      "name": "default",
+      "operation": "updated"
+    }
+  ]
+}
+```
 
 <a id="tag-artifacts"></a>
 
@@ -1164,10 +1727,32 @@ Responses:
 | --- | --- | --- |
 | `200` | Artifacts. | `application/json`: [ArtifactList](#schema-artifactlist) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "items": [
+    {
+      "ref": "builtin:general",
+      "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      "builtin": true,
+      "size_bytes": 48234112,
+      "created_at": "2026-12-01T12:00:00.000Z",
+      "revisions": [
+        1,
+        2,
+        3
+      ]
+    }
+  ],
+  "next_cursor": null
+}
+```
 
 <a id="op-uploadartifact"></a>
 
@@ -1199,12 +1784,38 @@ Responses:
 | `200` | The same bytes were already stored. | `application/json`: [Artifact](#schema-artifact) |
 | `201` | The artifact was stored. | `application/json`: [Artifact](#schema-artifact) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `413` | [PayloadTooLarge](#response-payloadtoolarge): `payload-too-large` | `application/problem+json`: [Problem](#schema-problem) |
 | `415` | [UnsupportedMediaType](#response-unsupportedmediatype): `unsupported-media-type` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "ref": "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+  "digest": "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+  "builtin": false,
+  "size_bytes": 51200381,
+  "created_at": "2026-12-03T09:30:00.000Z",
+  "revisions": []
+}
+```
+
+Response example (`201`):
+
+```json
+{
+  "ref": "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+  "digest": "sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+  "builtin": false,
+  "size_bytes": 51200381,
+  "created_at": "2026-12-03T09:30:00.000Z",
+  "revisions": []
+}
+```
 
 <a id="op-getartifact"></a>
 
@@ -1224,11 +1835,28 @@ Responses:
 | --- | --- | --- |
 | `200` | The artifact's metadata. | `application/json`: [Artifact](#schema-artifact) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "ref": "builtin:general",
+  "digest": "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "builtin": true,
+  "size_bytes": 48234112,
+  "created_at": "2026-12-01T12:00:00.000Z",
+  "revisions": [
+    1,
+    2,
+    3
+  ]
+}
+```
 
 <a id="op-deleteartifact"></a>
 
@@ -1258,11 +1886,11 @@ Responses:
 | --- | --- | --- |
 | `204` | The artifact was deleted. | none |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ArtifactConflict](#response-artifactconflict): `in-use`, `read-only` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
 
 <a id="tag-events"></a>
@@ -1350,10 +1978,76 @@ Responses:
 | --- | --- | --- |
 | `200` | Matching events, newest first. | `application/json`: [EventList](#schema-eventlist) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "items": [
+    {
+      "id": "01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+      "time": "2026-12-03T09:15:30.123Z",
+      "site": "default",
+      "client": {
+        "address": "203.0.113.7",
+        "port": 51544
+      },
+      "peer": {
+        "address": "198.51.100.4",
+        "port": 40122
+      },
+      "method": "GET",
+      "target": "/search?q=1%27%20OR%201%3D1--",
+      "decisions": [
+        {
+          "config": "ml-default",
+          "engine": "ml",
+          "mode": "detect",
+          "phase": "request_headers",
+          "duration_ms": 1.84,
+          "failure_reason": null,
+          "decision": {
+            "verdict": "block",
+            "score": 0.97,
+            "reason": "ml.sqli",
+            "message": "SQL injection in a query parameter",
+            "findings": [
+              {
+                "field": {
+                  "kind": "query",
+                  "name": "q"
+                },
+                "class": "sqli",
+                "score": 0.97,
+                "range": {
+                  "start": 0,
+                  "end": 11
+                }
+              }
+            ],
+            "tags": []
+          }
+        }
+      ],
+      "action": "allow",
+      "status": null,
+      "enforced_by": null,
+      "failure_reason": null,
+      "duration_ms": 2.31,
+      "revision": 7,
+      "flags": [
+        "would_block"
+      ],
+      "label": "none"
+    }
+  ],
+  "next_cursor": "eyJ0IjoiMjAyNi0xMi0wM1QwOToxNTozMC4xMjNaIn0"
+}
+```
 
 <a id="op-geteventsummary"></a>
 
@@ -1448,10 +2142,32 @@ Responses:
 | --- | --- | --- |
 | `200` | Counts per group. | `application/json`: [EventSummaryReport](#schema-eventsummaryreport) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "group_by": "reason",
+  "since": "2026-12-02T09:20:00.000Z",
+  "until": "2026-12-03T09:20:00.000Z",
+  "total": 1290,
+  "groups": [
+    {
+      "key": "ml.sqli",
+      "count": 1102
+    },
+    {
+      "key": "ml.xss",
+      "count": 180
+    }
+  ],
+  "other_count": 8
+}
+```
 
 <a id="op-getevent"></a>
 
@@ -1469,13 +2185,94 @@ Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | The event. Its `ETag` changes when its label changes. | `application/json`: [Event](#schema-event)<br>header `ETag` |
+| `200` | The event. Its `ETag` changes when its label changes. | `application/json`: [Event](#schema-event)<br>header [`ETag`](#header-etag) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`):
+
+```json
+{
+  "id": "01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+  "time": "2026-12-03T09:15:30.123Z",
+  "site": "default",
+  "client": {
+    "address": "203.0.113.7",
+    "port": 51544
+  },
+  "peer": {
+    "address": "198.51.100.4",
+    "port": 40122
+  },
+  "method": "GET",
+  "target": "/search?q=1%27%20OR%201%3D1--",
+  "headers": [
+    {
+      "name": "Host",
+      "value": "shop.example.com"
+    },
+    {
+      "name": "User-Agent",
+      "value": "curl/8.5.0"
+    },
+    {
+      "name": "Cookie",
+      "value": null,
+      "redacted_bytes": 41
+    }
+  ],
+  "body": {
+    "state": "none",
+    "size_bytes": 0,
+    "prefix_base64": ""
+  },
+  "decisions": [
+    {
+      "config": "ml-default",
+      "engine": "ml",
+      "mode": "detect",
+      "phase": "request_headers",
+      "duration_ms": 1.84,
+      "failure_reason": null,
+      "decision": {
+        "verdict": "block",
+        "score": 0.97,
+        "reason": "ml.sqli",
+        "message": "SQL injection in a query parameter",
+        "findings": [
+          {
+            "field": {
+              "kind": "query",
+              "name": "q"
+            },
+            "class": "sqli",
+            "score": 0.97,
+            "range": {
+              "start": 0,
+              "end": 11
+            }
+          }
+        ],
+        "tags": []
+      }
+    }
+  ],
+  "action": "allow",
+  "status": null,
+  "enforced_by": null,
+  "failure_reason": null,
+  "duration_ms": 2.31,
+  "revision": 7,
+  "flags": [
+    "would_block"
+  ],
+  "label": "none"
+}
+```
 
 <a id="op-labelevent"></a>
 
@@ -1571,13 +2368,22 @@ Request body (required):
 
 - `application/json`: [LabelRequest](#schema-labelrequest)
 
+Request example:
+
+```json
+{
+  "label": "legit",
+  "create_exception": true
+}
+```
+
 Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
 | `200` | The label was set. | `application/json`: [LabelResult](#schema-labelresult) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
-| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header `WWW-Authenticate` |
+| `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
 | `404` | [NotFound](#response-notfound): `not-found` | `application/problem+json`: [Problem](#schema-problem) |
 | `409` | [ReadOnly](#response-readonly): `read-only` | `application/problem+json`: [Problem](#schema-problem) |
@@ -1585,8 +2391,63 @@ Responses:
 | `413` | [PayloadTooLarge](#response-payloadtoolarge): `payload-too-large` | `application/problem+json`: [Problem](#schema-problem) |
 | `415` | [UnsupportedMediaType](#response-unsupportedmediatype): `unsupported-media-type` | `application/problem+json`: [Problem](#schema-problem) |
 | `422` | [ValidationFailed](#response-validationfailed): `validation-failed` | `application/problem+json`: [Problem](#schema-problem) |
-| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header `Retry-After` |
+| `429` | [RateLimited](#response-ratelimited): `rate-limited` | `application/problem+json`: [Problem](#schema-problem)<br>header [`Retry-After`](#header-retryafter) |
 | `500` | [InternalError](#response-internalerror): `internal-error` | `application/problem+json`: [Problem](#schema-problem) |
+
+Response example (`200`), One exception created:
+
+```json
+{
+  "revision": 9,
+  "dry_run": false,
+  "changes": [
+    {
+      "kind": "Exception",
+      "name": "event-01jdz3k7q4r8s6t2v9w5x1y0ab-query-8e35c2cd",
+      "operation": "created"
+    }
+  ],
+  "exception_outcome": "created",
+  "exceptions": [
+    {
+      "kind": "Exception",
+      "name": "event-01jdz3k7q4r8s6t2v9w5x1y0ab-query-8e35c2cd",
+      "origin": "api",
+      "site": "default",
+      "configs": [
+        "ml-default"
+      ],
+      "match": {
+        "path": {
+          "kind": "exact",
+          "value": "/search"
+        },
+        "field": {
+          "kind": "query",
+          "name": "q"
+        }
+      },
+      "action": "exclude_field",
+      "reason": "labelled legit from event 01JDZ3K7Q4R8S6T2V9W5X1Y0AB",
+      "source_event": "01JDZ3K7Q4R8S6T2V9W5X1Y0AB"
+    }
+  ],
+  "kept_exceptions": []
+}
+```
+
+Response example (`200`), The event had no findings:
+
+```json
+{
+  "revision": 8,
+  "dry_run": false,
+  "changes": [],
+  "exception_outcome": "no_findings",
+  "exceptions": [],
+  "kept_exceptions": []
+}
+```
 
 ## Shared responses
 
@@ -1598,9 +2459,25 @@ Responses that many operations return. Error bodies are [Problem](#schema-proble
 
 The resource was replaced or changed.
 
-Body: `application/json`: [WriteResult](#schema-writeresult); header `ETag`.
+Body: `application/json`: [WriteResult](#schema-writeresult); header [`ETag`](#header-etag).
 
-Header `ETag`: Strong entity tag of the resource. Send it back in `If-Match`.
+Header [`ETag`](#header-etag): Strong entity tag of the resource. Send it back in `If-Match`.
+
+Example:
+
+```json
+{
+  "revision": 8,
+  "dry_run": false,
+  "changes": [
+    {
+      "kind": "Policy",
+      "name": "default",
+      "operation": "updated"
+    }
+  ]
+}
+```
 
 <a id="response-resourcecreated"></a>
 
@@ -1608,9 +2485,25 @@ Header `ETag`: Strong entity tag of the resource. Send it back in `If-Match`.
 
 The resource was created.
 
-Body: `application/json`: [WriteResult](#schema-writeresult); header `ETag`.
+Body: `application/json`: [WriteResult](#schema-writeresult); header [`ETag`](#header-etag).
 
-Header `ETag`: Strong entity tag of the resource. Send it back in `If-Match`.
+Header [`ETag`](#header-etag): Strong entity tag of the resource. Send it back in `If-Match`.
+
+Example:
+
+```json
+{
+  "revision": 8,
+  "dry_run": false,
+  "changes": [
+    {
+      "kind": "Site",
+      "name": "shop",
+      "operation": "created"
+    }
+  ]
+}
+```
 
 <a id="response-resourcedeleted"></a>
 
@@ -1619,6 +2512,22 @@ Header `ETag`: Strong entity tag of the resource. Send it back in `If-Match`.
 The resource was deleted.
 
 Body: `application/json`: [WriteResult](#schema-writeresult).
+
+Example:
+
+```json
+{
+  "revision": 10,
+  "dry_run": false,
+  "changes": [
+    {
+      "kind": "Site",
+      "name": "shop",
+      "operation": "deleted"
+    }
+  ]
+}
+```
 
 <a id="response-badrequest"></a>
 
@@ -1634,6 +2543,17 @@ Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `bad-request`
 
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:bad-request",
+  "title": "The request is malformed",
+  "status": 400,
+  "detail": "invalid query parameter limit: 5000 is above the maximum 1000"
+}
+```
+
 <a id="response-unauthorized"></a>
 
 ### Unauthorized
@@ -1641,11 +2561,22 @@ Problem types: `bad-request`
 `urn:shrike:problem:unauthorized`: the bearer token is missing or
 wrong.
 
-Body: `application/problem+json`: [Problem](#schema-problem); header `WWW-Authenticate`.
+Body: `application/problem+json`: [Problem](#schema-problem); header [`WWW-Authenticate`](#header-wwwauthenticate).
 
-Header `WWW-Authenticate`: The authentication scheme the API expects.
+Header [`WWW-Authenticate`](#header-wwwauthenticate): The authentication scheme the API expects.
 
 Problem types: `unauthorized`
+
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:unauthorized",
+  "title": "Authentication is required",
+  "status": 401,
+  "detail": "missing or invalid bearer token: send Authorization: Bearer <token> with the token from api.token_file"
+}
+```
 
 <a id="response-forbiddenorigin"></a>
 
@@ -1660,6 +2591,28 @@ Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `forbidden-origin`
 
+Example, An Origin header:
+
+```json
+{
+  "type": "urn:shrike:problem:forbidden-origin",
+  "title": "Cross-origin requests are refused",
+  "status": 403,
+  "detail": "request has an Origin header: the admin API refuses browser cross-origin requests"
+}
+```
+
+Example, A Host that is not the listen address:
+
+```json
+{
+  "type": "urn:shrike:problem:forbidden-origin",
+  "title": "Cross-origin requests are refused",
+  "status": 403,
+  "detail": "Host \"waf-01:7480\" is not the listen address 127.0.0.1:7480: connect to 127.0.0.1:7480 or localhost:7480"
+}
+```
+
 <a id="response-notfound"></a>
 
 ### NotFound
@@ -1669,6 +2622,17 @@ Problem types: `forbidden-origin`
 Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `not-found`
+
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:not-found",
+  "title": "The resource does not exist",
+  "status": 404,
+  "detail": "Site \"shop\" does not exist"
+}
+```
 
 <a id="response-readonly"></a>
 
@@ -1682,6 +2646,18 @@ Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `read-only`
 
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:read-only",
+  "title": "The resource is read-only through the API",
+  "status": 409,
+  "detail": "Policy \"edge\" is defined in /etc/shrike/resources/edge.yaml; edit the file and reload",
+  "file": "/etc/shrike/resources/edge.yaml"
+}
+```
+
 <a id="response-deleteconflict"></a>
 
 ### DeleteConflict
@@ -1693,6 +2669,35 @@ reference it, named in `referrers`).
 Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `in-use`, `read-only`
+
+Example, Referenced by a site:
+
+```json
+{
+  "type": "urn:shrike:problem:in-use",
+  "title": "The resource is in use",
+  "status": 409,
+  "detail": "cannot delete Policy \"default\": used by Site \"default\"",
+  "referrers": [
+    {
+      "kind": "Site",
+      "name": "default"
+    }
+  ]
+}
+```
+
+Example, Defined in a file:
+
+```json
+{
+  "type": "urn:shrike:problem:read-only",
+  "title": "The resource is read-only through the API",
+  "status": 409,
+  "detail": "Policy \"edge\" is defined in /etc/shrike/resources/edge.yaml; edit the file and reload",
+  "file": "/etc/shrike/resources/edge.yaml"
+}
+```
 
 <a id="response-artifactconflict"></a>
 
@@ -1706,6 +2711,32 @@ Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `in-use`, `read-only`
 
+Example, Referenced by kept revisions:
+
+```json
+{
+  "type": "urn:shrike:problem:in-use",
+  "title": "The resource is in use",
+  "status": 409,
+  "detail": "cannot delete artifact sha256:2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae: referenced by revisions 8, 9",
+  "revisions": [
+    8,
+    9
+  ]
+}
+```
+
+Example, A packaged artifact:
+
+```json
+{
+  "type": "urn:shrike:problem:read-only",
+  "title": "The resource is read-only through the API",
+  "status": 409,
+  "detail": "cannot delete builtin:general: it is installed by the shrike package"
+}
+```
+
 <a id="response-preconditionfailed"></a>
 
 ### PreconditionFailed
@@ -1717,6 +2748,28 @@ exists. Nothing was changed; read the resource again and retry.
 Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `precondition-failed`
+
+Example, If-Match does not match:
+
+```json
+{
+  "type": "urn:shrike:problem:precondition-failed",
+  "title": "The resource has changed",
+  "status": 412,
+  "detail": "Policy \"default\" has changed since it was read; read it again and retry"
+}
+```
+
+Example, If-None-Match is * and the resource exists:
+
+```json
+{
+  "type": "urn:shrike:problem:precondition-failed",
+  "title": "The resource has changed",
+  "status": 412,
+  "detail": "Site \"shop\" already exists; import it or choose another name"
+}
+```
 
 <a id="response-payloadtoolarge"></a>
 
@@ -1730,6 +2783,17 @@ Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `payload-too-large`
 
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:payload-too-large",
+  "title": "The request body is too large",
+  "status": 413,
+  "detail": "request body is larger than 1048576 bytes"
+}
+```
+
 <a id="response-unsupportedmediatype"></a>
 
 ### UnsupportedMediaType
@@ -1740,6 +2804,17 @@ Problem types: `payload-too-large`
 Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `unsupported-media-type`
+
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:unsupported-media-type",
+  "title": "The content type is not supported",
+  "status": 415,
+  "detail": "Content-Type text/plain is not accepted here: send application/json"
+}
+```
 
 <a id="response-validationfailed"></a>
 
@@ -1754,6 +2829,31 @@ Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `validation-failed`
 
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:validation-failed",
+  "title": "The configuration is invalid",
+  "status": 422,
+  "detail": "2 errors in the change set; nothing was changed",
+  "errors": [
+    {
+      "path": "/resources/1/engines/0/config",
+      "kind": "Policy",
+      "name": "strict",
+      "message": "EngineConfig \"ml-strct\" does not exist (did you mean ml-strict?)"
+    },
+    {
+      "path": "/resources/2/fail_mode",
+      "kind": "Site",
+      "name": "shop",
+      "message": "invalid value \"half\": expected open or closed"
+    }
+  ]
+}
+```
+
 <a id="response-ratelimited"></a>
 
 ### RateLimited
@@ -1762,11 +2862,22 @@ Problem types: `validation-failed`
 attempts per second across the API. Requests with a valid token are
 not limited.
 
-Body: `application/problem+json`: [Problem](#schema-problem); header `Retry-After`.
+Body: `application/problem+json`: [Problem](#schema-problem); header [`Retry-After`](#header-retryafter).
 
-Header `Retry-After`: Seconds to wait before trying again.
+Header [`Retry-After`](#header-retryafter): Seconds to wait before trying again.
 
 Problem types: `rate-limited`
+
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:rate-limited",
+  "title": "Too many failed authentication attempts",
+  "status": 429,
+  "detail": "too many failed authentication attempts; retry after 1 second"
+}
+```
 
 <a id="response-internalerror"></a>
 
@@ -1778,6 +2889,17 @@ Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `internal-error`
 
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:internal-error",
+  "title": "Internal error",
+  "status": 500,
+  "detail": "writing revision 9 to /var/lib/shrike: no space left on device"
+}
+```
+
 <a id="response-unavailable"></a>
 
 ### Unavailable
@@ -1787,6 +2909,53 @@ Problem types: `internal-error`
 Body: `application/problem+json`: [Problem](#schema-problem).
 
 Problem types: `unavailable`
+
+Example:
+
+```json
+{
+  "type": "urn:shrike:problem:unavailable",
+  "title": "The daemon cannot serve verdicts",
+  "status": 503,
+  "detail": "no engine is ready; see GET /v1/status"
+}
+```
+
+## Headers
+
+Response headers that operations return.
+
+<a id="header-etag"></a>
+
+### `ETag`
+
+Strong entity tag of the resource. Send it back in `If-Match`.
+
+Type: string; always sent.
+
+Example: `"5f2b1c9e"`
+
+<a id="header-retryafter"></a>
+
+### `Retry-After`
+
+Seconds to wait before trying again.
+
+Type: integer; optional.
+
+Minimum 1.
+
+Example: `1`
+
+<a id="header-wwwauthenticate"></a>
+
+### `WWW-Authenticate`
+
+The authentication scheme the API expects.
+
+Type: string; optional.
+
+Example: `Bearer`
 
 ## Schemas
 
@@ -2139,6 +3308,11 @@ Any resource, selected by `kind`.
 One of [Site](#schema-site), [Policy](#schema-policy), [EngineConfig](#schema-engineconfig), [Exception](#schema-exception).
 
 Selected by the field `kind`.
+
+- `Site`: [Site](#schema-site)
+- `Policy`: [Policy](#schema-policy)
+- `EngineConfig`: [EngineConfig](#schema-engineconfig)
+- `Exception`: [Exception](#schema-exception)
 
 <a id="schema-sitelist"></a>
 

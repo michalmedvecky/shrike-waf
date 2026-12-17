@@ -11,6 +11,7 @@ output depends only on the contract: same input, same bytes.
 Needs Python 3.10 or later and PyYAML (tools/apidocs/requirements.lock).
 """
 
+import json
 import re
 import sys
 
@@ -99,6 +100,36 @@ def code(value):
     return f"`{s}`"
 
 
+def json_default(value):
+    raise Unsupported(f"example value {value!r} has no JSON spelling")
+
+
+def example_block(value, media):
+    """An example as a fenced block: JSON with stable formatting, or a
+    string example of a non-JSON media type as plain text."""
+    if isinstance(value, str) and not media.endswith("json"):
+        body, lang = value.rstrip("\n"), "text"
+    else:
+        body = json.dumps(value, indent=2, ensure_ascii=False, default=json_default)
+        lang = "json"
+    if "```" in body:
+        raise Unsupported(f"code fence in an example: {body!r}")
+    return f"```{lang}\n{body}\n```"
+
+
+def media_examples(mt, where):
+    """(label, value) of a media type's example(s), in contract order."""
+    if "example" in mt and "examples" in mt:
+        raise Unsupported(f"{where}: both example and examples")
+    if "example" in mt:
+        return [(None, mt["example"])]
+    out = []
+    for name, ex in mt.get("examples", {}).items():
+        check_keys(ex, {"summary", "value"}, f"{where} examples.{name}")
+        out.append((ex.get("summary", name), ex["value"]))
+    return out
+
+
 def block(text, demote=0):
     """Block Markdown from the contract, with headings demoted by `demote`."""
     lines = []
@@ -170,8 +201,8 @@ class Reference:
             return code(s["const"])
         if "anyOf" in s or "oneOf" in s:
             key = "anyOf" if "anyOf" in s else "oneOf"
-            if "type" in s and key == "anyOf":
-                raise Unsupported(f"{where}: anyOf next to type")
+            if "type" in s:
+                raise Unsupported(f"{where}: {key} next to type")
             parts = [self.type_of(x, f"{where}.{key}[{i}]") for i, x in enumerate(s[key])]
             return (" or " if key == "anyOf" else ", ").join(parts) if key == "anyOf" \
                 else "one of " + ", ".join(parts)
@@ -180,6 +211,8 @@ class Reference:
                 self.type_of(x, f"{where}.allOf[{i}]") for i, x in enumerate(s["allOf"]))
         t = s.get("type")
         if t is None:
+            if "properties" in s or "items" in s or "additionalProperties" in s:
+                raise Unsupported(f"{where}: properties, items or additionalProperties without a type")
             if "enum" in s:
                 return "one of " + ", ".join(code(v) for v in s["enum"])
             return "any"
@@ -279,12 +312,16 @@ class Reference:
             self.w(f"- Authentication: HTTP `{sch['scheme']}` ({one_line(sch['description'])})")
         self.w("")
         self.default_security = self.doc.get("security", [])
+        self.default_schemes = {k for req in self.default_security for k in req}
+        if self.default_schemes - set(schemes):
+            raise Unsupported(f"security names undeclared schemes {sorted(self.default_schemes - set(schemes))}")
 
         self.w("## Contents", "", "- [Overview](#overview)")
         tags = self.doc["tags"]
         for t in tags:
             self.w(f"- [{t['name']}](#{anchor('tag', t['name'])}): {t['description']}")
-        self.w("- [Shared responses](#shared-responses)", "- [Schemas](#schemas)", "")
+        self.w("- [Shared responses](#shared-responses)", "- [Headers](#headers)",
+               "- [Schemas](#schemas)", "")
 
         self.w("## Overview", "", block(info["description"], demote=1), "")
 
@@ -298,6 +335,7 @@ class Reference:
                     self.operation(path, method, op, path_params)
 
         self.shared_responses()
+        self.headers()
         self.schemas()
         return "\n".join(self.out).rstrip("\n") + "\n"
 
@@ -321,8 +359,11 @@ class Reference:
         self.w(f'<a id="{anchor("op", op["operationId"])}"></a>', "",
                f"### `{method.upper()} {path}`", "", f"**{op['summary']}.**", "")
         if "description" in op:
-            self.w(block(op["description"]), "")
+            self.w(block(op["description"], demote=3), "")
         security = op.get("security", self.default_security)
+        other = {k for req in security for k in req} - self.default_schemes
+        if other:
+            raise Unsupported(f"{where}: security names a scheme other than the default: {sorted(other)}")
         if {} in security:
             self.w("Authentication: optional (see the description).", "")
         elif not security:
@@ -360,6 +401,8 @@ class Reference:
             if "description" in body:
                 self.w("", one_line(body["description"]))
             self.w("")
+            for media, mt in body["content"].items():
+                self.examples("Request example", media, mt, f"{where} requestBody {media}")
 
         self.w("Responses:", "", "| Status | Description | Body |", "| --- | --- | --- |")
         for status, resp in op["responses"].items():
@@ -374,6 +417,18 @@ class Reference:
                 desc = one_line(r["description"])
             self.w(f"| `{status}` | {desc} | {self.response_body(r, where)} |")
         self.w("")
+        # Examples of the operation's own success responses; those of shared
+        # responses are shown once, under Shared responses.
+        for status, resp in op["responses"].items():
+            if status.startswith("2") and "$ref" not in resp:
+                for media, mt in resp.get("content", {}).items():
+                    self.examples(f"Response example (`{status}`)", media, mt,
+                                  f"{where} response {status} {media}")
+
+    def examples(self, title, media, mt, where):
+        for label, value in media_examples(mt, where):
+            heading = f"{title}, {label}:" if label else f"{title}:"
+            self.w(heading, "", example_block(value, media), "")
 
     def response_body(self, r, where, sep="<br>"):
         parts = []
@@ -383,7 +438,10 @@ class Reference:
         for h, hv in r.get("headers", {}).items():
             hname, header = self.resolve(hv, "headers")
             check_keys(header, HEADER_KEYS, f"header {h}")
-            parts.append(f"header `{h}`")
+            if hname:
+                parts.append(f"header [`{h}`](#{anchor('header', hname)})")
+            else:
+                parts.append(f"header `{h}`")
         return sep.join(parts) or "none"
 
     def problem_types(self, r):
@@ -406,11 +464,50 @@ class Reference:
             self.w(f'<a id="{anchor("response", name)}"></a>', "", f"### {name}", "",
                    block(r["description"]), "", f"Body: {self.response_body(r, 'responses.' + name, '; ')}.")
             for h, hv in r.get("headers", {}).items():
-                _, header = self.resolve(hv, "headers")
-                self.w("", f"Header `{h}`: {one_line(header.get('description'))}")
+                hname, header = self.resolve(hv, "headers")
+                label = f"[`{h}`](#{anchor('header', hname)})" if hname else f"`{h}`"
+                self.w("", f"Header {label}: {one_line(header.get('description'))}")
             problems = self.problem_types(r)
             if problems:
                 self.w("", "Problem types: " + ", ".join(code(p) for p in problems))
+            self.w("")
+            for media, mt in r.get("content", {}).items():
+                self.examples("Example", media, mt, f"responses.{name} {media}")
+
+    def header_wire_names(self):
+        """Component header name -> the header name responses send it as."""
+        names = {}
+        responses = list(self.comp.get("responses", {}).values())
+        for item in self.doc["paths"].values():
+            for method in HTTP_METHODS:
+                responses += item.get(method, {}).get("responses", {}).values()
+        for r in responses:
+            if "$ref" in r:
+                continue
+            for h, hv in r.get("headers", {}).items():
+                hname, _ = self.resolve(hv, "headers")
+                if hname:
+                    names.setdefault(hname, set()).add(h)
+        for hname, wire in names.items():
+            if len(wire) != 1:
+                raise Unsupported(f"headers.{hname} is sent under several names {sorted(wire)}")
+        return {k: v.pop() for k, v in names.items()}
+
+    def headers(self):
+        self.w("## Headers", "", "Response headers that operations return.", "")
+        wire = self.header_wire_names()
+        for name, h in self.comp.get("headers", {}).items():
+            where = f"headers.{name}"
+            check_keys(h, HEADER_KEYS, where)
+            req = "always sent" if h.get("required") else "optional"
+            self.w(f'<a id="{anchor("header", name)}"></a>', "", f"### `{wire.get(name, name)}`", "",
+                   block(h["description"]), "",
+                   f"Type: {self.type_of(h['schema'], where)}; {req}.")
+            notes = self.constraints(h["schema"])
+            if notes:
+                self.w("", cap("; ".join(notes)) + ".")
+            if "example" in h:
+                self.w("", "Example: " + code(h["example"]))
             self.w("")
 
     def schemas(self):
@@ -439,6 +536,10 @@ class Reference:
                     d = s["discriminator"]
                     check_keys(d, {"propertyName", "mapping"}, where + ".discriminator")
                     self.w("", f"Selected by the field `{d['propertyName']}`.")
+                    if "mapping" in d:
+                        self.w("")
+                        for value, ref in d["mapping"].items():
+                            self.w(f"- {code(value)}: {self.schema_link(ref)}")
                 self.w("")
                 continue
             if s.get("type") == "object" and "properties" in s:

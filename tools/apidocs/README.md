@@ -16,3 +16,8 @@ Our own script instead of a third-party renderer: it needs only Python and
 PyYAML, which the repo already uses, reads the OpenAPI 3.1 contract
 unchanged, and fails on constructs it does not know instead of dropping
 them.
+
+Examples: each operation shows its request examples and the examples of its
+own `2xx` responses; shared responses (including errors) show theirs once,
+under "Shared responses". JSON is printed with two-space indents, keys in
+contract order.

@@ -4,6 +4,7 @@ python3 -I -B -m unittest discover -s tools/apidocs -t tools/apidocs
 
 import copy
 import pathlib
+import re
 import unittest
 
 import yaml
@@ -72,6 +73,36 @@ class Contract(unittest.TestCase):
         for name in doc["components"]["schemas"]:
             self.assertIn(f"\n### {name}\n", out)
 
+    def test_every_property_name_is_present(self):
+        doc = yaml.safe_load(CONTRACT.read_text(encoding="utf-8"))
+        out = generate.generate(CONTRACT.read_text(encoding="utf-8"))
+        names = set()
+
+        def walk(node):
+            if isinstance(node, dict):
+                if isinstance(node.get("properties"), dict):
+                    names.update(node["properties"])
+                for k, v in node.items():
+                    if k not in ("example", "examples"):
+                        walk(v)
+            elif isinstance(node, list):
+                for v in node:
+                    walk(v)
+
+        walk(doc["components"]["schemas"])
+        walk(doc["paths"])
+        self.assertTrue(names)
+        for name in sorted(names):
+            self.assertRegex(out, r"\| `([\w\[\].]*\.)?" + re.escape(name) + r"` \|",
+                             f"property {name} is missing from the field tables")
+
+    def test_component_headers_are_described_and_linked(self):
+        out = generate.generate(CONTRACT.read_text(encoding="utf-8"))
+        self.assertIn('<a id="header-etag"></a>\n\n### `ETag`\n\n'
+                      "Strong entity tag of the resource. Send it back in `If-Match`.\n\n"
+                      "Type: string; always sent.", out)
+        self.assertIn("header [`ETag`](#header-etag)", out)
+
 
 class Minimal(unittest.TestCase):
     def test_renders_operation_and_fields(self):
@@ -82,6 +113,61 @@ class Minimal(unittest.TestCase):
         self.assertIn("| `size` | integer | yes | How big.<br>Minimum 1. |", out)
         self.assertIn("| `color` | string, one of `red`, `blue` | no |  |", out)
         self.assertIn("| `inner.x` | string or null | no |  |", out)
+
+    def test_renders_examples_as_fenced_json(self):
+        doc = copy.deepcopy(MINIMAL)
+        op = doc["paths"]["/v1/things/{name}"]["get"]
+        op["responses"]["200"]["content"]["application/json"]["examples"] = {
+            "big": {"summary": "A big thing", "value": {"size": 9, "inner": {"x": None}}}}
+        doc["components"]["responses"]["NotFound"]["content"][
+            "application/problem+json"]["example"] = {"status": 404}
+        out = render(doc)
+        self.assertIn('Response example (`200`), A big thing:\n\n```json\n{\n  "size": 9,\n'
+                      '  "inner": {\n    "x": null\n  }\n}\n```\n', out)
+        self.assertIn('Example:\n\n```json\n{\n  "status": 404\n}\n```\n', out)
+
+    def test_renders_request_example(self):
+        doc = copy.deepcopy(MINIMAL)
+        doc["paths"]["/v1/things/{name}"]["get"]["requestBody"] = {
+            "required": True, "content": {"application/json": {
+                "schema": {"$ref": "#/components/schemas/Thing"}, "example": {"size": 1}}}}
+        self.assertIn('Request example:\n\n```json\n{\n  "size": 1\n}\n```\n', render(doc))
+
+    def test_renders_discriminator_mapping(self):
+        doc = copy.deepcopy(MINIMAL)
+        doc["components"]["schemas"]["Any"] = {
+            "oneOf": [{"$ref": "#/components/schemas/Thing"}],
+            "discriminator": {"propertyName": "kind",
+                              "mapping": {"Thing": "#/components/schemas/Thing"}}}
+        self.assertIn("- `Thing`: [Thing](#schema-thing)", render(doc))
+        doc["components"]["schemas"]["Any"]["discriminator"]["mapping"]["X"] = \
+            "#/components/schemas/Missing"
+        with self.assertRaisesRegex(generate.Unsupported, "does not resolve"):
+            render(doc)
+
+    def test_properties_without_type_fails(self):
+        doc = copy.deepcopy(MINIMAL)
+        doc["components"]["schemas"]["Thing"]["properties"]["inner"] = {
+            "properties": {"x": {"type": "string"}}}
+        with self.assertRaisesRegex(generate.Unsupported, "without a type"):
+            render(doc)
+
+    def test_one_of_next_to_type_fails(self):
+        doc = copy.deepcopy(MINIMAL)
+        doc["components"]["schemas"]["Thing"]["properties"]["color"] = {
+            "type": "string", "oneOf": [{"const": "red"}, {"const": "blue"}]}
+        with self.assertRaisesRegex(generate.Unsupported, "oneOf next to type"):
+            render(doc)
+
+    def test_operation_security_with_another_scheme_fails(self):
+        doc = copy.deepcopy(MINIMAL)
+        doc["security"] = [{"bearer": []}]
+        doc["components"]["securitySchemes"] = {
+            "bearer": {"type": "http", "scheme": "bearer", "description": "Token."}}
+        render(doc)
+        doc["paths"]["/v1/things/{name}"]["get"]["security"] = [{"basic": []}]
+        with self.assertRaisesRegex(generate.Unsupported, "other than the default"):
+            render(doc)
 
     def test_unknown_schema_keyword_fails(self):
         doc = copy.deepcopy(MINIMAL)
