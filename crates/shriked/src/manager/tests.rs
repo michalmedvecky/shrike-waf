@@ -407,7 +407,7 @@ fn reload_validates_files_with_lines_and_keeps_running_config() {
     );
     let e = m.reload(false).unwrap_err().to_string();
     assert!(
-        e.contains("a.yaml line 4: unknown key fail_mod (did you mean fail_mode?)"),
+        e.contains("a.yaml line 4: /fail_mod: unknown key (did you mean fail_mode?)"),
         "{e}"
     );
     env.write(

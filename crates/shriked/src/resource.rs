@@ -15,7 +15,7 @@ use serde_json::{Map, Value};
 use shrike_core::pipeline::MAX_PATH_MATCH_BYTES;
 use shrike_core::{FailMode, FieldRef, Mode, TransactionId, is_valid_engine_kind};
 
-use crate::yaml;
+use crate::{parse_error, yaml};
 
 /// The largest `Policy.body.max_bytes` (C3: daemon limit 16 MiB).
 pub const MAX_BODY_BYTES: u64 = 16 << 20;
@@ -384,7 +384,7 @@ impl Resource {
             _ => return Err(Issue::new("", "a resource must be an object")),
         };
         fn conv<T: DeserializeOwned>(v: Value) -> Result<T, Issue> {
-            serde_json::from_value(v).map_err(|e| Issue::new("", e.to_string()))
+            parse_error::from_json(v).map_err(|e| Issue::new(e.pointer(), e.problem(false)))
         }
         Ok(match kind_of(kind)? {
             Kind::Site => Resource::Site(conv(value)?),
@@ -399,8 +399,8 @@ impl Resource {
     pub fn from_yaml(text: &str, first_line: usize) -> Result<Resource, Issue> {
         fn conv<T: DeserializeOwned>(text: &str, first_line: usize) -> Result<T, Issue> {
             yaml::from_str(text, first_line).map_err(|e| Issue {
-                path: String::new(),
-                message: e.message,
+                path: e.pointer(),
+                message: e.problem(false),
                 line: e.line,
             })
         }
@@ -670,7 +670,10 @@ mod tests {
         let e =
             Resource::from_json(json!({"kind": "Site", "name": "a", "policy": "p", "polcy": 1}))
                 .unwrap_err();
-        assert!(e.message.contains("unknown field `polcy`"), "{e:?}");
+        assert_eq!(
+            (e.path.as_str(), e.message.as_str()),
+            ("/polcy", "unknown key (did you mean policy?)")
+        );
         assert!(Resource::from_json(json!({"name": "a"})).is_err());
         assert!(Resource::from_json(json!({"kind": "Rule", "name": "a"})).is_err());
     }
@@ -686,6 +689,32 @@ mod tests {
         assert_eq!(p.engines[0].mode, Mode::Off);
         let e = Resource::from_yaml("kind: Site\nname: s\npolicy: p\nfail: open\n", 7).unwrap_err();
         assert_eq!(e.line, Some(10));
+        // Parse errors name the pointer, the value and the allowed values
+        // (X7 M5); the API returns the same path and message in a 422.
+        let e = Resource::from_yaml(
+            "kind: Policy\nname: p\nengines:\n  - config: a\n    mode: detct\n",
+            1,
+        )
+        .unwrap_err();
+        assert_eq!(
+            (e.path.as_str(), e.message.as_str(), e.line),
+            (
+                "/engines/0/mode",
+                "\"detct\" is not one of: off, detect, block (did you mean detect?)",
+                Some(5)
+            )
+        );
+        let e = Resource::from_yaml("kind: Site\nname: s\npolicy: p\ndeadline_ms: soon\n", 1)
+            .unwrap_err();
+        assert_eq!(
+            (e.path.as_str(), e.message.as_str()),
+            ("/deadline_ms", "\"soon\" must be a whole number")
+        );
+        let e = Resource::from_yaml("kind: Site\nname: s\n", 1).unwrap_err();
+        assert_eq!(
+            (e.path.as_str(), e.message.as_str()),
+            ("/policy", "missing key")
+        );
         // A numeric-looking name stays a string.
         let r = Resource::from_yaml("kind: Site\nname: 123\npolicy: p\n", 1).unwrap();
         assert_eq!(r.name(), "123");

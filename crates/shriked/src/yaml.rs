@@ -5,6 +5,8 @@
 
 use serde::de::DeserializeOwned;
 
+use crate::parse_error::{ParseError, show_value};
+
 /// The largest YAML file read, in bytes. Configuration files are small; the
 /// limit keeps a mistaken path (a log file, a model) from being parsed.
 pub const MAX_FILE_BYTES: u64 = 4 << 20;
@@ -16,37 +18,66 @@ fn options() -> serde_saphyr::Options {
     o
 }
 
-/// A YAML error: the 1-based line in the file when known, and a one-line
-/// message without the position.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct YamlError {
-    /// The line, counted from 1 in the whole file.
-    pub line: Option<usize>,
-    /// What is wrong.
-    pub message: String,
-}
-
 /// Deserializes one YAML document. `first_line` is the file line the
 /// document text starts on (1 for a whole file), so that reported lines
-/// count in the file.
-pub fn from_str<T: DeserializeOwned>(text: &str, first_line: usize) -> Result<T, YamlError> {
-    serde_saphyr::from_str_with_options(text, options()).map_err(|e| {
-        let line = e
-            .location()
+/// count in the file. The error names the key path, the value and what is
+/// allowed ([`ParseError`]).
+pub fn from_str<T: DeserializeOwned>(text: &str, first_line: usize) -> Result<T, ParseError> {
+    let path = std::cell::RefCell::new(None);
+    serde_saphyr::with_deserializer_from_str_with_options(text, options(), |de| {
+        serde_path_to_error::deserialize(de).map_err(|e| {
+            *path.borrow_mut() = Some(e.path().clone());
+            e.into_inner()
+        })
+    })
+    .map_err(|e| {
+        let location = e.location();
+        let line = location
             .and_then(|l| usize::try_from(l.line()).ok())
             .filter(|l| *l > 0)
             .map(|l| l + first_line - 1);
-        YamlError {
-            line,
-            message: clean_message(&e.without_snippet().to_string()),
-        }
+        let value = location.and_then(|l| scalar_at(text, l.span()));
+        let path = path.into_inner();
+        let mut err = ParseError::new(
+            path.as_ref(),
+            &clean_message(&e.without_snippet().to_string()),
+            value,
+        );
+        err.line = line;
+        err
     })
+}
+
+/// The scalar the parser points at, shown for a message: quoted when it
+/// was a string in the input. Mappings and lists are not shown.
+fn scalar_at(text: &str, span: serde_saphyr::Span) -> Option<String> {
+    let start = usize::try_from(span.byte_offset()?).ok()?;
+    let len = usize::try_from(span.byte_len()?).ok()?;
+    let raw = text.get(start..start.checked_add(len)?)?.trim();
+    if raw.is_empty()
+        || raw.starts_with(['[', '{', '-', '|', '>', '&', '*', '!']) && !is_number(raw)
+    {
+        return None;
+    }
+    if raw.contains('\n') {
+        return None;
+    }
+    for q in ['"', '\''] {
+        if let Some(inner) = raw.strip_prefix(q).and_then(|r| r.strip_suffix(q)) {
+            return Some(show_value(inner, true));
+        }
+    }
+    let plain = is_number(raw) || matches!(raw, "true" | "false" | "null" | "~");
+    Some(show_value(raw, !plain))
+}
+
+fn is_number(s: &str) -> bool {
+    s.parse::<f64>().is_ok()
 }
 
 /// Strips the `error: line N column M: ` prefix, a trailing
 /// ` at line N, column M` and anything after the first line, so the caller
-/// can put the file and line in front. Rewrites serde's wording into the
-/// message conventions where it is cheap to do so.
+/// can put the file and line in front.
 fn clean_message(s: &str) -> String {
     let first = s.lines().next().unwrap_or("").trim();
     let mut msg = first.strip_prefix("error: ").unwrap_or(first);
@@ -65,69 +96,7 @@ fn clean_message(s: &str) -> String {
     {
         msg = &msg[..i];
     }
-    rewrite(msg)
-}
-
-/// `unknown field `listn`, expected one of `listen`, ...` becomes
-/// `unknown key listn (did you mean listen?)`; Rust type names become
-/// plain words.
-fn rewrite(msg: &str) -> String {
-    if let Some(rest) = msg.strip_prefix("unknown field `")
-        && let Some(end) = rest.find('`')
-    {
-        let key = &rest[..end];
-        // rest[end..] is "`, expected one of `a`, `b`": the names are every
-        // other piece between backquotes.
-        let known: Vec<&str> = rest[end..]
-            .split('`')
-            .skip(2)
-            .step_by(2)
-            .filter(|k| !k.is_empty())
-            .collect();
-        return match closest(key, &known) {
-            Some(k) => format!("unknown key {key} (did you mean {k}?)"),
-            None if known.is_empty() => format!("unknown key {key}"),
-            None => format!("unknown key {key} (known keys: {})", known.join(", ")),
-        };
-    }
-    for (rust, plain) in [
-        ("invalid u8", "expected a whole number"),
-        ("invalid u16", "expected a whole number"),
-        ("invalid u32", "expected a whole number"),
-        ("invalid u64", "expected a whole number"),
-        ("invalid usize", "expected a whole number"),
-        ("invalid f64", "expected a number"),
-    ] {
-        if let Some(rest) = msg.strip_prefix(rust) {
-            return format!("{plain}{rest}");
-        }
-    }
     msg.to_owned()
-}
-
-/// The known key nearest to `key`, if it is a likely typo (edit distance at
-/// most 2, and less than the key's length).
-fn closest<'a>(key: &str, known: &[&'a str]) -> Option<&'a str> {
-    known
-        .iter()
-        .map(|k| (edit_distance(key, k), *k))
-        .filter(|(d, _)| *d <= 2 && *d < key.len())
-        .min_by_key(|(d, _)| *d)
-        .map(|(_, k)| k)
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1; b.len() + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let cost = usize::from(ca != *cb);
-            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
-        }
-        prev = cur;
-    }
-    prev[b.len()]
 }
 
 /// One document of a multi-document file.
@@ -205,35 +174,65 @@ mod tests {
     }
 
     #[test]
-    fn errors_carry_file_lines() {
+    fn errors_carry_file_lines_and_key_paths() {
         let e = from_str::<T>("a: x\nb: y\n", 10).unwrap_err();
         assert_eq!(e.line, Some(11));
-        assert_eq!(e.message, "unknown key b (known keys: a, mode)");
+        assert_eq!(e.config_message(), "b: unknown key (known keys: a, mode)");
         let e = from_str::<T>("mdoe: x\n", 1).unwrap_err();
-        assert_eq!(e.message, "unknown key mdoe (did you mean mode?)");
-        let e = from_str::<T>("zzzzzz: x\n", 1).unwrap_err();
-        assert_eq!(e.message, "unknown key zzzzzz (known keys: a, mode)");
+        assert_eq!(e.config_message(), "mdoe: unknown key (did you mean mode?)");
     }
 
     #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
     #[allow(dead_code)]
     struct N {
+        #[serde(default)]
         n: u32,
+        #[serde(default)]
+        on: bool,
+        #[serde(default)]
+        list: Vec<u32>,
+        #[serde(default)]
+        inner: Option<Box<N>>,
     }
 
+    /// One message per error class, as an operator sees it after the file
+    /// and line (M5, #60 T4-3). The values are shown as written.
     #[test]
-    fn messages_have_no_position_or_rust_types() {
-        let e = from_str::<N>("n: \"4096\"\n", 1).unwrap_err();
-        assert_eq!(e.line, Some(1));
-        assert!(!e.message.contains("at line"), "{}", e.message);
-        assert!(!e.message.contains("u32"), "{}", e.message);
-    }
-
-    #[test]
-    fn edit_distance_counts_edits() {
-        assert_eq!(edit_distance("listn", "listen"), 1);
-        assert_eq!(edit_distance("", "ab"), 2);
-        assert_eq!(edit_distance("abc", "abc"), 0);
+    fn yaml_messages_have_path_value_and_rule() {
+        let cases = [
+            ("n: lots\n", 1, "n: \"lots\" must be a whole number"),
+            ("n: \"4096\"\n", 1, "n: \"4096\" must be a whole number"),
+            ("n: -1\n", 1, "n: -1 is out of range"),
+            ("on: yes\n", 1, "on: \"yes\" must be true or false"),
+            ("inner:\n  on: 1\n", 2, "inner.on: 1 must be true or false"),
+            (
+                "inner:\n  nn: 1\n",
+                2,
+                "inner.nn: unknown key (did you mean inner.n?)",
+            ),
+            ("list: [1, x]\n", 1, "list[1]: \"x\" must be a whole number"),
+            ("list: 3\n", 1, "list: must be a list"),
+            (
+                "inner: [\n",
+                1,
+                "inner: must be a mapping of keys to values",
+            ),
+            (
+                "inner: 5\n",
+                1,
+                "inner: must be a mapping of keys to values",
+            ),
+            ("n: 1\nn: 2\n", 2, "key n appears twice"),
+        ];
+        for (text, line, msg) in cases {
+            let e = from_str::<N>(text, 1).unwrap_err();
+            assert_eq!(
+                (e.line, e.config_message().as_str()),
+                (Some(line), msg),
+                "{text:?}"
+            );
+        }
     }
 
     #[test]

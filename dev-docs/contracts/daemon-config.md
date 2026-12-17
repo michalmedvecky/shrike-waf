@@ -13,10 +13,13 @@ rules for resources that go beyond the C3 OpenAPI document.
 
 Default path `/etc/shrike/shriked.yaml`. A missing file at the default path
 means every default; a path given with `--config` must exist. Unknown keys
-are errors. Every error names the file. Syntax, type and unknown-key
-errors also give the line; range and consistency errors name the key
-instead (`connector.max_streams_per_connection 0 must be from 1 to
-65536`). The file is read at start only; `SIGHUP` re-reads resources, not
+are errors. Every error names the file and the full key path, then the
+value and what is allowed (`connector.max_streams_per_connection: 0 must
+be from 1 to 65536`, `api.listn: unknown key (did you mean api.listen?)`).
+Syntax, type and unknown-key errors also give the line. Resource errors
+have the same shape with a JSON Pointer as the path
+(`/engines/0/mode: "detct" is not one of: off, detect, block`); the admin
+API returns that pointer and message in a `422`. The file is read at start only; `SIGHUP` re-reads resources, not
 this file.
 
 | Key | Default | Rule |

@@ -22,6 +22,7 @@ mod id;
 pub mod log;
 pub mod manager;
 pub mod notify;
+mod parse_error;
 pub mod registry;
 pub mod report;
 pub mod resource;

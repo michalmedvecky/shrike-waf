@@ -118,9 +118,14 @@ and what to do**.
   the referrer that blocks a delete.
 - Suggest the fix when there is one obvious fix.
 - Never print secrets, tokens or request payloads.
+- A value error is `<key path>: <value> <rule>`, the value as written in
+  the input (quoted when it is a string), the rule naming what is allowed.
+  The key path is dotted in `shriked.yaml` and a JSON Pointer in resources.
 
 ```text
-invalid config /etc/shrike/shriked.yaml line 7: unknown key api.listn (did you mean api.listen?)
+invalid config /etc/shrike/shriked.yaml line 7: api.listn: unknown key (did you mean api.listen?)
+invalid config /etc/shrike/shriked.yaml line 9: events.redaction: "detct" is not one of: default, none
+/etc/shrike/resources/a.yaml line 5: /engines/0/mode: "detct" is not one of: off, detect, block (did you mean detect?)
 cannot delete Policy "default": used by Site "default"
 ```
 

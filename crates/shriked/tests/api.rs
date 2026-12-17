@@ -447,11 +447,11 @@ async fn every_operation_meets_the_contract() {
         )
         .await;
     assert_eq!(r.status, 422);
-    assert!(
-        r.json()["errors"][0]["message"]
-            .as_str()
-            .unwrap()
-            .contains("colour"),
+    // The pointer names the key; the message says what is wrong (X7 M5).
+    assert_eq!(r.json()["errors"][0]["path"], "/colour", "{}", r.text());
+    assert_eq!(
+        r.json()["errors"][0]["message"],
+        "unknown key (known keys: kind, origin, name, policy, fail_mode, deadline_ms)",
         "{}",
         r.text()
     );
@@ -787,7 +787,7 @@ async fn every_operation_meets_the_contract() {
             &json!({"resources": [{"kind": "Site", "name": "q", "policy": "default", "y": 2}]}),
         )
         .await;
-    assert_eq!(r.json()["errors"][0]["path"], "/resources/0");
+    assert_eq!(r.json()["errors"][0]["path"], "/resources/0/y");
     let r = api
         .send(
             "POST",
