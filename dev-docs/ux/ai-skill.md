@@ -73,7 +73,7 @@ command that changes protection, show the dry run and wait for the user's yes.
 
 ## 3. Privacy: what the model may see
 
-### The constraint, and a departure to decide
+### The constraint and the decision
 
 The agent's model may be a cloud model. The spec limits what such a model
 may receive:
@@ -89,21 +89,22 @@ The first draft of this note gave the model a *shaped* view of stored
 events (route shape, field names, method, a client pseudonym). That view
 is derived from stored events and is not reviewed per send, so it is a
 **departure from 12.2.4 and 15.3**. Data handling is the product owner's
-decision, so it is open question 1 (section 7). Two options:
+decision. Two options were put to the product owner:
 
-| | **B. Metadata only** (recommended) | **A. Shaped events** (departure) |
+| | **B. Metadata only** (chosen) | **A. Shaped events** (departure, not built) |
 | --- | --- | --- |
 | Model sees | what the WAF produced (ids, times, decisions, reasons, scores, modes, revisions, config names, field *kind*) and counts | B, plus method, response status, field names, route shape, a client pseudonym |
 | Model never sees | anything that came from the client or the application | values, headers, bodies, addresses, word-like path segments are a residual (below) |
-| Spec | conforms, on our reading that the WAF's own decisions and counts are not request data (the PO confirms that reading too) | departs from 12.2.4 and 15.3 |
+| Spec | conforms, on our reading that the WAF's own decisions and counts are not request data (the PO chose B as "fits the spec as written", see decision 0013) | departs from 12.2.4 and 15.3 |
 | Cost | the agent cannot name a route or field; the operator reads them locally and tells it, which is operator-typed text (12.2.4) | none in the dialogue; a redaction key on the host; residual leaks to accept |
 
 A third option, the 15.3 anonymiser with review of each send, does not
 help: 15.3 excludes stored events even anonymised, the anonymiser is M3
 work, and a review prompt on every read makes the agent unusable.
 
-**Recommendation: B for M2.** It needs no exception to the spec, no key and
-no residual-risk acceptance, and the false-positive judgement is the
+**Decided: B** (product owner, 2026-12-17; [decision
+0013](../decisions/0013-agent-model-sees-decisions-and-counts-only.md)).
+It needs no exception to the spec, no key and no residual-risk acceptance, and the false-positive judgement is the
 user's anyway (below). A can be added later as a second level without
 changing the procedures.
 
@@ -115,7 +116,7 @@ applies to **every command**: events, summaries, and also exceptions and
 revisions, which carry paths and field names. Every redacted object carries
 `"redacted": true`.
 
-| Field | B (recommended) | A (if the PO chooses it) |
+| Field | B (chosen) | A (not built) |
 | --- | --- | --- |
 | `id`, `time`, `site`, `action`, `flags`, `label`, `revision`, `duration_ms` | as is | as is |
 | decisions: `config`, `engine`, `mode`, `verdict`, `score`, `reason`; finding `class`, `score`, `field.kind` | as is | as is |
@@ -297,12 +298,8 @@ here:
 One ranking for both notes ([shrikectl.md](shrikectl.md#12-open-questions-for-the-product-owner)
 has the CLI-only ones in its own order).
 
-1. **What may the agent's model see?** Option A (shaped events) departs
-   from spec 12.2.4 and 15.3; option B (metadata and counts only) conforms
-   on our reading that the WAF's own decisions and counts are not request
-   data. Please confirm that reading too. **Recommendation:** B in M2. If
-   A: accept its residual leaks (all-letter path segments, identifier-like
-   names) and `client_ref` as a pseudonym, not anonymous.
+1. **What may the agent's model see?** Decided 2026-12-17: B, metadata
+   and counts only ([decision 0013](../decisions/0013-agent-model-sees-decisions-and-counts-only.md)).
 2. **Agent access through an opt-in sudoers drop-in** limited to
    `shrikectl --output redacted *`. It makes redaction hard for an agent
    whose user has nothing else, and lets it write policy without a
