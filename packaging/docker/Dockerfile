@@ -40,3 +40,7 @@ RUN --mount=type=secret,id=ca,required=false \
     && rm /tmp/rustup-init \
     && chmod -R a+rX /usr/local/rustup /usr/local/cargo \
     && rustc --version
+# The toolchain without rustfmt and clippy, which a package build does not
+# use: RUSTUP_TOOLCHAIN overrides rust-toolchain.toml, whose components
+# rustup would otherwise download into the read-only toolchain at every run.
+ENV RUSTUP_TOOLCHAIN=$RUST_TOOLCHAIN
