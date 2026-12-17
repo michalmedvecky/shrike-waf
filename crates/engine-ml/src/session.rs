@@ -123,9 +123,11 @@ pub fn load() -> Result<(), String> {
 ///   `MatMul` into `MatMulNBits`. At its default accuracy level (4) that
 ///   kernel quantises the activations to int8, and its int8 code differs by
 ///   CPU class (x86-64 with AVX2 only, with AVX-512 VNNI, ARM64): scores
-///   then depend on the machine (issues #137, #210). Level 1 computes in
-///   float32, so the activations stay float as C6 describes, at no measured
-///   latency cost.
+///   then depend on the machine (issues #137, #210). Level 1 asks for
+///   float32, so the activations stay float as C6 describes. No latency
+///   change was measured on ARM64 and on GitHub-hosted x86-64 runners (AVX2
+///   only and AVX-512 VNNI); the spec 11.4 reference machine is measured at
+///   the next model's gate run.
 pub const SESSION_CONFIG: &[(&str, &str)] = &[
     ("session.load_model_format", "ONNX"),
     ("session.qdq_matmulnbits_accuracy_level", "1"),

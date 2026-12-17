@@ -496,7 +496,12 @@ the CPU provider loads from memory:
   int8 inside the kernel, with code that differs by CPU class (x86-64 with
   AVX2 only, with AVX-512 VNNI, ARM64): the same window then scores
   differently by machine, and on x86-64 with AVX2 only by batch size too
-  (#137). Level 1 computes in float32. It cost no measured latency (#210).
+  (#137). Level 1 asks for float32 explicitly (levels 2 and 3 only set a
+  lower minimum precision, which another CPU or version may honour). No
+  latency change was measured on ARM64 and on GitHub-hosted x86-64 runners
+  (AVX2 only and AVX-512 VNNI) (#212); it is not measured on the spec 11.4
+  reference machine yet: the next model's gate run on the reference pair
+  measures it.
   The list is `SESSION_CONFIG` in `crates/engine-ml/src/session.rs` and in
   `training/shrike_training/bundlecheck.py`; a test checks they agree.
 - **ONNX Runtime version.** W12 pins the `ort` crate with an exact
@@ -568,17 +573,22 @@ runs. That was wrong: at the engine's optimisation level, ONNX Runtime
 fuses them into `MatMulNBits`, which ran on int8 activations by default.
 On general 0.6.0 that moved probabilities by up to 0.0135 from the float
 graph, and the int8 code differs by CPU class. Since the session config
-above (accuracy level 1), no integer kernel runs for these models and the
-CPU's VNNI support does not change their outputs. The machine's CPU flags
+above (accuracy level 1), their activations stay float: within 1e-6 of
+the unoptimised float graph (a test checks this on a full-size model with
+random weights), and the CPU's VNNI support does not change their outputs. The machine's CPU flags
 are recorded with each check (`WORK/verify/<arch>.json`). A model with
 quantised activations in the graph must run the x86-64 check on a CPU
 without VNNI as well.
 
 Bundles exported before the session config (general 0.6.0 and earlier)
-have vectors computed on int8 activations. They still pass the golden
-check under it (0.6.0: worst 0.0135 against 0.02), but their scores move
-by up to that much, so they are not re-released with it; the next export
-computes its vectors and calibrates under the pinned setting.
+have vectors computed on int8 activations. Measured on ARM64 against their
+own vectors under the session config (#212): 0.2.0 worst 0.0129, 0.3.0
+0.0120, 0.4.0 0.0162, 0.5.0 0.0135, 0.6.0 0.0135, all within 0.02 (as
+built, all were within 6e-6). 0.1.0 and the x86-64 numbers are not
+measured; a bundle that exceeds 0.02 on some machine fails the golden
+check and the engine refuses to load it. Their scores move by up to these
+amounts, so they are not re-released with the session config; the next
+export computes its vectors and calibrates under the pinned setting.
 
 The set must contain:
 

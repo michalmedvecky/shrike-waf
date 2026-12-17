@@ -441,6 +441,8 @@ class Tiny(unittest.TestCase):
                 f"({where[i][2]} tokens, batch row {i % bundlecheck.GOLDEN_BATCH}); golden worst {worst:.3g}; "
                 f"int8 activations against the engine's float {int8_error:.3g}; cpu {export.cpu_flags()}")
         print(f"golden check: {note}")
+        # 1e-6 holds for the Tiny model (about 6e-8); it is not a bound for real bundles: the full-size
+        # general 0.6.0 reaches 1.5e-6 batched against one window on ARM64. C6's 0.02 is the bundle bound.
         self.assertLessEqual(max(worst, float(drift.max())), 1e-6, note)
         self.assertLessEqual(int8_error, 2e-3, note)
         # Expected probabilities are ONNX Runtime's on one window per call.
