@@ -4,11 +4,15 @@ package peertext
 
 import (
 	"strings"
+	"unicode"
 	"unicode/utf8"
 )
 
-// Clip returns s with control characters (C0, DEL, C1) and invalid UTF-8
-// replaced by '?', cut on a rune boundary so that the result, including
+// Clip returns s with control characters (C0, DEL, C1), format
+// characters (Unicode Cf: bidi overrides and isolates, zero-width
+// characters), the line and paragraph separators U+2028 and U+2029, and
+// invalid UTF-8 replaced by '?', so that peer text cannot reorder, hide
+// or break the lines it is quoted in, cut on a rune boundary so that the result, including
 // the "..." that marks a cut, is at most max bytes. max is at least 4.
 func Clip(s string, max int) string {
 	clean := len(s) <= max
@@ -27,7 +31,7 @@ func Clip(s string, max int) string {
 		limit = max - len("...")
 	}
 	for _, r := range s {
-		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) || r == utf8.RuneError {
+		if replaced(r) {
 			r = '?'
 		}
 		if b.Len()+utf8.RuneLen(r) > limit {
@@ -40,4 +44,10 @@ func Clip(s string, max int) string {
 		b.WriteString("...")
 	}
 	return b.String()
+}
+
+// replaced reports whether Clip replaces r.
+func replaced(r rune) bool {
+	return unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || r == '\u2028' || r == '\u2029' ||
+		r == utf8.RuneError
 }

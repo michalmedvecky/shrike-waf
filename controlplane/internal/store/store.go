@@ -57,7 +57,8 @@ type LinkStore interface {
 	// LinkOpened records a link after a valid hello: it is the instance's
 	// open link from now on, and the hello's version and commit replace
 	// the enrolment's. It fails with ErrNotFound, changing nothing, when
-	// the instance's open link is newer (a greater LinkID).
+	// the instance's open link is newer (a greater LinkID), or the
+	// instance is unknown, revoked or in conflict.
 	LinkOpened(ctx context.Context, o LinkOpen) error
 	// LinkFlush writes, in one transaction, the last status of links
 	// that sent one, the last contact of open links, and the end of

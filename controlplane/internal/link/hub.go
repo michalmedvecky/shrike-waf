@@ -221,6 +221,19 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, p Peer) {
 
 	// The credential may have changed since the request was authenticated;
 	// an instance in conflict is closed right after the upgrade (C10).
+	if code, reason := h.check(p); code != 0 {
+		s.close(code, reason)
+		return
+	}
+	h.cleared(p.InstanceID)
+	s.run()
+}
+
+// check reads the instance of p again and returns the close code and
+// reason for a link of p, or 0 when it may link: 4001 when its credential
+// is revoked or not the one p authenticated with, 4009 when it is in
+// conflict, 1001 when the store fails.
+func (h *Hub) check(p Peer) (websocket.StatusCode, string) {
 	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
 	checks, err := h.st.LinkChecks(ctx, []string{p.InstanceID})
 	cancel()
@@ -228,17 +241,13 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, p Peer) {
 	switch {
 	case err != nil:
 		h.log.Error("link: reading the instance failed", "instance", p.InstanceID, "error", err)
-		s.close(CodeGoingAway, "control plane unavailable")
-		return
+		return CodeGoingAway, "control plane unavailable"
 	case !known || !bytes.Equal(check.SecretHash, p.SecretHash):
-		s.close(CodeRejected, rejectedReason)
-		return
+		return CodeRejected, rejectedReason
 	case check.Conflict:
-		s.close(CodeConflict, conflictReason)
-		return
+		return CodeConflict, conflictReason
 	}
-	h.cleared(p.InstanceID)
-	s.run()
+	return 0, ""
 }
 
 const (

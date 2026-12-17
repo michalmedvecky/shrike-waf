@@ -481,6 +481,46 @@ func TestLinkRepeated401IsSlowedDown(t *testing.T) {
 	f.refusal(upgradeHeader(id+"."+secret(98), link.Subprotocol), 401, "unauthorized")
 }
 
+// failingCredStore fails every CredentialHash while fail is set.
+type failingCredStore struct {
+	*store.SQLite
+	fail     atomic.Bool
+	deadline atomic.Bool // the read had a deadline
+}
+
+func (s *failingCredStore) CredentialHash(ctx context.Context, id string) ([]byte, error) {
+	_, ok := ctx.Deadline()
+	s.deadline.Store(ok)
+	if s.fail.Load() {
+		return nil, errors.New("database is locked")
+	}
+	return s.SQLite.CredentialHash(ctx, id)
+}
+
+// A store failure is not a rejected credential: 503, never 401 or 429,
+// and the source's bucket is not charged.
+func TestLinkCredentialStoreFailureIs503(t *testing.T) {
+	fs := &failingCredStore{}
+	f := newLinkFixtureOver(t, link.Options{}, func(st *store.SQLite) Store { fs.SQLite = st; return fs })
+	id, cred := f.enrol("web-01")
+	fs.fail.Store(true)
+	for i := 0; i < 2*failBurst; i++ {
+		for _, c := range []string{cred, id + "." + secret(i)} {
+			h := f.refusal(upgradeHeader(c, link.Subprotocol), 503, "control-plane-unavailable")
+			if h.Get("Retry-After") != strconv.Itoa(int(link.RetryShutdown.Seconds())) {
+				t.Fatalf("Retry-After %q", h.Get("Retry-After"))
+			}
+		}
+	}
+	if !fs.deadline.Load() {
+		t.Error("the credential read has no deadline")
+	}
+	fs.fail.Store(false)
+	// The bucket is full: a bad credential is 401, not 429.
+	f.refusal(upgradeHeader(id+"."+secret(99), link.Subprotocol), 401, "unauthorized")
+	f.link(id, cred)
+}
+
 func TestLinkOverLimitAndShuttingDown(t *testing.T) {
 	f := newLinkFixture(t, link.Options{MaxLinks: 1})
 	id, cred := f.enrol("web-01")
@@ -835,6 +875,54 @@ func TestLinkHalfOpenSupersedeIsNotCounted(t *testing.T) {
 	}
 }
 
+// answerClose reads until the control plane's close frame and answers it
+// with a close frame of code (not an echo), as C10 allows. It returns the
+// code received.
+func (r *rawLink) answerClose(code websocket.StatusCode, within time.Duration) websocket.StatusCode {
+	r.conn.SetReadDeadline(time.Now().Add(within))
+	for {
+		op, p, err := r.frame()
+		if err != nil {
+			r.t.Errorf("no close frame: %v", err)
+			return 0
+		}
+		if op == 8 && len(p) >= 2 {
+			// Masked (zero key) close frame with only a code.
+			if _, err := r.conn.Write([]byte{0x88, 0x82, 0, 0, 0, 0, byte(code >> 8), byte(code)}); err != nil {
+				r.t.Error(err)
+			}
+			return websocket.StatusCode(int(p[0])<<8 | int(p[1]))
+		}
+	}
+}
+
+// C10 rev 4: a close frame of any code answers the 4002 handshake, so a
+// peer answering 1000 counts toward conflict.
+func TestLinkSupersedeAnsweredWithAnyCodeCounts(t *testing.T) {
+	f := newLinkFixture(t, link.Options{})
+	id, cred := f.enrol("web-01")
+	prev := f.rawLink(id, cred)
+	for i := 0; i < 3; i++ {
+		next := f.rawLink(id, cred)
+		if got := prev.answerClose(websocket.StatusNormalClosure, 5*time.Second); got != link.CodeSuperseded {
+			t.Errorf("closed with %d, want 4002", got)
+		}
+		prev = next
+	}
+	time.Sleep(50 * time.Millisecond) // the third answer is counted
+	if in := f.instance(id); in.Conflict != nil {
+		t.Fatalf("after 3 supersedes: %+v", in.Conflict)
+	}
+	last := f.link(id, cred)
+	if got := prev.answerClose(websocket.StatusNormalClosure, 5*time.Second); got != link.CodeSuperseded {
+		t.Errorf("closed with %d, want 4002", got)
+	}
+	last.closedWith(link.CodeConflict)
+	if f.instance(id).Conflict == nil {
+		t.Fatal("no conflict after 4 supersedes answered with 1000")
+	}
+}
+
 // gateStore holds the first LinkOpened until gate is closed.
 type gateStore struct {
 	*store.SQLite
@@ -871,6 +959,40 @@ func TestLinkLateHelloNeverReplacesANewerLink(t *testing.T) {
 	b.send("telemetry", map[string]any{})
 	if e := b.recv(); e["body"].(map[string]any)["code"] != "unsupported" {
 		t.Fatalf("%v", e)
+	}
+}
+
+// A hello is not recorded for an instance revoked or marked in conflict
+// after the upgrade's check: the link closes with 4001 or 4009, not 4002.
+func TestLinkHelloOfRevokedOrConflictedInstance(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(st *store.SQLite, id string) error
+		want   websocket.StatusCode
+	}{
+		"revoked": {func(st *store.SQLite, id string) error {
+			return st.RevokeInstance(context.Background(), id, time.Now())
+		}, link.CodeRejected},
+		"conflict": {func(st *store.SQLite, id string) error {
+			return st.SetConflict(context.Background(), id, store.Conflict{At: time.Now(),
+				Sources: [2]string{"a", "b"}, Names: [2]string{"c", "d"}})
+		}, link.CodeConflict},
+	} {
+		t.Run(name, func(t *testing.T) {
+			g := &gateStore{entered: make(chan struct{}), gate: make(chan struct{})}
+			f := newLinkFixtureOver(t, link.Options{}, func(st *store.SQLite) Store { g.SQLite = st; return g })
+			id, cred := f.enrol("web-01")
+			d := f.connect(id, cred)
+			d.send("hello", d.helloBody())
+			<-g.entered // upgraded and checked; the hello's write held
+			if err := tc.change(f.st, id); err != nil {
+				t.Fatal(err)
+			}
+			close(g.gate)
+			d.closedWith(tc.want)
+			if f.column(id, "link_id") != "" {
+				t.Errorf("hello recorded: link_id %s", f.column(id, "link_id"))
+			}
+		})
 	}
 }
 

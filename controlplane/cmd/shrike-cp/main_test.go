@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -234,6 +235,37 @@ func TestServeRefusesASecondProcess(t *testing.T) {
 	err = run([]string{"serve", "--config", cfg}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "another shrike-cp serve is running") {
 		t.Fatalf("serve with the lock held: %v", err)
+	}
+}
+
+// On a fresh host the database's directory does not exist yet: serve
+// creates it (0700) for the lock, then opens the database. Here it gets
+// as far as listening, on a port already taken.
+func TestServeCreatesTheDatabaseDirectory(t *testing.T) {
+	dir := t.TempDir()
+	cert, key := testcert.Write(t, dir, "cp.example")
+	taken, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer taken.Close()
+	db := dir + "/var/lib/shrike-cp/cp.db"
+	cfg := dir + "/shrike-cp.yaml"
+	if err := os.WriteFile(cfg, []byte("listen: "+taken.Addr().String()+"\ndatabase_file: "+db+
+		"\ntls: {cert_file: "+cert+", key_file: "+key+"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err = run([]string{"serve", "--config", cfg}, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "listen "+taken.Addr().String()) {
+		t.Fatalf("serve: %v, want the listen error", err)
+	}
+	for _, p := range []string{db, db + ".lock"} {
+		if _, err := os.Stat(p); err != nil {
+			t.Error(err)
+		}
+	}
+	if fi, err := os.Stat(dir + "/var/lib/shrike-cp"); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("directory: %v %v", fi.Mode(), err)
 	}
 }
 

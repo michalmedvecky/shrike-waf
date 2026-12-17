@@ -17,7 +17,7 @@ in later changes.
 cmd/shrike-cp/     command line: serve, token, instance
 internal/config/   shrike-cp.yaml
 internal/store/    Store interface, SQLite, migrations/NNNN_*.sql (embedded)
-internal/server/   HTTPS: POST /v1/enrol, rate limit, Authenticate, the refusals of GET /v1/link
+internal/server/   HTTPS: POST /v1/enrol, rate limit, authenticate, the refusals of GET /v1/link
 internal/link/     the WebSocket link: Hub (one link per instance), session (messages, liveness)
 internal/creds/    token and credential formats, SHA-256, constant-time check
 internal/peertext/ peer text made safe to log, quote or store (Clip)
@@ -139,7 +139,8 @@ status has no reader yet beyond `instance list --output json`'s
 a need for it.
 
 Version and commit, from enrolment or `hello`, are stored with control
-characters replaced and cut to 64 bytes on a rune boundary
+characters, Unicode format characters (bidi overrides and isolates,
+zero-width characters) and U+2028/U+2029 replaced and cut to 64 bytes on a rune boundary
 (`peertext.Clip`, the same function that clips peer text in enrolment
 details and link logs), because `instance list` prints them to a
 terminal.
@@ -157,10 +158,14 @@ Peer text quoted in a `detail` (and so in the `info` log of a refusal),
 such as a bad `name`, an unknown key or the `Content-Type`, is cut to 64
 bytes.
 
-`Server.Authenticate` checks `Authorization: Bearer <instance id>.<secret>`
+`Server.authenticate` checks `Authorization: Bearer <instance id>.<secret>`
 for the link endpoints: it compares SHA-256 of the secret with the stored
 hash in constant time, and compares against a dummy when the instance is
-unknown or revoked.
+unknown or revoked. It has three outcomes: valid; invalid (missing,
+malformed, unknown, revoked or a wrong secret); and store failure (the
+hash could not be read within 5 s), which is never answered as invalid,
+so that a short database failure does not make a fleet treat its
+credentials as rejected.
 
 ## The link (`GET /v1/link`)
 
@@ -176,7 +181,8 @@ text:
 | Not `GET` | `405` `method-not-allowed` |
 | An `Origin` header (a daemon never sends one; a browser always does) | `403` `forbidden-origin`, as the admin API (C3) |
 | Not HTTP/1.1, `Connection: Upgrade` or `Upgrade: websocket` missing, `Sec-WebSocket-Version` not `13`, `Sec-WebSocket-Key` not 16 bytes in base64 | `400` `bad-request`, so that `426` only ever means the link version |
-| Credential (`Authenticate`) not valid | `401` `unauthorized`, charging the source's bucket; once the bucket is empty, `429` `slow-down` with `Retry-After` (C10 Transport rule 6) |
+| Credential (`authenticate`) cannot be checked: the store read failed or took over 5 s | `503` `control-plane-unavailable`, `Retry-After` 10 s (as when stopping); the bucket is not charged |
+| Credential (`authenticate`) not valid | `401` `unauthorized`, charging the source's bucket; once the bucket is empty, `429` `slow-down` with `Retry-After` (C10 Transport rule 6) |
 | `Sec-WebSocket-Protocol` does not list `shrike-link.1` (exact, case-sensitive) | `426` `unsupported-link-version` |
 | Shutting down, or `MaxLinks` places taken | `503` `control-plane-unavailable`, `Retry-After` 10 s (stopping) or 60 s (full) |
 
@@ -215,7 +221,7 @@ C10 is silent:
 | --- | --- | --- |
 | Silence (no frame of any kind, pings included) before the link is dropped without a close frame (the daemon sees `1006`) | 45 s | C10 |
 | Wait for `hello` after the upgrade, else `4003` | 10 s | ours: C10's `hello_ack` wait, mirrored |
-| Each store call of the link: recording `hello`, the check after the upgrade, each half of the re-check | 5 s | ours: under the daemon's 10 s `hello_ack` wait |
+| Each store call of the link: the credential read before the upgrade, recording `hello`, the check after the upgrade, each half of the re-check | 5 s | ours: under the daemon's 10 s `hello_ack` wait |
 | Re-check of every open link's credential and conflict; write of statuses, last contacts and ended links | every 10 s | ours |
 | Sending one message | 10 s | ours |
 | Message | 2 MiB | C10 |
@@ -226,7 +232,7 @@ C10 is silent:
 | Any messages per link after `hello` | more than 100 in 10 s is a flood: `4003` | ours (a v1 daemon sends `status` at most once per 5 s) |
 | Supersedes before `conflict` | more than 3 answered in 10 min | C10 |
 | Open links plus upgrades in progress | 4096 | ours (`DefaultMaxLinks`; see "Memory and store load") |
-| Close handshake (shutdown, supersede, any close) | 5 s to write the close frame, 5 s for the answer | the library's, fixed |
+| Close handshake (shutdown, supersede, any close) | 5 s to write the close frame, 5 s for the answer (the close wait) | the library's, fixed; the answer wait is C10's 5 s close wait |
 
 **Messages** (`internal/link/session.go`). Every message must be one text
 frame with a valid envelope (`type` a string, `id` a ULID, `reply_to`
@@ -237,7 +243,7 @@ ignored.
 | Received | Reaction |
 | --- | --- |
 | Anything before `hello` | `4003` |
-| `hello` | Required keys present and `instance_id` the credential's, else `4003`. Recorded (the open link, its source, the hello's `version` and `commit`, control characters replaced and cut to 64 bytes on a rune boundary), then the link registers (superseding the previous one) and `hello_ack` is sent. A newer link recorded meanwhile: `4002`. The store failing: `1001` |
+| `hello` | Required keys present and `instance_id` the credential's, else `4003`. Recorded (the open link, its source, the hello's `version` and `commit`, cleaned by `peertext.Clip` and cut to 64 bytes on a rune boundary), then the link registers (superseding the previous one) and `hello_ack` is sent. A newer link recorded meanwhile: `4002`. Not recorded for an instance revoked or marked in conflict since the upgrade: `4001` or `4009` (the store write is conditional, then the instance is read again to pick the code). The store failing: `1001` |
 | A second `hello` | `4003` |
 | `status` | `time` (RFC 3339) and `status` (an object) present and the body at most 64 KiB, else `error` `bad_request`; kept in memory as the link's newest status (the C3 `Status` as sent, not validated further), with the clock offset, and written at the next tick |
 | `config_result`, `event_label_ack`, `api_response`, `error` | Answers: nothing is outstanding yet, so ignored (never answered) |
@@ -261,7 +267,11 @@ without a close frame.
 once its valid `hello` is recorded (C10 enrolment rule 12); it then
 supersedes the open one, which is closed with `4002`. A supersede counts
 toward conflict only when the old link answers the close handshake
-within the library's time (its `Close` returns no error): a half-open
+with a close frame of any code (C10 revision 4: an echo of `4002`, a
+`1000` or anything else) within the close wait, 5 s (the library's;
+C10 "Limits"): its `Close` returns no error for an echo, or an error
+carrying the peer's code for another code (tested with a peer answering
+`1000`). A half-open
 link left by a network flap does not answer, so a host that reconnects
 after a flap is never taken for a clone (tested: five unanswered
 supersedes give no conflict). Answered supersedes are remembered for
@@ -329,6 +339,19 @@ contact or a link's end up to 10 s late. A failed write loses that
 tick's statuses (the daemon sends one at least every 60 s) and ends (the
 instance shows offline once its last contact is 60 s old).
 
+**A tick at the cap, measured.** `BenchmarkLinkFlush`
+(`internal/store/link_test.go`) writes one tick at 4096 links: the last
+contact of every link and a ~4 KiB status of every link, 8192 updates
+in one transaction. It takes 40 to 50 ms (39 to 51 ms over three runs,
+SQLite in WAL mode on a temporary directory, Go 1.26, amd64, 4 vCPU),
+well inside the 10 s tick and the 5 s `busy_timeout` that a CLI command
+or a `hello` waits on the write lock. Run
+it with:
+
+```sh
+go test -run - -bench LinkFlush ./internal/store
+```
+
 **Memory per link, measured.** `BenchmarkLinkIdleMemory`
 (`internal/server/link_test.go`) opens idle links after `hello` and
 reports heap plus stacks per link: about 40 KiB (39 to 41 KiB at 500
@@ -366,7 +389,11 @@ What the control plane side does that a daemon (team 1) sees:
   link. Other messages may get `error` `busy` (over the bucket) or
   `unsupported`.
 - **`4002` on a fresh link** can follow `hello` without a `hello_ack`
-  when a newer link of the same instance was recorded first.
+  when a newer link of the same instance was recorded first; `4001` or
+  `4009` when the instance was revoked or marked in conflict meanwhile.
+- **`503` `control-plane-unavailable`** on the upgrade also answers a
+  credential that could not be checked (the database failed), with
+  `Retry-After` 10 s; it never means the credential is invalid.
 - **`429` `slow-down`** on the upgrade answers only an invalid
   credential, after 10 rejected from one source address; honour
   `Retry-After`. A valid credential never gets it.
@@ -431,7 +458,8 @@ documented response.
   clears every open link in the store at start, so two `serve` processes
   on one database would show each other's links offline. `serve` takes an
   exclusive `flock` on `<database_file>.lock` before it opens the
-  database, and a second one exits with `another shrike-cp serve is
+  database (creating the directory, `0700`, as opening the database
+  does, so a fresh host needs nothing made by hand), and a second one exits with `another shrike-cp serve is
   running on ...: stop it first`. The kernel drops the lock when the
   process ends, however it ends. The CLI commands do not take it.
 

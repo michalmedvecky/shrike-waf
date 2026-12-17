@@ -62,13 +62,16 @@ func (s *session) takeStatus() *store.LinkStatus {
 // close closes the link with a close frame; only the first close or drop
 // counts. It blocks for the close handshake (bounded by the library: 5 s
 // to write, 5 s for the answer), so other goroutines call it with go. It
-// reports whether this call closed the link and the peer answered with
-// the same code.
+// reports whether this call closed the link and the peer answered with a
+// close frame of any code (C10: any close frame answers the handshake).
+// The library returns nil for an echo of code, and a CloseError carrying
+// the peer's code for any other answer.
 func (s *session) close(code websocket.StatusCode, reason string) (answered bool) {
 	reason = peertext.Clip(reason, maxReason)
 	s.closeOnce.Do(func() {
 		s.h.log.Debug("link closing", "instance", s.peer.InstanceID, "code", int(code), "reason", reason)
-		answered = s.conn.Close(code, reason) == nil
+		err := s.conn.Close(code, reason)
+		answered = err == nil || websocket.CloseStatus(err) != -1
 	})
 	return answered
 }
@@ -221,8 +224,14 @@ func (s *session) hello(env envelope) bool {
 	cancel()
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		// A newer link of the instance was recorded meanwhile.
-		s.close(CodeSuperseded, supersededReason)
+		// Not recorded: the instance was revoked (4001) or marked in
+		// conflict (4009) since the upgrade, or else a newer link of it
+		// was recorded meanwhile (4002).
+		code, reason := s.h.check(s.peer)
+		if code == 0 {
+			code, reason = CodeSuperseded, supersededReason
+		}
+		s.close(code, reason)
 		return false
 	case err != nil:
 		// Like a 503 on the upgrade: the daemon waits its wider window.

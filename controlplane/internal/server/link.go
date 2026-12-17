@@ -15,8 +15,8 @@ import (
 // link serves GET /v1/link (C10 "Transport"). The refusals come before the
 // upgrade, each a problem detail, cheapest first: method, Origin, not a
 // WebSocket upgrade over HTTP/1.1, credential (401, or 429 after
-// repeated 401 from the source), link version (426), shutting down or
-// full (503). Then link.Hub upgrades and runs the link.
+// repeated 401 from the source; 503 when the store cannot be read), link
+// version (426), shutting down or full (503). Then link.Hub upgrades and runs the link.
 func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -39,9 +39,20 @@ func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 	// an invalid credential is refused that way: a valid one is never
 	// slowed down, so one bad instance behind a NAT or load balancer does
 	// not lock out the others.
+	//
+	// A store failure is neither: 503 with the shutdown Retry-After, no
+	// charge, so a short database failure never makes a fleet treat its
+	// credentials as rejected.
 	source := sourceAddr(r)
-	id, hash, ok := s.authenticate(r)
-	if !ok {
+	id, hash, res := s.authenticate(r)
+	if res == authUnavailable {
+		retry := strconv.Itoa(int(link.RetryShutdown.Seconds()))
+		w.Header().Set("Retry-After", retry)
+		s.problem(w, http.StatusServiceUnavailable, "control-plane-unavailable",
+			"the control plane cannot read its database; retry in "+retry+" s", "")
+		return
+	}
+	if res != authValid {
 		if wait := s.fails.wait(source, s.now()); wait > 0 {
 			secs := int((wait + time.Second - 1) / time.Second)
 			w.Header().Set("Retry-After", strconv.Itoa(secs))

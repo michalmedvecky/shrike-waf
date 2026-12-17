@@ -95,8 +95,8 @@ func (f *fixture) post(source, token, ctype, b string) answer {
 func (f *fixture) authenticates(id, sec string) bool {
 	r := httptest.NewRequest(http.MethodGet, "/v1/link", nil)
 	r.Header.Set("Authorization", "Bearer "+id+"."+sec)
-	got, ok := f.srv.Authenticate(r)
-	return ok && got == id
+	got, _, res := f.srv.authenticate(r)
+	return res == authValid && got == id
 }
 
 const src = "192.0.2.10"
@@ -310,8 +310,8 @@ func TestAuthenticate(t *testing.T) {
 	} {
 		r := httptest.NewRequest(http.MethodGet, "/v1/link", nil)
 		r.Header.Set("Authorization", header)
-		if _, ok := f.srv.Authenticate(r); ok != want {
-			t.Errorf("%q: got %v", header, ok)
+		if _, _, res := f.srv.authenticate(r); (res == authValid) != want {
+			t.Errorf("%q: got %v", header, res)
 		}
 	}
 	if err := f.st.RevokeInstance(context.Background(), a.InstanceID, f.clock); err != nil {

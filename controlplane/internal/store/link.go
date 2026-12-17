@@ -45,7 +45,8 @@ func (s *SQLite) LinkChecks(ctx context.Context, instanceIDs []string) (map[stri
 // makes them fixed-width so that this is their order.
 func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) error {
 	return s.exec(ctx, `UPDATE instances SET link_id = ?, link_source = ?, link_opened_at = ?, last_contact_at = ?,
-		version = ?, build_commit = ? WHERE id = ? AND (link_id IS NULL OR link_id < ?)`,
+		version = ?, build_commit = ? WHERE id = ? AND (link_id IS NULL OR link_id < ?)
+		AND secret_sha256 IS NOT NULL AND conflict_at IS NULL`,
 		o.LinkID, o.Source, ms(o.At), ms(o.At), peertext.Clip(o.Version, maxHelloText),
 		peertext.Clip(o.Commit, maxHelloText), o.InstanceID, o.LinkID)
 }

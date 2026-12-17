@@ -5,6 +5,8 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -177,6 +179,13 @@ func TestLinkState(t *testing.T) {
 	if c, _ := check(t, s, id); !c.Conflict {
 		t.Fatal("LinkChecks misses the conflict")
 	}
+	// No hello is recorded for an instance in conflict.
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "20", At: now}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hello in conflict: %v", err)
+	}
+	if in := one(t, s); in.Online(now) {
+		t.Fatal("a hello in conflict was recorded")
+	}
 	if was, err := s.ClearConflict(ctx, id); !was || err != nil {
 		t.Fatalf("clear: %v %v", was, err)
 	}
@@ -212,6 +221,13 @@ func TestLinkState(t *testing.T) {
 	if c, ok := check(t, s, id); !ok || c.SecretHash != nil {
 		t.Fatalf("revoked: %+v %v", c, ok)
 	}
+	// No hello is recorded for a revoked instance.
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "30", At: now}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hello revoked: %v", err)
+	}
+	if in := one(t, s); in.Online(now) {
+		t.Fatal("a revoked instance's hello was recorded")
+	}
 }
 
 func TestLinkChecksManyIDs(t *testing.T) {
@@ -229,5 +245,41 @@ func TestLinkChecksManyIDs(t *testing.T) {
 	m, err := s.LinkChecks(context.Background(), ids)
 	if err != nil || len(m) != 1 {
 		t.Fatalf("%v %v", m, err)
+	}
+}
+
+// BenchmarkLinkFlush is one re-check tick at the link cap (4096 links,
+// link.DefaultMaxLinks): every link's last contact and a ~4 KiB status of
+// every link, in one transaction. See "Memory and store load" in
+// dev-docs/control-plane.md.
+func BenchmarkLinkFlush(b *testing.B) {
+	const n = 4096
+	s, err := Open(b.TempDir() + "/cp.db")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	now := time.Now()
+	status := []byte(`{"padding":"` + strings.Repeat("x", 4096) + `"}`)
+	var f LinkFlush
+	for i := range n {
+		id := fmt.Sprintf("01JF8Z3W5V9Q4H2N6M%08d", i)
+		link := fmt.Sprintf("%020d", i+1)
+		if _, err := s.db.Exec(`INSERT INTO instances (id, name, labels, version, build_commit, secret_sha256,
+			created_at, enrolled_at) VALUES (?, ?, '{}', '0.5.0', 'abc', ?, ?, ?)`,
+			id, fmt.Sprintf("web-%04d", i), []byte("sec"), ms(now), ms(now)); err != nil {
+			b.Fatal(err)
+		}
+		if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: link, Source: "192.0.2.1", At: now}); err != nil {
+			b.Fatal(err)
+		}
+		f.Statuses = append(f.Statuses, LinkStatus{InstanceID: id, LinkID: link, Status: status, At: now})
+		f.Contacts = append(f.Contacts, LinkContact{InstanceID: id, LinkID: link, At: now})
+	}
+	for b.Loop() {
+		if err := s.LinkFlush(ctx, f); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
