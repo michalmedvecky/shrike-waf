@@ -11,101 +11,91 @@
 #
 # The packages go to target/deb/<release>/ unless --out is given (a
 # directory inside the checkout). The version is computed here, from the
-# host's git, as scripts/package-deb would. Cargo's build and downloads
-# are kept in target/docker/, so a second run builds incrementally. The
-# container runs as the calling user. A proxy (HTTPS_PROXY, NO_PROXY) and
-# its CA (SSL_CERT_FILE) set on the host are passed on to the image build
-# and the container, which then use the host's network.
+# host's git (scripts/package-deb --print-version). Cargo's build and
+# downloads are kept in target/docker/, so a second run builds
+# incrementally. The container runs as the calling user. A proxy set on the
+# host (HTTP_PROXY, HTTPS_PROXY, NO_PROXY, in either case) and its CA
+# (SSL_CERT_FILE) are passed on to the image build and the container, which
+# then use the host's network.
 set -eu
-cd "$(dirname "$0")/.."
 
+usage() {
+    echo "usage: scripts/package-deb-docker bookworm|trixie|noble [--model BUNDLE | --capture] [--version VERSION] [--out DIR]" >&2
+    exit 2
+}
 case "${1:-}" in
     bookworm | trixie) base="debian:$1" ;;
     noble) base="ubuntu:$1" ;;
-    *) echo "usage: scripts/package-deb-docker bookworm|trixie|noble [package-deb options]" >&2; exit 2 ;;
+    *) usage ;;
 esac
 release="$1"
 shift
 
-# The options for package-deb: the model is mounted into the container,
-# the version and the output directory get defaults.
-mounts=""
+# The options of package-deb. Paths are taken relative to the caller's
+# directory, before the cd below.
+abs() { case "$1" in /*) echo "$1" ;; *) echo "$PWD/$1" ;; esac; }
+model=""
+capture=no
 version=""
 out=""
-n="$#"
-while [ "$n" -gt 0 ]; do
-    a="$1"
-    shift
-    n=$((n - 1))
-    case "$a" in
-        --model | --version | --out)
-            [ "$n" -gt 0 ] || { echo "scripts/package-deb-docker: $a needs a value" >&2; exit 2; }
-            v="$1"
-            shift
-            n=$((n - 1))
-            case "$a" in
-                --model)
-                    [ -f "$v" ] || { echo "scripts/package-deb-docker: $v is not a file" >&2; exit 1; }
-                    mounts="-v $(cd "$(dirname "$v")" && pwd)/$(basename "$v"):/model.swm:ro"
-                    v=/model.swm
-                    ;;
-                --version) version="$v" ;;
-                --out)
-                    out="$(mkdir -p "$v" && cd "$v" && pwd)"
-                    case "$out" in "$PWD"/*) ;; *) echo "scripts/package-deb-docker: --out must be inside $PWD" >&2; exit 2 ;; esac
-                    continue
-                    ;;
-            esac
-            set -- "$@" "$a" "$v"
-            ;;
-        *) set -- "$@" "$a" ;;
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --model) model="$(abs "${2:?--model needs a bundle file}")"; shift 2 ;;
+        --capture) capture=yes; shift ;;
+        --version) version="${2:?--version needs a value}"; shift 2 ;;
+        --out) out="$(abs "${2:?--out needs a directory}")"; shift 2 ;;
+        *) usage ;;
     esac
 done
-if [ -z "$version" ]; then
-    # As scripts/package-deb: the git checkout may not be visible in the
-    # container (a worktree's .git points outside it).
-    base_version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
-    stamp="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd)"
-    version="$base_version~git$stamp.$(git rev-parse --short=10 HEAD)"
-    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
-        version="$version+dirty"
-    fi
-    set -- "$@" --version "$version"
-fi
-out="${out:-$PWD/target/deb/$release}"
-mkdir -p "$out" target/docker/cargo-home
+cd "$(dirname "$0")/.."
+root="$PWD"
 
-# Proxy settings of the host, if any.
-net=""
-secret=""
-env_args=""
-build_args=""
-for v in HTTPS_PROXY https_proxy NO_PROXY no_proxy; do
-    eval "val=\${$v:-}"
-    # shellcheck disable=SC2154 # set by eval
-    if [ -n "$val" ]; then
-        env_args="$env_args -e $v"
-        build_args="$build_args --build-arg $v"
-        net="--network host"
-    fi
+if [ -n "$model" ]; then
+    [ -f "$model" ] || { echo "scripts/package-deb-docker: $model is not a file" >&2; exit 1; }
+fi
+[ -n "$version" ] || version="$(scripts/package-deb --print-version)"
+out="${out:-$root/target/deb/$release}"
+mkdir -p "$out" target/docker/cargo-home
+out="$(cd "$out" && pwd)"
+case "$out" in "$root"/*) ;; *) echo "scripts/package-deb-docker: --out must be inside $root" >&2; exit 2 ;; esac
+# --mount takes comma-separated fields: a path with a comma would be cut.
+for p in "$root" "$model" "${SSL_CERT_FILE:-}"; do
+    case "$p" in *,*) echo "scripts/package-deb-docker: a path with a comma cannot be mounted: $p" >&2; exit 2 ;; esac
 done
+
+# The host's proxy settings, for both docker build and docker run: -e NAME
+# and --build-arg NAME take the value from this environment.
+proxy=""
+for v in HTTP_PROXY http_proxy HTTPS_PROXY https_proxy NO_PROXY no_proxy; do
+    [ -z "$(printenv "$v" || true)" ] || proxy="$proxy $v"
+done
+ca=""
 if [ -n "${SSL_CERT_FILE:-}" ] && [ -f "$SSL_CERT_FILE" ]; then
-    secret="--secret id=ca,src=$SSL_CERT_FILE"
-    mounts="$mounts -v $SSL_CERT_FILE:/etc/shrike-build-ca.crt:ro"
-    env_args="$env_args -e SSL_CERT_FILE=/etc/shrike-build-ca.crt -e CURL_CA_BUNDLE=/etc/shrike-build-ca.crt -e CARGO_HTTP_CAINFO=/etc/shrike-build-ca.crt"
+    ca="$(abs "$SSL_CERT_FILE")"
 fi
 
 image="shrike-deb-build:$release"
 toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
-# shellcheck disable=SC2086 # word lists
-docker build $net $secret $build_args -q -t "$image" --build-arg BASE="$base" \
-    --build-arg RUST_TOOLCHAIN="$toolchain" packaging/docker >/dev/null
+set -- build -q -t "$image" --build-arg BASE="$base" --build-arg RUST_TOOLCHAIN="$toolchain"
+[ -z "$proxy" ] || set -- "$@" --network host
+for v in $proxy; do set -- "$@" --build-arg "$v"; done
+[ -z "$ca" ] || set -- "$@" --secret "id=ca,src=$ca"
+docker "$@" packaging/docker >/dev/null
 
-# shellcheck disable=SC2086 # word lists
-docker run --rm $net $env_args $mounts \
-    --user "$(id -u):$(id -g)" -e HOME=/tmp \
-    -v "$PWD:/src" -w /src \
+set -- run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    --mount "type=bind,src=$root,dst=/src" -w /src \
     -e CARGO_HOME=/src/target/docker/cargo-home \
     -e CARGO_TARGET_DIR="/src/target/docker/$release" \
-    -e CARGO_BUILD_JOBS \
-    "$image" scripts/package-deb --out "/src/${out#"$PWD"/}" "$@"
+    -e CARGO_BUILD_JOBS
+[ -z "$proxy" ] || set -- "$@" --network host
+for v in $proxy; do set -- "$@" -e "$v"; done
+if [ -n "$ca" ]; then
+    set -- "$@" --mount "type=bind,src=$ca,dst=/etc/shrike-build-ca.crt,readonly" \
+        -e SSL_CERT_FILE=/etc/shrike-build-ca.crt -e CURL_CA_BUNDLE=/etc/shrike-build-ca.crt \
+        -e CARGO_HTTP_CAINFO=/etc/shrike-build-ca.crt
+fi
+[ -z "$model" ] || set -- "$@" --mount "type=bind,src=$model,dst=/model.swm,readonly"
+set -- "$@" "$image" scripts/package-deb --version "$version" --out "/src/${out#"$root"/}"
+if [ "$capture" = yes ]; then set -- "$@" --capture; fi
+[ -z "$model" ] || set -- "$@" --model /model.swm
+docker "$@"
