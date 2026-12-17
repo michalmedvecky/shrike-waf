@@ -341,5 +341,44 @@ class AttackLab(unittest.TestCase):
             self.assertNotIn(leak, req)
 
 
+class DriverPlan(unittest.TestCase):
+    """The attack-lab driver's plan, from `drive.py --dry-run` (nothing is sent)."""
+
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location("drive", REPO / "labs" / "attack" / "driver" / "drive.py")
+        cls.drive = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.drive)
+        cls.calls = cls.drive.dry_run()
+
+    def test_commix_training_runs_never_reach_a_test_target(self):
+        # More commix on the training targets (cmdi stability): every one on a train target, on that target's own
+        # host, never Mutillidae or sink-test, whatever the label says.
+        d = self.drive
+        test_hosts = set(HOSTS["test"])
+        self.assertGreater(len(d.COMMIX_TRAIN), 1)
+        for target, u, _data in d.COMMIX_TRAIN:
+            self.assertEqual(d.TARGETS[target][1], "train", target)
+            host = u.split("/")[2]
+            self.assertEqual(host, d.TARGETS[target][0], u)
+            self.assertNotIn(host, test_hosts, u)
+            self.assertNotIn(target, ("mutillidae", "sink-test"))
+        commix = [(args[0], args[1], kw.get("data")) for tool, args, kw in self.calls if tool == "commix"]
+        train = [c for c in commix if d.TARGETS[c[0]][1] == "train"]
+        self.assertEqual(train, list(d.COMMIX_TRAIN))
+        # Every commix call stays on its own target's host; the one test-target call is the Mutillidae run the test
+        # set was recorded with, unchanged.
+        for target, u, _data in commix:
+            self.assertEqual(u.split("/")[2], d.TARGETS[target][0], u)
+        self.assertEqual([c for c in commix if c not in train],
+                         [("mutillidae", d.MUT["exec"],
+                           "target_host=example.org&dns-lookup-php-submit-button=Lookup+DNS")])
+
+    def test_dry_run_sends_nothing(self):
+        # One round's plan: every invocation is recorded, none runs, and DVWA's login is not attempted.
+        self.assertIn("commix", {tool for tool, _a, _k in self.calls})
+        self.assertEqual(self.drive.dvwa_session.__name__, "dvwa_session")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -276,7 +276,12 @@ sources:
       targets (DVWA, Juice Shop, WebGoat and the generated sink), recorded
       through shriked. Labelled per request by the ground truth (tool,
       class, target, host). nikto's requests count since the product
-      owner's decision of 2026-12-12 (decision 0006 rule 4).
+      owner's decision of 2026-12-12 (decision 0006 rule 4). Run
+      20261211T115127Z has commix on DVWA's exec page only (23 distinct
+      requests); from the lab commit that adds COMMIX_TRAIN to the driver,
+      commix also runs on the training sink's /cmd route (query host and
+      cmd, form host), commix's own generated traffic, never a test target.
+      Such a run is listed under runs once it is recorded.
     kind: attack
     origin: local
     pin: null

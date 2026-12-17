@@ -109,7 +109,7 @@ window.
 | Tool | Training targets | Held-out target |
 | --- | --- | --- |
 | ffuf (payload lists), XXE posts | sink | sink-test |
-| ghauri, commix, XSStrike, nuclei DAST, nikto | DVWA, Juice Shop, WebGoat | Mutillidae II |
+| ghauri, commix, XSStrike, nuclei DAST, nikto | DVWA, Juice Shop, WebGoat (commix also on the training sink, `COMMIX_TRAIN`) | Mutillidae II |
 | sqlmap, dalfox, ZAP, nuclei tag runs (`nuclei-tags`) | never | Mutillidae II |
 
 The held-out tools follow decision 0006 (sqlmap is evaluation only and the
