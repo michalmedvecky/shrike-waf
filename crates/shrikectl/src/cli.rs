@@ -56,6 +56,9 @@ pub enum Command {
     /// Engine kinds compiled into shriked.
     #[command(subcommand)]
     Engines(EnginesCommand),
+    /// Events: what the engines decided about requests.
+    #[command(subcommand)]
+    Events(Box<crate::events::EventsCommand>),
 }
 
 #[derive(Debug, Subcommand)]

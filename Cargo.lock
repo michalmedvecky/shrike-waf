@@ -897,6 +897,7 @@ dependencies = [
  "serde_json",
  "shrike-admin-client",
  "shrike-api",
+ "shrike-proto",
  "shriked",
  "tokio",
 ]
