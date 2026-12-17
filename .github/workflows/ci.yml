@@ -254,6 +254,23 @@ jobs:
       - run: scripts/check clients
       - run: scripts/check go
 
+  apidocs:
+    # X10: docs/api-reference.md is what scripts/generate-api-docs writes
+    # from the contract (decision 0010's pattern: output committed, stale
+    # output fails).
+    name: admin API reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.14.10"
+      - run: python3 -m pip install --require-hashes --only-binary ':all:' -r tools/apidocs/requirements.lock
+      - run: scripts/check apidocs
+
   manifest:
     name: data manifest
     runs-on: ubuntu-24.04

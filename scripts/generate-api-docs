@@ -1,0 +1,21 @@
+#!/bin/sh
+# Regenerates the admin API reference from the contract (C3):
+#   docs/api-reference.md   from dev-docs/contracts/admin-api/openapi.yaml,
+#                           by tools/apidocs/generate.py
+#
+# Usage: scripts/generate-api-docs [OUTDIR]
+#
+# Without OUTDIR the committed file is rewritten; commit it with the
+# contract change. With OUTDIR it is written to OUTDIR/api-reference.md
+# instead (`scripts/check apidocs` uses this to find stale output). Needs
+# Python 3.10 or later with PyYAML (tools/apidocs/requirements.lock).
+set -eu
+root="$(cd "$(dirname "$0")/.." && pwd)"
+cd "$root"
+
+out="$root/docs/api-reference.md"
+if [ $# -gt 0 ]; then
+    mkdir -p "$1"
+    out="$(cd "$1" && pwd)/api-reference.md"
+fi
+python3 -I -B tools/apidocs/generate.py dev-docs/contracts/admin-api/openapi.yaml "$out"

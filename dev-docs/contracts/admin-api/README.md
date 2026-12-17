@@ -69,6 +69,27 @@ ruleset (every recommended warning is an error) plus tighter rules, none
 turned off. The result must be zero errors and zero warnings. CI runs the
 same step in the `openapi` job.
 
+### API reference
+
+[`docs/api-reference.md`](../../../docs/api-reference.md) is the user-facing
+reference, generated from this file by `scripts/generate-api-docs`
+(`tools/apidocs/generate.py`, Python 3 with PyYAML). Like the clients
+([decision 0010](../../decisions/0010-admin-api-clients.md)) the output is
+committed: after a contract change run
+
+```sh
+scripts/generate-api-docs
+```
+
+and commit `docs/api-reference.md` with it. `scripts/check apidocs` (CI job
+`apidocs`) regenerates into a temporary directory and fails on any
+difference. The generator handles only the constructs this file uses and
+fails on anything else (an unknown keyword, a dangling `$ref`, a list or
+table inside a description that renders in a table cell); extend it in the
+same change. Validation rules written as `not` or `if`/`then` are not
+rendered, only named under the schema, so their meaning must also be in the
+schema's `description`.
+
 ## Errors
 
 Problem details (RFC 9457), `application/problem+json`. `title` is fixed per
