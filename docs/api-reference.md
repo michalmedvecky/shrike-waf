@@ -95,9 +95,10 @@ So a fresh install can switch the engine to block with one `PATCH` and
 roll back to revision 1.
 
 A file resource with the kind and name of an api-origin resource takes
-its place while the file defines it; the api-origin resource is kept,
-cannot be changed meanwhile, and is active again once no file defines
-that name. A rollback restores the shadowed resources of the target
+its place while the file defines it; the api-origin resource is kept
+and is active again once no file defines that name. Meanwhile a `PUT`
+or `DELETE` of that name addresses the file resource and is refused
+with `409` naming the file. A rollback restores the shadowed resources of the target
 revision.
 
 Request bodies must not contain unknown keys: the server rejects them
