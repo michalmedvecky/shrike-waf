@@ -52,9 +52,9 @@ need `Conflicts:` with each other or per-version file names.
 | `/etc/shrike/api-token` | shrike:shrike, 0600 | created by postinst, kept on upgrade, removed on purge |
 | `/var/lib/shrike/` | shrike:shrike, 0700 | state: revisions, event store; removed on purge |
 | `/run/shrike/` | shrike:shrike, 0750 | systemd `RuntimeDirectory`; socket `shriked.sock` 0660 |
+| `/usr/lib/shrike/libonnxruntime.so.1.31.0` | root, 0644 | release build; Microsoft's file, unmodified |
 | `/usr/share/shrike/` | root, 0755 | release build |
 | `/usr/share/shrike/artifacts/` | root, 0755 | release build |
-| `/usr/lib/shrike/libonnxruntime.so.1.31.0` | root, 0644 | release build; Microsoft's file, unmodified |
 | `/usr/share/shrike/artifacts/general` | root, 0644 | release build; the model `builtin:general` |
 | `/usr/share/shrike/builtin-artifacts.sha256` | root, 0644 | release build; the list of built-in digests |
 | `/usr/share/doc/shrike/copyright` | root, 0644 | Apache-2.0; in the release build also ONNX Runtime's MIT licence |

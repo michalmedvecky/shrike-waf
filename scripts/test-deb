@@ -9,8 +9,11 @@
 #
 # Install, health, hardening score, the release build's engines and
 # seeded defaults (ml only, site default in detect mode, a clean request not
-# recorded), an attack request through nginx to an upstream that passes and
-# is recorded as an event, fail open with the daemon stopped, a reload
+# recorded) and its packaged files (owners, modes, digests), an attack
+# request through nginx to an upstream that passes and is recorded as an
+# event, in the release build block mode and a rollback (spec 14.3 steps 5
+# and 8) and a changed model refused by the admin API and accepted again
+# once restored, fail open with the daemon stopped, a reload
 # refused by the check, reinstall over itself, upgrade (with the newer pair;
 # from a capture pair to a release pair the capture resources must go),
 # remove and install again, a new token through dpkg-reconfigure, purge,
@@ -35,8 +38,9 @@ link=/etc/nginx/modules-enabled/50-mod-http-shrike.conf
 
 step() { echo "== $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
+tmp="$(mktemp)"
 cleanup() {
-    rm -f "$conf"
+    rm -f "$conf" "$tmp"
     apt-get purge -y -q shrike "$pkg" >/dev/null 2>&1 || true
     if nginx -t >/dev/null 2>&1; then systemctl reload nginx || true; fi
 }
@@ -94,6 +98,22 @@ get() {
     curl -s -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$api$1"
 }
 
+# Sends METHOD PATH with the token and any further curl arguments; prints
+# the status code and leaves the body in $tmp.
+req() {
+    m="$1" p="$2"
+    shift 2
+    curl -s -o "$tmp" -w '%{http_code}' -X "$m" -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$@" "$api$p"
+}
+
+# Status code of a request through nginx: an SQL injection or a clean one.
+sqli_status() {
+    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8081/shrike-block?id=1'%20OR%20'1'='1"
+}
+clean_status() {
+    curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8081/shrike-clean"
+}
+
 # Prints the JSON objects without nested objects in $1 that contain $2, one
 # per line: the keys of such an object are then checked one at a time, in
 # any order. (The test hosts have neither jq nor python3.)
@@ -116,6 +136,77 @@ check_release() {
     status="$(get /v1/status)"
     objects_with "$status" '"config":"ml-default"' | grep '"engine":"ml"' | grep -q '"state":"ready"' ||
         fail "ml-default is not ready: $status"
+    for d in /usr/share/shrike /usr/share/shrike/artifacts; do
+        [ "$(stat -c '%U:%G %a' "$d")" = "root:root 755" ] || fail "$d owner or mode"
+    done
+    for f in /usr/share/shrike/artifacts/general /usr/share/shrike/builtin-artifacts.sha256 \
+        /usr/lib/shrike/libonnxruntime.so.1.31.0; do
+        [ "$(stat -c '%U:%G %a' "$f")" = "root:root 644" ] || fail "$f owner or mode"
+    done
+    (cd /usr/share/shrike/artifacts && sha256sum -c --quiet ../builtin-artifacts.sha256) ||
+        fail "the built-in artifacts do not match builtin-artifacts.sha256"
+}
+
+ml_put() {
+    req PUT "/v1/engine-configs/$1" -H 'Content-Type: application/json' \
+        -d "{\"kind\":\"EngineConfig\",\"name\":\"$1\",\"engine\":\"ml\",\"spec\":{\"model\":\"builtin:general\"}}"
+}
+
+# A packaged model that fails the digest list is neither served nor
+# accepted; restored, it is both again (C9, "Built-in artifacts").
+check_tampered_model() {
+    model=/usr/share/shrike/artifacts/general
+    bak="$(mktemp)"
+    cp -p "$model" "$bak"
+    off=$(($(stat -c %s "$model") / 2))
+    b="$(od -An -tu1 -j "$off" -N 1 "$model" | tr -d ' ')"
+    # shellcheck disable=SC2059 # the format is the byte, as an octal escape
+    printf "\\$(printf %03o $((255 - b)))" | dd of="$model" bs=1 seek="$off" conv=notrunc status=none
+    ! cmp -s "$model" "$bak" || fail "the model was not changed"
+    dpkg --verify shrike | grep -q " $model\$" || fail "dpkg --verify does not report the changed model"
+    code="$(req GET /v1/artifacts/builtin:general)"
+    [ "$code" = 404 ] || fail "GET of the changed model answered $code: $(cat "$tmp")"
+    grep -q 'does not match the built-in digest list' "$tmp" || fail "the 404 gives no reason: $(cat "$tmp")"
+    echo "changed model: 404, $(grep -o '"detail":"[^"]*"' "$tmp")"
+    code="$(ml_put test-builtin)"
+    [ "$code" = 422 ] || fail "PUT of an ml config with the changed model answered $code: $(cat "$tmp")"
+    echo "changed model: PUT 422, $(grep -o '"detail":"[^"]*"' "$tmp")"
+    cp -p "$bak" "$model"
+    rm -f "$bak"
+    [ -z "$(dpkg --verify shrike)" ] || fail "dpkg --verify after restore: $(dpkg --verify shrike)"
+    code="$(req GET /v1/artifacts/builtin:general)"
+    [ "$code" = 200 ] || fail "GET of the restored model answered $code: $(cat "$tmp")"
+    code="$(ml_put test-builtin)"
+    [ "$code" = 201 ] || fail "PUT of an ml config with the restored model answered $code: $(cat "$tmp")"
+    code="$(req DELETE /v1/engine-configs/test-builtin)"
+    case "$code" in 2??) ;; *) fail "DELETE of test-builtin answered $code: $(cat "$tmp")" ;; esac
+    systemctl restart shriked
+    check_installed
+    check_release
+    echo "restored model: GET 200, PUT 201, dpkg --verify clean, restart ready"
+}
+
+# Spec 14.3 steps 5 and 8, as docs/install.md gives them: one PATCH to block
+# mode makes the injection 403 while a clean request passes; a rollback to
+# the revision noted before restores detect mode.
+check_block_and_rollback() {
+    rev="$(get /v1/status | sed -n 's/.*"revision":\([0-9]*\).*/\1/p')"
+    [ -n "$rev" ] || fail "no revision in /v1/status"
+    code="$(req PATCH /v1/policies/default/engines/ml-default -H 'Content-Type: application/json' -d '{"mode":"block"}')"
+    [ "$code" = 200 ] || fail "PATCH to block mode answered $code: $(cat "$tmp")"
+    objects_with "$(get /v1/policies/default)" '"config":"ml-default"' | grep -q '"mode":"block"' ||
+        fail "policy default is not in block mode after the PATCH"
+    code="$(sqli_status)"
+    [ "$code" = 403 ] || fail "in block mode the injection answered $code"
+    code="$(clean_status)"
+    [ "$code" = 200 ] || fail "in block mode a clean request answered $code"
+    echo "block mode: injection 403, clean request 200"
+    code="$(req POST "/v1/revisions/$rev/rollback")"
+    [ "$code" = 200 ] || fail "rollback to revision $rev answered $code: $(cat "$tmp")"
+    check_release
+    code="$(sqli_status)"
+    [ "$code" = 200 ] || fail "after the rollback the injection answered $code"
+    echo "rollback to revision $rev: detect mode again, injection 200"
 }
 
 # Sends an SQL injection with a fresh marker path through nginx to the
@@ -183,6 +274,13 @@ enable_module
 request_recorded
 [ "$release" = no ] || clean_not_recorded
 exported "$marker"
+
+if [ "$release" = yes ]; then
+    step "block mode and rollback"
+    check_block_and_rollback
+    step "a changed built-in model is refused; restored, it works"
+    check_tampered_model
+fi
 
 step "fail open with shriked stopped"
 systemctl stop shriked
