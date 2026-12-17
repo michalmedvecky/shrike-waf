@@ -3728,7 +3728,7 @@ A revision without its snapshot.
 | --- | --- | --- | --- |
 | `revision` | [RevisionNumber](#schema-revisionnumber) | yes | A revision number. Revisions count up from 1 and are never reused. |
 | `time` | [Timestamp](#schema-timestamp) | yes | When the revision was activated. |
-| `cause` | string, one of `start`, `reload`, `write`, `apply`, `rollback`, `label`, `start_repair` | yes | What created it: `start` (the configuration loaded at start differed from the last revision), `reload`, `write` (`PUT`, `PATCH` or `DELETE` of one resource), `apply`, `rollback`, `label` (exceptions created by labelling) or `start_repair` (at start, the resources of the last revision that no longer validate or whose engine could not be built, and those that depend on them, were left out; `source_revision` keeps them). |
+| `cause` | string, one of `start`, `reload`, `write`, `apply`, `rollback`, `label`, `start_repair` | yes | What created it: `start` (the configuration loaded at start differed from the last revision), `reload`, `write` (`PUT`, `PATCH` or `DELETE` of one resource), `apply`, `rollback`, `label` (exceptions created by labelling) or `start_repair` (at start, the resources of the newest revision that no longer validate or whose engine could not be built, and those that depend on them, were left out; `source_revision` keeps them). |
 | `source_revision` | [RevisionNumber](#schema-revisionnumber) or null | yes | For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`. |
 | `changes` | array of [Change](#schema-change) | yes | What changed against the previous revision. |
 

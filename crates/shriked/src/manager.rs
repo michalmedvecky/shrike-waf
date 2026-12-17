@@ -565,9 +565,10 @@ impl ConfigManager {
             return Err(lines(errors));
         };
         if mgr.build(&snapshot, &inner.engines).is_ok() {
-            // The revision a start repair left resources out of builds
-            // again: a start activates it as it is.
-            return Ok(snapshot.len());
+            // The revision builds, so the errors come from the resource
+            // files on disk: a start or reload refuses them, and so does
+            // the check (ExecReload runs it before every reload).
+            return Err(lines(errors));
         }
         let Ok(((set, _, dropped), _)) =
             mgr.repair_start(snapshot, &api, Some(files), &inner.engines)

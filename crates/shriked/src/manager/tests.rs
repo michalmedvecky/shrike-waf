@@ -554,6 +554,16 @@ fn check_validates_what_a_start_would_activate_and_writes_nothing() {
     let revision = m.revision();
     drop(m);
     assert_eq!(check(), Ok(3));
+    // With a revision that builds, an invalid file is still an error: a
+    // reload refuses it, and ExecReload runs the check first.
+    env.write("b.yaml", "kind: Site\nname: blog\npolicy: nowhere\n");
+    let errors = check().unwrap_err();
+    assert!(
+        errors[0]
+            .contains("b.yaml line 1: Site \"blog\" /policy: Policy \"nowhere\" does not exist"),
+        "{errors:?}"
+    );
+    std::fs::remove_file(env.files.join("b.yaml")).unwrap();
     let m = env.open();
     assert_eq!(m.revision(), revision, "check wrote a revision");
 }

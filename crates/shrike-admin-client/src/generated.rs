@@ -2563,7 +2563,7 @@ pub mod types {
     #[doc = "A revision with the full snapshot of its active resources."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Revision {
-        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
+        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
         pub cause: RevisionCause,
         #[doc = "What changed against the previous revision."]
         pub changes: ::std::vec::Vec<Change>,
@@ -2576,7 +2576,7 @@ pub mod types {
         #[doc = "When the revision was activated."]
         pub time: Timestamp,
     }
-    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
+    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
     #[derive(
         :: serde :: Deserialize,
         :: serde :: Serialize,
@@ -2687,7 +2687,7 @@ pub mod types {
     #[doc = "A revision without its snapshot."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct RevisionSummary {
-        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
+        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
         pub cause: RevisionSummaryCause,
         #[doc = "What changed against the previous revision."]
         pub changes: ::std::vec::Vec<Change>,
@@ -2698,7 +2698,7 @@ pub mod types {
         #[doc = "When the revision was activated."]
         pub time: Timestamp,
     }
-    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the last revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
+    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
     #[derive(
         :: serde :: Deserialize,
         :: serde :: Serialize,

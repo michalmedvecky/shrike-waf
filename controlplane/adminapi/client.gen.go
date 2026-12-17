@@ -1727,7 +1727,7 @@ type Revision struct {
 	// differed from the last revision), `reload`, `write` (`PUT`,
 	// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
 	// `label` (exceptions created by labelling) or `start_repair`
-	// (at start, the resources of the last revision that no longer
+	// (at start, the resources of the newest revision that no longer
 	// validate or whose engine could not be built, and those that
 	// depend on them, were left out; `source_revision` keeps them).
 	Cause RevisionCause `json:"cause"`
@@ -1756,7 +1756,7 @@ type Revision struct {
 // differed from the last revision), `reload`, `write` (`PUT`,
 // `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
 // `label` (exceptions created by labelling) or `start_repair`
-// (at start, the resources of the last revision that no longer
+// (at start, the resources of the newest revision that no longer
 // validate or whose engine could not be built, and those that
 // depend on them, were left out; `source_revision` keeps them).
 type RevisionCause string
@@ -1782,7 +1782,7 @@ type RevisionSummary struct {
 	// differed from the last revision), `reload`, `write` (`PUT`,
 	// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
 	// `label` (exceptions created by labelling) or `start_repair`
-	// (at start, the resources of the last revision that no longer
+	// (at start, the resources of the newest revision that no longer
 	// validate or whose engine could not be built, and those that
 	// depend on them, were left out; `source_revision` keeps them).
 	Cause RevisionSummaryCause `json:"cause"`
@@ -1808,7 +1808,7 @@ type RevisionSummary struct {
 // differed from the last revision), `reload`, `write` (`PUT`,
 // `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
 // `label` (exceptions created by labelling) or `start_repair`
-// (at start, the resources of the last revision that no longer
+// (at start, the resources of the newest revision that no longer
 // validate or whose engine could not be built, and those that
 // depend on them, were left out; `source_revision` keeps them).
 type RevisionSummaryCause string

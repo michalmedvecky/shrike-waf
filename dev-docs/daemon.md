@@ -264,6 +264,15 @@ stops the start: it is never silently replaced.
     left out is not seeded again, and seeds that would be new wait for
     the next start. A parse error in a revision file (as opposed to a
     validation error) is still a corrupt revision and stops the start.
+  - `shriked --check` (and so `ExecReload`) runs the same repair only
+    when the revision itself does not build. When the revision builds,
+    errors come from the files on disk and the check fails, as a reload
+    refuses them.
+  - **Downgrade.** A `shriked` older than C3 1.4.0 reads a newest
+    revision with cause `start_repair` as corrupt (as C10 versioning rule
+    4 says for unknown causes) and does not start. Before downgrading,
+    write any change (the newest revision then has another cause) or move
+    that revision file out of the way.
 
 ## Seams for later work packages
 
