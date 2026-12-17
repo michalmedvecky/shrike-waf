@@ -22,11 +22,11 @@ info:
     negotiated. The upgrade is not listed under `paths`, because OpenAPI
     cannot describe a `101`. Its refusals are problem details: `401`
     `unauthorized`, `426` `unsupported-link-version` (no common version),
-    `503` `unavailable` with `Retry-After`.
+    `503` `control-plane-unavailable` with `Retry-After`. An instance in
+    `conflict` is upgraded and then closed at once with `4009`.
     Every message on it is one JSON text frame with the shape of
     `Envelope`; the `body` of each `type` is described by the schema named
-    in the table below. The `*Message` schemas combine both and are what an
-    implementation validates against.
+    in the table below. The `*Message` schemas combine both.
 
     | `type` | From | Body schema |
     | --- | --- | --- |
@@ -43,7 +43,14 @@ info:
 
     Message schemas are open (no `additionalProperties: false`): a daemon
     and a control plane of different releases speak the same link version,
-    and receivers ignore unknown fields (C10, "Versioning"). Request bodies
+    and receivers ignore unknown fields (C10, "Versioning").
+
+    **Senders and receivers.** In messages and response bodies, `enum` lists
+    the values a sender of this release may send, and `maxLength` bounds
+    what a sender sends. A receiver never rejects a message for an unknown
+    enum value (it applies the fallback given in the field's description)
+    or an over-long string (it truncates what it logs). Types generated
+    from this file, in Rust and Go, keep these enums open. Request bodies
     of the HTTPS operations are closed, as in C3: the control plane is
     upgraded first (C10, "Versioning" rule 2), so it knows every field a
     daemon it supports can send, and rejects unknown ones with `400`.
@@ -81,7 +88,10 @@ paths:
       tags: [enrolment]
       summary: Enrol this instance
       description: |
-        Exchanges a single-use enrolment token for an instance id. The
+        Exchanges an enrolment token for an instance id. A token for new
+        instances allows 1 use by default, or the number of uses set when
+        it was created; each use creates a new instance. A token for an
+        existing instance is single use. The
         daemon generated `secret` and stored it before the call, so a
         repeated call with the same token and secret answers `201` with the
         same instance id. A token created for an existing instance re-enrols
@@ -188,7 +198,7 @@ paths:
           content:
             application/problem+json:
               schema:
-                $ref: '#/components/schemas/Problem'
+                $ref: '#/components/schemas/LinkProblem'
               example:
                 type: urn:shrike:problem:range-not-satisfiable
                 title: The range cannot be served
@@ -204,8 +214,10 @@ paths:
         A gzip-compressed (`Content-Encoding: gzip`) NDJSON body: one
         compact C3 `Event` per line, in commit order, starting after the
         cursor: at most 1000 events and 8 MiB before compression, except
-        that a batch of one event is accepted whatever its size (`413`
-        only for a batch of several events over 8 MiB). Events are stored
+        that a batch of one event is accepted whatever its size (`413` for
+        more than 1000 events, or several events over 8 MiB). Every finding
+        is without `evidence_base64` and `evidence_offset` (the C7 export
+        rule). Events are stored
         for the authenticated instance whatever a record says, and
         deduplicated by event `id` within the instance.
       parameters:
@@ -259,7 +271,9 @@ paths:
       description: |
         Served only to the instance the call went to, while the call is
         open, for an `api_request` with `body_fetch`. The daemon streams it
-        into the local handler and checks size and digest.
+        into the local handler and checks size and digest. The call limit
+        starts when the control plane has served the last byte; the
+        transfer is bounded by the no-progress limit of C10.
       responses:
         '200':
           description: The request body, exactly `body_fetch.size_bytes` bytes.
@@ -315,7 +329,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
             type: urn:shrike:problem:bad-request
             title: The request is malformed
@@ -326,7 +340,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
             type: urn:shrike:problem:enrolment-rejected
             title: The enrolment token was rejected
@@ -338,7 +352,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
             type: urn:shrike:problem:unauthorized
             title: Authentication is required
@@ -349,7 +363,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
             type: urn:shrike:problem:not-found
             title: The resource does not exist
@@ -360,7 +374,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
             type: urn:shrike:problem:payload-too-large
             title: The request body is too large
@@ -371,7 +385,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
             type: urn:shrike:problem:unsupported-media-type
             title: The content type is not supported
@@ -388,7 +402,7 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
             type: urn:shrike:problem:rate-limited
             title: Too many failed authentication attempts
@@ -405,14 +419,14 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
             type: urn:shrike:problem:slow-down
             title: Send fewer requests
             status: 429
             detail: Event ingestion is behind; retry in 5 s.
     Unavailable:
-      description: '`urn:shrike:problem:unavailable`: the control plane is starting or overloaded. Wait `Retry-After` (plus the jitter of C10) and try again.'
+      description: '`urn:shrike:problem:control-plane-unavailable`: the control plane is starting or overloaded. Wait `Retry-After` (plus the jitter of C10) and try again.'
       headers:
         Retry-After:
           description: Seconds to wait.
@@ -422,9 +436,9 @@ components:
       content:
         application/problem+json:
           schema:
-            $ref: '#/components/schemas/Problem'
+            $ref: '#/components/schemas/LinkProblem'
           example:
-            type: urn:shrike:problem:unavailable
+            type: urn:shrike:problem:control-plane-unavailable
             title: The control plane cannot serve this now
             status: 503
             detail: Starting; retry in 20 s.
@@ -449,7 +463,7 @@ components:
       pattern: '^[0-9]{1,15}-[0-7][0-9A-HJKMNP-TV-Z]{25}$'
       examples: ['1734426930123-01JF8Z3W5V9Q4H2N6M7K8P0R1S']
     Capability:
-      description: A link capability. Version 1 has these four; a daemon announces all of them.
+      description: A link capability. Version 1 has these four; a daemon announces all of them. Receivers ignore unknown capabilities.
       type: string
       enum: [config, events, labels, api]
     ConfigSetVersion:
@@ -491,9 +505,7 @@ components:
           $ref: '../admin-api/openapi.yaml#/components/schemas/Name'
         labels:
           description: '`instance.labels` from `shriked.yaml`.'
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '../admin-api/openapi.yaml#/components/schemas/Instance/properties/labels'
         version:
           description: The daemon's version.
           type: string
@@ -514,7 +526,9 @@ components:
         Everything the control plane delivers to one instance: the merged
         result of every config set that selects it. The daemon never
         merges. Each resource carries the config set it came from, so a
-        local `409 read-only` can name it.
+        local `409 read-only` can name it. A resource carries no `origin`;
+        the daemon ignores one if present (delivered resources always have
+        origin `control_plane`).
       type: object
       required: [format, format_version, resources, artifacts]
       properties:
@@ -562,31 +576,25 @@ components:
           description: Events in the batch the control plane already held.
           type: integer
           minimum: 0
-    Problem:
+    LinkProblem:
       description: |
-        Problem details (RFC 9457), as in C3. Types used here besides the C3
-        ones: `enrolment-rejected` (401), `unsupported-link-version` (426),
-        `range-not-satisfiable` (416), `slow-down` (429). Clients treat an
-        unknown `type` like the generic error of its status code.
-      type: object
-      required: [type, title, status, detail]
-      properties:
-        type:
-          type: string
-          pattern: '^urn:shrike:problem:[a-z0-9]+(-[a-z0-9]+)*$'
-        title:
-          type: string
-        status:
-          type: integer
-          minimum: 400
-          maximum: 599
-        detail:
-          description: What failed and what to do. The daemon logs at most 512 bytes of it.
-          type: string
-        reason:
-          description: '`enrolment-rejected` only.'
-          type: string
-          enum: [invalid, expired, used, secret_mismatch]
+        Problem details (RFC 9457): the C3 `Problem`, with `title` fixed
+        per type. Types used here besides the C3 ones, with their titles:
+        `enrolment-rejected` (401, The enrolment token was rejected),
+        `range-not-satisfiable` (416, The range cannot be served),
+        `unsupported-link-version` (426, The link version is not supported),
+        `slow-down` (429, Send fewer requests), `control-plane-unavailable`
+        (503, The control plane cannot serve this now). Clients treat an
+        unknown `type` like the generic error of its status code. The
+        daemon logs at most 512 bytes of `detail`.
+      allOf:
+        - $ref: '../admin-api/openapi.yaml#/components/schemas/Problem'
+        - type: object
+          properties:
+            reason:
+              description: '`enrolment-rejected` only. An unknown value reads as `invalid`.'
+              type: string
+              enum: [invalid, expired, used, secret_mismatch]
 
     # --- WebSocket messages -------------------------------------------------
     Envelope:
@@ -598,6 +606,7 @@ components:
       required: [type, id, body]
       properties:
         type:
+          description: An unknown type is answered with `error` `unsupported`.
           type: string
           enum: [hello, hello_ack, status, config_offer, config_result, event_label, event_label_ack, api_request, api_response, error]
         id:
@@ -628,21 +637,23 @@ components:
         name:
           $ref: '../admin-api/openapi.yaml#/components/schemas/Name'
         labels:
-          type: object
-          additionalProperties:
-            type: string
+          $ref: '../admin-api/openapi.yaml#/components/schemas/Instance/properties/labels'
         version:
           type: string
+          maxLength: 64
         commit:
           type: string
+          maxLength: 64
         capabilities:
           type: array
           uniqueItems: true
           items:
             $ref: '#/components/schemas/Capability'
         revision:
-          description: The active revision.
-          $ref: '#/components/schemas/RevisionNumber'
+          description: The active revision, or `null` when none is active (every resource was rejected at the first start).
+          anyOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+            - type: 'null'
         delivery:
           description: The active delivered bundle, or `null` when none is active.
           anyOf:
@@ -688,22 +699,14 @@ components:
               $ref: '#/components/schemas/StatusBody'
     StatusBody:
       type: object
-      required: [time, status, delivery, events_pending]
+      required: [time, status]
       properties:
         time:
           description: The daemon's clock.
           $ref: '#/components/schemas/Timestamp'
         status:
-          description: The C3 `Status` body of `GET /v1/status`.
+          description: The C3 `Status` body of `GET /v1/status`. Its `control_plane` object (planned C3) carries the delivery and `events_pending`.
           $ref: '../admin-api/openapi.yaml#/components/schemas/Status'
-        delivery:
-          anyOf:
-            - $ref: '#/components/schemas/Delivery'
-            - type: 'null'
-        events_pending:
-          description: Events after the cursor; may be approximate.
-          type: integer
-          minimum: 0
     ConfigOfferMessage:
       description: Control plane request. Answered by `config_result`.
       allOf:
@@ -751,8 +754,10 @@ components:
           type: string
           enum: [activated, unchanged, rejected, failed, superseded]
         revision:
-          description: The revision active after handling the offer, for every outcome.
-          $ref: '#/components/schemas/RevisionNumber'
+          description: The revision active after handling the offer, for every outcome; `null` when none is active.
+          anyOf:
+            - $ref: '#/components/schemas/RevisionNumber'
+            - type: 'null'
         replaced:
           description: '`activated`: api-origin resources whose names the delivery took.'
           type: array
@@ -804,7 +809,7 @@ components:
       required: [outcome]
       properties:
         outcome:
-          description: '`applied` (also when the label was already set) or `not_found` (retention deleted the event).'
+          description: '`applied` (also when the label was already set) or `not_found` (retention deleted the event). The control plane treats an unknown outcome as `not_found` and stops resending.'
           type: string
           enum: [applied, not_found]
     ApiRequestMessage:
@@ -824,6 +829,7 @@ components:
       required: [method, path, headers, caller]
       properties:
         method:
+          description: An unknown method gets what the local router answers (`405`).
           type: string
           enum: [GET, HEAD, POST, PUT, PATCH, DELETE]
         path:
@@ -832,9 +838,8 @@ components:
           pattern: '^/v1/'
           maxLength: 8192
         headers:
-          description: Only these request headers, each with one value.
+          description: The gateway forwards only these request headers, each with one value; the daemon ignores any other.
           type: object
-          additionalProperties: false
           properties:
             Content-Type:
               type: string
@@ -876,9 +881,8 @@ components:
           minimum: 100
           maximum: 599
         headers:
-          description: Only these response headers, each with one value.
+          description: The daemon returns only these response headers, each with one value; the gateway ignores any other.
           type: object
-          additionalProperties: false
           properties:
             Content-Type:
               type: string
@@ -923,12 +927,16 @@ components:
         code:
           description: |
             `unsupported` (unknown message type), `bad_request` (the body does
-            not match its schema), `busy` (over a concurrency limit),
-            `timeout` (tunnelled call over 30 s; it may still complete),
-            `too_large` (tunnelled response over 16 MiB), `internal`.
+            not match its schema), `busy` (over a concurrency limit, sent
+            before any handler starts: gateway `instance-busy`), `timeout`
+            (tunnelled call over 30 s after the whole request body; it may
+            still complete: gateway `instance-timeout`), `too_large`
+            (tunnelled response over 16 MiB: gateway
+            `instance-response-too-large`), `internal`. An unknown code reads
+            as `internal`.
           type: string
           enum: [unsupported, bad_request, busy, timeout, too_large, internal]
         message:
-          description: Free text; receivers log at most 512 bytes of it, with control characters replaced.
+          description: Free text; senders keep it to 512 bytes, receivers log at most 512 bytes of it, with control characters replaced.
           type: string
           maxLength: 512

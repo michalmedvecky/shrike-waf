@@ -43,7 +43,8 @@ this file.
 
 The `control_plane` block (milestone M5; keys `url`,
 `enrolment_token_file`, `ca_file`, `proxy`) is defined by C10,
-[control-plane-link.md](control-plane-link.md).
+[control-plane-link.md](control-plane-link.md). Like every key here, it
+takes effect at restart; a reload does not re-read it.
 
 YAML is read with strict booleans: only `true` and `false` are booleans, so
 `mode: off` stays the string `off`.
