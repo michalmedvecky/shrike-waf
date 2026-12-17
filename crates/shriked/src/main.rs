@@ -8,7 +8,7 @@ use shriked::events::{Events, export_command};
 use shriked::{Daemon, DaemonConfig, Options, api, log, notify};
 use tokio::signal::unix::{SignalKind, signal};
 
-const USAGE: &str = "usage: shriked [--config <path>]\n       shriked events export --out DIR [--since TIME] [--until TIME] [--config FILE] [--output json]\n       shriked --version\n";
+const USAGE: &str = "usage: shriked [--check] [--config <path>]\n       shriked events export --out DIR [--since TIME] [--until TIME] [--config FILE] [--output json]\n       shriked --version\n";
 
 fn main() -> ExitCode {
     let all: Vec<String> = std::env::args().skip(1).collect();
@@ -20,12 +20,14 @@ fn main() -> ExitCode {
     }
     let mut args = all.into_iter();
     let mut config: Option<PathBuf> = None;
+    let mut check_only = false;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--config" => match args.next() {
                 Some(p) => config = Some(PathBuf::from(p)),
                 None => return usage("--config needs a path"),
             },
+            "--check" => check_only = true,
             "--version" => {
                 println!("shriked {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
@@ -52,6 +54,9 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    if check_only {
+        return check(&path, &cfg);
+    }
     log::init();
     log::install_panic_hook();
     let events = Events::start(&cfg);
@@ -72,6 +77,33 @@ fn main() -> ExitCode {
     // Tasks still running after the drain timeout are dropped here.
     rt.shutdown_timeout(std::time::Duration::from_secs(1));
     code
+}
+
+/// `shriked --check`: validates `shriked.yaml` (already done by the
+/// caller), the resources and the engines they build, without writing a
+/// revision or binding a socket, like `nginx -t`. Errors go to stderr.
+fn check(path: &std::path::Path, cfg: &DaemonConfig) -> ExitCode {
+    match Daemon::check(cfg, Options::default()) {
+        Ok(n) => {
+            println!(
+                "shriked: configuration ok: {} and {n} resources (resources_dir {})",
+                path.display(),
+                cfg.resources_dir.display()
+            );
+            ExitCode::SUCCESS
+        }
+        Err(errors) => {
+            for e in &errors {
+                eprintln!("{e}");
+            }
+            eprintln!(
+                "shriked: configuration invalid: {} error{}",
+                errors.len(),
+                if errors.len() == 1 { "" } else { "s" }
+            );
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn usage(msg: &str) -> ExitCode {
@@ -115,8 +147,8 @@ async fn run(cfg: DaemonConfig, events: Events) -> ExitCode {
             _ = hup.recv() => {
                 notify::notify("RELOADING=1");
                 events.warn_if_unredacted();
-                let _ = daemon.reload().await;
-                notify::notify("READY=1");
+                let result = daemon.reload().await;
+                notify::notify(&format!("READY=1\n{}", notify::reload_status(&result)));
             }
         }
     }

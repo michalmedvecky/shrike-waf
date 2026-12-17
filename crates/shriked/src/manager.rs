@@ -382,6 +382,67 @@ impl ConfigManager {
         Ok(mgr)
     }
 
+    /// `shriked --check`: validates and builds what [`open`](Self::open)
+    /// would activate (the resource files with the api-origin resources of
+    /// the newest revision, or with the defaults when there is none),
+    /// without creating or writing anything. Returns the number of
+    /// resources, or every error as one line each.
+    ///
+    /// As at start, defaults that cannot be built are left out rather than
+    /// reported (the daemon starts without them and logs an error).
+    pub fn check(
+        state_dir: &Path,
+        resources_dir: &Path,
+        registry: Registry,
+        defaults: Vec<Resource>,
+    ) -> Result<usize, Vec<String>> {
+        let lines = |errors: Vec<ValidationError>| errors.iter().map(ToString::to_string).collect();
+        let files = read_files(resources_dir).map_err(lines)?;
+        let latest = RevisionStore::read_latest(state_dir).map_err(|e| vec![e])?;
+        let api: Vec<Stored> = match &latest {
+            Some(rev) => rev
+                .snapshot()
+                .map_err(|e| vec![format!("revision {}: {e}", rev.revision)])?
+                .into_iter()
+                .filter(|(_, o)| *o == Origin::Api)
+                .map(|(resource, origin)| Stored {
+                    resource,
+                    origin,
+                    source: None,
+                })
+                .collect(),
+            None => defaults
+                .into_iter()
+                .map(|resource| Stored {
+                    resource,
+                    origin: Origin::Api,
+                    source: None,
+                })
+                .collect(),
+        };
+        let mgr = ConfigManager {
+            inner: Mutex::new(Inner {
+                set: Set::new(),
+                engines: HashMap::new(),
+                revisions: RevisionStore::detached(state_dir),
+                revision: 0,
+            }),
+            active: Arc::new(ArcSwap::from_pointee(Sites::default())),
+            registry,
+            resources_dir: resources_dir.to_owned(),
+        };
+        let set = merge(api, files.clone());
+        match mgr.build(&set, &HashMap::new()) {
+            Ok(_) => Ok(set.len()),
+            Err(errors) if latest.is_none() && errors.iter().any(|e| e.file.is_none()) => {
+                let set = merge(Vec::new(), files);
+                mgr.build(&set, &HashMap::new()).map_err(lines)?;
+                Ok(set.len())
+            }
+            Err(errors) => Err(lines(errors)),
+        }
+    }
+
     fn start_with(&self, inner: &mut Inner, set: Set) -> Result<(), String> {
         match self.commit(inner, set, Cause::Start, None, false, true) {
             Ok(_) => Ok(()),

@@ -146,6 +146,28 @@ impl Daemon {
         })
     }
 
+    /// `shriked --check`: validates the resources and builds the engines
+    /// the way [`open`](Self::open) would, reading the same artifact
+    /// directories, but creates, writes and binds nothing. Returns the
+    /// number of resources, or one line per error.
+    pub fn check(config: &DaemonConfig, options: Options) -> Result<usize, Vec<String>> {
+        let registry = if options.registry.has_artifacts() {
+            options.registry
+        } else {
+            let store = shrike_api::artifacts::Artifacts::read_only(
+                &config.state_dir.join("artifacts"),
+                std::path::Path::new(crate::api::BUILTIN_ARTIFACTS_DIR),
+            );
+            options.registry.with_artifacts(Arc::new(store))
+        };
+        ConfigManager::check(
+            &config.state_dir,
+            &config.resources_dir,
+            registry,
+            options.defaults,
+        )
+    }
+
     /// Opens the connector listeners and starts accepting connections.
     /// Calling it again does nothing.
     pub async fn listen(&mut self) -> Result<(), String> {

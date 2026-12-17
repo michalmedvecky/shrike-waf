@@ -60,8 +60,14 @@ name: default
 policy: default
 ```
 
+`shriked --check [--config <path>]` validates `shriked.yaml`, the resources
+and the engines they build, then exits: 0 when valid, 1 with one error per
+line on standard error. It writes nothing and binds no socket.
+
 Signals: `SIGHUP` re-reads the resource files (an invalid set is rejected
-and the running configuration stays), `SIGTERM` or `SIGINT` stop gracefully.
+and the running configuration stays, and under systemd the unit's status
+shows `reload rejected:` and the first error until a reload succeeds),
+`SIGTERM` or `SIGINT` stop gracefully.
 Logs are JSON lines on standard output. Exit codes: 0 after a clean stop,
 1 when it cannot start (the reason is on standard error or in the log),
 2 for a wrong command line.

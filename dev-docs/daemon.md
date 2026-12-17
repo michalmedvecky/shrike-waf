@@ -9,7 +9,7 @@ session limits are in the draft contract
 ## Parts
 
 ```
-main.rs        command line, signals, sd_notify, runtime
+main.rs        command line (`--check`), signals, sd_notify, runtime
 daemon.rs      Daemon: listeners, accept loops, reload, graceful stop
 conn.rs        one connector connection: frames, streams, verdicts
 manager.rs     ConfigManager: resources, change sets, revisions, activation
@@ -22,6 +22,7 @@ stats.rs       counters and per-site metric series
 connections.rs open connector connections, for the API status
 api.rs         the admin API backend (shrike-api) over the parts above
 config.rs      shriked.yaml
+parse_error.rs key path, value and rule of a YAML or JSON parse error
 log.rs         JSON log lines and the panic hook
 ```
 
@@ -87,6 +88,49 @@ Origins: resources from files have origin `file` and cannot be changed
 through the API (`ReadOnly`). API resources have origin `api`. If a file
 and an API resource share a name, the file wins and an error is logged.
 
+### Checking a configuration: `shriked --check`
+
+`shriked --check [--config <path>]` validates without starting, the way
+`nginx -t` does (#60 T5-3). It reads `shriked.yaml`, then
+`ConfigManager::check` (through `Daemon::check`) validates and builds the
+set a start would activate: the resource files with the api-origin
+resources of the newest revision, or with the defaults when there is no
+revision (defaults that cannot be built are left out, as at start). Every
+engine is built, so a bad `EngineConfig.spec` or a missing model fails
+the check.
+
+It creates and writes nothing: no state directory, no revision, no
+socket, no event store. Revisions are read with
+`RevisionStore::read_latest`, which does not create or prune the
+directory, and artifacts with `Artifacts::read_only`. Run it as a user
+that can read `state_dir`, or it reports the revisions as unreadable.
+
+Exit 0 prints `shriked: configuration ok: ...` on stdout. Exit 1 prints
+one error per line on stderr, then `shriked: configuration invalid: N
+errors`. Usage errors exit 2.
+
+### Validation messages
+
+Config, resource-file and API resource errors share one shape: the key
+path, the value as written, and what is allowed (X7 M5, #60 T4-3):
+
+```text
+invalid config /etc/shrike/shriked.yaml line 2: api.listn: unknown key (did you mean api.listen?)
+invalid config /etc/shrike/shriked.yaml: events.redaction: "detct" is not one of: default, none
+/etc/shrike/resources/a.yaml line 5: /engines/0/mode: "detct" is not one of: off, detect, block (did you mean detect?)
+```
+
+`parse_error.rs` makes them. `serde_path_to_error` records the key path
+while serde-saphyr (YAML) or serde_json (API) parse, and the parser's
+message is reworded without serde terms (`variant`, backquotes, Rust
+type names). For YAML the value is cut from the input at the error's
+span, quoted if it was a string. `shriked.yaml` messages use the dotted
+path; resource messages carry a JSON Pointer in `ValidationError.path`,
+which the API returns as `errors[].path` in a `422`. These strings are
+part of what API clients see: the unit tests in `parse_error.rs`,
+`yaml.rs`, `config.rs` and `resource.rs` pin one per error class, so
+change them on purpose only.
+
 ### Revisions and restarts
 
 Revisions are files `state_dir/revisions/<number>.json` (20 digits) in the
@@ -136,7 +180,11 @@ itself:
   start when another process listens on the socket, and replaces a stale
   socket file;
 - reads no environment variables except `NOTIFY_SOCKET` (systemd
-  readiness);
+  readiness). It sends `READY=1`, `RELOADING=1` around a `SIGHUP`,
+  `STOPPING=1`, and after a `SIGHUP` reload a `STATUS=`: `reload
+  rejected: <first error>` when the reload was refused, empty (clearing
+  it) when it succeeded, so `systemctl status shriked` shows a refused
+  reload (#60 T5-1);
 - refuses to start on x86-64 without AVX2 (spec 2.4);
 - caps every file it reads at 4 MiB and every frame at the C2 limit.
 

@@ -331,3 +331,158 @@ fn bad_arguments_and_bad_config_fail_fast() {
     assert_eq!(out.status.code(), Some(1));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `shriked --check` (#60 T5-3): exit 0 with a summary on stdout, or exit 1
+/// with one error per line on stderr. It binds no socket and creates no
+/// state directory.
+#[test]
+fn check_validates_without_starting() {
+    let dir = testdir();
+    let resources = dir.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let socket = dir.join("s.sock");
+    let state = dir.join("state");
+    let config = dir.join("shriked.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\n",
+            socket.display(),
+            resources.display(),
+            state.display(),
+        ),
+    )
+    .unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_shriked"))
+            .arg("--check")
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: block}") + &policy_yaml("  - {config: e, mode: block}\n", ""),
+    )
+    .unwrap();
+    let out = check();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout.starts_with("shriked: configuration ok"), "{stdout}");
+    assert!(!socket.exists(), "check bound the socket");
+    assert!(!state.exists(), "check created the state directory");
+
+    // An engine spec the engine refuses, and a typo in a mode.
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: bogus}") + &policy_yaml("  - {config: e, mode: blok}\n", ""),
+    )
+    .unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains(
+            "/engines/0/mode: \"blok\" is not one of: off, detect, block (did you mean block?)"
+        ),
+        "{err}"
+    );
+    assert!(
+        err.ends_with("shriked: configuration invalid: 1 error\n"),
+        "{err}"
+    );
+    std::fs::write(
+        resources.join("a.yaml"),
+        noop_yaml("e", "{verdict: bogus}") + &policy_yaml("  - {config: e, mode: block}\n", ""),
+    )
+    .unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("EngineConfig \"e\" /spec/verdict"), "{err}");
+
+    // An invalid shriked.yaml fails the same way.
+    std::fs::write(&config, "api:\n  listn: x\n").unwrap();
+    let out = check();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("line 2: api.listn: unknown key (did you mean api.listen?)"),
+        "{err}"
+    );
+    assert!(!socket.exists() && !state.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// After a rejected `SIGHUP` the systemd status names the first error, and
+/// a successful reload clears it (#60 T5-1). The test plays systemd's
+/// notification socket.
+#[test]
+fn rejected_reload_shows_in_the_systemd_status() {
+    use std::os::unix::net::UnixDatagram;
+    let dir = testdir();
+    let resources = dir.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let config = dir.join("shriked.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\napi:\n  listen: 127.0.0.1:0\n  auth: none\n",
+            dir.join("s.sock").display(),
+            resources.display(),
+            dir.join("state").display(),
+        ),
+    )
+    .unwrap();
+    let good =
+        noop_yaml("e", "{verdict: allow}") + &policy_yaml("  - {config: e, mode: block}\n", "");
+    std::fs::write(resources.join("a.yaml"), &good).unwrap();
+    let notify_path = dir.join("notify.sock");
+    let systemd = UnixDatagram::bind(&notify_path).unwrap();
+    systemd
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_shriked"))
+        .arg("--config")
+        .arg(&config)
+        .env("NOTIFY_SOCKET", &notify_path)
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let recv = || {
+        let mut buf = [0u8; 4096];
+        let n = systemd
+            .recv(&mut buf)
+            .expect("no notification from shriked");
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+    assert_eq!(recv(), "READY=1");
+
+    std::fs::write(
+        resources.join("a.yaml"),
+        "kind: Site\nname: default\npolicy: nowhere\n",
+    )
+    .unwrap();
+    signal(&child, "HUP");
+    assert_eq!(recv(), "RELOADING=1");
+    let status = recv();
+    assert_eq!(
+        status,
+        format!(
+            "READY=1\nSTATUS=reload rejected: {} line 1: Site \"default\" /policy: Policy \"nowhere\" does not exist",
+            resources.join("a.yaml").display()
+        )
+    );
+
+    std::fs::write(resources.join("a.yaml"), &good).unwrap();
+    signal(&child, "HUP");
+    assert_eq!(recv(), "RELOADING=1");
+    assert_eq!(recv(), "READY=1\nSTATUS=");
+
+    signal(&child, "TERM");
+    assert_eq!(recv(), "STOPPING=1");
+    assert!(child.wait().unwrap().success());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -499,3 +499,61 @@ fn a_corrupt_revision_stops_the_start() {
     .unwrap_err();
     assert!(e.contains("is corrupt"), "{e}");
 }
+
+/// `shriked --check` (#60 T5-3): validates and builds what a start would
+/// activate, and writes nothing: no state directory, no revision.
+#[test]
+fn check_validates_what_a_start_would_activate_and_writes_nothing() {
+    let env = Env::new();
+    let check = || {
+        ConfigManager::check(
+            &env.state,
+            &env.files,
+            registry(&env.builds),
+            resource::defaults(),
+        )
+    };
+    // First start: the defaults with no files.
+    assert_eq!(check(), Ok(3));
+    assert!(!env.state.exists(), "check created the state directory");
+    // A file Site may use the default Policy.
+    env.write("a.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    assert_eq!(check(), Ok(4));
+    // Errors come one per line, with file, line and pointer.
+    env.write(
+        "a.yaml",
+        "kind: Site\nname: shop\npolicy: nowhere\n---\nkind: EngineConfig\nname: x\nengine: ml\nspec: {fail: 1}\n",
+    );
+    let errors = check().unwrap_err();
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors[1].contains("a.yaml line 5: EngineConfig \"x\" /spec/fail: fail requested"),
+        "{errors:?}"
+    );
+    assert!(
+        errors[0]
+            .contains("a.yaml line 1: Site \"shop\" /policy: Policy \"nowhere\" does not exist"),
+        "{errors:?}"
+    );
+    env.write(
+        "a.yaml",
+        "kind: Site\nname: shop\npolicy: default\nfail_mod: open\n",
+    );
+    assert_eq!(
+        check().unwrap_err()[0],
+        format!(
+            "{} line 4: /fail_mod: unknown key (did you mean fail_mode?)",
+            env.files.join("a.yaml").display()
+        )
+    );
+    // Later starts: the api-origin resources of the newest revision, not
+    // the defaults. Deleting the default Site through the API is kept.
+    env.write("a.yaml", "kind: Site\nname: shop\npolicy: default\n");
+    let m = env.open();
+    m.delete(Kind::Site, "default", false).unwrap();
+    let revision = m.revision();
+    drop(m);
+    assert_eq!(check(), Ok(3));
+    let m = env.open();
+    assert_eq!(m.revision(), revision, "check wrote a revision");
+}
