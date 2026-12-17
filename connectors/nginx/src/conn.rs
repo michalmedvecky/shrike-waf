@@ -302,11 +302,11 @@ impl Worker {
         }
     }
 
-    /// Counts a request that got the fail mode, and logs the counts at most
-    /// every [`STATS_LOG_INTERVAL_S`] seconds (spec 8.4: "and count it").
-    /// The line is written by a request, so it gives the start of the
-    /// counted time rather than its length: after a quiet spell that is
-    /// longer than the interval.
+    /// Counts a request that got the fail mode (spec 8.4: "and count it").
+    /// The first such request at least [`STATS_LOG_INTERVAL_S`] seconds
+    /// after the counts started logs them and starts new counts. The line
+    /// names the time the counts started rather than a length, because
+    /// after a quiet spell the counted time is longer than the interval.
     pub fn count(&self, reason: FailReason) {
         let Ok(mut s) = self.stats.try_borrow_mut() else {
             return;

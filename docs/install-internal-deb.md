@@ -163,7 +163,16 @@ exports are not removed by the event store's retention.
 
 nginx keeps serving: when `shriked` is not running, requests pass without
 inspection and are not recorded (fail open). Start it again with
-`sudo systemctl start shriked`. nginx reconnects within 5 seconds.
+`sudo systemctl start shriked`. nginx reconnects within about a second.
+
+While the daemon is down, `/var/log/nginx/error.log` shows when nginx
+first fails to reach it, and then at most every 10 seconds per nginx
+worker how many requests passed uninspected:
+
+```
+[error] ... shrike: connection 0 cannot connect to the daemon at unix:/run/shrike/shriked.sock: ...
+[error] ... shrike: fail mode applied to 42 requests since 2026-12-17T12:00:00Z (daemon at unix:/run/shrike/shriked.sock): 0 timeout, 42 unavailable, 0 overloaded, 0 error
+```
 
 ## If it does not work
 

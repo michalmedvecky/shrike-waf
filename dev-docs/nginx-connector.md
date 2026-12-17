@@ -44,8 +44,10 @@ prints the `ln -s` command, and `docs/install-internal-deb.md` has it.
   `allow` as with a `block`, or the failure reason under a fail mode:
   `timeout`, `unavailable` (no ready connection), `overloaded` (daemon said
   OVERLOADED, or the connection's send buffer is full) or `error` (stream
-  ERROR or a protocol violation). These four words appear only with
-  `fail_open` or `fail_closed`; the daemon's reasons never use them. When
+  ERROR or a protocol violation). These four words name the module's fail
+  mode only together with `fail_open` or `fail_closed`. When the daemon
+  applies its own fail mode, its failure reason (`deadline`,
+  `engine_error` or `overloaded`) arrives with `allow` or `block`. When
   the VERDICT carries an empty reason, `$shrike_reason` is not found (`-`
   in an access log). Today `shriked` sends a reason only when an engine's
   enforced verdict or a fail mode decided the request, so a request

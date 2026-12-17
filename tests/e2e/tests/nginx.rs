@@ -787,8 +787,9 @@ fn log_lines(s: &Setup, text: &str) -> Vec<String> {
 /// even after an outage long enough for the backoff to reach its cap.
 #[test]
 fn daemon_down_at_start_serves_under_the_fail_mode_then_recovers() {
-    let started = Instant::now();
     let mut s = setup_with("down", &Conf::default(), PeerConfig::default(), false);
+    // The workers have started by now, so their counts started earlier.
+    let started = Instant::now();
     for i in 0..5 {
         let r = get(&s, &format!("/d{i}"), &[("x-shrike-test", "block")]);
         assert_eq!(r.status, 200);
@@ -829,7 +830,8 @@ fn daemon_down_at_start_serves_under_the_fail_mode_then_recovers() {
 
     let restarted = Instant::now();
     s.peer.restart().expect("restart peer");
-    // Backoff is at most 1 s (spec 8.4).
+    // Backoff is at most 1 s (spec 8.4). If this flakes on a slow machine,
+    // raise slack(), not the 1 s: the 1 s is the bound under test.
     let deadline = restarted + Duration::from_secs(1) + slack();
     while get(&s, "/back", &[("x-shrike-test", "block")]).status != 403 {
         assert!(
@@ -881,7 +883,8 @@ fn daemon_killed_under_load() {
     thread::sleep(Duration::from_millis(1500));
     let restarted = Instant::now();
     s.peer.restart().expect("restart");
-    // Backoff is at most 1 s (spec 8.4).
+    // Backoff is at most 1 s (spec 8.4). If this flakes on a slow machine,
+    // raise slack(), not the 1 s: the 1 s is the bound under test.
     let deadline = restarted + Duration::from_secs(1) + slack();
     while get(&s, "/resumed", &[("x-shrike-test", "block")]).status != 403 {
         assert!(
