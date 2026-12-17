@@ -727,7 +727,7 @@ class PlacedPayloadList(GitPayloadList):
 OPEN_REDIRECT_LOCATIONS = [("query", n) for n in (
     b"checkout_url", b"continue", b"dest", b"destination", b"go", b"image_url", b"next", b"redir",
     b"redirect_uri", b"redirect_url", b"redirect", b"return_path", b"return_to", b"return", b"returnTo",
-    b"rurl", b"target", b"url", b"view")] + [("path", b"/"), ("path", b"/redirect/")]
+    b"rurl", b"target", b"url", b"view")]  # #164 arm D: query parameters only, not its paths
 REDIRECT_SSRF = PlacedPayloadList(
     files={
         "Open Redirect/Intruder/Open-Redirect-payloads.txt":
