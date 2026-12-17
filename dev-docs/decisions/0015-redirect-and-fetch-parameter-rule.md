@@ -187,6 +187,12 @@ This is a design recommendation, pending the product owner's scope decision (see
   measured yet.
 - The `Host` compared is the one the connector receives. Which one to use behind a reverse proxy is
   part of the placement question (#202).
+- **The measured numbers belong to the measured variant, not to this one.** The measured variant C
+  compares the exact `Host` and flags private targets whatever the request's own `Host`. The lab's
+  `.test` hosts are not public, so the recommended rule would not flag private targets in the lab's
+  requests. The 113 attack hits, the 95 of 171 and the +0.19 pp therefore describe the measured
+  variant only. The recommended variant is measured again, on the same sets and seeds, before any
+  build (#202).
 - It runs beside the model and is combined by OR.
 - It is a fixed check with no thresholds and no training. Its verdict reason names the rule, not the
   model.
@@ -239,3 +245,6 @@ This is a design recommendation, pending the product owner's scope decision (see
   there. Whether to keep any of it is a separate decision.
 - Placement in the request path, and how the rule reports a match, is a follow-up for teams 1 and 2
   (#202). It is blocked on the product owner's scope decision and comes before any code.
+- Before any build, the recommended variant (registrable domain, private targets only from a public
+  `Host`) is measured again in the same way as variant C here. Its numbers replace the measured
+  variant's in any decision to build (#202).
