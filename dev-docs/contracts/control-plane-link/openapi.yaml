@@ -97,6 +97,11 @@ paths:
         same instance id. A token created for an existing instance re-enrols
         that instance: its old credential stops working and its open link
         is closed with `4001`.
+
+        The control plane itself sends only the `500` and `503` listed. The
+        daemon retries any `5xx` (C10 enrolment rule 7), so a `502` or
+        `504` from a reverse proxy in front of the control plane keeps it
+        enrolling.
       security:
         - enrolmentToken: []
       requestBody:
@@ -120,6 +125,10 @@ paths:
           $ref: '#/components/responses/UnsupportedMediaType'
         '429':
           $ref: '#/components/responses/RateLimited'
+        '500':
+          $ref: '#/components/responses/InternalError'
+        '503':
+          $ref: '#/components/responses/Unavailable'
 
   /v1/link/bundles/{digest}:
     get:
@@ -425,6 +434,17 @@ components:
             title: Send fewer requests
             status: 429
             detail: Event ingestion is behind; retry in 5 s.
+    InternalError:
+      description: '`urn:shrike:problem:internal-error`: an unexpected failure in the control plane, such as its store. Nothing was changed; retry with backoff.'
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/LinkProblem'
+          example:
+            type: urn:shrike:problem:internal-error
+            title: Internal error
+            status: 500
+            detail: 'the control plane could not store the enrolment: retry later'
     Unavailable:
       description: '`urn:shrike:problem:control-plane-unavailable`: the control plane is starting or overloaded. Wait `Retry-After` (plus the jitter of C10) and try again.'
       headers:

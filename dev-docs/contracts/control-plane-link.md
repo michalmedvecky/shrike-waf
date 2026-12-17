@@ -65,26 +65,38 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
 
 ## Enrolment and the credential
 
-1. **Token.** Created on the control plane (UI or API, so agents enrol
-   end to end): `shrk_enrol_` plus CSPRNG base64url (a prefix secret
+1. **Token.** Created on the control plane: `shrk_enrol_` plus CSPRNG
+   base64url (a prefix secret
    scanners find), stored as a hash. A token for new instances allows 1
    use, or N set at creation, each use a new instance; one for an existing
    instance (rule 8) is single use. Tokens expire; each use is recorded
-   (instance, time, source). Failed enrolments are rate limited per source.
+   (instance, time, source). Failed enrolments are rate limited per source:
+   the TCP peer address (IPv6 per /64); no forwarding header is trusted,
+   so instances behind one load balancer share a bucket. The goal is
+   creation through the UI and the fleet API, so agents enrol end to end;
+   until the control plane has a fleet API (roles, spec 16.2), tokens are
+   created only with the `shrike-cp token` command on the control plane
+   host, which has `--output json` for agents.
 2. **Snippet.** The control plane returns, filled in (the docs show the
    same lines):
    ```sh
    sudo install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf \
      /etc/systemd/system/shriked.service.d/control-plane-link.conf
    printf '%s\n' 'shrk_enrol_...' | sudo install -m 0600 -o shrike -g shrike /dev/stdin /etc/shrike/enrolment-token
-   grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: https://cp.example\n' | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
+   sudo grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: %s\n' 'https://cp.example' | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
    sudo systemctl daemon-reload && sudo systemctl restart shriked
    sudo shrikectl status --wait 60s
    ```
    Every command is safe to run twice; the third leaves an existing
    `control_plane` block alone (edit it by hand). `printf` is a builtin,
    so the token is not in `ps`, but it is in shell history; the token
-   expires and has limited uses. `shrikectl` runs with `sudo` because
+   expires and has limited uses. The token and url are single-quoted
+   `printf` arguments, never part of a format, and the control plane
+   allows only characters that are inert there (base64url; the whole url
+   is `https://`, a host of letters, digits, `.`, `-` or a bracketed IPv6
+   literal, and an optional numeric port), because the snippet runs as
+   root. `grep` runs with `sudo` because `shriked.yaml` is `root:shrike`
+   0640 (C9); without it a second run would append a second block. `shrikectl` runs with `sudo` because
    the local API token is readable by root and `shrike` only.
 3. **Token file** `control_plane.enrolment_token_file`: `shrike:shrike`
    0600 (C9). One readable by group or others, or unreadable, is refused
@@ -103,12 +115,19 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    `POST /v1/enrol`, and only on `201` makes it the active credential (with
    `instance_id`, `enrolled_at`) and clears `pending`. A lost answer, or
    `pending` at start with the same token, is retried with the same secret
-   and gets the same id; a new token gets a new secret.
+   and gets the same id (`201`, not counted as a use, also after the token
+   expired or ran out); a new token gets a new secret.
 7. **Answers.** `400` and `401` `enrolment-rejected` (with `reason`) set
    `last_error` and state `enrol_failed`, which waits for a restart; an
    active credential, if any, keeps its link (state `connected`, the
-   rejection in `last_error`). `429` and network, TLS or proxy failures
-   keep `enrolling` and retry (`Retry-After`, else backoff).
+   rejection in `last_error`). `429`, any `5xx` and network, TLS or
+   proxy failures keep `enrolling` and retry (`Retry-After`, else
+   backoff). The openapi lists only the `500` and `503` the control plane
+   itself sends; a reverse proxy in front of it may answer `502` or `504`,
+   which are retried the same way (`control_plane_error`), never
+   `protocol` or `enrol_failed`. The `reason` `secret_mismatch` versus `used` is the control
+   plane's best guess (a spent token whose earlier use enrolled an
+   instance of the same name); only the message differs.
 8. **Re-enrolment** with a token created for an existing instance keeps
    its history; the control plane replaces the old hash (revoking the old
    credential) and closes its open link with `4001`.
@@ -364,8 +383,9 @@ messages say what failed, where and what to do):
 | `token_file_missing` | No credential and no token file | write the token file (snippet), restart |
 | `token_file_permissions` | Token file readable by others, or unreadable | the `chown shrike:shrike` and `chmod 0600` named, restart |
 | `token_invalid`, `token_expired`, `token_used` | `enrolment-rejected` `reason` | create a new token, write it, restart |
-| `secret_mismatch` | A retry sent another secret: the state directory was reset during enrolment | create a new token, write it, restart |
+| `secret_mismatch` | The control plane's best guess (rule 7): a retry sent another secret because the state directory was reset during enrolment, or the token was spent by another instance with the same name | create a new token, write it, restart |
 | `rate_limited` | `429` on enrolment | none; retried after `Retry-After` |
+| `control_plane_error` | `5xx` on enrolment (the control plane's `500` or `503`, or a proxy's `502` or `504`) | none; retried (`Retry-After`, else backoff) |
 | `egress_blocked` | `connect()` refused locally with `EPERM`/`EACCES` (unit IP filter) | enable the drop-in (snippet line 1), restart |
 | `network` | Resolve, connect or read failed | check the route; retried |
 | `tls` | Certificate not yet valid or expired, untrusted, or name mismatch (the message says which) | fix the clock, `ca_file` or `url` |

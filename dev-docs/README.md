@@ -11,6 +11,8 @@ Written and maintained by the teams (see [AGENTS.md](../AGENTS.md)).
   and exceptions (team 1).
 - `daemon.md`: how `shriked` serves connectors, activates configuration
   and keeps revisions (team 1).
+- `control-plane.md`: how `shrike-cp` is built: packages, store,
+  configuration, enrolment and the choices C10 left open (team 3).
 - `packaging.md`: the Debian and Ubuntu packages (release and internal
   capture build), how they are built and tested (team 5, with team 1).
 - `benign-lab/`: summaries of the benign lab's captures (team 5; the lab

@@ -1,0 +1,441 @@
+// Command shrike-cp is the Shrike control plane (spec 15.5). See
+// controlplane/README.md and dev-docs/control-plane.md.
+//
+//	shrike-cp serve [--config PATH]
+//	shrike-cp token create [--uses N] [--expires 24h] [--instance ID] [--output json]
+//	shrike-cp token list [--output json]
+//	shrike-cp token revoke ID
+//	shrike-cp instance list [--output json]
+//	shrike-cp instance revoke ID
+//
+// Every command but serve works directly on the local database: only
+// someone with a shell on the control plane host administers it.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+	"text/tabwriter"
+	"time"
+
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/config"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/creds"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/server"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
+)
+
+// usages is each command's usage line.
+var usages = map[string]string{
+	"serve":           "shrike-cp serve [--config PATH]",
+	"token create":    "shrike-cp token create [--uses N] [--expires 24h] [--instance ID] [--output json] [--config PATH]",
+	"token list":      "shrike-cp token list [--output json] [--config PATH]",
+	"token revoke":    "shrike-cp token revoke ID [--config PATH]",
+	"instance list":   "shrike-cp instance list [--output json] [--config PATH]",
+	"instance revoke": "shrike-cp instance revoke ID [--config PATH]",
+}
+
+var order = []string{"serve", "token create", "token list", "token revoke", "instance list", "instance revoke"}
+
+// usageError is a wrong invocation: exit code 2, the problem and the
+// usage of the command (every command when cmd is unknown).
+type usageError struct{ cmd, msg string }
+
+func (e *usageError) Error() string {
+	if e.cmd == "" {
+		return e.msg
+	}
+	return e.cmd + ": " + e.msg
+}
+
+// usage returns the usage lines of e's command, or of every command whose
+// name starts with it.
+func (e *usageError) usage() string {
+	var b strings.Builder
+	b.WriteString("usage:")
+	for _, name := range order {
+		if name == e.cmd || e.cmd == "" || strings.HasPrefix(name, e.cmd+" ") {
+			b.WriteString("\n  " + usages[name])
+		}
+	}
+	if _, ok := usages[e.cmd]; !ok {
+		b.WriteString("\nevery command takes --config PATH (default " + config.DefaultPath + ")")
+	}
+	return b.String() + "\n"
+}
+
+func usageErr(cmd, format string, a ...any) error {
+	return &usageError{cmd: cmd, msg: fmt.Sprintf(format, a...)}
+}
+
+const maxTokenLifetime = 7 * 24 * time.Hour // C10, "Limits"
+
+func main() {
+	err := run(os.Args[1:], os.Stdout)
+	var ue *usageError
+	switch {
+	case errors.As(err, &ue):
+		fmt.Fprintf(os.Stderr, "shrike-cp: %s\n%s", ue.Error(), ue.usage())
+		os.Exit(2)
+	case err != nil:
+		fmt.Fprintln(os.Stderr, "shrike-cp: "+err.Error())
+		os.Exit(1)
+	}
+}
+
+// cmd is one invocation: its flags, and the config it reads.
+type cmd struct {
+	name       string
+	fs         *flag.FlagSet
+	configPath *string
+	output     *string
+	cfg        config.Config
+	// badValue is set by a flag whose value is wrong, with the message.
+	badValue error
+}
+
+func newCmd(name string, output bool) *cmd {
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	c := &cmd{name: name, fs: fs, configPath: fs.String("config", config.DefaultPath, "config file")}
+	if output {
+		c.output = new(string)
+		*c.output = "text"
+		c.value("output", "text or json", func(v string) error {
+			if v != "text" && v != "json" {
+				return fmt.Errorf("%q must be text or json", v)
+			}
+			*c.output = v
+			return nil
+		})
+	}
+	return c
+}
+
+// value defines a flag whose parse errors are usage errors naming the flag.
+func (c *cmd) value(name, help string, set func(string) error) {
+	c.fs.Func(name, help, func(v string) error {
+		if err := set(v); err != nil {
+			c.badValue = usageErr(c.name, "--%s: %v", name, err)
+			return err
+		}
+		return nil
+	})
+}
+
+func (c *cmd) json() bool { return c.output != nil && *c.output == "json" }
+
+// parse parses flags (also after positional arguments) and the config.
+func (c *cmd) parse(args []string, positional ...string) ([]string, error) {
+	var rest []string
+	for {
+		if err := c.fs.Parse(args); err != nil {
+			return nil, c.flagError(err)
+		}
+		args = c.fs.Args()
+		if len(args) == 0 {
+			break
+		}
+		rest, args = append(rest, args[0]), args[1:]
+	}
+	switch {
+	case len(rest) < len(positional):
+		return nil, usageErr(c.name, "missing %s", positional[len(rest)])
+	case len(rest) > len(positional):
+		return nil, usageErr(c.name, "unexpected argument %q", rest[len(positional)])
+	}
+	explicit := false
+	c.fs.Visit(func(f *flag.Flag) { explicit = explicit || f.Name == "config" })
+	cfg, err := config.Load(*c.configPath, explicit)
+	c.cfg = cfg
+	return rest, err
+}
+
+// flagError turns an error of the flag package into a usage error.
+func (c *cmd) flagError(err error) error {
+	if c.badValue != nil {
+		return c.badValue
+	}
+	msg := err.Error()
+	if f, ok := strings.CutPrefix(msg, "flag provided but not defined: -"); ok {
+		return usageErr(c.name, "--%s: unknown flag", strings.TrimPrefix(f, "-"))
+	}
+	if f, ok := strings.CutPrefix(msg, "flag needs an argument: -"); ok {
+		return usageErr(c.name, "--%s: needs a value", strings.TrimPrefix(f, "-"))
+	}
+	return usageErr(c.name, "%s", msg)
+}
+
+func run(args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return usageErr("", "no command")
+	}
+	verb := strings.Join(args[:min(2, len(args))], " ")
+	switch {
+	case args[0] == "serve":
+		return serve(args[1:])
+	case verb == "token create":
+		return tokenCreate(args[2:], out)
+	case verb == "token list":
+		return tokenList(args[2:], out)
+	case verb == "token revoke":
+		return revoke(args[2:], out, "token", func(s store.Store, id string) error { return s.RevokeToken(context.Background(), id, time.Now()) })
+	case verb == "instance list":
+		return instanceList(args[2:], out)
+	case verb == "instance revoke":
+		return revoke(args[2:], out, "instance", func(s store.Store, id string) error {
+			return s.RevokeInstance(context.Background(), id, time.Now())
+		})
+	case args[0] == "token" || args[0] == "instance":
+		if len(args) == 1 {
+			return usageErr(args[0], "missing subcommand")
+		}
+		return usageErr(args[0], "unknown subcommand %q", args[1])
+	}
+	return usageErr("", "unknown command %q", args[0])
+}
+
+func newLogger() *slog.Logger {
+	return slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			switch a.Key {
+			case slog.TimeKey:
+				return slog.String(a.Key, a.Value.Time().UTC().Format("2006-01-02T15:04:05.000Z"))
+			case slog.LevelKey:
+				return slog.String(a.Key, strings.ToLower(a.Value.String()))
+			}
+			return a
+		},
+	}))
+}
+
+func serve(args []string) error {
+	c := newCmd("serve", false)
+	if _, err := c.parse(args); err != nil {
+		return err
+	}
+	// Certificate first: it is the first thing a new operator meets, and
+	// external_url may come from it.
+	if _, err := c.cfg.CheckTLS(); err != nil {
+		return err
+	}
+	st, err := store.Open(c.cfg.DatabaseFile)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	log := newLogger()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	log.Info("starting", "external_url", c.cfg.ExternalURL, "database_file", c.cfg.DatabaseFile)
+	err = server.New(st, log).ServeTLS(ctx, c.cfg.Listen, c.cfg.TLS.CertFile, c.cfg.TLS.KeyFile)
+	if err != nil {
+		return fmt.Errorf("serve %s: %w", c.cfg.Listen, err)
+	}
+	log.Info("stopped")
+	return nil
+}
+
+// open parses args and opens the store.
+func open(name string, output bool, args []string, positional ...string) (*cmd, store.Store, []string, error) {
+	c := newCmd(name, output)
+	rest, err := c.parse(args, positional...)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	st, err := store.Open(c.cfg.DatabaseFile)
+	return c, st, rest, err
+}
+
+func tokenCreate(args []string, out io.Writer) error {
+	c := newCmd("token create", true)
+	uses, expires := 1, 24*time.Hour
+	c.value("uses", "instances the token may enrol", func(v string) error {
+		n, err := strconv.Atoi(v)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%q is not a number", v)
+		case n < 1:
+			return fmt.Errorf("%d must be at least 1", n)
+		}
+		uses = n
+		return nil
+	})
+	c.value("expires", "lifetime, at most 168h", func(v string) error {
+		d, err := time.ParseDuration(v)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%q is not a duration such as 30m, 24h or 168h", v)
+		case d <= 0 || d > maxTokenLifetime:
+			return fmt.Errorf("%s must be above 0 and at most 168h (7 days)", v)
+		}
+		expires = d
+		return nil
+	})
+	instance := c.fs.String("instance", "", "re-enrol this existing instance")
+	if _, err := c.parse(args); err != nil {
+		return err
+	}
+	if *instance != "" && uses != 1 {
+		return usageErr(c.name, "--uses: a token for an existing instance (--instance) is single use")
+	}
+	// A snippet is never printed for a control plane that cannot serve it.
+	if _, err := c.cfg.CheckTLS(); err != nil {
+		return fmt.Errorf("no token created: %w", err)
+	}
+	st, err := store.Open(c.cfg.DatabaseFile)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	token := creds.NewToken()
+	now := time.Now()
+	t, err := st.CreateToken(context.Background(), store.NewToken{Hash: creds.Hash(token), InstanceID: *instance,
+		UsesAllowed: uses, CreatedAt: now, ExpiresAt: now.Add(expires)})
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("--instance: no instance %s (see shrike-cp instance list)", *instance)
+	} else if err != nil {
+		return err
+	}
+	snip := snippet(token, c.cfg.ExternalURL)
+	if c.json() {
+		v := tokenJSON(t)
+		v["token"], v["snippet"] = token, snip
+		return printJSON(out, v)
+	}
+	fmt.Fprintf(out, "enrolment token %s (shown once; %d use(s), expires %s):\n\n%s\n\nrun on the instance:\n\n%s",
+		t.ID, t.UsesAllowed, stamp(t.ExpiresAt), token, snip)
+	return nil
+}
+
+// snippet is the enrolment snippet of C10 (enrolment rule 2), filled in.
+// It runs as root on the instance: the token and url go in only as
+// single-quoted printf arguments, never into a format, and both are
+// limited to characters that are safe there (creds.NewToken is base64url,
+// config.CheckOrigin allows letters, digits and ".:[]-").
+func snippet(token, url string) string {
+	return `sudo install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf \
+  /etc/systemd/system/shriked.service.d/control-plane-link.conf
+printf '%s\n' '` + token + `' | sudo install -m 0600 -o shrike -g shrike /dev/stdin /etc/shrike/enrolment-token
+sudo grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: %s\n' '` + url + `' | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
+sudo systemctl daemon-reload && sudo systemctl restart shriked
+sudo shrikectl status --wait 60s
+`
+}
+
+func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
+
+func tokenState(t store.Token, now time.Time) string {
+	switch {
+	case t.RevokedAt != nil:
+		return "revoked"
+	case t.Uses >= t.UsesAllowed:
+		return "used"
+	case !now.Before(t.ExpiresAt):
+		return "expired"
+	}
+	return "active"
+}
+
+func tokenJSON(t store.Token) map[string]any {
+	return map[string]any{"id": t.ID, "state": tokenState(t, time.Now()), "uses": t.Uses, "uses_allowed": t.UsesAllowed,
+		"instance_id": t.InstanceID, "created_at": stamp(t.CreatedAt), "expires_at": stamp(t.ExpiresAt)}
+}
+
+func tokenList(args []string, out io.Writer) error {
+	c, st, _, err := open("token list", true, args)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	tokens, err := st.Tokens(context.Background())
+	if err != nil {
+		return err
+	}
+	if c.json() {
+		list := []map[string]any{}
+		for _, t := range tokens {
+			list = append(list, tokenJSON(t))
+		}
+		return printJSON(out, list)
+	}
+	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tSTATE\tUSES\tEXPIRES\tINSTANCE")
+	for _, t := range tokens {
+		fmt.Fprintf(tw, "%s\t%s\t%d/%d\t%s\t%s\n", t.ID, tokenState(t, time.Now()), t.Uses, t.UsesAllowed,
+			stamp(t.ExpiresAt), dash(t.InstanceID))
+	}
+	return tw.Flush()
+}
+
+func instanceList(args []string, out io.Writer) error {
+	c, st, _, err := open("instance list", true, args)
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	instances, err := st.Instances(context.Background())
+	if err != nil {
+		return err
+	}
+	if c.json() {
+		list := []map[string]any{}
+		for _, in := range instances {
+			v := map[string]any{"id": in.ID, "name": in.Name, "labels": in.Labels, "version": in.Version,
+				"commit": in.Commit, "created_at": stamp(in.CreatedAt), "enrolled_at": stamp(in.EnrolledAt),
+				"revoked_at": nil, "last_source": in.LastSource}
+			if in.RevokedAt != nil {
+				v["revoked_at"] = stamp(*in.RevokedAt)
+			}
+			list = append(list, v)
+		}
+		return printJSON(out, list)
+	}
+	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tVERSION\tENROLLED\tSOURCE")
+	for _, in := range instances {
+		state := "active"
+		if in.RevokedAt != nil {
+			state = "revoked"
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, dash(in.Version), stamp(in.EnrolledAt), dash(in.LastSource))
+	}
+	return tw.Flush()
+}
+
+func revoke(args []string, out io.Writer, kind string, fn func(store.Store, string) error) error {
+	_, st, rest, err := open(kind+" revoke", false, args, "the "+kind+" ID")
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	if err := fn(st, rest[0]); errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("no %s %s (see shrike-cp %s list)", kind, rest[0], kind)
+	} else if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "revoked %s %s\n", kind, rest[0])
+	return nil
+}
+
+func dash(s string) string {
+	if s == "" {
+		return "-"
+	}
+	return s
+}
+
+func printJSON(out io.Writer, v any) error {
+	enc := json.NewEncoder(out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
