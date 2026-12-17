@@ -65,6 +65,12 @@ fn setup(name: &str, conf: &Conf) -> Setup {
 }
 
 /// Waits until requests reach the peer (the connections are ready).
+///
+/// It sends `/probe` requests until one reaches the peer. How many that
+/// takes is not fixed: the peer counts a HELLO before nginx has read its
+/// HELLO_ACK, so a probe can still get the fail mode (and reach the
+/// upstream uninspected). Tests that count upstream requests therefore
+/// count from [`upstream_mark`], taken after setup, not from zero.
 fn wait_ready(s: &Setup, workers: usize) {
     assert!(
         s.peer
@@ -84,6 +90,25 @@ fn wait_ready(s: &Setup, workers: usize) {
         assert!(Instant::now() < deadline, "requests never reached the peer");
         thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The number of requests the upstream has seen so far, as a starting point
+/// for [`upstream_targets_since`].
+fn upstream_mark(s: &Setup) -> usize {
+    s.up.seen().len()
+}
+
+/// The targets of the upstream requests after `mark`, sorted (the upstream
+/// records them in order of completion).
+fn upstream_targets_since(s: &Setup, mark: usize) -> Vec<String> {
+    let mut t: Vec<String> =
+        s.up.seen()
+            .into_iter()
+            .skip(mark)
+            .map(|r| r.target)
+            .collect();
+    t.sort();
+    t
 }
 
 fn get(s: &Setup, target: &str, headers: &[(&str, &str)]) -> Response {
@@ -219,6 +244,7 @@ fn http2_requests_are_inspected_like_http1() {
 #[test]
 fn block_answers_the_verdict_status_with_the_transaction_id() {
     let s = setup("block", &Conf::default());
+    let mark = upstream_mark(&s);
     let r = get(
         &s,
         "/attack",
@@ -235,7 +261,11 @@ fn block_answers_the_verdict_status_with_the_transaction_id() {
         "block page shows the transaction id {id}: {}",
         r.text()
     );
-    assert_eq!(s.up.hits(), 1, "only the probe reached the upstream");
+    assert_eq!(
+        upstream_targets_since(&s, mark),
+        Vec::<String>::new(),
+        "a blocked request does not reach the upstream"
+    );
     let line = s.nginx.access_line("/attack");
     assert_eq!(line, format!("451 block {id} 97 ml.sqli /attack"));
 
@@ -256,6 +286,7 @@ fn block_answers_the_verdict_status_with_the_transaction_id() {
 #[test]
 fn invalid_status_and_unknown_actions_block_with_fallbacks() {
     let s = setup("fallbacks", &Conf::default());
+    let mark = upstream_mark(&s);
     // C2 rule 17: a BLOCK status outside 400-599, or 444, becomes 403.
     assert_eq!(
         get(&s, "/s200", &[("x-shrike-test", "block,status=200")]).status,
@@ -274,7 +305,11 @@ fn invalid_status_and_unknown_actions_block_with_fallbacks() {
         get(&s, "/unknown", &[("x-shrike-test", "action=9")]).status,
         403
     );
-    assert_eq!(s.up.hits(), 1);
+    assert_eq!(
+        upstream_targets_since(&s, mark),
+        Vec::<String>::new(),
+        "blocked requests do not reach the upstream"
+    );
     s.nginx.finish();
 }
 
@@ -303,6 +338,7 @@ fn error_page_replaces_the_block_page_and_is_not_inspected_again() {
 #[test]
 fn need_body_sends_the_body_and_the_upstream_gets_it_unchanged() {
     let s = setup("body", &Conf::default());
+    let mark = upstream_mark(&s);
     let body = body_of(5000);
     let r = post(
         &s,
@@ -346,7 +382,11 @@ fn need_body_sends_the_body_and_the_upstream_gets_it_unchanged() {
         b"id=1' OR '1'='1",
     );
     assert_eq!(r.status, 403);
-    assert_eq!(s.up.hits(), 3, "probe, /upload and /big");
+    assert_eq!(
+        upstream_targets_since(&s, mark),
+        ["/big", "/upload"],
+        "only the allowed requests reached the upstream"
+    );
     s.nginx.finish();
 }
 
@@ -966,6 +1006,7 @@ fn grpc_requests_are_inspected_on_headers_only() {
     // Spec 8.5: on NEED_BODY a gRPC call gets an empty REQ_BODY flagged last
     // and truncated, without the module reading its body.
     let s = setup("grpc", &Conf::default());
+    let mark = upstream_mark(&s);
     let body = body_of(5000);
     let ct = ("Content-Type", "application/grpc+proto");
     let r = post(
@@ -998,7 +1039,11 @@ fn grpc_requests_are_inspected_on_headers_only() {
     );
     assert_eq!(r.status, 403);
     assert!(s.peer.request("g2").expect("seen").body.is_empty());
-    assert_eq!(s.up.hits(), 2, "probe and the allowed call");
+    assert_eq!(
+        upstream_targets_since(&s, mark),
+        ["/pkg.Svc/Call"],
+        "only the allowed call reached the upstream"
+    );
     s.nginx.finish();
 }
 
