@@ -10,15 +10,21 @@ evaluation bases are reported side by side (`evaluate`):
     run (`nuclei_label`);
   - a recorded request of any class that carries no payload is set aside, `payload_free` or `uninspected`, as
     `xss_set_aside` does for xss (`set_aside`);
-  - a payload-free request of a scanner (RECON_TOOLS: nikto's file probes, ZAP's crawl) is class `recon`: detection
-    on it is reported, it is never in a gate (`evaluation_label`).
+  - a payload-free request of a scanner (RECON_TOOLS: nikto's and ZAP's probes for files and pages, with no payload
+    in them) is class `recon`: detection on it is reported, it is never in a gate (`evaluation_label`);
+  - a request of a tool that sends a payload in every request (PAYLOAD_TOOLS) is never set aside.
 
 `recon` is the one rule that reaches training: split leaves a recon request out of train and validation, as it
 leaves out an attack request with no flagged field (issue #110), so a scanner's request for a random file name is
 never trained on as an attack.
 
 Every rule errs wide: a false match keeps a request in the attack set as recorded, which is safe; a miss would hide a
-real attack. The rules read field values only, never a score.
+real attack. The rules read field values only, never a score. They were written after the misses were seen; decision
+0016 records them and the residual measured on samples of what they set aside.
+
+Train and test differ: a payload-free request of a training tool (a crawl step of nuclei's DAST run or XSStrike)
+is still trained on as an attack when the prefilter flags a field of it, while the same shape is set aside in test.
+Training leaves out only unflagged attack requests (issue #110) and recon. This does not flatter the test numbers.
 """
 
 import base64
@@ -119,39 +125,129 @@ XSS_SET_ASIDE = ("payload_free", "uninspected")
 
 # --------------------------------------------------------- any class (issue #157)
 
-# What a payload of another class can need that the XSS rule does not catch, in a parameter, path or body value:
-# a file an attack reads, an SQL or shell keyword before a space, a template or NoSQL operator; and outside the
-# path, a host name an SSRF or redirect probe sends. Wide on purpose, like the XSS rule.
+# What a payload of another class can need that the XSS rule does not catch, in any value (a header's too): a file
+# an attack reads, an SQL or shell keyword before a space, an SQL condition or comment terminator, a shell command or a
+# PHP, Java or framework callable as the whole value, an expression or arithmetic probe, an account an exploit creates.
+# Wide on purpose, like the XSS rule: a false match keeps a request in the attack set, which is safe.
 PAYLOAD_VALUE = re.compile(
-    rb"/etc/|/proc/|/var/|/windows/|win\.ini|system\.ini|boot\.ini|web-inf|\bc:[\\/]"
+    # a file an attack reads or writes, a traversal
+    rb"/etc/|/proc/|/var/|/opt/|/windows/|win\.ini|system\.ini|boot\.ini|web-inf|meta-inf|\bc:[\\/]|\.\.[\\/]"
+    rb"|(?:^|[/\\])\.\.$|/bin/(?:sh|bash|passwd|busybox)\b|\\(?:users|windows|winnt|inetpub)\b"
+    rb"|(?:^|/)etc/(?:passwd|shadow|hosts)\b|^passwd$|wp-config\.php|web\.config\b"
+    # SQL: a keyword before a space, a condition, a numeric context closed, a comment terminator
     rb"|\b(?:and|or|xor|union|select|insert|update|delete|drop|sleep|waitfor|benchmark|pg_sleep|having|rlike)\b[\s+(]"
-    rb"|\b(?:order|group)[\s+]+by\b"
-    rb"|\b(?:cat|whoami|uname|wget|curl|nslookup|ping|bash|powershell|nc|ncat|ifconfig|ipconfig|id|echo|rev)[\s+]"
-    rb"|\*\{|<%|\[\$[a-z]+\]|^\$[a-z]+$|\*\)|\)\(", re.I)
+    rb"|\b(?:order|group)[\s+]+by\b|\bcase[\s+]+when\b|^-?\d+\)|\bfrom[\s+]+\w+[\s+]*--|[\s+]--[\s+]*-?$"
+    # a shell command before a space, or as the whole value
+    rb"|\b(?:cat|whoami|uname|wget|curl|nslookup|ping|bash|powershell|nc|ncat|ifconfig|ipconfig|id|echo|rev|nl|nohup)"
+    rb"[\s+]"
+    rb"|^(?:whoami|uname|ifconfig|ipconfig|hostname|printenv)$"
+    # a PHP callable as a whole value, alone or in a nested query (`_path=a=1&_controller=phpinfo`)
+    rb"|(?:^|[=&?])(?:phpinfo|phpcredits|system|exec|passthru|shell_exec|popen|proc_open|pcntl_exec|assert|eval"
+    rb"|var_dump|print_r|printf|md5|array_filter|array_map|call_user_func(?:_array)?|create_function"
+    rb"|file_put_contents|file_get_contents|base64_decode|unserialize)(?:$|&)"
+    # a Java or framework gadget, an account an exploit creates
+    rb"|java\.lang\.|ProcessBuilder|RuntimeUtil|invokefunction|__construct\b|\\think\\|Ignition\\Solutions"
+    rb"|wp_insert_user|createadministrator|^(?:administrator|_admin)$"
+    # an expression or arithmetic probe (`%{128*128}`, `$\A{3*3333}`, `[@225*40323%]`, `8601*6460`)
+    rb"|[%$#]\\?[a-z]?\{|\*\{|<%|\[@?[a-z]?\d+\*\d+%?\]|\d+\s*\*\s*\d{2,}|\d{2,}\s*\*\s*\d+"
+    # NoSQL and LDAP operators, a shellshock function
+    rb"|\[\$[a-z]+\]|^\$[a-z]+$|\*\)|\)\(|\(\)\s*\{"
+    # an HTTP.sys range overflow (MS15-034), a Jolokia-escaped URL (`http:!/!/host`)
+    rb"|bytes=\d*-\d{15,}|[a-z]{3,5}:!/!/", re.I)
+# A parameter name that is the attack: a dynamic-loader or interpreter variable (LD_DEBUG, LD_PRELOAD, PHPRC), an
+# argument (`--configPath`).
+PAYLOAD_NAME = re.compile(rb"^(?:LD_[A-Z_]+|PHPRC|BASH_ENV|PERL5OPT|PYTHONPATH|NODE_OPTIONS|GCONV_PATH)$|^--?[a-z]",
+                          re.I)
+# A command as the whole value of a parameter whose name says it runs one, or whose name is a number or a random
+# token (a web shell's): `cmd=id`, `0=id`, Ray's `entrypoint=id`. `_fields=id` stays payload-free.
+COMMAND_NAME = re.compile(rb"^(?:cmd|command|cmdline|exec|execute|shell|run|script|entrypoint|c|\d+|[a-z0-9]{20,})$",
+                          re.I)
+COMMAND_WORD = re.compile(rb"^(?:id|ls|pwd|whoami|uname)$", re.I)
+# A server-side script as the name of a file an exploit uploads, creates or renames (`filename=x.php`,
+# elFinder's `name=x.php:aaa`, a multipart file name); in a parameter that names a file, so Mutillidae's
+# `page=home.php` is not one.
+FILE_NAME = re.compile(rb"^(?:file_?name|name|new_?name|n|target_?name|dest(?:ination)?)$", re.I)
+SCRIPT_FILE = re.compile(rb"\.(?:php[0-9]?|phtml|phar|jspx?|aspx?|ashx|asmx|cfml?|cgi|sh)(?::\w*)?$", re.I)
 # Outside the path (where a crawler meets `/www.example.com/...` links): a host name an SSRF or redirect probe sends,
-# alone or with a port, a path or a query.
-PAYLOAD_HOST = re.compile(rb"^(?:www\.|localhost\b|127\.|0\.0\.0\.0|169\.254\.|\[::)"
+# alone or with a port, a path or a query; a loopback address.
+PAYLOAD_HOST = re.compile(rb"^(?:www\.|localhost\b|127\.|0\.0\.0\.0|169\.254\.|\[::|::1?$)"
                           rb"|^[a-z0-9-]+(?:\.[a-z0-9-]+)*"
-                          rb"\.(?:com|net|org|io|me|sh|fun|pro|site|online|xyz|dev|app|info|biz|co|cc)"
+                          rb"\.(?:com|net|org|io|me|sh|fun|pro|site|online|xyz|dev|app|info|biz|co|cc|nl)"
                           rb"(?::\d+)?(?:[/?].*)?$", re.I)
 # In the path: an open-redirect probe (a scheme or a second slash or backslash before the host), and anywhere the
 # out-of-band interaction hosts nuclei sends.
 PAYLOAD_PATH = re.compile(rb"^/{2,}|^/+\\|^/+https?:|\\@|[a-z]://", re.I)
 OAST_HOST = re.compile(rb"\b(?:oast\.(?:me|fun|pro|live|site|online)|interact\.sh)\b", re.I)
+# A URL or a protocol-relative host in a header that is not meant to hold one (X-Forwarded-Host, X-Forwarded-Prefix).
+HEADER_URL = re.compile(rb"^\s*(?:[a-z][a-z0-9+.-]*:|//)", re.I)
 # The sort links of a directory listing (Apache mod_autoindex, `?C=N;O=D`): a crawler follows them.
 AUTOINDEX_SORT = re.compile(rb"^[NMSD](?:;O=[AD])?$|^[AD]$")
+# Headers every client sends with ordinary values. Every other header is checked with the whole rule; these with the
+# XSS rule, PAYLOAD_VALUE, OAST_HOST and the base64 rule (they may hold a URL, so not the host and URL rules).
+STANDARD_HEADERS = frozenset({b"host", b"user-agent", b"accept", b"accept-language", b"accept-encoding",
+                              b"connection", b"content-type", b"content-length", b"cache-control", b"pragma",
+                              b"referer", b"origin", b"cookie", b"dnt", b"upgrade-insecure-requests", b"te",
+                              b"authorization", b"x-requested-with", b"if-modified-since", b"if-none-match", b"range"})
+# Tools that send a payload in every request they make: none of their requests is set aside.
+PAYLOAD_TOOLS = frozenset({"sqlmap", "ghauri", "commix"})
+
+# Encodings a payload hides in: elFinder's volume prefix before a base64 path (`l1_Li4vLi4v...`), HTTP Basic
+# credentials, a file name made of base64 (`<base64>.css`), and a percent encoding written with a tilde
+# (`~27~20union~20select`).
+VOLUME_PREFIX = re.compile(rb"^[a-z]\d+_")
+BASIC = re.compile(rb"^basic\s+", re.I)
+EXTENSION = re.compile(rb"\.[a-z]{2,4}$", re.I)
+TILDE_HEX = re.compile(rb"~([0-9a-f]{2})", re.I)
 
 
-def payload(field):
-    """True when the field's value carries something a payload of any class needs (issue #157)."""
+def _decoded_payload(d):
+    return bool(PAYLOAD_VALUE.search(d) or XSS_META.search(d) or XSS_URL.search(d) or OAST_HOST.search(d))
+
+
+def _encoded_payload(v):
+    """True when the value, one of its path segments, or the value without a volume prefix, a `Basic ` or a file
+    extension decodes from base64 (raw-inflated where that works) to text that holds a payload; or when its
+    tilde-hex decoding does. Trailing base64 padding is not trusted (`YGlkID4gdWtwaGUudHh0YA===`)."""
+    for part in {v, VOLUME_PREFIX.sub(b"", v), BASIC.sub(b"", v), EXTENSION.sub(b"", v), *v.split(b"/")}:
+        d, _opaque = _base64_text(part.rstrip(b"="))
+        if d and _decoded_payload(d):
+            return True
+    if len(TILDE_HEX.findall(v)) >= 3:
+        return _decoded_payload(TILDE_HEX.sub(lambda m: bytes([int(m.group(1), 16)]), v))
+    return False
+
+
+def payload(field, name=None):
+    """True when the field's value carries something a payload of any class needs (issue #157). `name` is the
+    preceding name field's value, for a value whose parameter name says what it holds."""
     v = records.get_bytes(field, "decoded")
-    if field["kind"] in ("query", "query_name") and AUTOINDEX_SORT.match(v):
+    kind = field["kind"]
+    if kind in ("query", "query_name") and AUTOINDEX_SORT.match(v):
         return False
-    if xss_payload(field) or field["kind"] == "header":
-        return xss_payload(field)
-    if PAYLOAD_VALUE.search(v) or OAST_HOST.search(v):
+    if xss_payload(field) or PAYLOAD_VALUE.search(v) or OAST_HOST.search(v) or _encoded_payload(v):
         return True
-    return bool(PAYLOAD_PATH.search(v) if field["kind"] == "path" else PAYLOAD_HOST.search(v))
+    if kind == "header":
+        if records.get_bytes(field, "name").lower() in STANDARD_HEADERS:
+            return False
+        return bool(PAYLOAD_HOST.search(v) or HEADER_URL.search(v))
+    if kind.endswith("_name") and PAYLOAD_NAME.search(v):
+        return True
+    if kind == "multipart_filename" and SCRIPT_FILE.search(v):
+        return True  # a server-side script uploaded: its name is in the request, whatever the file holds
+    if name is not None and ((COMMAND_WORD.match(v) and COMMAND_NAME.match(name))
+                             or (SCRIPT_FILE.search(v) and FILE_NAME.match(name))):
+        return True
+    return bool(PAYLOAD_PATH.search(v) if kind == "path" else PAYLOAD_HOST.search(v))
+
+
+def carries_payload(rec):
+    """True when any field of rec carries a payload (`payload`)."""
+    name = None
+    for f in rec["fields"]:
+        if payload(f, name):
+            return True
+        name = records.get_bytes(f, "decoded") if f["kind"].endswith("_name") else None
+    return False
 
 
 def set_aside(rec):
@@ -160,7 +256,7 @@ def set_aside(rec):
     (`xss_set_aside`), so the xss basis does not move."""
     if rec["label"] == "xss":
         return xss_set_aside(rec)
-    if rec["label"] == "benign" or rec.get("payload_fields") is not None or any(payload(f) for f in rec["fields"]):
+    if rec["label"] == "benign" or rec.get("payload_fields") is not None or carries_payload(rec):
         return None
     return "uninspected" if _uninspected(rec) else "payload_free"
 
@@ -169,8 +265,8 @@ SET_ASIDE = ("payload_free", "uninspected")
 
 # ------------------------------------------------------------- recon (scanners)
 
-# Tools whose payload-free requests are reconnaissance, not attacks: nikto asks for file names (most of them random),
-# ZAP's active scan crawls the target before it attacks it (static assets, pages, sort links).
+# Tools whose payload-free requests are reconnaissance, not attacks: nikto asks for file names (random ones, backups,
+# keys), ZAP's active scan crawls the target and probes it with local file names and empty values before it attacks.
 RECON_TOOLS = frozenset({"nikto", "zap"})
 RECON = "recon"
 
@@ -206,10 +302,10 @@ CLASS_PAYLOAD = {
                        rb"|\b(?:and|or)[\s+]+\d", re.I),
     "xss": re.compile(rb"[<>]|javascript:|\bon[a-z]{3,}\s*=|\b(?:alert|prompt|confirm)\s*[(`]", re.I),
     "cmdi": re.compile(rb"[;|`&]\s*[a-z/]|\$\(|\$\{IFS|\b(?:cat|whoami|uname|wget|curl|nslookup|ping|bash|sh|"
-                       rb"powershell|cmd|echo|id)\b", re.I),
+                       rb"powershell|cmd|echo)\b|\b(?:id|nohup)[\s+;|&]", re.I),
     "traversal": re.compile(rb"\.\./|\.\.\\|\.\.%2f|%2e%2e|/etc/|/proc/|win\.ini|system\.ini|boot\.ini|web-inf"
                             rb"|\bc:[\\/]", re.I),
-    "ssti": re.compile(rb"\{\{|\$\{|#\{|\*\{|<%", re.I),
+    "ssti": re.compile(rb"\{\{|\$\{|#\{|%\{|\*\{|<%|\d{2,}\s*\*\s*\d{2,}", re.I),
     "xxe": re.compile(rb"<!entity|<!doctype|\bsystem\s+[\"']", re.I),
     "other_attack": re.compile(rb"[a-z][a-z0-9+.-]*://|^//|\b(?:localhost|127\.0\.0\.1|169\.254\.169\.254)\b"
                                rb"|oast\.|interact\.sh|\[\$[a-z]+\]|[{,]\s*\"\$[a-z]+\"\s*:|\*\)|\)\(", re.I),
@@ -254,7 +350,9 @@ def nuclei_candidates(rec, path=TEMPLATE_PATHS):
     """The classes of the templates the tag run of rec's label selects whose path matches rec's path."""
     req = next((records.get_bytes(f, "decoded") for f in rec["fields"] if f["kind"] == "path"), b"/")
     req = req.decode("utf-8", "replace")
+    # A template path joined to a base URL that ends in a slash starts with `//`: matched with one slash as well.
     forms = {req, urllib.parse.unquote(req)}
+    forms |= {re.sub(r"^/+", "/", r) for r in forms}
     first = req.lstrip("/").split("/", 1)[0]
     index = _templates(path)
     found = set()
@@ -294,6 +392,8 @@ def evaluation_label(rec, tool, path=TEMPLATE_PATHS):
     if rec["label"] == "benign" or rec.get("payload_fields") is not None:
         return rec["label"], None
     label = nuclei_label(rec, path) if tool == "nuclei-tags" else rec["label"]
+    if tool in PAYLOAD_TOOLS:
+        return label, None
     if recon(rec, tool):
         return RECON, RECON
     return label, set_aside(dict(rec, label=label))

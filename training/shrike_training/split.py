@@ -60,7 +60,7 @@
   is still written, in the same split or the other one. Its key still
   blocks test.
 - **Recon** (issue #157): a request of a scanner (nikto, ZAP) that
-  carries no payload (`labels.recon`: nikto's file probes, ZAP's crawl)
+  carries no payload (`labels.recon`: payload-free scanner probes)
   is class `recon`, not an attack. It is left out of train and validation
   like an unflagged request, claims no key there, and is counted per
   source and tool (`recon_requests`); test keeps it, and `evaluate`

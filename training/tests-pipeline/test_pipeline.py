@@ -1102,13 +1102,17 @@ class LabelRules(unittest.TestCase):
 
     @staticmethod
     def rec(*fields, label="cmdi", payload_fields=None):
+        """A record of (kind, value) fields, or (kind, value, name) for a header."""
         return {"label": label, "payload_fields": payload_fields,
-                "fields": [records.put_bytes({"kind": k, "name": ""}, "decoded", v) for k, v in fields]}
+                "fields": [records.put_bytes({"kind": f[0], "name": f[2] if len(f) > 2 else ""}, "decoded", f[1])
+                           for f in fields]}
 
     def test_set_aside_every_class(self):
         step = [("path", b"/wp-content/plugins/x/readme.txt"), ("query", b"76201"), ("form", b"wplf_submit"),
-                ("header", b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
-                ("header", b"http://mutillidae.lab.test/index.php?page=home.php")]
+                ("header", b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept"),
+                ("header", b"http://mutillidae.lab.test/index.php?page=home.php", "Referer"),
+                ("query_name", b"_fields"), ("query", b"id"), ("query_name", b"page"), ("query", b"home.php"),
+                ("header", b"Basic YWRtaW46YWRtaW4=", "Authorization"), ("header", b"8.8.8.0", "X-Forwarded-For")]
         for cls in ("sqli", "cmdi", "traversal", "ssti", "xxe", "other_attack"):
             self.assertEqual(labels.set_aside(self.rec(*step, label=cls)), "payload_free", cls)
         payloads = {
@@ -1127,14 +1131,64 @@ class LabelRules(unittest.TestCase):
         for p in (b"//oast.me", b"/https:oast.me", b"/\\oast.me", b"///\\@oast.me", b"/index.php/interact.sh"):
             self.assertIsNone(labels.set_aside(self.rec(("path", p), label="other_attack")), p)
         self.assertEqual(labels.set_aside(self.rec(("path", b"/u9M4HxhN.com"), label="other_attack")), "payload_free")
-        # An upload with no payload in an inspected field: uninspected.
-        self.assertEqual(labels.set_aside(self.rec(("path", b"/upload.php"), ("multipart_filename", b"x.php"))),
+        # An upload with no payload in an inspected field: uninspected. A server-side script's name is a payload.
+        self.assertEqual(labels.set_aside(self.rec(("path", b"/upload.php"), ("multipart_filename", b"x.png"))),
                          "uninspected")
+        self.assertIsNone(labels.set_aside(self.rec(("path", b"/upload.php"), ("multipart_filename", b"x.php"))))
         # xss keeps issue #153's rule; benign and placed payloads are never set aside.
         crawl = self.rec(("path", b"/https://www.paypal.com/cgi-bin/webscr"), label="xss")
         self.assertEqual(labels.set_aside(crawl), labels.xss_set_aside(crawl))
         self.assertIsNone(labels.set_aside(self.rec(*step, label="benign")))
         self.assertIsNone(labels.set_aside(self.rec(*step, payload_fields=[0])))
+
+    def test_set_aside_review_families(self):
+        # The payloads the review of issue #157 found set aside: each one now keeps its request in the attack set.
+        P = lambda *fields: labels.set_aside(self.rec(("path", b"/index.php"), *fields))  # noqa: E731
+        cases = [
+            # sqlmap's boolean template, a numeric context closed, comment terminators, SQL in a custom header
+            [("query", b"(CASE WHEN 6749=6749 THEN 6749 ELSE NULL END)")], [("query", b"-165)")],
+            [("query", b"* from wp_users-- -")], [("query", b"wp_users --")],
+            [("header", b"tenant1; SELECT pg_sleep(8)--", "Site")],
+            # an environment variable as the parameter name; PHP callables, alone and nested
+            [("query_name", b"LD_DEBUG"), ("query", b"help")], [("query", b"phpinfo")], [("form", b"var_dump")],
+            [("query", b"what=-1&_controller=phpinfo")],
+            # admin creation
+            [("query", b"createadministrator")], [("query", b"wp_insert_user")], [("query", b"administrator")],
+            [("json", b"_admin")],
+            # expression and arithmetic probes
+            [("query", b"J4RipS%{128*128}")], [("query", b"[@225*40323%]")], [("query", b"8601*6460")],
+            [("json", b"$\\A{3*3333}")],
+            # a command at the end of a value, or as the value of a command parameter
+            [("query", b"nohup id")], [("form_name", b"cmd"), ("form", b"id")], [("json_name", b"entrypoint"),
+                                                                                 ("json", b"id")],
+            # encoded: base64 with bad padding, Basic credentials, a base64 path segment, elFinder, tilde-hex
+            [("query", b"YGlkID4gdWtwaGUudHh0YA===")], [("header", b"Basic JztsczsnOmRvZXNub3RtYXR0ZXI=",
+                                                         "Authorization")],
+            [("path", b"/volume/stream/Rmx1aWc=/P2ZpbGU9Li4vLi4vLi4vZXRjL3Bhc3N3ZA==")],
+            [("query", b"l1_Li8vLi4vLy4uLy8uLi9ldGMvcGFzc3dk")],
+            [("query", b"~31~27~20union~20all~20select~20~27x~27~2d~2d")],
+            # traversal in a header, a bare `..`, an upload's script name
+            [("header", b"///etc/passwd#.xml", "X-Forwarded-Host")], [("query", b"..")], [("query_name", b"/..")],
+            [("form_name", b"filename"), ("form", b"x.php")],
+            # SSRF and redirect in headers; a Jolokia-escaped URL; an HTTP.sys range overflow
+            [("header", b"interact.sh", "X-Forwarded-Host")], [("header", b"https://foo.nl", "X-Forwarded-Prefix")],
+            [("path", b"/jolokia/exec/x/reloadByURL/http:!/!/random:915!/")],
+            [("header", b"bytes=0-18446744073709551615", "Range")],
+        ]
+        for fields in cases:
+            self.assertIsNone(P(*fields), fields)
+        # Still payload-free: an ordinary id field, a page name, a lab Referer, Basic admin:admin, a random token.
+        for fields in ([("query_name", b"_fields"), ("query", b"id")], [("query_name", b"page"), ("query", b"home.php")],
+                       [("header", b"http://mutillidae.lab.test/", "Referer")],
+                       [("header", b"Basic YWRtaW46YWRtaW4=", "Authorization")], [("query", b"3NKSb3POXtKVLLd9x5bBvDJvvJI")]):
+            self.assertEqual(P(*fields), "payload_free", fields)
+
+    def test_payload_tools_never_set_aside(self):
+        step = self.rec(("path", b"/index.php"), ("query", b"user-info.php"), label="sqli")
+        self.assertEqual(labels.set_aside(step), "payload_free")
+        self.assertEqual(labels.evaluation_label(step, "nuclei"), ("sqli", "payload_free"))
+        for tool in ("sqlmap", "ghauri", "commix"):
+            self.assertEqual(labels.evaluation_label(step, tool), ("sqli", None), tool)
 
     def test_recon(self):
         crawl = (self.rec(("path", b"/u9M4HxhN.bak"), label="other_attack"),

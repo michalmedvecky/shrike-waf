@@ -203,9 +203,10 @@ per-class held-out tool:
 ZAP's active scan runs in one window and is labelled `other_attack` as a
 whole, so it measures attack-versus-benign detection by an unseen tool,
 not per-class detection: its SQL injection, command injection, traversal,
-SSTI and XXE requests are all scored as `other_attack`. Its crawl (static
-assets, pages, directory sort links) and nikto's requests for file names
-carry no payload: they are class `recon` (issue #157, `labels.recon`),
+SSTI and XXE requests are all scored as `other_attack`. Its payload-free
+probes (static assets, pages, directory sort links, local file names) and
+nikto's requests for file names (random ones, backups, keys) carry no
+payload: they are class `recon` (issue #157, `labels.recon`),
 left out of train and validation, reported in evaluate and never gated.
 Per-class ZAP runs
 (one scan policy per class, one window each) would give `cmdi`,

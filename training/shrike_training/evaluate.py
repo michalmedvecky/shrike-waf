@@ -46,13 +46,15 @@ What is measured, all at `medium` sensitivity:
     encoding, a call, separator, traversal or URL, also inside a value
     that decodes as base64 to text; XSStrike sends 323 of its 726 test
     requests without one at 0.6.0. The other classes add a file an
-    attack reads, an SQL or shell keyword, a template or NoSQL operator,
-    an open-redirect path or an outside host (`labels.payload`). The rules
-    err wide: a false match keeps a request in the attack set, which is
-    safe;
-  - a payload-free request of a scanner (nikto's file probes, ZAP's
-    crawl) is class `recon`: its detection is reported
-    (`attack.recon`), it is never in a gate.
+    attack reads, SQL, shell, callable, expression and template syntax,
+    an open-redirect path or an outside host, also base64- or tilde-hex
+    encoded, in every field (`labels.payload`); sqlmap, ghauri and commix
+    are never set aside. The rules err wide: a false match keeps a
+    request in the attack set, which is safe. Decision 0016 has the
+    measured residual;
+  - a payload-free request of a scanner (nikto's and ZAP's probes for
+    files and pages, with no payload in them) is class `recon`: its
+    detection is reported (`attack.recon`), it is never in a gate.
   The attack set and the gates use this per-template basis; the current
   basis (recorded labels, only xss set aside) is reported beside it
   from the same scores (`attack.both_bases`), so the change of basis

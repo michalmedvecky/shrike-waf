@@ -682,12 +682,20 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   text; xss keeps the rule of issue #153, `labels.xss_payload`:
   metacharacters, entities, escapes, leftover encoding, script schemes,
   calls, separators, traversals and URLs in parameter values, base64 of
-  any of these; the other classes add files an attack reads, SQL and shell
-  keywords, template and NoSQL operators, open-redirect paths and outside
-  hosts, `labels.payload`); and a payload-free request of a scanner (nikto's
-  file probes, ZAP's crawl) is class `recon`, whose detection is reported
-  (`recon`) and never gated. split leaves recon requests out of train and
-  validation too. The gates use this basis; the current one (recorded
+  any of these; the other classes add files an attack reads or writes,
+  SQL keywords, conditions and comment terminators, shell commands, PHP
+  and Java callables, expression and arithmetic probes, accounts an
+  exploit creates, template and NoSQL operators, environment-variable
+  and argument parameter names, server-side script file names,
+  open-redirect paths and outside hosts, also inside base64 or a
+  tilde-hex encoding, in every field, a non-standard header's too,
+  `labels.payload`). A request of sqlmap, ghauri or commix, which send a
+  payload in every request, is never set aside. A payload-free request of
+  a scanner (nikto's and ZAP's probes for files and pages, with no
+  payload in them) is class `recon`, whose detection is reported (`recon`)
+  and never gated. split leaves recon requests out of train and
+  validation too. Decision 0016 records the basis and the measured
+  residual. The gates use this basis; the current one (recorded
   labels, only xss set aside) is reported beside it from the same scores
   (`both_bases`). The rules err wide and read the request, never a
   score. The false positive rate is also
