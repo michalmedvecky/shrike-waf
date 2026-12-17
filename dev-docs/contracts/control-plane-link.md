@@ -161,7 +161,7 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
     The control plane supersedes only after the new link's valid `hello`;
     from then on the new link is the active one. It counts a supersede
     toward the limit only when the replaced link answers the `4002` close
-    handshake within the close wait ("Limits"), so a half-open link left by
+    handshake (a close frame, any code) within the close wait ("Limits"), so a half-open link left by
     a network flap is never taken for a clone; the daemon therefore answers
     a close frame rather than dropping the socket. Past the supersede limit the
     control plane marks the instance `conflict` (sticky: it closes every
@@ -469,7 +469,7 @@ Stated here only; `openapi.yaml` repeats those that bound a shape.
 | Unanswered inbound `event_label`; running `api_request` | 16; 4 |
 | Link memory, whole process (queues, batches, inline bodies, bundle) | 64 MiB; larger bodies are streamed |
 | Backoff: first after start; first after a CP close or `503`; cap | 0 to 1 s; 0 to 30 s; 60 s |
-| Supersedes before `conflict`; close wait for the replaced link's `4002` handshake | more than 3 in 10 min; 10 s |
+| Supersedes before `conflict`; close wait for the replaced link's `4002` handshake | more than 3 in 10 min; 5 s |
 | Token file; logged peer text (`error.message`, detail, `last_error`); close reason; `caller` | 512 B; 512 B; 123 B; 256 B |
 | Failed enrolments per source address | bucket of 10, refilled at 1 per 6 s |
 | Bundle | 4 MiB |
