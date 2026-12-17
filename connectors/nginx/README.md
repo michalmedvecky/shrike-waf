@@ -48,15 +48,21 @@ NGINX_BUILD_DIR=/path/to/nginx-1.24.0/objs cargo build --release --locked
 
 ## Use
 
-```nginx
-load_module /path/to/libngx_http_shrike_module.so;
+The package loads the module (a `load_module` snippet in
+`/etc/nginx/modules-enabled/`, spec 13.1), so the configuration is one
+line in the `http` block:
 
+```nginx
 http {
     shrike on;
     # optional: shrike_socket, shrike_site, shrike_fail_mode,
     # shrike_timeout, shrike_connections
 }
 ```
+
+A module built by hand is loaded with
+`load_module /path/to/libngx_http_shrike_module.so;` at the top of
+`nginx.conf`.
 
 The `$shrike_action`, `$shrike_id`, `$shrike_score` and `$shrike_reason`
 variables can go into a `log_format`.

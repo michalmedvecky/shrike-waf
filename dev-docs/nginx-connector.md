@@ -5,6 +5,17 @@ The module is specified in spec section 8; the code is in
 [connectors/nginx](../connectors/nginx/README.md), the language choice in
 [decision 0008](decisions/0008-nginx-connector-on-rust-bindings.md).
 
+## Configuration
+
+The operator's configuration is one line, `shrike on;` in the `http`
+block (spec 8.2, 13.1). The module package installs
+`/usr/share/nginx/modules-available/mod-http-shrike.conf` (one
+`load_module` line) and links it from `/etc/nginx/modules-enabled/`, which
+the stock Debian and Ubuntu `nginx.conf` includes. Loading the module
+changes nothing until `shrike on;` is set. Linking the snippet from the
+package is team 5's part (issue #64); until it lands, the internal package
+prints the `ln -s` command, and `docs/install-internal-deb.md` has it.
+
 ## Directives
 
 | Directive | Context | Default |
