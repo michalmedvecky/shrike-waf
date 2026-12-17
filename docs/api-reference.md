@@ -2849,7 +2849,7 @@ Example:
       "path": "/resources/2/fail_mode",
       "kind": "Site",
       "name": "shop",
-      "message": "invalid value \"half\": expected open or closed"
+      "message": "\"half\" is not one of: open, closed"
     }
   ]
 }
