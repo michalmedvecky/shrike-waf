@@ -38,7 +38,7 @@ fail() { echo "FAIL: $*" >&2; exit 1; }
 cleanup() {
     rm -f "$conf"
     apt-get purge -y -q shrike "$pkg" >/dev/null 2>&1 || true
-    nginx -t >/dev/null 2>&1 && systemctl reload nginx || true
+    if nginx -t >/dev/null 2>&1; then systemctl reload nginx || true; fi
 }
 trap cleanup EXIT
 
@@ -94,6 +94,13 @@ get() {
     curl -s -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$api$1"
 }
 
+# Prints the JSON objects without nested objects in $1 that contain $2, one
+# per line: the keys of such an object are then checked one at a time, in
+# any order. (The test hosts have neither jq nor python3.)
+objects_with() {
+    printf '%s' "$1" | grep -o "{[^{}]*$2[^{}]*}" || true
+}
+
 # The release build: the ml engine only, and the defaults the daemon seeds
 # on first start (site default, policy default, ml-default in detect mode)
 # built and in effect.
@@ -103,10 +110,12 @@ check_release() {
     echo "$engines" | grep -q '"kind":"ml"' || fail "no ml engine: $engines"
     ! echo "$engines" | grep -q '"kind":"noop"' || fail "the release build has the noop engine"
     get /v1/sites/default | grep -q '"policy":"default"' || fail "site default does not use policy default"
-    get /v1/policies/default | grep -q '{"config":"ml-default","mode":"detect"}' ||
-        fail "policy default does not run ml-default in detect mode: $(get /v1/policies/default)"
-    get /v1/status | grep -q '"config":"ml-default","engine":"ml"[^}]*"state":"ready"' ||
-        fail "ml-default is not ready: $(get /v1/status)"
+    policy="$(get /v1/policies/default)"
+    objects_with "$policy" '"config":"ml-default"' | grep -q '"mode":"detect"' ||
+        fail "policy default does not run ml-default in detect mode: $policy"
+    status="$(get /v1/status)"
+    objects_with "$status" '"config":"ml-default"' | grep '"engine":"ml"' | grep -q '"state":"ready"' ||
+        fail "ml-default is not ready: $status"
 }
 
 # Sends an SQL injection with a fresh marker path through nginx to the
