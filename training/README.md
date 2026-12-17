@@ -305,9 +305,10 @@ same `pip install` of the lock file), with `shrike_core` built there from
     meaning. `augment` runs the check before writing anything, and its
     check runs it again;
   - **no leak:** payloads are compared case and token folded as by
-    deduplication, without the path prefix. A train attack value record
-    whose payload equals any field of a validation or test attack is not
-    copied (`dropped_originals_payload_overlap`: split compares whole
+    deduplication, without the path prefix. A train attack value record,
+    or a placed attack request (a request record with `payload`, issue
+    #139), whose payload equals any field of a validation or test attack
+    is not copied (`dropped_originals_payload_overlap`: split compares whole
     records, so the same payload in another location passes it), and
     neither is a variant with such a payload or with a dedup key of
     validation or test; an evasion record is dropped when its key or
@@ -422,6 +423,7 @@ field value:
 | `group` | Records that must land on the same side of the split: a run and persona of a capture, one file of a payload list. Never a model input. |
 | `request` | `method`, `target`, `headers` (list of `name`/`value` in received order), `body` (absent when `body_state` is `none`), `body_state` (`none`, `complete`, `truncated`, as C5's `normalise` takes it). A redacted header value is the C7 placeholder for its length. |
 | `value` | `bytes` and `location`: a C5 location kind name, or `null` when the source does not say where the value goes. |
+| `payload` | Optional, on a request only: `kind`, `name` and `offset` of the one normalised field that holds the attack, for a source that placed a payload into a request where its collection documents it travels (`adapters.PlacedPayloadList`, issue #139). `offset` is where the payload starts in that field (after a path prefix). |
 
 **Extracted record** (written by `extract`, read and written by `split`):
 `id`, `source`, `licence`, `label` and `group` as above, plus
@@ -432,7 +434,7 @@ field value:
 | `dedup_key` | 32 hex digits, [deduplication](#deduplication). |
 | `fields` | A list of `{"kind", "name", "decoded", "windows"}` in the normaliser's order (`kind` a C5 location kind name). `windows` is `[start, count]`: the field's rows in the token table; `count` 0 means the prefilter cleared the field (`start` is then 0). |
 | `windows` | The record's windows, the sum of its fields' counts. The engine scores at most `max_windows` (32 by default) per request, in field order (spec 9.1). |
-| `payload_fields` | Indices into `fields` of the fields that carry the label: `[0]` for a value record; `null` for a request, whose label is the request's as a whole (every field of a benign request is benign; which field of an attack request holds the attack is not known). |
+| `payload_fields` | Indices into `fields` of the fields that carry the label: `[0]` for a value record; the field its `payload` names for a placed request (every other field is benign, as in a variant; `payload_offset` is set when the payload starts after a path prefix); `null` for any other request, whose label is the request's as a whole (every field of a benign request is benign; which field of an attack request holds the attack is not known). |
 
 **Variant record** (written by `augment`): an extracted record, with
 `source`, `licence`, `label` and `group` of the record it was made from,

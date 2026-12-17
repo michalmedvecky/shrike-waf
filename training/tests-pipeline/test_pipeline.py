@@ -19,6 +19,7 @@ import tempfile
 import unittest
 import zlib
 import urllib.parse
+from unittest import mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -1458,6 +1459,74 @@ class HardNegatives(Base):
 
 
 class Units(unittest.TestCase):
+    def test_placed_payload_list(self):
+        # Issue #139: open redirect and SSRF payloads placed where the collection documents they travel.
+        files = {
+            "Open Redirect/Intruder/list.txt": "//evil.example/%2f..\n\n/%5cevil.example\n",
+            "Server Side Request Forgery/README.md": (
+                "# SSRF\nSee http://169.254.169.254/ in prose.\n```ps1\nhttp://127.0.0.1:80\n"
+                "curl http://127.0.0.1\nssrf.php?url=dict://attacker:11111/\ngopher://[host]:[port]/x\n"
+                "dict://<user>@<host>/\nhttp://${API}/next\nStatic:http://redir.example\n```\n"
+                "```py\nurl = input()\n```\n"),
+            "Server Side Request Forgery/Images/x.png": "not read",
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(fixtures, "PAYLOAD_FILES", files):
+            raw = pathlib.Path(tmp)
+            pin = fixtures.payload_repo(raw / "sources" / "pl")
+            digest = {k: hashlib.sha256(v.encode()).hexdigest() for k, v in files.items()}
+            locations = [("query", b"next"), ("query", b"redirect"), ("path", b"/redirect/")]
+            src = {"name": "pl", "origin": "x", "pin": pin, "licence": "MIT",
+                   "paths": ["Open Redirect/Intruder/*", "Server Side Request Forgery/README.md"]}
+
+            def adapter(**changes):
+                f = {"Open Redirect/Intruder/list.txt": (digest["Open Redirect/Intruder/list.txt"], "redirect"),
+                     "Server Side Request Forgery/README.md":
+                         (digest["Server Side Request Forgery/README.md"], "ssrf")} | changes
+                return adapters.PlacedPayloadList(f, {"redirect": ("other_attack", locations, 2),
+                                                      "ssrf": ("other_attack", [("query", b"url")], 1)})
+
+            report = {}
+            recs = list(adapter().read(src, raw, None, report))
+            self.assertEqual(recs, list(adapter().read(src, raw, None, {})))  # deterministic
+            # Two list payloads at two locations each; SSRF: the whole URL and the documented example only.
+            self.assertEqual(len(recs), 2 * 2 + 2)
+            self.assertEqual(report["files"]["Server Side Request Forgery/README.md"]["values"], 2)
+            got = []
+            for r in recs:
+                self.assertEqual((r["label"], r["source"]), ("other_attack", "pl"))
+                self.assertTrue(r["group"].startswith("pl/"), r["group"])
+                fields, _partial, payload = extract.fields_of(r)
+                self.assertEqual(len(payload), 1)
+                kind, name, value = fields[payload[0]]
+                where = r["payload"]
+                self.assertEqual((kind, name), (where["kind"], where["name"].encode()))
+                got.append((kind, name, value[where["offset"]:]))
+            payloads = {g[2] for g in got}
+            self.assertEqual(payloads, {shrike_core.decode("query", b"//evil.example/%2f.."),
+                                        shrike_core.decode("query", b"/%5cevil.example"),
+                                        b"http://127.0.0.1:80", b"dict://attacker:11111/"})
+            self.assertEqual({(k, n) for k, n, v in got if v.startswith((b"http", b"dict"))}, {("query", b"url")})
+            # A changed file or selection fails ingest.
+            with self.assertRaises(adapters.SourceError):
+                list(adapter(**{"Open Redirect/Intruder/list.txt": ("0" * 64, "redirect")}).read(src, raw, None, {}))
+            with self.assertRaises(adapters.SourceError):
+                list(adapter().read(dict(src, paths=["Open Redirect/Intruder/*"]), raw, None, {}))
+        # augment's leak check and payload_of see a placed request's payload without its path prefix.
+        rec = {"label": "other_attack", "payload_fields": [0], "payload_offset": 10,
+               "fields": [records.put_bytes({"kind": "path"}, "decoded", b"/redirect///evil.example")]}
+        self.assertEqual(augment.payload_of(rec), b"//evil.example")
+        self.assertTrue(augment.is_placed_request(dict(rec, payload_fields=[1])))
+        self.assertFalse(augment.is_placed_request(dict(rec, payload_fields=None)))
+
+    def test_place_with_a_documented_location(self):
+        import random
+        default = placement.place("query", b"x", random.Random(7))
+        self.assertEqual(default, placement.place("query", b"x", random.Random(7), name=None))
+        got = placement.place("query", b"//e.example", random.Random(7), name=b"next")
+        self.assertEqual(got[1].split(b"?")[1], b"next=//e.example")
+        got = placement.place("path", b"//e.example", random.Random(7), prefix=b"/redirect/")
+        self.assertEqual((got[1], got[5]), (b"/redirect///e.example", ("path", b"", 10)))
+
     def test_select_paths(self):
         files = ["a/Intruder/x.txt", "a/Intruder/FUZZDB_y.txt", "b/c/Intruders/z.txt", "a/README.md", "top.txt"]
         got = adapters.select_paths(files, ["**/Intruder/*", "**/Intruders/*", "!**/FUZZDB_*"])
