@@ -901,6 +901,25 @@ async fn every_operation_meets_the_contract() {
         json!([])
     );
     assert_eq!(api.get("/v1/artifacts/builtin:general").await.status, 200);
+    // Path segments are percent-decoded (C3): clients may encode the `:`.
+    let encoded = foo.replace(':', "%3A");
+    let r = api.get(&format!("/v1/artifacts/{encoded}")).await;
+    assert_eq!((r.status, r.json()["ref"].clone()), (200, json!(foo)));
+    assert_eq!(api.get("/v1/artifacts/builtin%3ageneral").await.status, 200);
+    assert_eq!(api.get("/v1/sites/defaul%74").await.status, 200);
+    for bad in [
+        "/v1/sites/a%2Fb",
+        "/v1/sites/a%zz",
+        "/v1/sites/a%00",
+        "/v1/sites/a%FF",
+    ] {
+        let r = api.get(bad).await;
+        assert_eq!(
+            (r.status, problem_type(&r).as_str()),
+            (400, "bad-request"),
+            "{bad}"
+        );
+    }
     assert_eq!(api.get("/v1/artifacts/sha256:abc").await.status, 400);
     assert_eq!(api.get("/v1/artifacts/builtin:nope").await.status, 404);
     let r = api

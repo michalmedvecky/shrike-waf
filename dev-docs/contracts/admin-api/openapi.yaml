@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Shrike admin API
-  version: 1.1.0
+  version: 1.2.0
   summary: Local admin API of shriked, also served through the control plane gateway.
   license:
     name: Apache-2.0
@@ -22,6 +22,12 @@ info:
     fields, new response fields, new enum values in responses, new problem
     types) stay in `/v1`; clients MUST ignore unknown response fields and
     tolerate unknown enum values in responses. A breaking change needs `/v2`.
+
+    The server splits the request path at `/` and then percent-decodes
+    each segment once, so a client may send `sha256%3A...` for
+    `sha256:...`. A segment with an invalid escape, or that decodes to
+    `/`, a NUL byte or bytes that are not UTF-8, is a `400`; an encoded
+    `/` never separates segments. `+` in a path is a `+`.
 
     ## Authentication
 

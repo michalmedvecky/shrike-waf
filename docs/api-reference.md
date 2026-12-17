@@ -4,7 +4,7 @@
 
 > This page is generated from the OpenAPI contract [`dev-docs/contracts/admin-api/openapi.yaml`](../dev-docs/contracts/admin-api/openapi.yaml) by `scripts/generate-api-docs`. Do not edit it by hand: change the contract and regenerate.
 
-API version 1.1.0. Local admin API of shriked, also served through the control plane gateway.
+API version 1.2.0. Local admin API of shriked, also served through the control plane gateway.
 
 - Server: `http://127.0.0.1:7480`: The daemon's default listen address (`api.listen` in `shriked.yaml`).
 - Authentication: HTTP `bearer` (The token from `api.token_file` (generated on first start, 256 bits). Not needed when the daemon runs with `api.auth: none`.)
@@ -43,6 +43,12 @@ and `/metrics`. Additive changes (new paths, new optional request
 fields, new response fields, new enum values in responses, new problem
 types) stay in `/v1`; clients MUST ignore unknown response fields and
 tolerate unknown enum values in responses. A breaking change needs `/v2`.
+
+The server splits the request path at `/` and then percent-decodes
+each segment once, so a client may send `sha256%3A...` for
+`sha256:...`. A segment with an invalid escape, or that decodes to
+`/`, a NUL byte or bytes that are not UTF-8, is a `400`; an encoded
+`/` never separates segments. `+` in a path is a `+`.
 
 ### Authentication
 
