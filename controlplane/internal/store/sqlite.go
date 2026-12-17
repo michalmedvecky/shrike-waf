@@ -1,0 +1,336 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"embed"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite" // the "sqlite" driver, pure Go
+)
+
+//go:embed migrations/*.sql
+var migrations embed.FS
+
+// SQLite is the SQLite implementation of Store.
+type SQLite struct{ db *sql.DB }
+
+var _ Store = (*SQLite)(nil)
+
+// Open opens (creating it 0600 if needed) the database at path and applies
+// every pending migration. A database written by a newer shrike-cp is
+// refused rather than guessed at.
+func Open(path string) (*SQLite, error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, fmt.Errorf("database_file: %w", err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("database_file: %w", err)
+	}
+	f.Close()
+	q := url.Values{}
+	q.Add("_pragma", "foreign_keys(1)")
+	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_pragma", "journal_mode(WAL)")
+	q.Set("_txlock", "immediate") // writers queue at BEGIN, not on upgrade
+	db, err := sql.Open("sqlite", "file:"+path+"?"+q.Encode())
+	if err != nil {
+		return nil, err
+	}
+	// One connection: writes are serialised in-process; other processes
+	// (the CLI) wait on busy_timeout.
+	db.SetMaxOpenConns(1)
+	s := &SQLite{db: db}
+	if err := s.migrate(context.Background()); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("database %s: %w", path, err)
+	}
+	return s, nil
+}
+
+// Close closes the database.
+func (s *SQLite) Close() error { return s.db.Close() }
+
+// migrationFiles returns the embedded migrations in order. Each is named
+// NNNN_<what>.sql; numbers start at 1 and leave no gap.
+func migrationFiles() ([]string, error) {
+	entries, err := migrations.ReadDir("migrations")
+	if err != nil {
+		return nil, err
+	}
+	names := make([]string, 0, len(entries))
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	sort.Strings(names)
+	for i, n := range names {
+		v, err := strconv.Atoi(strings.SplitN(n, "_", 2)[0])
+		if err != nil || v != i+1 {
+			return nil, fmt.Errorf("migration %s: expected number %04d", n, i+1)
+		}
+	}
+	return names, nil
+}
+
+// migrate applies each migration above PRAGMA user_version in its own
+// transaction, which also sets the new version.
+func (s *SQLite) migrate(ctx context.Context) error {
+	names, err := migrationFiles()
+	if err != nil {
+		return err
+	}
+	var current int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&current); err != nil {
+		return err
+	}
+	if current > len(names) {
+		return fmt.Errorf("schema version %d is newer than this shrike-cp knows (%d): run the newer shrike-cp", current, len(names))
+	}
+	for i := current; i < len(names); i++ {
+		body, err := migrations.ReadFile("migrations/" + names[i])
+		if err != nil {
+			return err
+		}
+		err = s.tx(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, string(body)); err != nil {
+				return fmt.Errorf("migration %s: %w", names[i], err)
+			}
+			_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", i+1))
+			return err
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *SQLite) tx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if err := fn(tx); err != nil {
+		tx.Rollback()
+		return err
+	}
+	return tx.Commit()
+}
+
+func ms(t time.Time) int64 { return t.UnixMilli() }
+
+func fromMS(v int64) time.Time { return time.UnixMilli(v).UTC() }
+
+func fromNullMS(v sql.NullInt64) *time.Time {
+	if !v.Valid {
+		return nil
+	}
+	t := fromMS(v.Int64)
+	return &t
+}
+
+// CreateToken implements Store.
+func (s *SQLite) CreateToken(ctx context.Context, t NewToken) (Token, error) {
+	id := newID(t.CreatedAt)
+	var inst any
+	if t.InstanceID != "" {
+		inst = t.InstanceID
+	}
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		if t.InstanceID != "" {
+			var one int
+			err := tx.QueryRowContext(ctx, "SELECT 1 FROM instances WHERE id = ?", t.InstanceID).Scan(&one)
+			if errors.Is(err, sql.ErrNoRows) {
+				return ErrNotFound
+			} else if err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(ctx, `INSERT INTO enrolment_tokens
+			(id, token_sha256, instance_id, uses_allowed, name_hint, created_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?)`,
+			id, t.Hash, inst, t.UsesAllowed, t.NameHint, ms(t.CreatedAt), ms(t.ExpiresAt))
+		return err
+	})
+	if err != nil {
+		return Token{}, err
+	}
+	return Token{ID: id, InstanceID: t.InstanceID, UsesAllowed: t.UsesAllowed, NameHint: t.NameHint,
+		CreatedAt: fromMS(ms(t.CreatedAt)), ExpiresAt: fromMS(ms(t.ExpiresAt))}, nil
+}
+
+// Tokens implements Store.
+func (s *SQLite) Tokens(ctx context.Context) ([]Token, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT t.id, COALESCE(t.instance_id, ''), t.uses_allowed,
+		(SELECT COUNT(*) FROM token_uses u WHERE u.token_id = t.id),
+		t.name_hint, t.created_at, t.expires_at, t.revoked_at
+		FROM enrolment_tokens t ORDER BY t.created_at DESC, t.id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Token
+	for rows.Next() {
+		var t Token
+		var created, expires int64
+		var revoked sql.NullInt64
+		if err := rows.Scan(&t.ID, &t.InstanceID, &t.UsesAllowed, &t.Uses, &t.NameHint, &created, &expires, &revoked); err != nil {
+			return nil, err
+		}
+		t.CreatedAt, t.ExpiresAt, t.RevokedAt = fromMS(created), fromMS(expires), fromNullMS(revoked)
+		out = append(out, t)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLite) exec(ctx context.Context, query string, args ...any) error {
+	res, err := s.db.ExecContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// RevokeToken implements Store.
+func (s *SQLite) RevokeToken(ctx context.Context, id string, now time.Time) error {
+	return s.exec(ctx, "UPDATE enrolment_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE id = ?", ms(now), id)
+}
+
+// RevokeInstance implements Store.
+func (s *SQLite) RevokeInstance(ctx context.Context, id string, now time.Time) error {
+	return s.exec(ctx, `UPDATE instances SET secret_sha256 = NULL, revoked_at = COALESCE(revoked_at, ?)
+		WHERE id = ?`, ms(now), id)
+}
+
+// CredentialHash implements Store.
+func (s *SQLite) CredentialHash(ctx context.Context, instanceID string) ([]byte, error) {
+	var h []byte
+	err := s.db.QueryRowContext(ctx,
+		"SELECT secret_sha256 FROM instances WHERE id = ? AND secret_sha256 IS NOT NULL", instanceID).Scan(&h)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return h, err
+}
+
+// Instances implements Store.
+func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT i.id, i.name, i.labels, i.version, i.build_commit,
+		i.created_at, i.enrolled_at, i.revoked_at,
+		COALESCE((SELECT u.source FROM token_uses u WHERE u.instance_id = i.id
+			ORDER BY u.used_at DESC LIMIT 1), '')
+		FROM instances i ORDER BY i.created_at, i.id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Instance
+	for rows.Next() {
+		var in Instance
+		var labels string
+		var created, enrolled int64
+		var revoked sql.NullInt64
+		if err := rows.Scan(&in.ID, &in.Name, &labels, &in.Version, &in.Commit,
+			&created, &enrolled, &revoked, &in.LastSource); err != nil {
+			return nil, err
+		}
+		if err := json.Unmarshal([]byte(labels), &in.Labels); err != nil {
+			return nil, fmt.Errorf("instance %s: labels: %w", in.ID, err)
+		}
+		in.CreatedAt, in.EnrolledAt, in.RevokedAt = fromMS(created), fromMS(enrolled), fromNullMS(revoked)
+		out = append(out, in)
+	}
+	return out, rows.Err()
+}
+
+// Enrol implements Store. In order: an unknown or revoked token is
+// invalid; the same token and secret again answer the instance they
+// enrolled (if its credential is still that secret); then expiry; then
+// uses. A token for an existing instance replaces its credential.
+func (s *SQLite) Enrol(ctx context.Context, e Enrolment) (Enrolled, error) {
+	labels, err := json.Marshal(e.Labels)
+	if err != nil {
+		return Enrolled{}, err
+	}
+	var out Enrolled
+	err = s.tx(ctx, func(tx *sql.Tx) error {
+		var tokenID string
+		var target sql.NullString
+		var allowed int
+		var expires int64
+		var revoked sql.NullInt64
+		err := tx.QueryRowContext(ctx, `SELECT id, instance_id, uses_allowed, expires_at, revoked_at
+			FROM enrolment_tokens WHERE token_sha256 = ?`, e.TokenHash).Scan(&tokenID, &target, &allowed, &expires, &revoked)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && revoked.Valid) {
+			return &Rejected{Reason: ReasonInvalid}
+		} else if err != nil {
+			return err
+		}
+		var prior string
+		var current []byte
+		err = tx.QueryRowContext(ctx, `SELECT u.instance_id, i.secret_sha256 FROM token_uses u
+			JOIN instances i ON i.id = u.instance_id
+			WHERE u.token_id = ? AND u.secret_sha256 = ?`, tokenID, e.SecretHash).Scan(&prior, &current)
+		switch {
+		case err == nil && bytes.Equal(current, e.SecretHash):
+			out = Enrolled{InstanceID: prior, Repeated: true}
+			return nil
+		case err == nil:
+			return &Rejected{Reason: ReasonUsed} // revoked or re-enrolled since
+		case !errors.Is(err, sql.ErrNoRows):
+			return err
+		}
+		if ms(e.Now) >= expires {
+			return &Rejected{Reason: ReasonExpired, ExpiresAt: fromMS(expires)}
+		}
+		var uses, sameName int
+		err = tx.QueryRowContext(ctx, `SELECT COUNT(*), COUNT(CASE WHEN i.name = ? THEN 1 END)
+			FROM token_uses u JOIN instances i ON i.id = u.instance_id WHERE u.token_id = ?`,
+			e.Name, tokenID).Scan(&uses, &sameName)
+		if err != nil {
+			return err
+		}
+		if uses >= allowed {
+			if sameName > 0 {
+				// Most likely the same host after its state directory
+				// was reset; both reasons need a new token.
+				return &Rejected{Reason: ReasonSecretMismatch}
+			}
+			return &Rejected{Reason: ReasonUsed}
+		}
+		if target.Valid {
+			out = Enrolled{InstanceID: target.String, Reenrolled: true}
+			_, err = tx.ExecContext(ctx, `UPDATE instances SET name = ?, labels = ?, version = ?,
+				build_commit = ?, secret_sha256 = ?, enrolled_at = ?, revoked_at = NULL WHERE id = ?`,
+				e.Name, string(labels), e.Version, e.Commit, e.SecretHash, ms(e.Now), target.String)
+		} else {
+			out = Enrolled{InstanceID: newID(e.Now)}
+			_, err = tx.ExecContext(ctx, `INSERT INTO instances (id, name, labels, version, build_commit,
+				secret_sha256, created_at, enrolled_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+				out.InstanceID, e.Name, string(labels), e.Version, e.Commit, e.SecretHash, ms(e.Now), ms(e.Now))
+		}
+		if err != nil {
+			return err
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO token_uses (token_id, instance_id, secret_sha256, used_at, source)
+			VALUES (?, ?, ?, ?, ?)`, tokenID, out.InstanceID, e.SecretHash, ms(e.Now), e.Source)
+		return err
+	})
+	return out, err
+}

@@ -1,0 +1,115 @@
+// Package server is the HTTPS side of shrike-cp: the link endpoints of
+// contract C10 (dev-docs/contracts/control-plane-link.md). So far it serves
+// POST /v1/enrol and holds the instance credential check the link
+// endpoints will use.
+package server
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"log/slog"
+	"net"
+	"net/http"
+	"strconv"
+	"time"
+)
+
+// Server serves the link API.
+type Server struct {
+	store Store
+	log   *slog.Logger
+	now   func() time.Time
+	fails *limiter
+}
+
+// Store is what the server needs from the store (store.Store has it).
+type Store interface {
+	enrolStore
+	CredentialHash(ctx context.Context, instanceID string) ([]byte, error)
+}
+
+// New returns a server over st, logging to log.
+func New(st Store, log *slog.Logger) *Server {
+	return &Server{store: st, log: log, now: time.Now, fails: newLimiter()}
+}
+
+// Handler routes every request. Tests serve it over plain HTTP with
+// httptest; production serves it only through ServeTLS.
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/enrol", s.enrol)
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		s.problem(w, http.StatusNotFound, "not-found", "no operation at "+r.URL.Path, "")
+	})
+	return mux
+}
+
+// ServeTLS serves on addr with the certificate and key files until ctx
+// ends, then shuts down gracefully. TLS 1.3 only (C10, Transport rule 2).
+// There is deliberately no plain-HTTP variant.
+func (s *Server) ServeTLS(ctx context.Context, addr, certFile, keyFile string) error {
+	cert, err := tls.LoadX509KeyPair(certFile, keyFile)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           s.Handler(),
+		TLSConfig:         &tls.Config{MinVersion: tls.VersionTLS13, Certificates: []tls.Certificate{cert}},
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       2 * time.Minute,
+		MaxHeaderBytes:    16 << 10,
+		ErrorLog:          slog.NewLogLogger(s.log.Handler(), slog.LevelDebug),
+	}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		return err
+	}
+	s.log.Info("listening", "listen", ln.Addr().String())
+	done := make(chan error, 1)
+	go func() { done <- srv.ServeTLS(ln, "", "") }()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	err = srv.Shutdown(shutdown)
+	if e := <-done; !errors.Is(e, http.ErrServerClosed) {
+		return e
+	}
+	return err
+}
+
+// titles are the fixed problem titles (C3 Problem, C10 LinkProblem).
+var titles = map[string]string{
+	"bad-request":            "The request is malformed",
+	"unauthorized":           "Authentication is required",
+	"not-found":              "The resource does not exist",
+	"method-not-allowed":     "The method is not allowed here",
+	"unsupported-media-type": "The content type is not supported",
+	"rate-limited":           "Too many failed authentication attempts",
+	"internal-error":         "Internal error",
+	"enrolment-rejected":     "The enrolment token was rejected",
+}
+
+// problem writes an RFC 9457 problem. reason is set for enrolment-rejected.
+func (s *Server) problem(w http.ResponseWriter, status int, typ, detail, reason string) {
+	p := map[string]any{"type": "urn:shrike:problem:" + typ, "title": titles[typ], "status": status, "detail": detail}
+	if reason != "" {
+		p["reason"] = reason
+	}
+	writeJSON(w, status, "application/problem+json", p)
+}
+
+func writeJSON(w http.ResponseWriter, status int, contentType string, v any) {
+	body, _ := json.Marshal(v)
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = w.Write(body)
+}
