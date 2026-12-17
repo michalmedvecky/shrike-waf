@@ -1768,6 +1768,19 @@ async fn labels_never_exclude_the_raw_body() {
     let env = Env::start(|_| {}).await;
     let api = env.api.clone();
     marker_config(&api, "e").await;
+    // This test is about findings, not the deadline: with the default 20 ms
+    // a debug build on a loaded CI runner can fail open before the engine
+    // runs, leaving no finding to check (#152). The largest deadline keeps
+    // every request inspected; a request that still fails open fails the
+    // test below with its stored event.
+    let r = api
+        .send(
+            "PUT",
+            "/v1/sites/default",
+            &json!({"kind": "Site", "name": "default", "policy": "default", "deadline_ms": 1000}),
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
     let mut c = Connector::connect(&env.config.connector.socket).await;
     assert!(matches!(c.hello(1).await, In::HelloAck { .. }));
 
