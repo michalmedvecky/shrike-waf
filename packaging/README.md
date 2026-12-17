@@ -20,3 +20,4 @@ test notes in [dev-docs/packaging.md](../dev-docs/packaging.md).
 | `deb/shrike-nginx.*` | maintainer scripts of `shrike-nginx-<version>` |
 | `docker/Dockerfile` | not installed: the build environment of one release (`scripts/package-deb-docker`) |
 | `docker/Dockerfile.test` | not installed: a systemd host for `scripts/test-deb` (`scripts/test-deb-docker`) |
+| `model.lock` | not installed: URL and SHA-256 of the released model bundle a tag ships (`scripts/fetch-model`); empty until W13 |

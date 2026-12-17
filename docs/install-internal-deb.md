@@ -10,11 +10,13 @@ release packages: [Install Shrike on Debian or Ubuntu](install.md).
 
 | File | What it is |
 | --- | --- |
-| `shrike_<version>_amd64.deb` | The daemon `shriked` |
-| `shrike-nginx-1.22.1_<version>_amd64.deb` | The nginx module, for Debian 12's nginx 1.22.1 |
+| `shrike_<version>_bookworm_amd64.deb` | The daemon `shriked` |
+| `shrike-nginx-1.22.1_<version>_bookworm_amd64.deb` | The nginx module, for Debian 12's nginx 1.22.1 |
 
-On Debian 13 the module package is `shrike-nginx-1.26.3_...`, built on
-Debian 13; everything else on this page is the same.
+On Debian 13 the files are `shrike_<version>_trixie_amd64.deb` and
+`shrike-nginx-1.26.3_<version>_trixie_amd64.deb`, built on Debian 13: use
+those names in the commands below; everything else on this page is the
+same.
 
 ## Before you start
 
@@ -41,7 +43,7 @@ In the directory holding the two files (use their full names if it holds
 files of other versions too):
 
 ```sh
-sudo apt install ./shrike_*_amd64.deb ./shrike-nginx-1.22.1_*_amd64.deb
+sudo apt install ./shrike_*_bookworm_amd64.deb ./shrike-nginx-1.22.1_*_bookworm_amd64.deb
 ```
 
 The daemon starts at once. Check it:
@@ -234,7 +236,7 @@ edited configuration are kept, and the daemon restarts. Reload nginx to
 load the new module:
 
 ```sh
-sudo apt install ./shrike_*_amd64.deb ./shrike-nginx-1.22.1_*_amd64.deb
+sudo apt install ./shrike_*_bookworm_amd64.deb ./shrike-nginx-1.22.1_*_bookworm_amd64.deb
 sudo nginx -t && sudo systemctl reload nginx
 ```
 

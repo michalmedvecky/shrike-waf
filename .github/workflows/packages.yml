@@ -1,0 +1,304 @@
+name: Packages
+
+# The Debian and Ubuntu package pairs (dev-docs/packaging.md, "CI and
+# releases"): built and install-tested for each release and architecture,
+# and, for a tag vX.Y.Z, signed and put in a draft GitHub release. Run by
+# hand on main with prerelease_version set, the same makes an internal draft
+# pre-release (dev-docs/packaging.md, "Internal pre-releases").
+on:
+  pull_request:
+    # Keep in step with push.paths below.
+    paths:
+      - packaging/**
+      - scripts/package-deb*
+      - scripts/test-deb*
+      - scripts/fetch-onnxruntime
+      - scripts/fetch-model
+      - connectors/nginx/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - testdata/model-bundle/**
+      - rust-toolchain.toml
+      - .github/workflows/packages.yml
+  push:
+    branches: [main]
+    # Paths do not apply to tags: every tag v* runs.
+    tags: ["v*"]
+    paths:
+      - packaging/**
+      - scripts/package-deb*
+      - scripts/test-deb*
+      - scripts/fetch-onnxruntime
+      - scripts/fetch-model
+      - connectors/nginx/**
+      - crates/**
+      - Cargo.toml
+      - Cargo.lock
+      - testdata/model-bundle/**
+      - rust-toolchain.toml
+      - .github/workflows/packages.yml
+  schedule:
+    - cron: "41 2 * * *" # nightly: new base images and distribution updates
+  workflow_dispatch:
+    inputs:
+      prerelease_version:
+        description: >-
+          Internal draft pre-release, run on main only: X.Y.Z~rcN, N from 1 (the
+          released model of packaging/model.lock) or X.Y.Z~git<letters,
+          digits, dots> (the test fixture model). Empty: build and test only.
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: packages-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  packages:
+    name: ${{ matrix.release }} ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        release: [bookworm, trixie, noble]
+        arch: [amd64, arm64]
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    env:
+      RELEASE: ${{ matrix.release }}
+      PRERELEASE: ${{ inputs.prerelease_version }}
+    defaults:
+      run:
+        shell: bash # -eo pipefail: the test steps pipe into tee
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # HEAD^1: the base of a pull request's merge commit, or the
+          # previous commit of a push; the version step compares model.lock.
+          fetch-depth: 2
+      # Cargo's downloads and build, the nginx tarball and configured tree,
+      # in target/docker/ (scripts/package-deb-docker). Written by main only,
+      # a new entry per run (caches are immutable; the newest one matching a
+      # prefix is restored), and never read by a tag or a pre-release: those
+      # build from nothing cached.
+      - name: restore the build cache
+        if: github.ref_type != 'tag' && !inputs.prerelease_version
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/docker
+          key: packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}
+          restore-keys: |
+            packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}-
+            packages-${{ matrix.release }}-${{ matrix.arch }}-
+      - name: version
+        run: |
+          if [ -n "$PRERELEASE" ]; then
+            if [ "$GITHUB_REF" != refs/heads/main ]; then
+              echo "::error::an internal pre-release is built from main, not $GITHUB_REF"
+              exit 1
+            fi
+            # ~rc0 is the check of a model.lock change, never a pre-release.
+            if ! printf '%s\n' "$PRERELEASE" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+~(rc[1-9][0-9]*|git[0-9A-Za-z.]+)'; then
+              echo "::error::prerelease_version '$PRERELEASE' is not X.Y.Z~rcN (N from 1) or X.Y.Z~git<letters, digits, dots>"
+              exit 1
+            fi
+            # Checks X.Y.Z against the workspace version for ~rcN.
+            version="$(scripts/package-deb --print-version --version "$PRERELEASE")"
+          else
+            version="$(scripts/package-deb --print-version)"
+            # A pull request or push that changes packaging/model.lock, and
+            # whose lock names a bundle (or half of one, so fetch-model says
+            # what is missing), is built and tested with the locked model
+            # before it merges: version X.Y.Z~rc0, which package-deb checks
+            # against the lock and never names a published pre-release.
+            case "$GITHUB_EVENT_NAME:$GITHUB_REF_TYPE" in
+              pull_request:* | push:branch)
+                if ! git diff --quiet HEAD^1 HEAD -- packaging/model.lock &&
+                  grep -Eq '^(url|sha256)=.' packaging/model.lock; then
+                  version="$(scripts/package-deb --print-version --version "${version%%~git*}~rc0")"
+                  echo "packaging/model.lock changed: built with the locked model as $version"
+                fi
+                ;;
+            esac
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "::error::the tag $GITHUB_REF_NAME gives version $version; a release tag is vX.Y.Z with X.Y.Z the workspace version"
+            exit 1
+          fi
+          # The capture build of the same commit sorts below the release
+          # build (a ~~ before a ~), so the upgrade test upgrades.
+          capture="${version%%~git*}~~git$(git rev-parse --short=10 HEAD)"
+          echo "release $version, capture $capture"
+          echo "VERSION=$version" >>"$GITHUB_ENV"
+          echo "CAPTURE_VERSION=$capture" >>"$GITHUB_ENV"
+      # A release or ~rc version (a tag, a pre-release, a model.lock
+      # change) ships the released model of packaging/model.lock (fails
+      # while it names none); a ~git development version the test fixture
+      # (scripts/package-deb refuses the fixture for anything else).
+      - name: model bundle
+        run: |
+          case "$VERSION" in
+            *~git*) model=testdata/model-bundle/valid/tiny.swm ;;
+            *) model="$(scripts/fetch-model "$RUNNER_TEMP/model")" ;;
+          esac
+          echo "MODEL=$model" >>"$GITHUB_ENV"
+      - name: build the release pair
+        run: scripts/package-deb-docker "$RELEASE" --model "$MODEL" --version "$VERSION" --out "target/deb/$RELEASE/release"
+      - name: build the capture pair
+        run: scripts/package-deb-docker "$RELEASE" --capture --version "$CAPTURE_VERSION" --out "target/deb/$RELEASE/capture"
+      - name: save the build cache
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/docker
+          key: packages-${{ matrix.release }}-${{ matrix.arch }}-${{ hashFiles('Cargo.lock', 'connectors/nginx/Cargo.lock', 'rust-toolchain.toml') }}-${{ github.run_id }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: debs-${{ matrix.release }}-${{ matrix.arch }}
+          path: target/deb/${{ matrix.release }}/
+          if-no-files-found: error
+          retention-days: 7
+      # scripts/test-deb in a systemd container of the release; the runners
+      # are cgroup v2 hosts (--cgroupns=private). Each test's last line,
+      # "summary: <release> <arch>, shrike <versions>, nginx <version>,
+      # exposure <score>, ...", goes to the job summary, to copy into the
+      # results of dev-docs/packaging.md.
+      - name: test the release pair
+        run: |
+          d="target/deb/$RELEASE"
+          scripts/test-deb-docker "$RELEASE" "$d"/release/shrike_*.deb "$d"/release/shrike-nginx-*.deb |
+            tee "$RUNNER_TEMP/test.log"
+          grep '^summary:' "$RUNNER_TEMP/test.log" | sed 's/^summary:/- release pair:/' >>"$GITHUB_STEP_SUMMARY"
+      - name: test the capture pair
+        run: |
+          d="target/deb/$RELEASE"
+          scripts/test-deb-docker "$RELEASE" "$d"/capture/shrike_*.deb "$d"/capture/shrike-nginx-*.deb |
+            tee "$RUNNER_TEMP/test.log"
+          grep '^summary:' "$RUNNER_TEMP/test.log" | sed 's/^summary:/- capture pair:/' >>"$GITHUB_STEP_SUMMARY"
+      - name: test the upgrade from the capture pair to the release pair
+        run: |
+          d="target/deb/$RELEASE"
+          scripts/test-deb-docker "$RELEASE" "$d"/capture/shrike_*.deb "$d"/capture/shrike-nginx-*.deb \
+            "$d"/release/shrike_*.deb "$d"/release/shrike-nginx-*.deb |
+            tee "$RUNNER_TEMP/test.log"
+          grep '^summary:' "$RUNNER_TEMP/test.log" | sed 's/^summary:/- upgrade, capture to release:/' >>"$GITHUB_STEP_SUMMARY"
+
+  # Spec 13.2 and decision 0014: SHA256SUMS over the release packages and
+  # the model, signed keylessly with Sigstore (the workflow's GitHub OIDC
+  # identity; no key exists to keep), build provenance attestations, and a
+  # draft release: publishing it stays a person's step. The same for an
+  # internal pre-release (workflow_dispatch with prerelease_version), as a
+  # draft pre-release labelled not for production.
+  release:
+    name: draft release
+    if: (github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) || inputs.prerelease_version
+    needs: packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      PRERELEASE: ${{ inputs.prerelease_version }}
+    permissions:
+      contents: write # the draft release
+      id-token: write # the OIDC token for Sigstore and the attestations
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Decision 0014: a release is signed only from a commit on main. Main's
+      # protection does not stop a tag on a commit that never went through
+      # main, so check it here, before anything is signed.
+      - name: the commit is on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          status="$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)"
+          case "$status" in
+            identical|behind) echo "$GITHUB_SHA is on main" ;;
+            *) echo "::error::$GITHUB_SHA is not on main (compare: $status); a release is signed only from main"; exit 1 ;;
+          esac
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: debs-*
+          path: ${{ runner.temp }}/debs
+      - name: collect the release packages and the model
+        run: |
+          mkdir dist
+          # The release pairs only: capture builds are never published.
+          cp "$RUNNER_TEMP"/debs/debs-*/release/*.deb dist/
+          n="$(find dist -name '*.deb' | wc -l)"
+          if [ "$n" -ne 12 ]; then
+            echo "::error::expected 12 packages (3 releases, 2 architectures, 2 packages), found $n"
+            ls -l dist
+            exit 1
+          fi
+          # The model the packages were built with (the "model bundle" step).
+          case "$PRERELEASE" in
+            *~git*) cp testdata/model-bundle/valid/tiny.swm dist/ ;;
+            *) scripts/fetch-model dist >/dev/null ;;
+          esac
+          ls -l dist
+      - name: SHA256SUMS
+        working-directory: dist
+        run: sha256sum -- *.deb *.swm >SHA256SUMS && cat SHA256SUMS
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.6
+      - name: sign SHA256SUMS (keyless) and check the signature as docs/install.md does
+        working-directory: dist
+        run: |
+          cosign sign-blob --yes --bundle SHA256SUMS.sigstore.json SHA256SUMS >/dev/null
+          cosign verify-blob --bundle SHA256SUMS.sigstore.json \
+            --certificate-identity "https://github.com/$GITHUB_REPOSITORY/.github/workflows/packages.yml@$GITHUB_REF" \
+            --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+            SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.deb
+            dist/*.swm
+      # A rerun of the job finds its draft and replaces the files in it
+      # (--clobber); a published release is never changed.
+      - name: draft GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          if [ -n "$PRERELEASE" ]; then
+            # Git refuses ~ in a tag; internal-* never matches the v* trigger.
+            tag="internal-${PRERELEASE//\~/-}"
+            case "$PRERELEASE" in
+              *~git*)
+                label="internal, test-fixture model, not for production"
+                model="tiny.swm is the test fixture testdata/model-bundle/valid/tiny.swm, not a model."
+                ;;
+              *)
+                label="internal pre-release, not for production"
+                model="The .swm file is the model bundle packaging/model.lock pins."
+                ;;
+            esac
+            set -- --prerelease --target "$GITHUB_SHA" --title "Shrike $PRERELEASE ($label)" \
+              --notes "**${label^}.** Draft made by the packages workflow (run $run) from $GITHUB_SHA. $model Verify as docs/install.md with the identity .github/workflows/packages.yml@refs/heads/main."
+          else
+            tag="$GITHUB_REF_NAME"
+            set -- --verify-tag --title "Shrike ${GITHUB_REF_NAME#v}" \
+              --notes "Draft made by the packages workflow (run $run). Install and verify: docs/install.md."
+          fi
+          if draft="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null)"; then
+            if [ "$draft" != true ]; then
+              echo "::error::the release $tag is published; it is not changed"
+              exit 1
+            fi
+            gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber dist/*
+          else
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --draft "$@" dist/*
+          fi

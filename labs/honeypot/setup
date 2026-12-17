@@ -7,8 +7,8 @@
 #
 # Usage (as root, from this folder): ./setup DEB_DIR DOMAIN [ACME_EMAIL]
 #
-# DEB_DIR holds shrike_<version>_amd64.deb and
-# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb --capture on Debian 12).
+# DEB_DIR holds shrike_<version>_bookworm_amd64.deb and
+# shrike-nginx-1.22.1_<version>_bookworm_amd64.deb (scripts/package-deb --capture on Debian 12).
 # Runs once per server; `scripts/infra honeypot rebuild` gives a new one.
 #
 # Fails closed: nothing is served to the internet until every check has
@@ -34,11 +34,11 @@ dc() { docker-compose --project-directory "$HP" -p honeypot -f "$HP/compose.yaml
 case "$domain" in
     *[!a-z0-9.-]* | .* | *. | *..* | "") die "DOMAIN must be a lowercase DNS name such as example.org" ;;
 esac
-ls "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null ||
+ls "$debs"/shrike_*_bookworm_amd64.deb "$debs"/shrike-nginx-1.22.1_*_bookworm_amd64.deb >/dev/null ||
     die "no shrike packages in $debs"
 # The lab records with the capture build; a release build would record only
 # flagged requests.
-for d in "$debs"/shrike_*_amd64.deb; do
+for d in "$debs"/shrike_*_bookworm_amd64.deb; do
     dpkg-deb -c "$d" | grep -q ' \./etc/shrike/resources/capture\.yaml$' ||
         die "$d is not the capture build (no capture.yaml): build it with scripts/package-deb --capture"
 done
@@ -231,7 +231,7 @@ for f in "$here"/www/*; do
 done
 /usr/local/sbin/honeypot-nginx-conf --local >/etc/nginx/sites-available/honeypot.conf
 ln -sf /etc/nginx/sites-available/honeypot.conf /etc/nginx/sites-enabled/honeypot.conf
-apt-get install -y -q "$debs"/shrike_*_amd64.deb "$debs"/shrike-nginx-1.22.1_*_amd64.deb >/dev/null
+apt-get install -y -q "$debs"/shrike_*_bookworm_amd64.deb "$debs"/shrike-nginx-1.22.1_*_bookworm_amd64.deb >/dev/null
 # Honeypot only (product owner decision 5 of 2026-12-09, contract C7): no
 # redaction, every request recorded. Never on a host that serves real users.
 cat >/etc/shrike/shriked.yaml <<'YAML'

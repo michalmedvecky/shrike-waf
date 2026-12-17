@@ -1,13 +1,14 @@
 #!/bin/sh
 # Install test of the Debian packages (dev-docs/packaging.md), release or
 # capture build (told apart by the package's contents). Runs as root on a
-# disposable Debian 12, Debian 13 or Ubuntu 24.04 host with the
+# disposable Debian 12, Debian 13 or Ubuntu 24.04 host (amd64 or arm64) with the
 # distribution's nginx installed and nothing listening on 127.0.0.1:8081
 # and :8082.
 #
 # Usage: sudo scripts/test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 #
-# Install, health, shrikectl status, hardening score, the release build's engines and
+# Install, health, shrikectl status, hardening score, the module's
+# signature against the installed nginx, the release build's engines and
 # seeded defaults (ml only, site default in detect mode, a clean request not
 # recorded) and its packaged files (owners, modes, digests), an attack
 # request through nginx to an upstream that passes and is recorded as an
@@ -88,6 +89,19 @@ check_shrikectl() {
     echo "shrikectl status: $(printf '%s' "$out" | head -n 1)"
 }
 
+# nginx refuses a module whose signature differs from its own. The build
+# checks the module against the value pinned in scripts/package-deb; this
+# checks it against the nginx installed here and names both if they differ
+# (the signature of a new architecture or nginx revision shows up here).
+check_signature() {
+    want="$(grep -a -o '8,4,8,[01]*' /usr/sbin/nginx | head -n 1)"
+    got="$(grep -a -o '8,4,8,[01]*' /usr/lib/nginx/modules/ngx_http_shrike_module.so | head -n 1)"
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+        fail "module signature '$got' differs from /usr/sbin/nginx's '$want' ($(dpkg --print-architecture))"
+    fi
+    echo "module signature $got, as nginx's ($(dpkg --print-architecture))"
+}
+
 enable_module() {
     ln -sf /usr/share/nginx/modules-available/mod-http-shrike.conf "$link"
     cat >"$conf" <<'EOF'
@@ -113,6 +127,22 @@ written() {
 
 get() {
     curl -s -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$api$1"
+}
+
+# Prints GET /v1/events?path=PATH once it lists an event, or after 5 s
+# whatever it answers. shrike_events_written_total going up does not mean
+# that PATH's event is committed: it can be the event of an earlier request
+# (block mode, a rollback) committed in a later batch.
+events_of() {
+    i=0
+    while :; do
+        ev="$(get "/v1/events?path=$1")"
+        case "$ev" in *'"id":"'*) break ;; esac
+        i=$((i + 1))
+        [ "$i" -lt 50 ] || break
+        sleep 0.1
+    done
+    printf '%s\n' "$ev"
 }
 
 # Sends METHOD PATH with the token and any further curl arguments; prints
@@ -265,7 +295,7 @@ flagged() {
         [ "$i" -lt 50 ] || fail "GET $p?$q: no event committed within 5 s"
         sleep 0.1
     done
-    events="$(get "/v1/events?path=$p")"
+    events="$(events_of "$p")"
     echo "$events" | grep -q "\"class\":\"$class\"" || fail "the event of $p has no $class finding: $events"
     event="$(printf '%s' "$events" | grep -o '"id":"[0-9A-Z]*"' | head -n 1 | cut -d'"' -f4)"
     [ -n "$event" ] || fail "no event id for $p: $events"
@@ -347,7 +377,7 @@ request_recorded() {
         i=$((i + 1))
         [ "$i" -lt 30 ] || fail "no event committed within 15 s"
     done
-    events="$(get "/v1/events?path=$marker")"
+    events="$(events_of "$marker")"
     echo "$events" | grep -q "\"target\":\"$marker?" || fail "GET /v1/events does not list $marker"
     if [ "$release" = yes ]; then
         echo "$events" | grep -q '"class":"sqli"' || fail "the event of $marker has no sqli finding: $events"
@@ -392,6 +422,7 @@ echo "exposure $score"
 awk -v s="$score" 'BEGIN { exit !(s != "" && s <= 2.0) }' || fail "exposure $score is above 2.0"
 
 step "nginx with the module, request to an upstream"
+check_signature
 enable_module
 request_recorded
 [ "$release" = no ] || clean_not_recorded
@@ -503,3 +534,13 @@ check_installed
 check_shrikectl
 
 step "all passed"
+# One line to copy into a results table (dev-docs/packaging.md); CI puts it
+# in the job summary.
+versions="$(dpkg-deb -f "$deb" Version)"
+[ -z "$new_deb" ] || versions="$versions -> $(dpkg-deb -f "$new_deb" Version)"
+# The installed model's digest, to compare with packaging/model.lock.
+model=""
+[ "$release" = no ] || model=", model sha256:$(sha256sum /usr/share/shrike/artifacts/general | cut -d' ' -f1)"
+echo "summary: $(sed -n "s/^VERSION_CODENAME=//p" /etc/os-release) $(dpkg --print-architecture)," \
+    "shrike $versions (release build: $release$model), nginx $(dpkg-query -W -f '${Version}' nginx)," \
+    "exposure $score, module signature $got (as nginx's)"

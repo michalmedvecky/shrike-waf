@@ -17,7 +17,9 @@
 # /sys/fs/cgroup mounted read-write, as systemd in a container needs there.
 # The container can then change the host's whole cgroup tree (it is
 # privileged either way): run it on a development host or a VM, not on one
-# that serves anything.
+# that serves anything. GitHub's hosted runners (ubuntu-24.04 and
+# ubuntu-24.04-arm) are cgroup v2 hosts; .github/workflows/packages.yml runs
+# this there on every change to the packaging.
 #
 # The image build needs the distribution's package mirror. A proxy set on
 # the host (HTTP_PROXY, HTTPS_PROXY, NO_PROXY, in either case) and its CA
@@ -79,7 +81,12 @@ i=0
 until state="$(docker exec "$c" systemctl is-system-running 2>/dev/null)" ||
     [ "$state" = degraded ]; do
     i=$((i + 1))
-    [ "$i" -lt 60 ] || { echo "scripts/test-deb-docker: the container did not boot ($state)" >&2; exit 1; }
+    if [ "$i" -ge 60 ]; then
+        echo "scripts/test-deb-docker: the container did not boot ($state); its console and failed units:" >&2
+        docker logs --tail 40 "$c" >&2 2>&1 || true
+        docker exec "$c" systemctl --failed --no-pager >&2 2>&1 || true
+        exit 1
+    fi
     sleep 1
 done
 

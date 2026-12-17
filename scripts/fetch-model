@@ -1,0 +1,77 @@
+#!/bin/sh
+# Downloads the released model bundle named in packaging/model.lock into
+# DIR, checks its SHA-256 and prints the path of the file.
+#
+# Usage: scripts/fetch-model DIR
+#
+# The release job of .github/workflows/packages.yml builds the packages of
+# a tag with this bundle as `builtin:general` and attaches it to the GitHub
+# release (dev-docs/packaging.md, "CI and releases"); the lock's format and
+# who may change it are in its header and in contract C9 ("The model
+# lock"). The file keeps the name of the URL's last path segment. Fails
+# with a message, and downloads nothing, while packaging/model.lock names
+# no bundle (url= or sha256= empty: before W13's first release), or when a
+# key is malformed, repeated, or disagrees with the others (tag= is
+# model/<name>-<version>, and the URL an asset of that tag's GitHub release
+# in this repository). scripts/package-deb checks name=, version= and
+# source_commit= against the bundle's manifest, and sha256= against the
+# bundle, for every release or ~rc build. A failed download leaves no file
+# behind.
+set -eu
+
+[ "$#" -eq 1 ] || { echo "usage: scripts/fetch-model DIR" >&2; exit 2; }
+case "$1" in /*) dir="$1" ;; *) dir="$PWD/$1" ;; esac
+cd "$(dirname "$0")/.."
+lock=packaging/model.lock
+repo=https://github.com/michalmedvecky/shrike-waf
+
+for key in url sha256 name version tag source_commit; do
+    if [ "$(grep -c "^$key=" "$lock")" -gt 1 ]; then
+        echo "scripts/fetch-model: $lock has more than one $key= line" >&2
+        exit 1
+    fi
+done
+value() { sed -n "s/^$1=//p" "$lock"; }
+bad() { echo "scripts/fetch-model: $1 in $lock $2: '$3'" >&2; exit 1; }
+url="$(value url)"
+sha="$(value sha256)"
+if [ -z "$url" ] || [ -z "$sha" ]; then
+    echo "scripts/fetch-model: $lock names no model bundle (url= and sha256= must both be set): there is no released builtin:general model yet (W13)." >&2
+    echo "A release (tag v*) is built with the released model, never the test fixture; set the lock's keys first (its header, and C9 \"The model lock\")." >&2
+    exit 1
+fi
+name="$(value name)"
+version="$(value version)"
+tag="$(value tag)"
+commit="$(value source_commit)"
+# The shapes of C6's manifest fields (name an RFC 1123 label, version
+# MAJOR.MINOR.PATCH, source_commit 40 lowercase hex).
+printf '%s\n' "$sha" | grep -Eqx '[0-9a-f]{64}' || bad sha256 "is not 64 lowercase hex digits" "$sha"
+printf '%s\n' "$name" | grep -Eqx '[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?' || bad name "is not an RFC 1123 label" "$name"
+printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' || bad version "is not MAJOR.MINOR.PATCH" "$version"
+[ "$tag" = "model/$name-$version" ] || bad tag "is not model/$name-$version" "$tag"
+printf '%s\n' "$commit" | grep -Eqx '[0-9a-f]{40}' || bad source_commit "is not 40 lowercase hex digits" "$commit"
+# An asset of the GitHub release of the tag, in this repository; the tag's
+# slash may be written as %2F.
+file="${url##*/}"
+case "${url%/*}" in
+    "$repo/releases/download/$tag" | "$repo/releases/download/model%2F$name-$version") ;;
+    *) bad url "is not an asset of the GitHub release $tag of $repo" "$url" ;;
+esac
+printf '%s\n' "$file" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9._-]*\.swm' || bad url "does not end in a .swm file name" "$url"
+
+mkdir -p "$dir"
+file="$dir/$file"
+# The partial download goes on any failure (curl, checksum, a signal).
+trap 'rm -f "$file.part"' EXIT
+trap 'exit 1' HUP INT TERM
+echo "scripts/fetch-model: downloading $name $version ($tag) from $url" >&2
+curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+    --retry 3 --output "$file.part" "$url"
+if ! echo "$sha  $file.part" | sha256sum -c --status; then
+    echo "scripts/fetch-model: ${file##*/} has SHA-256 $(sha256sum "$file.part" | cut -d' ' -f1), $lock pins $sha" >&2
+    exit 1
+fi
+mv "$file.part" "$file"
+trap - EXIT
+echo "$file"

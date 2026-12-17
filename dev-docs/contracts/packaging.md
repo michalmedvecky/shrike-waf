@@ -15,6 +15,15 @@ today; W15 extends it to every OS, architecture and nginx version of spec
 > approved the list of built-in digests in the review of #180. C9 remains
 > a draft until teams 1, 2 and 4 approve it.
 
+> **Proposed by team 1 on branch `team1-pkg-ci` (W15, #185 and #186):**
+> the architectures amd64 and arm64, the file names, "One source of
+> truth" and "The model lock" (from team 2's review), and "Release files
+> and signing" below. Needs approval from the lead of every team that
+> depends on C9: team 1 (daemon, module), team 2 (the model bundle the
+> release ships), team 4 (`shrikectl`, the install docs' UX) and team 5
+> (owner of the packages, deployment tests); and the product owner's for
+> the signing design ([decision 0014](../decisions/0014-keyless-package-signing.md)).
+
 Spec 13.1 is the source. How the packages are built and tested:
 [../packaging.md](../packaging.md).
 
@@ -39,6 +48,24 @@ Every `shrike-nginx-<version>` installs the same module path. That is
 fine while one Debian release has one nginx; when W15 builds several
 module packages for one OS (distribution and nginx.org versions), they
 need `Conflicts:` with each other or per-version file names.
+
+## Architectures and file names
+
+Every package is built for **amd64 and arm64** (Debian architecture
+names), on each release, natively. The contents and install behaviour are
+the same on both; `/usr/lib/shrike/libonnxruntime.so.1.31.0` is
+Microsoft's release for that architecture. The model bundle is
+architecture-independent: both architectures ship the same file, with the
+same digest, as the single `packaging/model.lock` ensures; only ONNX
+Runtime differs per architecture. On x86-64, `shriked` refuses to
+start on a CPU without AVX2 (spec 2.4); arm64 has no such check.
+
+A package file is named `<package>_<version>_<release>_<arch>.deb`, with
+the release's code name: for example `shrike_0.1.0_noble_arm64.deb` and
+`shrike-nginx-1.24.0_0.1.0_noble_arm64.deb`. This differs from Debian's
+usual `<package>_<version>_<arch>.deb` on purpose: apt ignores file names,
+and the code name keeps the same version built for three releases apart
+in one release's files.
 
 ## Files
 
@@ -73,8 +100,17 @@ plane credentials later) are `shrike:shrike` 0600.
 
 Each built-in artifact is a file `/usr/share/shrike/artifacts/<name>`,
 referenced as `builtin:<name>` (spec 6.6); the release build ships one,
-`general`, the model bundle given to the build. The model is a build
-input, not a file in the repository, until W13's bundle is final.
+`general`, the model bundle that `packaging/model.lock` pins
+([The model lock](#the-model-lock)). The bundle is not a file in the
+repository: `scripts/fetch-model` downloads it and checks its SHA-256.
+
+**One source of truth.** For a release (`X.Y.Z`) or `~rc` version, the
+`general` digest in the list below is `model.lock`'s `sha256` and nothing
+else defines it: `scripts/package-deb` refuses such a build when the
+bundle's SHA-256, or its manifest's `name`, `version` or `source_commit`,
+differs from the lock, and writes the list from the file it installs. A
+`~git` development build is not checked against the lock; CI builds it
+with the test fixture `testdata/model-bundle/valid/tiny.swm`.
 
 The list of built-in digests that C6 ("Digest") asks of C9 is
 `/usr/share/shrike/builtin-artifacts.sha256`: one line per built-in
@@ -92,6 +128,45 @@ listed digest (C6 "Digest", check 1). A missing list, a missing entry, a
 malformed or duplicate line, or another digest is an error naming the
 problem: the engine refuses the reference, and the admin API (C3) neither
 lists nor finds the file.
+
+### The model lock
+
+`packaging/model.lock` names the bundle released as `builtin:general`. Its
+header gives the format: `url=`, `sha256=`, `name=`, `version=`,
+`tag=model/<name>-X.Y.Z` and `source_commit=`, all set, or `url=` and
+`sha256=` empty while no model is released (then a release or `~rc` build
+fails, saying so). `scripts/fetch-model` checks the shapes, that `tag` is
+`model/<name>-<version>` and that the URL is in the location below;
+`scripts/package-deb` checks the bundle against the lock (above), and
+`/usr/share/doc/shrike/MODEL` repeats the lock's lines.
+
+- **A change to `model.lock` is a model release.** Under
+  [decision 0011](../decisions/0011-comparing-model-runs.md), "released"
+  means shipped as `builtin:general`, and a `model/general-X.Y.Z` tag only
+  marks a candidate's source commit; the lock is what makes it the
+  release.
+- **Approval.** A pull request that changes the lock needs the approval of
+  the team 2 lead and of the product owner. The model must meet the gates
+  of spec 11.3 (and decision 0011 rule 4, the release condition, once the
+  product owner accepts it), and the PR links the model report
+  (`dev-docs/models/`). A bundle whose manifest says `gates_passed: false`
+  is shipped only as spec 16.4 allows for a model that misses an 11.3
+  gate (detect mode only, the measured numbers published; the gate is not
+  lowered silently), and the PR says so.
+- **Location.** `url=` is an asset of the GitHub release of the tag
+  `model/general-X.Y.Z` in this repository
+  (`https://github.com/michalmedvecky/shrike-waf/releases/download/<tag>/<file>.swm`),
+  published (not a draft: `scripts/fetch-model` downloads without a
+  login) by team 2 with the same approval; making that release public is
+  the product owner's call. `name=` is always `general`, the built-in
+  model. `source_commit` is the
+  commit that tag marks.
+- **Tested before it merges.** A pull request (or push to `main`) that
+  changes the lock, when the lock names a bundle, builds and tests the six
+  release and architecture pairs with the locked model, as version
+  `X.Y.Z~rc0` (dev-docs/packaging.md, "CI and releases"); `~rc0` is never
+  an internal pre-release. On arm64 that runs C6's golden vectors with
+  arm64 ONNX Runtime, at load of the serving session.
 
 ## ONNX Runtime
 
@@ -147,6 +222,26 @@ the path above.
   package's snippet, because a link to a missing file stops nginx, and
   says that `shrike` directives must be removed. Purge also takes
   `www-data` out of the group `shrike`.
+
+## Release files and signing
+
+The GitHub release `vX.Y.Z` holds, for a published version:
+
+| File | What |
+| --- | --- |
+| `<package>_<X.Y.Z>_<release>_<arch>.deb` | the release pairs: 3 releases, 2 architectures |
+| `<name>.swm` | the model bundle shipped as `builtin:general` (C6), named as `packaging/model.lock`'s URL; its SHA-256 equals the lock's `sha256` and the `general` entry of the installed `builtin-artifacts.sha256` |
+| `SHA256SUMS` | `sha256sum` output over the packages and the bundle |
+| `SHA256SUMS.sigstore.json` | Sigstore bundle: keyless signature of `SHA256SUMS` |
+
+The signature is keyless ([decision 0014](../decisions/0014-keyless-package-signing.md)):
+it verifies with `cosign verify-blob --bundle SHA256SUMS.sigstore.json
+--certificate-identity https://github.com/michalmedvecky/shrike-waf/.github/workflows/packages.yml@refs/tags/vX.Y.Z
+--certificate-oidc-issuer https://token.actions.githubusercontent.com
+SHA256SUMS`. Each package and the bundle also has a GitHub build
+provenance attestation from the same workflow run (`gh attestation
+verify`). Capture packages are never in a release. The release is made as
+a draft; a person publishes it.
 
 ## Process hardening
 

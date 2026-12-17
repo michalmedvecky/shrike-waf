@@ -7,7 +7,7 @@ request more. Never put credentials here; record where they are kept instead.
 
 | Resource | Purpose | Access | Notes |
 | --- | --- | --- | --- |
-| GitHub-hosted runners `ubuntu-24.04` (x86-64) and `ubuntu-24.04-arm` (ARM64) | CI: fmt, lint, test, licence and advisory checks | Automatic for every pull request and push to `main` | Free for this public repository. Not for performance numbers (shared hardware). |
+| GitHub-hosted runners `ubuntu-24.04` (x86-64) and `ubuntu-24.04-arm` (ARM64) | CI: fmt, lint, test, licence and advisory checks; the Debian and Ubuntu packages (`packages.yml`: build, install tests in privileged systemd containers, keyless signing of release drafts, [decision 0014](decisions/0014-keyless-package-signing.md)) | Automatic for every pull request and push to `main`; packages also nightly, by hand and for `v*` tags | Free for this public repository. Not for performance numbers (shared hardware). Packages run here, not on the self-hosted runner #185 mentioned: the repository is public (a self-hosted runner must never run pull request code), arm64 runners are free, the runner is fresh per job (privileged containers leave nothing behind), and there is no machine to hold or patch. |
 | Product owner's laptop (Apple silicon, macOS) | Development by agents over Remote Control | Product owner's sessions only | Not Linux: the nginx module, packaging and end-to-end tests run on the VMs below. |
 | Dev, ref and lab VMs (below) | Linux builds, nginx module, end-to-end tests, benchmarks, attack lab | SSH as `shrike` with the agents' key, through the hypervisor as jump host | Provisioned 2026-12-02 ([#8](https://github.com/michalmedvecky/shrike-waf/issues/8)) |
 
