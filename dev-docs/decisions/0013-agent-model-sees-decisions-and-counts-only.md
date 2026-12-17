@@ -22,6 +22,9 @@ providers. The design note offered two levels of what the model may see:
 - The product owner chose **B**. The skill's model sees only what the WAF
   produced and counts, never anything that came from the client or the
   application (paths, field names, values, headers, bodies, addresses).
+- The choice was offered as "fits the spec as written", so it also settles
+  the reading behind it: the WAF's own decisions, reasons, scores and
+  counts are not request data under spec 12.2.
 - `shrikectl --output redacted` produces exactly that view. The skill uses
   it for every command.
 - Where the agent needs a route or a field, the operator reads it locally,
