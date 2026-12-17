@@ -162,7 +162,7 @@ func TestInstanceListAndClearConflict(t *testing.T) {
 		}
 		ids = append(ids, e.InstanceID)
 	}
-	if err := st.LinkOpened(ctx, store.LinkOpen{InstanceID: ids[0], LinkID: "L", Source: "198.51.100.7", Version: "0.6.0",
+	if err := st.LinkOpened(ctx, store.LinkOpen{InstanceID: ids[0], LinkID: "L", SecretHash: []byte{0}, Source: "198.51.100.7", Version: "0.6.0",
 		At: now.Add(-12 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}

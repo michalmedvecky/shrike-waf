@@ -165,7 +165,9 @@ unknown or revoked. It has three outcomes: valid; invalid (missing,
 malformed, unknown, revoked or a wrong secret); and store failure (the
 hash could not be read within 5 s), which is never answered as invalid,
 so that a short database failure does not make a fleet treat its
-credentials as rejected.
+credentials as rejected. A store failure is logged at error at most once a
+minute, the line counting the failures suppressed since the previous one;
+a read canceled because the client went away is logged at debug only.
 
 ## The link (`GET /v1/link`)
 
@@ -221,7 +223,7 @@ C10 is silent:
 | --- | --- | --- |
 | Silence (no frame of any kind, pings included) before the link is dropped without a close frame (the daemon sees `1006`) | 45 s | C10 |
 | Wait for `hello` after the upgrade, else `4003` | 10 s | ours: C10's `hello_ack` wait, mirrored |
-| Each store call of the link: the credential read before the upgrade, recording `hello`, the check after the upgrade, each half of the re-check | 5 s | ours: under the daemon's 10 s `hello_ack` wait |
+| Each store step of the link: the credential read before the upgrade, recording `hello` together with the read that may follow it, the check after the upgrade, each half of the re-check | 5 s | ours: under the daemon's 10 s `hello_ack` wait |
 | Re-check of every open link's credential and conflict; write of statuses, last contacts and ended links | every 10 s | ours |
 | Sending one message | 10 s | ours |
 | Message | 2 MiB | C10 |
@@ -243,7 +245,7 @@ ignored.
 | Received | Reaction |
 | --- | --- |
 | Anything before `hello` | `4003` |
-| `hello` | Required keys present and `instance_id` the credential's, else `4003`. Recorded (the open link, its source, the hello's `version` and `commit`, cleaned by `peertext.Clip` and cut to 64 bytes on a rune boundary), then the link registers (superseding the previous one) and `hello_ack` is sent. A newer link recorded meanwhile: `4002`. Not recorded for an instance revoked or marked in conflict since the upgrade: `4001` or `4009` (the store write is conditional, then the instance is read again to pick the code). The store failing: `1001` |
+| `hello` | Required keys present and `instance_id` the credential's, else `4003`. Recorded (the open link, its source, the hello's `version` and `commit`, cleaned by `peertext.Clip` and cut to 64 bytes on a rune boundary), then the link registers (superseding the previous one) and `hello_ack` is sent. A newer link recorded meanwhile: `4002`. Not recorded for an instance revoked, re-enrolled (its credential no longer the one the link authenticated with) or marked in conflict since the upgrade: `4001` or `4009` (the store write is conditional, then the instance is read again to pick the code). The store failing: `1001` |
 | A second `hello` | `4003` |
 | `status` | `time` (RFC 3339) and `status` (an object) present and the body at most 64 KiB, else `error` `bad_request`; kept in memory as the link's newest status (the C3 `Status` as sent, not validated further), with the clock offset, and written at the next tick |
 | `config_result`, `event_label_ack`, `api_response`, `error` | Answers: nothing is outstanding yet, so ignored (never answered) |
@@ -342,14 +344,14 @@ instance shows offline once its last contact is 60 s old).
 **A tick at the cap, measured.** `BenchmarkLinkFlush`
 (`internal/store/link_test.go`) writes one tick at 4096 links: the last
 contact of every link and a ~4 KiB status of every link, 8192 updates
-in one transaction. It takes 40 to 50 ms (39 to 51 ms over three runs,
+in one transaction. It takes about 40 to 55 ms (39 to 51 ms over three runs,
 SQLite in WAL mode on a temporary directory, Go 1.26, amd64, 4 vCPU),
 well inside the 10 s tick and the 5 s `busy_timeout` that a CLI command
 or a `hello` waits on the write lock. Run
 it with:
 
 ```sh
-go test -run - -bench LinkFlush ./internal/store
+go test -run '^$' -bench LinkFlush ./internal/store
 ```
 
 **Memory per link, measured.** `BenchmarkLinkIdleMemory`
@@ -390,7 +392,8 @@ What the control plane side does that a daemon (team 1) sees:
   `unsupported`.
 - **`4002` on a fresh link** can follow `hello` without a `hello_ack`
   when a newer link of the same instance was recorded first; `4001` or
-  `4009` when the instance was revoked or marked in conflict meanwhile.
+  `4009` when the instance was revoked, re-enrolled or marked in conflict
+  meanwhile.
 - **`503` `control-plane-unavailable`** on the upgrade also answers a
   credential that could not be checked (the database failed), with
   `Retry-After` 10 s; it never means the credential is invalid.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/creds"
@@ -12,6 +13,10 @@ import (
 
 // authWait bounds the credential read of one request.
 const authWait = 5 * time.Second
+
+// authLogEvery: a failing store is logged at error at most this often,
+// so that a fleet retrying against it does not flood the log.
+const authLogEvery = time.Minute
 
 // authResult is the outcome of a credential check.
 type authResult int
@@ -49,11 +54,43 @@ func (s *Server) authenticate(r *http.Request) (string, []byte, authResult) {
 	case errors.Is(err, store.ErrNotFound):
 		stored = nil // still compare, so the time does not tell
 	case err != nil:
-		s.log.Error("reading an instance credential failed", "instance", id, "error", err)
+		s.logCredentialReadFailure(id, err)
 		return "", nil, authUnavailable
 	}
 	if !creds.Verify(secret, stored) {
 		return "", nil, authInvalid
 	}
 	return id, creds.Hash(secret), authValid
+}
+
+// authLog limits the error lines of failed credential reads.
+type authLog struct {
+	mu         sync.Mutex
+	last       time.Time // of the last line logged; zero before the first
+	suppressed int       // failures not logged since then
+}
+
+// logCredentialReadFailure logs a failed credential read: at debug when
+// the client went away (its request context was canceled), otherwise at
+// error at most once per authLogEvery, with the count of the failures
+// suppressed since the previous line.
+func (s *Server) logCredentialReadFailure(id string, err error) {
+	if errors.Is(err, context.Canceled) {
+		s.log.Debug("reading an instance credential canceled: the client went away",
+			"instance", id, "error", err)
+		return
+	}
+	now := s.now()
+	l := &s.authLog
+	l.mu.Lock()
+	if !l.last.IsZero() && now.Sub(l.last) < authLogEvery {
+		l.suppressed++
+		l.mu.Unlock()
+		return
+	}
+	suppressed := l.suppressed
+	l.last, l.suppressed = now, 0
+	l.mu.Unlock()
+	s.log.Error("reading an instance credential failed", "instance", id, "error", err,
+		"suppressed", suppressed)
 }

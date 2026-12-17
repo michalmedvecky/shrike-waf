@@ -8,12 +8,13 @@ import (
 	"unicode/utf8"
 )
 
-// Clip returns s with control characters (C0, DEL, C1), format
-// characters (Unicode Cf: bidi overrides and isolates, zero-width
-// characters), the line and paragraph separators U+2028 and U+2029, and
-// invalid UTF-8 replaced by '?', so that peer text cannot reorder, hide
-// or break the lines it is quoted in, cut on a rune boundary so that the result, including
-// the "..." that marks a cut, is at most max bytes. max is at least 4.
+// Clip makes peer text safe to quote. It replaces by '?' control
+// characters (C0, DEL, C1), format characters (Unicode Cf: bidi overrides
+// and isolates, zero-width characters), the line and paragraph separators
+// U+2028 and U+2029, and invalid UTF-8, so that the text cannot reorder,
+// hide or break the lines it is quoted in. It cuts the result on a rune
+// boundary so that, with the "..." that marks a cut, it is at most max
+// bytes. max is at least 4.
 func Clip(s string, max int) string {
 	clean := len(s) <= max
 	for i := 0; clean && i < len(s); i++ {

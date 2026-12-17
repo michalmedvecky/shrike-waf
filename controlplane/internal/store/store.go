@@ -58,7 +58,8 @@ type LinkStore interface {
 	// open link from now on, and the hello's version and commit replace
 	// the enrolment's. It fails with ErrNotFound, changing nothing, when
 	// the instance's open link is newer (a greater LinkID), or the
-	// instance is unknown, revoked or in conflict.
+	// instance is unknown, revoked, re-enrolled (its credential hash is
+	// not SecretHash) or in conflict.
 	LinkOpened(ctx context.Context, o LinkOpen) error
 	// LinkFlush writes, in one transaction, the last status of links
 	// that sent one, the last contact of open links, and the end of
@@ -82,6 +83,7 @@ type LinkCheck struct {
 // cut to 64 bytes, control characters replaced.
 type LinkOpen struct {
 	InstanceID, LinkID string
+	SecretHash         []byte // the credential the link authenticated with
 	Source             string
 	Version, Commit    string
 	At                 time.Time

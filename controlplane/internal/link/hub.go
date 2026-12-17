@@ -69,9 +69,9 @@ const (
 	floodWindow = 10 * time.Second
 )
 
-// storeWait bounds each store call of the hub: the hello write (under the
-// daemon's 10 s hello_ack wait), the check after the upgrade, and the two
-// calls of each re-check.
+// storeWait bounds each store step of the hub: the hello write and the
+// read that may follow it together (under the daemon's 10 s hello_ack
+// wait), the check after the upgrade, and the two calls of each re-check.
 const storeWait = 5 * time.Second
 
 // Options are the hub's timings and limits. Zero values take the
@@ -221,7 +221,10 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, p Peer) {
 
 	// The credential may have changed since the request was authenticated;
 	// an instance in conflict is closed right after the upgrade (C10).
-	if code, reason := h.check(p); code != 0 {
+	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
+	code, reason := h.check(ctx, p)
+	cancel()
+	if code != 0 {
 		s.close(code, reason)
 		return
 	}
@@ -232,11 +235,9 @@ func (h *Hub) Serve(w http.ResponseWriter, r *http.Request, p Peer) {
 // check reads the instance of p again and returns the close code and
 // reason for a link of p, or 0 when it may link: 4001 when its credential
 // is revoked or not the one p authenticated with, 4009 when it is in
-// conflict, 1001 when the store fails.
-func (h *Hub) check(p Peer) (websocket.StatusCode, string) {
-	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
+// conflict, 1001 when the store fails. ctx bounds the read.
+func (h *Hub) check(ctx context.Context, p Peer) (websocket.StatusCode, string) {
 	checks, err := h.st.LinkChecks(ctx, []string{p.InstanceID})
-	cancel()
 	check, known := checks[p.InstanceID]
 	switch {
 	case err != nil:

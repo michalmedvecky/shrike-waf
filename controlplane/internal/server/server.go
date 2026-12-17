@@ -26,6 +26,8 @@ type Server struct {
 	now   func() time.Time
 	fails *limiter
 	links *link.Hub
+	// authLog limits the error lines of failed credential reads.
+	authLog authLog
 	// onShutdown runs when ServeTLS starts shutting down (OnShutdown).
 	onShutdown []func()
 }

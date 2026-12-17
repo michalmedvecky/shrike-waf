@@ -80,7 +80,7 @@ func TestLinkState(t *testing.T) {
 	// Link 2 opens; long values and control characters from hello are
 	// cut to 64 bytes and replaced.
 	long := string(bytes.Repeat([]byte("v"), 100))
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "02", Source: "198.51.100.7", Version: long,
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "02", SecretHash: []byte("sec"), Source: "198.51.100.7", Version: long,
 		Commit: "c2\x1b[31m", At: now}); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +92,7 @@ func TestLinkState(t *testing.T) {
 		t.Error("online with a stale last contact")
 	}
 	// An older link's hello, recorded late, changes nothing.
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "01", Source: "198.51.100.9", At: now}); !errors.Is(err, ErrNotFound) {
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "01", SecretHash: []byte("sec"), Source: "198.51.100.9", At: now}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("older hello: %v", err)
 	}
 	if in := one(t, s); in.LinkSource != "198.51.100.7" {
@@ -116,7 +116,7 @@ func TestLinkState(t *testing.T) {
 	}
 
 	// Link 03 supersedes 02: writes naming 02 change nothing any more.
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "03", Source: "198.51.100.8", At: now.Add(2 * time.Second)}); err != nil {
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "03", SecretHash: []byte("sec"), Source: "198.51.100.8", At: now.Add(2 * time.Second)}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.LinkFlush(ctx, LinkFlush{
@@ -154,7 +154,7 @@ func TestLinkState(t *testing.T) {
 
 	// ResetLinks: nothing online after a restart, and a link id of any
 	// value may open again.
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "09", At: now}); err != nil {
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "09", SecretHash: []byte("sec"), At: now}); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.ResetLinks(ctx); err != nil {
@@ -163,7 +163,7 @@ func TestLinkState(t *testing.T) {
 	if in := one(t, s); in.Online(now) {
 		t.Fatal("online after ResetLinks")
 	}
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "01", At: now}); err != nil {
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "01", SecretHash: []byte("sec"), At: now}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -180,7 +180,7 @@ func TestLinkState(t *testing.T) {
 		t.Fatal("LinkChecks misses the conflict")
 	}
 	// No hello is recorded for an instance in conflict.
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "20", At: now}); !errors.Is(err, ErrNotFound) {
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "20", SecretHash: []byte("sec"), At: now}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("hello in conflict: %v", err)
 	}
 	if in := one(t, s); in.Online(now) {
@@ -213,6 +213,14 @@ func TestLinkState(t *testing.T) {
 	if in := one(t, s); in.Conflict != nil {
 		t.Fatalf("conflict after re-enrolment: %+v", in.Conflict)
 	}
+	// A hello on the replaced credential (re-enrolled between its upgrade
+	// and its hello) is not recorded.
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "25", SecretHash: []byte("sec"), At: now}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("hello on a stale credential: %v", err)
+	}
+	if in := one(t, s); in.Online(now) {
+		t.Fatal("a hello on a stale credential was recorded")
+	}
 
 	// Revoked: LinkChecks sees no hash.
 	if err := s.RevokeInstance(ctx, id, now); err != nil {
@@ -222,7 +230,7 @@ func TestLinkState(t *testing.T) {
 		t.Fatalf("revoked: %+v %v", c, ok)
 	}
 	// No hello is recorded for a revoked instance.
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "30", At: now}); !errors.Is(err, ErrNotFound) {
+	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "30", SecretHash: []byte("sec2"), At: now}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("hello revoked: %v", err)
 	}
 	if in := one(t, s); in.Online(now) {
@@ -271,7 +279,7 @@ func BenchmarkLinkFlush(b *testing.B) {
 			id, fmt.Sprintf("web-%04d", i), []byte("sec"), ms(now), ms(now)); err != nil {
 			b.Fatal(err)
 		}
-		if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: link, Source: "192.0.2.1", At: now}); err != nil {
+		if err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: link, SecretHash: []byte("sec"), Source: "192.0.2.1", At: now}); err != nil {
 			b.Fatal(err)
 		}
 		f.Statuses = append(f.Statuses, LinkStatus{InstanceID: id, LinkID: link, Status: status, At: now})

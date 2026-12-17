@@ -218,16 +218,18 @@ func (s *session) hello(env envelope) bool {
 	s.name = clip(*h.Name)
 	s.id = s.h.nextID()
 	now := time.Now()
+	// One storeWait for the write and the read that may follow it, so
+	// that the hello path stays under the daemon's 10 s hello_ack wait.
 	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
+	defer cancel()
 	err = s.h.st.LinkOpened(ctx, store.LinkOpen{InstanceID: s.peer.InstanceID, LinkID: s.id,
-		Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, At: now})
-	cancel()
+		SecretHash: s.peer.SecretHash, Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, At: now})
 	switch {
 	case errors.Is(err, store.ErrNotFound):
-		// Not recorded: the instance was revoked (4001) or marked in
-		// conflict (4009) since the upgrade, or else a newer link of it
-		// was recorded meanwhile (4002).
-		code, reason := s.h.check(s.peer)
+		// Not recorded: the instance was revoked or re-enrolled (4001) or
+		// marked in conflict (4009) since the upgrade, or else a newer
+		// link of it was recorded meanwhile (4002).
+		code, reason := s.h.check(ctx, s.peer)
 		if code == 0 {
 			code, reason = CodeSuperseded, supersededReason
 		}

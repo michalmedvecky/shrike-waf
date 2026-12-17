@@ -16,7 +16,8 @@ import (
 // upgrade, each a problem detail, cheapest first: method, Origin, not a
 // WebSocket upgrade over HTTP/1.1, credential (401, or 429 after
 // repeated 401 from the source; 503 when the store cannot be read), link
-// version (426), shutting down or full (503). Then link.Hub upgrades and runs the link.
+// version (426), shutting down or full (503). Then link.Hub upgrades and
+// runs the link.
 func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
