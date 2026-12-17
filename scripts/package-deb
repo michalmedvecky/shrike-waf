@@ -21,7 +21,8 @@
 # Writes the .deb files to DIR (default target/deb). VERSION defaults to X
 # when HEAD is exactly at the tag vX, else to
 # <workspace version>~git<commit time>.<commit> (see below); --print-version
-# prints it and exits. The release build prints the model bundle's name,
+# prints it and exits. A release version is X.Y.Z, or X.Y.Z~rcN for a
+# pre-release, with X.Y.Z the workspace version of Cargo.toml. The release build prints the model bundle's name,
 # version and digest and records them in /usr/share/doc/shrike/MODEL; it
 # refuses a test fixture bundle unless VERSION is a ~git development
 # version. Cargo's CARGO_TARGET_DIR is honoured (default target/).
@@ -69,12 +70,36 @@ if [ -z "$version" ]; then
     tag="$(git describe --tags --exact-match --match 'v[0-9]*' HEAD 2>/dev/null)" || tag=""
     if [ -n "$tag" ] && [ -z "$dirty" ]; then
         version="${tag#v}"
+        # Git refuses '~' in a tag, and Debian sorts X.Y.Z-rc1 above X.Y.Z.
+        case "$version" in
+            *[!0-9.]* | *..* | .* | *.)
+                echo "scripts/package-deb: tag $tag is not vX.Y.Z; build a pre-release from its commit with --version X.Y.Z~rcN (Debian sorts X.Y.Z-rcN above X.Y.Z)" >&2
+                exit 1
+                ;;
+        esac
     else
         base="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
         stamp="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd)"
         version="$base~git$stamp.$(git rev-parse --short=10 HEAD)$dirty"
     fi
 fi
+# A release version (not a ~git development version) is X.Y.Z or
+# X.Y.Z~rcN, and X.Y.Z is the workspace version: the package and the daemon
+# it contains report the same version.
+case "$version" in
+    *~git*) ;;
+    *)
+        if ! printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(~rc[0-9]+)?'; then
+            echo "scripts/package-deb: version '$version' is not X.Y.Z or X.Y.Z~rcN (a pre-release is X.Y.Z~rcN: Debian sorts X.Y.Z-rcN above X.Y.Z)" >&2
+            exit 1
+        fi
+        workspace="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+        if [ "${version%~rc*}" != "$workspace" ]; then
+            echo "scripts/package-deb: version $version is not the workspace version $workspace of Cargo.toml" >&2
+            exit 1
+        fi
+        ;;
+esac
 if [ "$print_version" = yes ]; then
     echo "$version"
     exit 0
@@ -139,6 +164,17 @@ NGINX_FLAGS="--with-compat --with-debug --with-pcre-jit --with-threads
 ORT_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0
 
 arch="$(dpkg --print-architecture)"
+# The SHA-256 of the library itself, per architecture, as it is in
+# Microsoft's release archive (whose digest scripts/fetch-onnxruntime
+# checks): what ships is checked once more right before it is packaged.
+case "$arch" in
+    amd64) ORT_SHA256=469849977cb60744ea160927e1a3a0643fd4c55c0aff743251c6d293402e334e ;;
+    arm64) ORT_SHA256=595c7f7a6775f5c7b3d567c3ed94c04f722092575abcc092560f5208a54daf99 ;;
+    *)
+        echo "scripts/package-deb: no pinned ONNX Runtime for the architecture $arch" >&2
+        exit 1
+        ;;
+esac
 target="${CARGO_TARGET_DIR:-$PWD/target}"
 # The model bundle: a plain tar of the four files of C6, nothing else. The
 # engine checks the rest when it loads it; this catches a wrong file early.
@@ -192,6 +228,7 @@ fi
 # and checked and packaged from the copy.
 stage="$(mktemp -d "$target/deb-stage.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
+trap 'exit 1' INT TERM
 shriked="$stage/shriked"
 cp "$target/release/shriked" "$shriked"
 # Checked on the unstripped binary: its symbols name the crates linked in.
@@ -314,8 +351,16 @@ else
     printf '%s\n' /etc/shrike/shriked.yaml >"$r/DEBIAN/conffiles"
     # ONNX Runtime, Microsoft's release file as it is (not stripped), with
     # its licence and notices (C9).
-    ort_dir="$(dirname "$(dirname "$(scripts/fetch-onnxruntime)")")"
-    install -D -m 0644 "$ort_dir/lib/$(basename "$ORT_LIB")" "$r$ORT_LIB"
+    if ! ort_src="$(scripts/fetch-onnxruntime)" || [ ! -f "$ort_src" ]; then
+        echo "scripts/package-deb: scripts/fetch-onnxruntime failed" >&2
+        exit 1
+    fi
+    if ! echo "$ORT_SHA256  $ort_src" | sha256sum -c --status; then
+        echo "scripts/package-deb: $ort_src does not have the pinned SHA-256 $ORT_SHA256" >&2
+        exit 1
+    fi
+    ort_dir="${ort_src%/lib/*}"
+    install -D -m 0644 "$ort_src" "$r$ORT_LIB"
     install -d "$r/usr/share/doc/shrike"
     {
         cat LICENSE

@@ -36,7 +36,7 @@ RUN --mount=type=secret,id=ca,required=false \
     && echo "$sha  /tmp/rustup-init" | sha256sum -c --quiet \
     && chmod +x /tmp/rustup-init \
     && CARGO_HOME=/usr/local/cargo /tmp/rustup-init -y --no-modify-path --profile minimal \
-        --default-toolchain "$RUST_TOOLCHAIN" --component rustfmt,clippy \
+        --default-toolchain "$RUST_TOOLCHAIN" \
     && rm /tmp/rustup-init \
     && chmod -R a+rX /usr/local/rustup /usr/local/cargo \
     && rustc --version
