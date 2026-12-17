@@ -125,8 +125,8 @@ with `--version 0.1.0~rc1`.
   not read (only `*.yaml`, `*.yml`). The scripts in `packaging/deb/` carry
   a `#MAINTSCRIPT#` line that `scripts/package-deb` replaces, as
   debhelper's `#DEBHELPER#`.
-- **Depends** come from `dpkg-shlibdeps` over the binary and the library:
-  `libc6 (>= 2.34), libgcc-s1, libstdc++6 (>= 10.2)` (the last for ONNX
+- **Depends** come from `dpkg-shlibdeps` over the binaries and the library:
+  `libc6 (>= 2.34), libgcc-s1 (>= 4.3), libstdc++6 (>= 10.2)` (the last for ONNX
   Runtime). The build fails if `dpkg-shlibdeps` yields nothing.
 
 ### shrikectl
