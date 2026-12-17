@@ -474,7 +474,17 @@ merged into branch `team1-release-deb`, packages from commit `899f03a`
 `~~` sorts below `~`). The release `shrike` package Depends on `libc6 (>=
 2.34), libgcc-s1 (>= 4.3), libstdc++6 (>= 10.2)`; `shrikectl` (4.4 MB
 stripped) needs only `libc.so.6` and `libgcc_s.so.1`. Only the cgroup v1/hybrid path of
-`test-deb-docker` ran; the v2 path (`--cgroupns=private`) is untested.
+`test-deb-docker` ran; the v2 path (`--cgroupns=private`) is untested
+by hand (CI runs it: [CI and releases](#ci-and-releases)).
+
+Run again on 2026-12-17 on branch `team1-pkg-ci` (arm64 support, file
+names with the release, the module signature check in `scripts/test-deb`):
+on noble amd64 the release pair and the capture-to-release upgrade pass
+(the capture pair versioned `0.0.0~~git<commit>` as CI does); module
+signature `8,4,8,0011111111010111001111111111111111`, as nginx's. The
+upgrade run first failed once in the false positive step: the event list
+was read when the events counter had gone up for an earlier request's
+event; `scripts/test-deb` now waits for the path's own event.
 
 ### Results of the capture build (2026-12-09)
 

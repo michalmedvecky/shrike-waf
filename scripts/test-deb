@@ -129,6 +129,22 @@ get() {
     curl -s -H "Authorization: Bearer $(cat /etc/shrike/api-token)" "$api$1"
 }
 
+# Prints GET /v1/events?path=PATH once it lists an event, or after 5 s
+# whatever it answers. shrike_events_written_total going up does not mean
+# that PATH's event is committed: it can be the event of an earlier request
+# (block mode, a rollback) committed in a later batch.
+events_of() {
+    i=0
+    while :; do
+        ev="$(get "/v1/events?path=$1")"
+        case "$ev" in *'"id":"'*) break ;; esac
+        i=$((i + 1))
+        [ "$i" -lt 50 ] || break
+        sleep 0.1
+    done
+    printf '%s\n' "$ev"
+}
+
 # Sends METHOD PATH with the token and any further curl arguments; prints
 # the status code and leaves the body in $tmp.
 req() {
@@ -279,7 +295,7 @@ flagged() {
         [ "$i" -lt 50 ] || fail "GET $p?$q: no event committed within 5 s"
         sleep 0.1
     done
-    events="$(get "/v1/events?path=$p")"
+    events="$(events_of "$p")"
     echo "$events" | grep -q "\"class\":\"$class\"" || fail "the event of $p has no $class finding: $events"
     event="$(printf '%s' "$events" | grep -o '"id":"[0-9A-Z]*"' | head -n 1 | cut -d'"' -f4)"
     [ -n "$event" ] || fail "no event id for $p: $events"
@@ -361,7 +377,7 @@ request_recorded() {
         i=$((i + 1))
         [ "$i" -lt 30 ] || fail "no event committed within 15 s"
     done
-    events="$(get "/v1/events?path=$marker")"
+    events="$(events_of "$marker")"
     echo "$events" | grep -q "\"target\":\"$marker?" || fail "GET /v1/events does not list $marker"
     if [ "$release" = yes ]; then
         echo "$events" | grep -q '"class":"sqli"' || fail "the event of $marker has no sqli finding: $events"
