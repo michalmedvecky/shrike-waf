@@ -275,10 +275,14 @@ upstream, sends an SQL injection (query and form body), checks it passes,
 waits until `shrike_events_written_total` goes up, and finds the request
 in `GET /v1/events` (in the release build with an `sqli` finding) and in
 `shriked events export`; in the release build a clean request is not
-recorded. It stops `shriked` and checks nginx still answers (fail open).
-It reinstalls over itself (token kept), upgrades to the newer pair if
+recorded. It stops `shriked` and checks nginx still answers (fail open). It adds a
+resource file naming a policy that does not exist and checks that
+`systemctl reload shriked` fails (the unit's `ExecReload` runs
+`shriked --check` first), that the journal shows the check's error and
+that the daemon keeps running; then removes the file and reloads. It
+reinstalls over itself (token kept), upgrades to the newer pair if
 given (from a capture pair to a release pair, the release checks run
-after the upgrade), removes and
+after the upgrade, and a clean request is not recorded), removes and
 reinstalls (unit masked, then enabled again, token and events kept, module
 link removed, `nginx -t` passes), deletes the token and runs
 `dpkg-reconfigure shrike` (new token), purges (nothing left, including
@@ -295,18 +299,19 @@ that host (its network allows the Ubuntu archive but not Debian's).
 
 | Package pair | Result |
 | --- | --- |
-| Release, as committed | Fails at the first check: `/healthz` answers 503. `engine-ml` refuses every `builtin:` reference (`builtin:general: no built-in model is shipped yet`, waiting for C9's list of built-in digests), so the defaults are not seeded and the daemon runs with no site. |
-| Release, with that refusal taken out of `engine-ml` locally (not committed) | All steps pass: `ml` only, defaults seeded in detect mode, `ml-default` ready with ONNX Runtime loaded under the unit's hardening, the injection passes with an `sqli` finding (score 0.987, flag `would_block`), clean requests not recorded, exposure score 0.9, remove and purge as C9. By hand: `PATCH .../engines/ml-default {"mode":"block"}` makes the injection 403 and leaves a clean request 200. |
-| Capture build, then that release build as the upgrade | Capture steps pass (exposure 0.9). On the upgrade `capture.yaml` is removed (kept as `capture.yaml.dpkg-bak` when changed), but the daemon then has no site: the capture build's revisions never had the defaults, and the daemon does not seed them later (#60 K3), so it allows every request uninspected. Fails at "site default does not use policy default". |
+| Release | All steps pass: `ml` only, defaults created in detect mode, `ml-default` ready with ONNX Runtime loaded under the unit's hardening, the injection passes with an `sqli` finding on the query parameter `id` (score 0.987), clean requests not recorded, the reload with an invalid file refused while the daemon keeps running, exposure score 0.9, remove and purge as C9. |
+| Capture | All steps pass, including the refused reload; exposure score 0.9. |
+| Capture, then release as the upgrade | All steps pass. The upgrade removes `capture.yaml`; at the next start no Site `default` exists, so the daemon creates the defaults: the release checks pass, the injection gets the same `sqli` finding, and a clean request is not recorded (the release `shriked.yaml` replaced the capture one). |
 
-After the review changes (per-run staging, `--mount`, pinned
-`rustup-init`, fixture check, key-order-independent JSON checks), on the
-same host, 2026-12-17: the noble release build with `tiny.swm` (accepted
-for its `~git` version; refused with `--version 0.1.0`) and the noble
-capture build both built; `scripts/test-deb-docker noble` passed every step
-for the capture pair (exposure 0.9) and, for the release pair, fails at
-`/healthz` (503) as above until #167 lands. Only the cgroup v1/hybrid path
-of `test-deb-docker` ran; the v2 path (`--cgroupns=private`) is untested.
+Run on 2026-12-17 with #167 and the seed-once defaults in (branch
+`team1-builtin`), from commit `ec9bfd2`: release
+`0.0.0~git20261217142108.ec9bfd27d8`, capture built with `--version
+0.0.0~~git20261217142108.ec9bfd27d8` so that the release upgrades it (a
+`~~` sorts below `~`). Only the cgroup v1/hybrid path of `test-deb-docker`
+ran; the v2 path (`--cgroupns=private`) is untested. Earlier, with
+`engine-ml`'s refusal of `builtin:` taken out locally, a
+`PATCH .../engines/ml-default {"mode":"block"}` by hand made the injection
+403 and left a clean request 200; not repeated in this run.
 
 ### Results of the capture build (2026-12-09)
 
@@ -338,10 +343,6 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
 
 ## Known limits
 
-- The release build does not run its model until `engine-ml` accepts
-  `builtin:` references (#167, teams 2 and 3; see Results); upgrading from a capture build
-  leaves no site until the daemon seeds the defaults when no default site
-  exists (#60 K3).
 - No signing, no checksums file, no CI job and no release upload yet (spec
   13.2); amd64 only; nginx.org's nginx packages are not targeted.
   docs/install.md says there is no public release and gives the planned

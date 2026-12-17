@@ -226,6 +226,7 @@ if [ -n "$new_deb" ]; then
     systemctl reload nginx
     sleep 1
     request_recorded
+    [ "$release" = no ] || clean_not_recorded
 fi
 
 cur_deb="${new_deb:-$deb}" cur_mod="${new_mod:-$mod}"
