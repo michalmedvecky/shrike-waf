@@ -14,18 +14,21 @@
 # every request recorded, for the benign lab and the honeypot only.
 #
 # Runs on Debian 12 (bookworm, nginx 1.22.1), Debian 13 (trixie, nginx
-# 1.26.3) or Ubuntu 24.04 (noble, nginx 1.24.0); scripts/package-deb-docker
-# runs it in a container of each. Needs the pinned Rust toolchain (rustup),
-# a C toolchain, clang and libclang-dev (nginx bindings), libpcre2-dev,
+# 1.26.3) or Ubuntu 24.04 (noble, nginx 1.24.0), on amd64 or arm64 (built
+# natively, no cross build); scripts/package-deb-docker runs it in a
+# container of each. Needs the pinned Rust toolchain (rustup), a C
+# toolchain, clang and libclang-dev (nginx bindings), libpcre2-dev,
 # zlib1g-dev, libssl-dev (nginx configure), curl, binutils and dpkg-dev.
-# Writes the .deb files to DIR (default target/deb). VERSION defaults to X
-# when HEAD is exactly at the tag vX, else to
-# <workspace version>~git<commit time>.<commit> (see below); --print-version
-# prints it and exits. A release version is X.Y.Z, or X.Y.Z~rcN for a
-# pre-release, with X.Y.Z the workspace version of Cargo.toml. The release build prints the model bundle's name,
-# version and digest and records them in /usr/share/doc/shrike/MODEL; it
-# refuses a test fixture bundle unless VERSION is a ~git development
-# version. Cargo's CARGO_TARGET_DIR is honoured (default target/).
+# Writes the .deb files to DIR (default target/deb), named
+# <package>_<version>_<release>_<arch>.deb (release bookworm, trixie or
+# noble; arch amd64 or arm64). VERSION defaults to X when HEAD is exactly
+# at the tag vX, else to <workspace version>~git<commit time>.<commit> (see
+# below); --print-version prints it and exits. A release version is X.Y.Z,
+# or X.Y.Z~rcN for a pre-release, with X.Y.Z the workspace version of
+# Cargo.toml. The release build prints the model bundle's name, version and
+# digest and records them in /usr/share/doc/shrike/MODEL; it refuses a test
+# fixture bundle unless VERSION is a ~git development version. Cargo's
+# CARGO_TARGET_DIR is honoured (default target/).
 #
 # Built with dpkg-deb from a staged tree, not debhelper: there is no
 # debian/ directory to keep, the Rust and nginx builds stay what
@@ -113,13 +116,35 @@ if [ "$capture" = no ] && [ -z "$model" ]; then
     exit 2
 fi
 
+# The Debian architecture: amd64 or arm64, built natively on each.
+arch="$(dpkg --print-architecture)"
+case "$arch" in
+    amd64 | arm64) ;;
+    *)
+        echo "scripts/package-deb: builds on amd64 or arm64, not on $arch" >&2
+        exit 1
+        ;;
+esac
+
 # The nginx of each supported release: version, tarball checksum (the same
 # file as the orig tarball of the distribution's source package, checked
 # against nginx_1.22.1-9+deb12u9.dsc, nginx_1.26.3-3+deb13u12.dsc and
 # Ubuntu's nginx_1.24.0-2ubuntu7.23.dsc), the ABI the distribution's nginx
-# package provides, the module signature of its binary, and the configure
-# flags of `nginx -V` that are built in (dynamic modules and paths left out:
-# they do not change what a module is compiled against).
+# package provides, the module signature of its binary per architecture,
+# and the configure flags of `nginx -V` that are built in (dynamic modules
+# and paths left out: they do not change what a module is compiled
+# against).
+#
+# The signature (`8,4,8,...`) is what nginx compares when it loads a module:
+# the sizes of a pointer, sig_atomic_t and time_t, then one bit per feature
+# configure found. Where to read it, and how to update a value here: run
+# `grep -a -o '8,4,8,[01]*' /usr/sbin/nginx` on the release and architecture
+# (dev-docs/packaging.md, "The module against the distribution's nginx").
+# Checked: amd64 on all three releases; arm64 on Ubuntu 24.04 (from
+# nginx_1.24.0-2ubuntu7.23_arm64.deb). The Debian arm64 values are derived:
+# LP64 Linux on arm64 has the same sizes and configure finds the same
+# features, so they equal amd64's; CI (.github/workflows/packages.yml)
+# loads the module into each release's nginx on arm64, which is the check.
 # shellcheck disable=SC1091 # present on every Debian and Ubuntu
 . /etc/os-release
 NGINX_V3=""
@@ -128,14 +153,16 @@ case "${VERSION_CODENAME:-}" in
         NGINX_VERSION=1.22.1
         NGINX_SHA256=9ebb333a9e82b952acd3e2b4aeb1d4ff6406f72491bab6cd9fe69f0dea737f31
         NGINX_ABI=nginx-abi-1.22.1-7
-        NGINX_SIGNATURE=8,4,8,0011111111010111001111111111111111
+        NGINX_SIGNATURE_amd64=8,4,8,0011111111010111001111111111111111
+        NGINX_SIGNATURE_arm64=8,4,8,0011111111010111001111111111111111
         DIST="Debian 12"
         ;;
     trixie)
         NGINX_VERSION=1.26.3
         NGINX_SHA256=69ee2b237744036e61d24b836668aad3040dda461fe6f570f1787eab570c75aa
         NGINX_ABI=nginx-abi-1.26.3-1
-        NGINX_SIGNATURE=8,4,8,0011111111010111011111111111111111
+        NGINX_SIGNATURE_amd64=8,4,8,0011111111010111011111111111111111
+        NGINX_SIGNATURE_arm64=8,4,8,0011111111010111011111111111111111
         NGINX_V3="--with-http_v3_module"
         DIST="Debian 13"
         ;;
@@ -143,7 +170,8 @@ case "${VERSION_CODENAME:-}" in
         NGINX_VERSION=1.24.0
         NGINX_SHA256=77a2541637b92a621e3ee76776c8b7b40cf6d707e69ba53a940283e30ff2f55d
         NGINX_ABI=nginx-abi-1.24.0-1
-        NGINX_SIGNATURE=8,4,8,0011111111010111001111111111111111
+        NGINX_SIGNATURE_amd64=8,4,8,0011111111010111001111111111111111
+        NGINX_SIGNATURE_arm64=8,4,8,0011111111010111001111111111111111
         DIST="Ubuntu 24.04"
         ;;
     *)
@@ -163,7 +191,10 @@ NGINX_FLAGS="--with-compat --with-debug --with-pcre-jit --with-threads
 # Where the packages install ONNX Runtime (C9); compiled into shriked.
 ORT_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0
 
-arch="$(dpkg --print-architecture)"
+case "$arch" in
+    amd64) NGINX_SIGNATURE="$NGINX_SIGNATURE_amd64" ;;
+    arm64) NGINX_SIGNATURE="$NGINX_SIGNATURE_arm64" ;;
+esac
 # The SHA-256 of the library itself, per architecture, as it is in
 # Microsoft's release archive (whose digest scripts/fetch-onnxruntime
 # checks): what ships is checked once more right before it is packaged.
@@ -278,7 +309,8 @@ cp "$tree_base/module/release/libngx_http_shrike_module.so" "$module"
 # rather than on the target.
 signature="$(grep -a -o '8,4,8,[01]*' "$module" | head -1)"
 if [ "$signature" != "$NGINX_SIGNATURE" ]; then
-    echo "module signature '$signature' differs from $DIST's nginx '$NGINX_SIGNATURE'" >&2
+    echo "module signature '$signature' differs from $DIST's nginx on $arch '$NGINX_SIGNATURE'" >&2
+    echo "(the expected value is NGINX_SIGNATURE_$arch for $VERSION_CODENAME in scripts/package-deb; dev-docs/packaging.md says how to update it)" >&2
     exit 1
 fi
 
@@ -316,8 +348,12 @@ EOF
     for f in "$root"/DEBIAN/*; do
         case "$f" in */control|*/conffiles) chmod 0644 "$f" ;; *) chmod 0755 "$f" ;; esac
     done
-    dpkg-deb --root-owner-group -Zxz --build "$root" "$out/${name}_${version}_$arch.deb" >/dev/null
-    echo "$out/${name}_${version}_$arch.deb"
+    # The release is in the file name: the three releases' `shrike`
+    # packages have the same name, version and architecture, and one
+    # GitHub release holds them all.
+    f="$out/${name}_${version}_${VERSION_CODENAME}_$arch.deb"
+    dpkg-deb --root-owner-group -Zxz --build "$root" "$f" >/dev/null
+    echo "$f"
 }
 
 # The maintainer scripts, with the line that removes the capture build's

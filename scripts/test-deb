@@ -1,13 +1,14 @@
 #!/bin/sh
 # Install test of the Debian packages (dev-docs/packaging.md), release or
 # capture build (told apart by the package's contents). Runs as root on a
-# disposable Debian 12, Debian 13 or Ubuntu 24.04 host with the
+# disposable Debian 12, Debian 13 or Ubuntu 24.04 host (amd64 or arm64) with the
 # distribution's nginx installed and nothing listening on 127.0.0.1:8081
 # and :8082.
 #
 # Usage: sudo scripts/test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 #
-# Install, health, shrikectl status, hardening score, the release build's engines and
+# Install, health, shrikectl status, hardening score, the module's
+# signature against the installed nginx, the release build's engines and
 # seeded defaults (ml only, site default in detect mode, a clean request not
 # recorded) and its packaged files (owners, modes, digests), an attack
 # request through nginx to an upstream that passes and is recorded as an
@@ -86,6 +87,19 @@ check_shrikectl() {
         printf '%s\n' "$out" | grep -q 'ml-default (ml): ready' || fail "shrikectl status: ml-default not ready: $out"
     fi
     echo "shrikectl status: $(printf '%s' "$out" | head -n 1)"
+}
+
+# nginx refuses a module whose signature differs from its own. The build
+# checks the module against the value pinned in scripts/package-deb; this
+# checks it against the nginx installed here and names both if they differ
+# (the signature of a new architecture or nginx revision shows up here).
+check_signature() {
+    want="$(grep -a -o '8,4,8,[01]*' /usr/sbin/nginx | head -n 1)"
+    got="$(grep -a -o '8,4,8,[01]*' /usr/lib/nginx/modules/ngx_http_shrike_module.so | head -n 1)"
+    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+        fail "module signature '$got' differs from /usr/sbin/nginx's '$want' ($(dpkg --print-architecture))"
+    fi
+    echo "module signature $got, as nginx's ($(dpkg --print-architecture))"
 }
 
 enable_module() {
@@ -392,6 +406,7 @@ echo "exposure $score"
 awk -v s="$score" 'BEGIN { exit !(s != "" && s <= 2.0) }' || fail "exposure $score is above 2.0"
 
 step "nginx with the module, request to an upstream"
+check_signature
 enable_module
 request_recorded
 [ "$release" = no ] || clean_not_recorded
