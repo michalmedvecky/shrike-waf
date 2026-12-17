@@ -22,8 +22,14 @@ info:
     negotiated. The upgrade is not listed under `paths`, because OpenAPI
     cannot describe a `101`. Its refusals are problem details: `401`
     `unauthorized`, `426` `unsupported-link-version` (no common version),
-    `503` `control-plane-unavailable` with `Retry-After`. An instance in
-    `conflict` is upgraded and then closed at once with `4009`.
+    `503` `control-plane-unavailable` with `Retry-After`, `429`
+    `slow-down` with `Retry-After` after repeated `401` from one source
+    address (the enrolment limit). Requests no
+    daemon sends are also refused: with an `Origin` header (`403`
+    `forbidden-origin`, as C3), without the upgrade headers (`400`
+    `bad-request`), not `GET` (`405`). HTTP/1.1 only (no `h2`). An
+    instance in `conflict` is
+    upgraded and then closed at once with `4009`.
     Every message on it is one JSON text frame with the shape of
     `Envelope`; the `body` of each `type` is described by the schema named
     in the table below. The `*Message` schemas combine both.

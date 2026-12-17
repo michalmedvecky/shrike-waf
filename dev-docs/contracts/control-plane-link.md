@@ -1,7 +1,8 @@
 # C10 (draft): daemon to control plane link
 
-Status: **draft** for M5 (C10, issue #33), revision 3 after review round
-2 (PR #163). Owner: team 3. Consumers, whose leads approve: team 1
+Status: **draft** for M5 (C10, issue #33), revision 4: refusals,
+HTTP/1.1, supersede counting and control plane limits from the first
+implementation. Owner: team 3. Consumers, whose leads approve: team 1
 (daemon), team 4 (docs, dashboard, provider), team 5 (packaging, tests).
 
 Spec 15.5 is the source. This page holds the rules. **Shapes** (HTTPS
@@ -54,14 +55,20 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    environment variable (`HTTPS_PROXY`, `NO_PROXY`) is read.
 4. **Authentication.** Every request, the upgrade included, carries
    `Authorization: Bearer <instance id>.<secret>`; enrolment carries the
-   enrolment token.
-5. **WebSocket.** No extensions (no `permessage-deflate`). The message
+   enrolment token. The daemon sends no `Origin` header: the control plane
+   refuses one with `403` `forbidden-origin`, as C3 does.
+5. **WebSocket over HTTP/1.1.** The upgrade and bulk requests use
+   HTTP/1.1 (the daemon offers ALPN `http/1.1` only; the control plane
+   offers no `h2`). No extensions (no `permessage-deflate`). The message
    limit applies to each frame and to the reassembled message before
    buffering; over it, the link closes with `1009`.
 6. **Versions.** The daemon offers `Sec-WebSocket-Protocol` values highest
    first (`shrike-link.1`); the control plane picks the highest it speaks
    or answers `426` `unsupported-link-version` (daemon retries hourly). A
-   `503` on the upgrade is honoured with its `Retry-After`.
+   `503` on the upgrade is honoured with its `Retry-After` and reported as
+   `control_plane_error`; a `429` `slow-down` (repeated `401` from one
+   source address, the enrolment limit) is honoured with its `Retry-After`
+   and reported as `rate_limited`.
 
 ## Enrolment and the credential
 
@@ -143,10 +150,14 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
     (renaming re-enrols the fleet); a path prefix is not supported.
 12. **Clones.** A copied `state_dir` (or a backup restored elsewhere)
     copies the credential; each new link supersedes the other (`4002`).
-    Past the supersede limit the control plane marks the instance
-    `conflict` (sticky: it closes every link with `4009` after the upgrade
-    until the instance is re-enrolled or the operator clears it, and shows
-    both source addresses). The daemon sets `conflict`, retries hourly; the
+    The control plane supersedes only after the new link's valid `hello`,
+    and counts a supersede toward the limit only when the replaced link
+    answers the `4002` close handshake, so a half-open link left by a
+    network flap is never taken for a clone. Past the supersede limit the
+    control plane marks the instance `conflict` (sticky: it closes every
+    link with `4009` after the upgrade until the instance is re-enrolled or
+    the operator clears it, and shows both source addresses and `hello`
+    names). The daemon sets `conflict`, retries hourly; the
     copy is enrolled as a new instance. (No rotation in v1.)
 13. **Bad state files.** An unparsable or unreadable `credential.json` is
     logged at `error`, renamed `credential.json.corrupt` and treated as
@@ -179,7 +190,11 @@ capabilities are ignored.
 a bundle and sends pending labels. The daemon pings; either side drops,
 without a close frame, a link silent for the silence limit. The control
 plane shows the instance online while linked, and the clock offset from
-`status.time`. Above the inbound limits the daemon answers `error` `busy`.
+`status.time`. The control plane does not ping: its pongs are frames for
+the daemon's silence limit. Above its inbound limits either side answers
+`error` `busy`; `4003` is only for a protocol error. A daemon that gets
+`error` for a message that expects no answer (for example `status`) logs
+it and keeps the link.
 
 | Close code | Sent by | Meaning | Daemon's reaction |
 | --- | --- | --- | --- |
@@ -384,8 +399,8 @@ messages say what failed, where and what to do):
 | `token_file_permissions` | Token file readable by others, or unreadable | the `chown shrike:shrike` and `chmod 0600` named, restart |
 | `token_invalid`, `token_expired`, `token_used` | `enrolment-rejected` `reason` | create a new token, write it, restart |
 | `secret_mismatch` | The control plane's best guess (rule 7): a retry sent another secret because the state directory was reset during enrolment, or the token was spent by another instance with the same name | create a new token, write it, restart |
-| `rate_limited` | `429` on enrolment | none; retried after `Retry-After` |
-| `control_plane_error` | `5xx` on enrolment (the control plane's `500` or `503`, or a proxy's `502` or `504`) | none; retried (`Retry-After`, else backoff) |
+| `rate_limited` | `429` on enrolment or on the upgrade | none; retried after `Retry-After` |
+| `control_plane_error` | `5xx` on enrolment or on the upgrade (the control plane's `500` or `503`, or a proxy's `502` or `504`) | none; retried (`Retry-After`, else backoff) |
 | `egress_blocked` | `connect()` refused locally with `EPERM`/`EACCES` (unit IP filter) | enable the drop-in (snippet line 1), restart |
 | `network` | Resolve, connect or read failed | check the route; retried |
 | `tls` | Certificate not yet valid or expired, untrusted, or name mismatch (the message says which) | fix the clock, `ca_file` or `url` |
@@ -401,7 +416,7 @@ free text):
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `shrike_control_plane_connected` | gauge | | 1 while the link is up (after `hello_ack`) |
-| `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `egress_blocked`, `tls`, `proxy`, `rejected`, `unsupported_link_version`, `protocol` | Connection attempts; a 3xx is `protocol` |
+| `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `egress_blocked`, `tls`, `proxy`, `rejected`, `unsupported_link_version`, `control_plane_error`, `protocol` | Connection attempts; a 3xx is `protocol` |
 | `shrike_control_plane_last_contact_timestamp_seconds` | gauge | | Last frame received from the control plane |
 | `shrike_control_plane_deliveries_total` | counter | `outcome` | Offers answered, by `config_result` outcome |
 | `shrike_control_plane_event_batches_total` | counter | `result`: `ok`, `slowed`, `error` | Batch uploads |
