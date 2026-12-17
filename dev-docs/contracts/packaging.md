@@ -7,12 +7,13 @@ counts as a contract. It covers what the Debian and Ubuntu packages do
 today; W15 extends it to every OS, architecture and nginx version of spec
 2.4 and to signing (spec 13.2).
 
-> **Proposed by team 1 on branch `team1-release-deb` (W15, first slice),
-> needs team 5 approval:** the release build (packages, files, "Built-in
-> artifacts", "ONNX Runtime", install behaviour on upgrade from a capture
-> build, the "Release" column below), Ubuntu 24.04 with
-> `nginx-abi-1.24.0-1`, and the list of built-in digests owed to C6. The
-> list also needs team 2's approval (C6 consumer).
+> **Proposed by team 1 on branch `team1-release-deb` (W15, first slice):**
+> the release build (packages, files, "Built-in artifacts", "ONNX
+> Runtime", install behaviour on upgrade from a capture build, the
+> "Release" column below), Ubuntu 24.04 with `nginx-abi-1.24.0-1`, and the
+> list of built-in digests owed to C6. Team 5 approved it in #183; team 2
+> approved the list of built-in digests in the review of #180. C9 remains
+> a draft until teams 1, 2 and 4 approve it.
 
 Spec 13.1 is the source. How the packages are built and tested:
 [../packaging.md](../packaging.md).

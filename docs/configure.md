@@ -58,38 +58,19 @@ deadline_ms: 20
 nginx sends every request as site `default` unless you set `shrike_site`,
 so these three cover all traffic.
 
-> **Before the first release.** The packages do not ship the built-in model
-> yet, so the daemon cannot create these resources and logs
-> `the built-in default resources cannot be built in this daemon, so they
-> are not created` at every start. Check:
->
-> ```sh
-> curl -s -H "Authorization: Bearer $TOKEN" $API/v1/sites
-> ```
->
-> If it lists a Site `default` with `"origin":"file"` and
-> `"policy":"capture"`, you run the internal capture package: follow
-> [On the internal capture package](#on-the-internal-capture-package)
-> instead.
->
-> If `items` is empty, every request passes uninspected and `/healthz`
-> answers `503`. Upload a model bundle as described in
-> [The ML engine](ml-engine.md), then create the three resources with its
-> digest (replace `sha256:<digest>`):
->
-> ```sh
-> curl -s -H "Authorization: Bearer $TOKEN" $API/v1/apply --json '{"resources": [
->   {"kind": "EngineConfig", "name": "ml-default", "engine": "ml", "spec": {"model": "sha256:<digest>"}},
->   {"kind": "Policy", "name": "default", "engines": [{"config": "ml-default", "mode": "detect"}]},
->   {"kind": "Site", "name": "default", "policy": "default"}
-> ]}'
-> ```
->
-> Expected:
->
-> ```json
-> {"changes":[{"kind":"EngineConfig","name":"ml-default","operation":"created"},{"kind":"Policy","name":"default","operation":"created"},{"kind":"Site","name":"default","operation":"created"}],"dry_run":false,"revision":1}
-> ```
+The daemon creates these three on its first start, from the model the
+package ships as `builtin:general`. Before the first release that model is
+a test fixture that must never run in block mode on real traffic: see
+[Get the packages](install.md#get-the-packages). Check what exists:
+
+```sh
+curl -s -H "Authorization: Bearer $TOKEN" $API/v1/sites
+```
+
+If it lists a Site `default` with `"origin":"file"` and
+`"policy":"capture"`, you run the internal capture package: follow
+[On the internal capture package](#on-the-internal-capture-package)
+instead.
 
 ### On the internal capture package
 

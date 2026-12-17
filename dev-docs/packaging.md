@@ -19,6 +19,14 @@ release upload (spec 13.2; see [Known limits](#known-limits)).
 
 ## Build
 
+**There is no trained model yet.** Until the first release, release
+packages are built with the test fixture
+`testdata/model-bundle/valid/tiny.swm` as `builtin:general`. They test the
+install only: the fixture flags any field containing `'`, `<`, `;`, `|`,
+`\`, `{`, `!` or `$`, so such a package must never run in block mode on
+real traffic. `/usr/share/doc/shrike/MODEL` names the model a package
+contains; the build refuses the fixture for a release version (below).
+
 In a container of the target release, from any host with Docker:
 
 ```sh
@@ -66,7 +74,13 @@ The version is `X` when HEAD is exactly at the tag `vX` and the tracked
 files are unchanged, otherwise `<workspace version>~git<commit time
 UTC>.<commit>` (with `+dirty` for uncommitted changes), so packages of
 later commits upgrade earlier ones and the release of a workspace version
-sorts above its development builds. `--version` overrides it.
+sorts above its development builds. `--version` overrides it. A release
+version (one without `~git`) must be `X.Y.Z` or, for a pre-release,
+`X.Y.Z~rcN`, with `X.Y.Z` the workspace version of `Cargo.toml`; anything
+else fails the build. Git refuses `~` in a tag, so the only release tag is
+`vX.Y.Z`: a tag such as `v0.1.0-rc1` is refused (Debian would sort
+`0.1.0-rc1` above `0.1.0`), and a pre-release is built from its commit
+with `--version 0.1.0~rc1`.
 
 ### The release build
 
@@ -89,7 +103,9 @@ sorts above its development builds. `--version` overrides it.
   fails if the unstripped binary has an `engine_noop` symbol or no
   `engine_ml` one. The package test also checks `GET /v1/engines`.
 - **ONNX Runtime.** `scripts/fetch-onnxruntime` fetches Microsoft's 1.31.0
-  release (digest pinned); `lib/libonnxruntime.so.1.31.0` is installed,
+  release (archive digest pinned); `scripts/package-deb` checks
+  `lib/libonnxruntime.so.1.31.0` against its own SHA-256, pinned per
+  architecture (amd64, arm64), and fails if the fetch fails; it is installed,
   unmodified, as `/usr/lib/shrike/libonnxruntime.so.1.31.0` (root, 0644).
   Both builds compile `shriked` with
   `SHRIKE_ONNXRUNTIME_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0`, so
@@ -279,13 +295,24 @@ upstream, sends an SQL injection (query and form body), checks it passes,
 waits until `shrike_events_written_total` goes up, and finds the request
 in `GET /v1/events` (in the release build with an `sqli` finding) and in
 `shriked events export`; in the release build a clean request is not
-recorded. In the release build it then follows spec 14.3 steps 5 and 8
-as `docs/install.md` gives them: it notes `revision` from `GET
-/v1/status`, switches `ml-default` to block with one `PATCH
+recorded, and a cross-site scripting request (`q=<script>...`) is
+recorded with an `xss` finding. In the release build it then follows spec
+14.3 steps 5 and 8 as `docs/install.md` gives them: it notes `revision`
+(the first `"revision"` key of `GET /v1/status`), switches `ml-default` to block with one `PATCH
 /v1/policies/default/engines/ml-default`, checks that the injection gets
 403 and a clean request 200, rolls back to the noted revision and checks
-detect mode is back (the injection passes); the same runs after an upgrade
-from a capture pair. It also flips one byte of the installed model in
+detect mode is back (the injection passes). Then the false positive path
+of `docs/install.md`: it sends an injection on a path of its own, notes
+the revision, labels the event `legit` with `create_exception: true` as a
+dry run (`?dry_run=true`: one exception listed, none created, revision
+unchanged) and then for real (the exception exists, exact on that path,
+skipping the query parameter `id`; a new revision), checks the same
+request is no longer recorded, switches to block mode and checks the same
+request answers 200 while the injection on another path answers 403, rolls
+back to the noted revision and checks the exception is gone (404), detect
+mode is back and the request is recorded again. Block mode, the rollback
+and the false positive path run again after an upgrade from a capture
+pair. It also flips one byte of the installed model in
 place (a copy kept), checks that `dpkg --verify shrike` reports the file,
 that `GET /v1/artifacts/builtin:general` answers 404 with the digest list
 mismatch as the reason and that a `PUT` of an `ml` config naming
@@ -375,7 +402,10 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
   so).
 - `shriked` is not bit-for-bit reproducible: Cargo embeds paths of the
   build container (`/src`, the Cargo home) in panic messages. The build
-  environment is reproducible (one image per release, pinned toolchain).
+  environment is pinned only in part: the toolchain, `rustup-init`, nginx
+  and ONNX Runtime are, but the base images (`debian:bookworm`, ...) and
+  the packages apt installs in them are not, so two builds of one commit
+  can differ.
 - lintian reports, beyond the capture build's warnings (native package
   without changelog, copyright format, maintainer address):
   `embedded-library curl` and `mbedtls` in Microsoft's ONNX Runtime

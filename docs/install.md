@@ -19,9 +19,17 @@ expect rough edges there. amd64 only for now.
 
 ## Get the packages
 
-**There is no public release yet.** Until there is, build the packages
-yourself: [Build](../dev-docs/packaging.md#build) in the developer notes
-takes one command per distribution and writes the two files named below.
+**There is no public release yet, and no trained model.** The model that
+ships as `builtin:general` is still being trained. Until the first release,
+packages can only be built from source
+([Build](../dev-docs/packaging.md#build) in the developer notes: one
+command per distribution, writing the two files named below) with the test
+fixture `testdata/model-bundle/valid/tiny.swm` as the model. Such packages
+test the install and nothing more: the fixture flags any field that
+contains `'`, `<`, `;`, `|`, `\`, `{`, `!` or `$`, so in block mode it
+would block ordinary traffic. **Never switch a package built with the
+fixture to block mode on real traffic.** `/usr/share/doc/shrike/MODEL`
+names the model a package contains (the fixture is named `fixture`).
 
 Once released, each version `V` will be attached to the GitHub release
 `vV`, with a checksum file. Download your distribution's pair and the
@@ -147,9 +155,10 @@ The model, its settings and metrics: [The ML engine](ml-engine.md).
 ## Before switching to block mode
 
 Let detect mode run on your real traffic first, then read what would have
-been blocked:
+been blocked (in a new shell, set `TOKEN` again):
 
 ```sh
+TOKEN=$(sudo cat /etc/shrike/api-token)
 curl -s -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:7480/v1/events?since=24h&limit=100'
 curl -s -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:7480/v1/events/summary?group_by=path&since=24h'
 ```
@@ -188,7 +197,9 @@ curl -s -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application
 
 **To undo** any change (block mode, exceptions from a label), roll back to
 the revision you noted. It activates that revision's configuration as a
-new revision; revision 1 is the configuration as installed:
+new revision. The configuration as installed is the revision the install
+created (see `GET /v1/revisions`: the one that created `ml-default`;
+revision 1 on a fresh install):
 
 ```sh
 curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7480/v1/revisions/<n>/rollback
@@ -200,7 +211,7 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7480/v1/revis
 
 | Symptom | Cause and fix |
 | --- | --- |
-| `curl http://127.0.0.1:7480/healthz` does not print `ok`, or answers `503` | The daemon is not running, or runs but cannot serve verdicts. Read `sudo journalctl -u shriked`, and `curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7480/v1/status`: `engines` must list `ml-default` with `"state":"ready"`. |
+| `curl http://127.0.0.1:7480/healthz` does not print `ok`, or answers `503` | The daemon is not running, or runs but cannot serve verdicts. Read `sudo journalctl -u shriked`, and `TOKEN=$(sudo cat /etc/shrike/api-token)` then `curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:7480/v1/status`: `engines` must list `ml-default` with `"state":"ready"`. |
 | `apt install` says `shrike-nginx-... : Depends: nginx-abi-... but it is not installable` | The distribution's nginx is not installed, nginx comes from nginx.org's repository (its package does not provide `nginx-abi-*`), or the module package is for another distribution. Install the distribution's nginx (`sudo apt install nginx`, from the distribution's archive), and use the module package of your distribution from the table above. |
 | `apt install` stops with `the existing account 'shrike' ... is a login account` or `the existing group 'shrike' ... is not a system group` | The package creates a system account and group `shrike` for the daemon and refuses to use a login account or a non-system group of that name. Rename both from another account (here to `ops`): `sudo usermod -l ops shrike && sudo groupmod -n ops shrike`, then install again. |
 | `nginx -t` says the module is `not binary compatible` | The module was built for another nginx. Use the module package for your distribution, and keep the distribution's nginx. |
