@@ -77,12 +77,15 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    sudo install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf \
      /etc/systemd/system/shriked.service.d/control-plane-link.conf
    printf '%s\n' 'shrk_enrol_...' | sudo install -m 0600 -o shrike -g shrike /dev/stdin /etc/shrike/enrolment-token
-   printf 'control_plane:\n  url: https://cp.example\n' | sudo tee -a /etc/shrike/shriked.yaml
+   grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: https://cp.example\n' | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
    sudo systemctl daemon-reload && sudo systemctl restart shriked
-   shrikectl status --wait 60s
+   sudo shrikectl status --wait 60s
    ```
-   Line 1 (the C9 drop-in) is idempotent. Line 3 assumes no block yet.
-   `printf` is a builtin, so the token is not in `ps`.
+   Every command is safe to run twice; the third leaves an existing
+   `control_plane` block alone (edit it by hand). `printf` is a builtin,
+   so the token is not in `ps`, but it is in shell history; the token
+   expires and has limited uses. `shrikectl` runs with `sudo` because
+   the local API token is readable by root and `shrike` only.
 3. **Token file** `control_plane.enrolment_token_file`: `shrike:shrike`
    0600 (C9). One readable by group or others, or unreadable, is refused
    (`token_file_permissions`, naming the `chown` and `chmod`). The first
@@ -335,7 +338,8 @@ to hourly.
 rejected (first error and count). Never: credential, token, events, tunnel
 bodies.
 
-**`Status.control_plane`** (planned C3; absent without the block) answers
+**`Status.control_plane`** (planned C3; absent without the block, always
+present with it, also in the link's `status` message) answers
 "did it work?" without logs: `state`, `last_error` `{time, code,
 message}`, url, instance id, `last_contact_at`, `delivery` (or `null`),
 `events_pending`. `state` is authoritative; `last_error` stays until a
@@ -346,7 +350,7 @@ whenever the daemon answers; `--wait <duration>` waits out transient
 states, exits 0 on `connected`, 1 otherwise or at the timeout, printing
 `last_error`.
 
-**`last_error.code`** (open snake_case enum; metric `result` values reused;
+**`last_error.code`** (open snake_case enum, independent of the metric `result` values;
 messages say what failed, where and what to do):
 
 | Code | Meaning | Operator action |
@@ -493,7 +497,7 @@ daemon  -> CP  GET /v1/link  Upgrade  Bearer 01JF...S  Sec-WebSocket-Protocol: s
 daemon  -> CP  hello {instance_id, capabilities, revision: 3, delivery: null}
 CP      -> daemon  hello_ack {events_cursor: null}
 daemon  -> CP  status {...}; uploads every stored event from the oldest
-operator   shrikectl status --wait 60s -> control_plane.state: connected (exit 0)
+operator   sudo shrikectl status --wait 60s -> control_plane.state: connected (exit 0)
 ```
 
 ### Config rollout with a validation failure
