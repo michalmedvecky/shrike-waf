@@ -5,7 +5,8 @@ Debian's own nginx. The capture build runs in detect mode: it never blocks
 a request, and it records every request, redacted, in a local event store.
 It is for the benign traffic lab and the honeypot, not for production. The
 packages are not published; you get the two `.deb` files from the team that
-built them (`scripts/package-deb`).
+built them (`scripts/package-deb --capture`). For everything else, use the
+release packages: [Install Shrike on Debian or Ubuntu](install.md).
 
 | File | What it is |
 | --- | --- |
@@ -55,7 +56,7 @@ No line with `"level":"warn"` or `"level":"error"` is expected. One
 
 - `the built-in default resources cannot be built in this daemon, so they
   are not created`: the built-in defaults use the ML model, which this
-  build does not ship yet. The capture site `default` in
+  build does not ship. The capture site `default` in
   `/etc/shrike/resources/capture.yaml` inspects the traffic instead
   (built-in defaults: [The ML engine](ml-engine.md#built-in-defaults)).
 

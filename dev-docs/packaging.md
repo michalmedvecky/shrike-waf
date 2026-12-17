@@ -1,59 +1,137 @@
-# Packaging: the internal capture packages
+# Packaging: the Debian and Ubuntu packages
 
-Owner: team 5, with team 1. This page describes the internal Debian
-packages of P3 ("Internal .deb installs on Debian 12", dev-docs/plan.md):
-the capture build that runs in the benign lab (X13) and on the honeypot
-(X14) for X9. They are not the release packages of W15 and are never
-published (no APT repository, no release upload). Layout and install
-behaviour are in the draft contract [C9](contracts/packaging.md), which W15
-extends. Operator steps: [docs/install-internal-deb.md](../docs/install-internal-deb.md).
+Owner: team 5, with team 1. `scripts/package-deb` builds two packages,
+`shrike` (the daemon) and `shrike-nginx-<nginx version>` (the module), in
+one of two builds:
+
+- the **release build** (the default; W15, MVP P5): `shriked` with the ML
+  engine and without the no-op engine, ONNX Runtime 1.31.0 and the
+  built-in model. Installing the pair gives a running daemon in detect
+  mode with no configuration. Operator steps: [docs/install.md](../docs/install.md).
+- the **capture build** (`--capture`; P3): the internal packages that run
+  in the benign lab (X13) and on the honeypot (X14) for X9, recording every
+  request. Never published. Operator steps:
+  [docs/install-internal-deb.md](../docs/install-internal-deb.md).
+
+Layout and install behaviour are in the draft contract
+[C9](contracts/packaging.md). Not done yet: signing, arm64, CI jobs and
+release upload (spec 13.2; see [Known limits](#known-limits)).
 
 ## Build
 
-On the Debian release the packages are for (the dev VMs `dev-d12` and
-`dev-d13`, `dev-docs/resources.md`):
+In a container of the target release, from any host with Docker:
+
+```sh
+scripts/package-deb-docker noble --model <bundle.swm>      # writes target/deb/noble/
+scripts/package-deb-docker bookworm --capture             # capture build
+```
+
+`bookworm`, `trixie` and `noble` are the releases. The script builds the
+image `packaging/docker/Dockerfile` (the release's build dependencies and
+the toolchain of `rust-toolchain.toml`, installed with `rustup-init` from
+static.rust-lang.org), then runs `scripts/package-deb` in it as the calling
+user, with the checkout mounted. Cargo's output and downloads stay in
+`target/docker/` between runs; the version is computed on the host from
+git (a worktree's `.git` is not visible in the container). A proxy
+(`HTTPS_PROXY`, `NO_PROXY`) and its CA (`SSL_CERT_FILE`) set on the host are
+passed to the image build (the CA as a build secret, not kept in the image)
+and to the container.
+
+`scripts/package-deb` also runs directly on the release itself (the dev
+VMs `dev-d12`, `dev-d13`):
 
 ```sh
 sudo apt install build-essential dpkg-dev clang libclang-dev libpcre2-dev zlib1g-dev libssl-dev curl git
 curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
-scripts/package-deb                 # writes target/deb/*.deb
+scripts/package-deb --model <bundle.swm>     # or --capture; writes target/deb/*.deb
 ```
-
-The toolchain comes from `rust-toolchain.toml`. The script builds
-`shriked` (release, with the default `noop` feature), configures the nginx
-source of that release's nginx, builds the module against it, and stages
-and builds two packages with `dpkg-deb`:
 
 | Release | nginx | Module package | Depends on |
 | --- | --- | --- | --- |
 | Debian 12 bookworm | 1.22.1 | `shrike-nginx-1.22.1` | `nginx-abi-1.22.1-7` |
 | Debian 13 trixie | 1.26.3 | `shrike-nginx-1.26.3` | `nginx-abi-1.26.3-1` |
+| Ubuntu 24.04 noble | 1.24.0 | `shrike-nginx-1.24.0` | `nginx-abi-1.24.0-1` |
 
 The version is `<workspace version>~git<commit time UTC>.<commit>`, so
 packages of later commits upgrade earlier ones and every release version
 sorts above them. `--version` overrides it.
 
-### The module against Debian's nginx
+### The release build
 
-`scripts/check nginx-release` builds the module for the benchmark against
-nginx.org 1.24.0 configured with the few flags that make it match Ubuntu
-24.04's nginx. For a package the target is Debian's nginx instead, so
+- **Model.** `--model <bundle.swm>` is required: the bundle (contract C6)
+  is installed as `/usr/share/shrike/artifacts/general`, the artifact
+  `builtin:general` the seeded `ml-default` config names. The model is
+  not final (W13), so it is a build input, not a file in the repository;
+  tests use the fixture `testdata/model-bundle/valid/tiny.swm`. The script
+  checks that the file is a tar of the four C6 entries in order; the
+  engine checks the rest at start. The list of built-in digests
+  (`/usr/share/shrike/builtin-artifacts.sha256`, `sha256sum` format,
+  names relative to the artifacts directory) is written next to it (C9,
+  owed to C6).
+- **No no-op engine.** `cargo build --no-default-features`, and the build
+  fails if the unstripped binary has an `engine_noop` symbol or no
+  `engine_ml` one. The package test also checks `GET /v1/engines`.
+- **ONNX Runtime.** `scripts/fetch-onnxruntime` fetches Microsoft's 1.31.0
+  release (digest pinned); `lib/libonnxruntime.so.1.31.0` is installed,
+  unmodified, as `/usr/lib/shrike/libonnxruntime.so.1.31.0` (root, 0644).
+  Both builds compile `shriked` with
+  `SHRIKE_ONNXRUNTIME_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0`, so
+  the binary never embeds the builder's checkout path (the capture build
+  ships no library, and an `ml` config there fails with a clear error).
+  Its MIT licence is appended to `/usr/share/doc/shrike/copyright`, its
+  `ThirdPartyNotices.txt` is `/usr/share/doc/shrike/onnxruntime/ThirdPartyNotices.txt.gz`.
+- **Configuration.** `packaging/shriked.yaml` sets nothing (comments
+  only): `events.clean_sample_ratio` is the daemon default 0.0, so only
+  flagged requests are recorded. `/etc/shrike/resources/` ships empty; the
+  daemon seeds the default resources (spec 6.3) on first start.
+- **From a capture build.** preinst, postinst and postrm run
+  `dpkg-maintscript-helper rm_conffile /etc/shrike/resources/capture.yaml`
+  with an empty prior version, so the file goes on every upgrade (a
+  capture build of a later commit sorts above the release build); a
+  changed file is kept as `capture.yaml.dpkg-bak`, which the daemon does
+  not read (only `*.yaml`, `*.yml`). The scripts in `packaging/deb/` carry
+  a `#MAINTSCRIPT#` line that `scripts/package-deb` replaces, as
+  debhelper's `#DEBHELPER#`.
+- **Depends** come from `dpkg-shlibdeps` over the binary and the library:
+  `libc6 (>= 2.34), libgcc-s1, libstdc++6 (>= 10.2)` (the last for ONNX
+  Runtime).
+
+### The module against the distribution's nginx
+
 `scripts/package-deb` pins per release:
 
-- the nginx.org tarball by SHA-256 (the same file as Debian's
+- the nginx.org tarball by SHA-256 (the same file as the distribution's
   `nginx_<version>.orig.tar.gz`, checked when the digest was pinned);
-- the built-in configure flags of Debian's `nginx -V`, including
+- the built-in configure flags of the distribution's `nginx -V`, including
   `--with-debug` and every static module, so the generated
-  `ngx_auto_config.h` the bindings read is Debian's (dynamic modules and
-  paths are left out: they do not change what a module compiles against);
-- the module signature of Debian's binary (`8,4,8,...`); the build fails
-  if the module's signature differs, rather than nginx refusing to load it
-  on the target.
+  `ngx_auto_config.h` the bindings read is the distribution's (dynamic
+  modules and paths are left out: they do not change what a module
+  compiles against);
+- the module signature of the distribution's binary (`8,4,8,...`); the
+  build fails if the module's signature differs, rather than nginx refusing
+  to load it on the target.
 
-The tree is upstream nginx, not Debian's patched source. Debian's patches
-to 1.22.1 and 1.26.3 are security fixes and paths, none of which changes
-a structure a module sees; the end-to-end request in the package test
-covers the rest. W15 may build from the Debian source package instead.
+The tree is upstream nginx, not the distribution's patched source. The
+patches to these versions are security fixes and paths, none of which
+changes a structure a module sees; the end-to-end request in the package
+test covers the rest.
+
+A builder without access to nginx.org can put the tarball at
+`<target>/nginx-deb/nginx-<version>.tar.gz` first (for example the
+distribution's `nginx_<version>.orig.tar.gz`, the same bytes); the digest
+is checked either way.
+
+**Ubuntu 24.04, verified 2026-12-17** in an `ubuntu:noble` container from
+the Ubuntu archive: `nginx 1.24.0-2ubuntu7.23` (noble-updates and
+noble-security) and the release's `1.24.0-2ubuntu7` both
+`Provides: nginx-abi-1.24.0-1`; `nginx -V` lists the same static modules
+as Debian 12's (no `--with-http_v3_module`); the signature in
+`/usr/sbin/nginx` is `8,4,8,0011111111010111001111111111111111`, as Debian
+12's; `nginx_1.24.0-2ubuntu7.23.dsc` gives the orig tarball SHA-256
+`77a2541637b92a621e3ee76776c8b7b40cf6d707e69ba53a940283e30ff2f55d`, the
+nginx.org file `scripts/check nginx-release` pins. The package does not
+create `/usr/lib/nginx/modules` on Ubuntu by itself; the module package
+ships the directory.
 
 ### Why dpkg-deb, not debhelper
 
@@ -61,18 +139,21 @@ There is no `debian/` directory to keep, the Rust and nginx builds stay the
 ones `scripts/check` runs, and the maintainer scripts in `packaging/deb/`
 are the whole install behaviour, readable in one place. The systemd steps
 in them are the ones debhelper would generate (`deb-systemd-helper`,
-`deb-systemd-invoke`). W15, which builds for Ubuntu too, may move to
-debhelper.
+`deb-systemd-invoke`), and so is the `dpkg-maintscript-helper` line. Ubuntu
+24.04 needed no change to this, so the release build stays with dpkg-deb.
 
 ## Decisions
 
 - **Two packages, as spec 13.1**, not one: the module is tied to one nginx
   ABI and the daemon is not, so W15 can add module packages per nginx
   version without touching `shrike`.
-- **The no-op engine ships in the capture build.** There is no ML engine
-  before W12, and the seeded defaults name the `ml` engine, so they are not
-  seeded (dev-docs/daemon.md); a release build without `noop` would run no
-  engine, request no body and record no body prefix. The capture resources
+- **The release build is the default** of `scripts/package-deb`, and it
+  refuses to build without `--model`: a release package without the
+  built-in model would start with no site and allow every request.
+- **The no-op engine ships in the capture build.** The capture build runs
+  no ML engine (it ships no ONNX Runtime and no model), and the seeded
+  defaults name the `ml` engine, so they are not seeded (dev-docs/daemon.md).
+  The capture resources
   (`/etc/shrike/resources/capture.yaml`) run `noop` with verdict `pass` in
   detect mode, declaring the body phase. Detect mode never blocks, so this
   is as safe as no engine. At every start the daemon logs one expected
@@ -81,8 +162,9 @@ debhelper.
   Once a model is packaged, the next start creates EngineConfig
   `ml-default` and Policy `default`, unused while the file's Site
   `default` stays.
-- **Every request is recorded** (`events.clean_sample_ratio: 1.0` in the
-  shipped `shriked.yaml`): the purpose of the capture build. Redaction
+- **Every request is recorded in the capture build**
+  (`events.clean_sample_ratio: 1.0` in `packaging/capture/shriked.yaml`):
+  its purpose. Redaction
   stays on (`default`); the lab and honeypot deployments of X9 set
   `redaction: none` themselves, per the product owner's decision in C7.
   The store's limits (1 GiB, 7 days) bound the disk.
@@ -105,15 +187,30 @@ debhelper.
 - **The module is not enabled by the package** (spec 13.1). The package
   adds `www-data` to the group `shrike` and prints the steps.
 - **The module package depends on `nginx-abi-*`**, the virtual package
-  Debian's nginx provides for exactly this purpose, not on an exact nginx
-  revision. Spec 13.1 was changed to say so, approved by the product
+  Debian's and Ubuntu's nginx provide for exactly this purpose, not on an
+  exact nginx revision. Spec 13.1 was changed to say so, approved by the product
   owner on 2026-12-09.
+
+- **The build runs in a container of the target release**
+  (`scripts/package-deb-docker`), so CI and agents build each release's
+  packages on that release, with its C library, without a VM per release.
 
 ## Test
 
-`scripts/test-deb` runs as root on a disposable host with Debian's nginx
-installed and no login account named `shrike`. The dev VMs have such an
-account, so the test runs in a container booted with systemd on them:
+`scripts/test-deb` runs as root on a disposable host with the
+distribution's nginx installed and no login account named `shrike`. From
+any host with Docker:
+
+```sh
+scripts/test-deb-docker noble target/deb/noble/shrike_*.deb target/deb/noble/shrike-nginx-*.deb
+```
+
+It builds `packaging/docker/Dockerfile.test` (the release with systemd and
+nginx; the base image's `policy-rc.d`, which stops packages from starting
+services, is removed, and so is the default site's IPv6 `listen`), boots it
+privileged with systemd as PID 1, copies the test and the packages in and
+runs the test. On the dev VMs, which have a login account `shrike`, the
+test also runs in a systemd-nspawn container:
 
 ```sh
 sudo apt install debootstrap systemd-container
@@ -137,20 +234,43 @@ is all the test needs. In it:
 sh test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 ```
 
-It installs the pair and checks the daemon is active, `/healthz` answers,
-owners and modes, the system account, and that `systemd-analyze security`
-scores 2.0 or less. It enables the module with a test server proxying to
-an upstream, sends a request, waits until `shrike_events_written_total`
-goes up, and finds the request in `GET /v1/events` and in
-`shriked events export`. It stops
-`shriked` and checks nginx still answers (fail open). It reinstalls over
-itself (token kept), upgrades to the newer pair if given, removes and
+It tells the release build from the capture build by the package's
+contents (ONNX Runtime). It installs the pair and checks the daemon is
+active, `/healthz` answers, owners and modes, the system account, and that
+`systemd-analyze security` scores 2.0 or less. For the release build it
+checks that `GET /v1/engines` lists `ml` and not `noop`, that the site
+`default` uses the policy `default`, which runs `ml-default` in detect
+mode, that `ml-default` is `ready` in `GET /v1/status`, and that there is
+no `capture.yaml`. It enables the module with a test server proxying to an
+upstream, sends an SQL injection (query and form body), checks it passes,
+waits until `shrike_events_written_total` goes up, and finds the request
+in `GET /v1/events` (in the release build with an `sqli` finding) and in
+`shriked events export`; in the release build a clean request is not
+recorded. It stops `shriked` and checks nginx still answers (fail open).
+It reinstalls over itself (token kept), upgrades to the newer pair if
+given (from a capture pair to a release pair, the release checks run
+after the upgrade), removes and
 reinstalls (unit masked, then enabled again, token and events kept, module
 link removed, `nginx -t` passes), deletes the token and runs
-`dpkg-reconfigure shrike` (new token), purges (nothing left, `nginx -t`
-passes), installs again and purges.
+`dpkg-reconfigure shrike` (new token), purges (nothing left, including
+`/usr/lib/shrike` and `/usr/share/shrike`; `nginx -t` passes), installs
+again and purges.
 
-### Results (2026-12-09)
+### Results of the release build (2026-12-17)
+
+Built with `scripts/package-deb-docker noble --model
+testdata/model-bundle/valid/tiny.swm` and tested with
+`scripts/test-deb-docker noble` on an Ubuntu 24.04 host (Docker 29,
+cgroup v1/v2 hybrid). Debian 12 and 13 could not be built or tested on
+that host (its network allows the Ubuntu archive but not Debian's).
+
+| Package pair | Result |
+| --- | --- |
+| Release, as committed | Fails at the first check: `/healthz` answers 503. `engine-ml` refuses every `builtin:` reference (`builtin:general: no built-in model is shipped yet`, waiting for C9's list of built-in digests), so the defaults are not seeded and the daemon runs with no site. |
+| Release, with that refusal taken out of `engine-ml` locally (not committed) | All steps pass: `ml` only, defaults seeded in detect mode, `ml-default` ready with ONNX Runtime loaded under the unit's hardening, the injection passes with an `sqli` finding (score 0.987, flag `would_block`), clean requests not recorded, exposure score 0.9, remove and purge as C9. By hand: `PATCH .../engines/ml-default {"mode":"block"}` makes the injection 403 and leaves a clean request 200. |
+| Capture build, then that release build as the upgrade | Capture steps pass (exposure 0.9). On the upgrade `capture.yaml` is removed (kept as `capture.yaml.dpkg-bak` when changed), but the daemon then has no site: the capture build's revisions never had the defaults, and the daemon does not seed them later (#60 K3), so it allows every request uninspected. Fails at "site default does not use policy default". |
+
+### Results of the capture build (2026-12-09)
 
 `scripts/test-deb` passed in fresh containers (debootstrap and
 systemd-nspawn, booted with systemd) on the dev VMs, with packages built on
@@ -180,15 +300,30 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
 
 ## Known limits
 
+- The release build does not run its model until `engine-ml` accepts
+  `builtin:` references (see Results); upgrading from a capture build
+  leaves no site until the daemon seeds the defaults when no default site
+  exists (#60 K3).
+- No signing, no checksums file, no CI job and no release upload yet (spec
+  13.2); amd64 only; nginx.org's nginx packages are not targeted.
+- `shriked` is not bit-for-bit reproducible: Cargo embeds paths of the
+  build container (`/src`, the Cargo home) in panic messages. The build
+  environment is reproducible (one image per release, pinned toolchain).
+- lintian reports, beyond the capture build's warnings (native package
+  without changelog, copyright format, maintainer address):
+  `embedded-library curl` and `mbedtls` in Microsoft's ONNX Runtime
+  build (accepted: it is the reference build, C6), and
+  `maintainer-script-should-not-use-dpkg-maintscript-helper` (it wants
+  debhelper's `maintscript` file).
 - `shriked events export` holds only events committed more than a minute
   ago (C7), so the test waits 65 s once for it.
 - After `shriked` restarts, nginx workers reconnect with a backoff of up to
   1 s; requests in that window pass uninspected and are not recorded.
-- Every start logs one expected `info` line (see Decisions).
-- The capture resources declare the body phase, so nginx reads every
-  request body before passing the request on, also under
-  `proxy_request_buffering off`; streaming uploads need `shrike off;`.
+- Every start of the capture build logs one expected `info` line (see
+  Decisions).
+- The capture resources and the release defaults inspect bodies, so
+  nginx reads every request body before passing the request on, also
+  under `proxy_request_buffering off`; streaming uploads need
+  `shrike off;`.
 - The dev VMs have a login account `shrike`, so the package cannot be
   installed on them directly; test in a container as above.
-- amd64 only so far; ARM64, Ubuntu, nginx.org packages and signing are
-  W15.
