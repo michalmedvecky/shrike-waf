@@ -176,19 +176,19 @@ text:
 | Not `GET` | `405` `method-not-allowed` |
 | An `Origin` header (a daemon never sends one; a browser always does) | `403` `forbidden-origin`, as the admin API (C3) |
 | Not HTTP/1.1, `Connection: Upgrade` or `Upgrade: websocket` missing, `Sec-WebSocket-Version` not `13`, `Sec-WebSocket-Key` not 16 bytes in base64 | `400` `bad-request`, so that `426` only ever means the link version |
-| The source's failure bucket is empty (repeated `401`) | `429` `slow-down`, `Retry-After` (C10 Transport rule 6) |
-| Credential (`Authenticate`) | `401` `unauthorized`; charges the source's bucket |
+| Credential (`Authenticate`) not valid | `401` `unauthorized`, charging the source's bucket; once the bucket is empty, `429` `slow-down` with `Retry-After` (C10 Transport rule 6) |
 | `Sec-WebSocket-Protocol` does not list `shrike-link.1` (exact, case-sensitive) | `426` `unsupported-link-version` |
 | Shutting down, or `MaxLinks` places taken | `503` `control-plane-unavailable`, `Retry-After` 10 s (stopping) or 60 s (full) |
 
 The `429` uses the enrolment's failure buckets (same source key, same
 limit: 10, refilled 1 per 6 s, see "Choices"), so failed enrolments and
 rejected link credentials from one address share one budget. Unlike
-enrolment, the link only reads the bucket before authenticating and takes
-a token on a `401`: a fleet behind one NAT address reconnecting at once
-after a restart is never refused for its valid upgrades. Concurrent bad
-requests can overshoot the bucket by the number in flight; it never goes
-below zero.
+enrolment, the link checks the credential first and consults the bucket
+only for an invalid one: a valid credential is never slowed down, so one
+bad instance, or a fleet behind one NAT address reconnecting at once,
+never locks out valid upgrades. The cost is one primary-key read per
+rejected request. Concurrent bad requests can overshoot the bucket by the
+number in flight; it never goes below zero.
 
 The credential is checked before a place is reserved, so unauthenticated
 requests never take one. A full hub logs a `warn` at most once a minute.
@@ -367,8 +367,9 @@ What the control plane side does that a daemon (team 1) sees:
   `unsupported`.
 - **`4002` on a fresh link** can follow `hello` without a `hello_ack`
   when a newer link of the same instance was recorded first.
-- **`429` `slow-down`** on the upgrade after 10 rejected credentials from
-  one source address; honour `Retry-After`.
+- **`429` `slow-down`** on the upgrade answers only an invalid
+  credential, after 10 rejected from one source address; honour
+  `Retry-After`. A valid credential never gets it.
 - **HTTP/1.1 only**: the control plane offers no `h2`.
 - **The source address** the control plane records and shows (`SOURCE`,
   conflict records, rate limits) is the TCP peer. Behind a
@@ -499,7 +500,7 @@ Where C10 leaves the control plane side open, the conservative option:
 2. **Source address** is the TCP peer. No forwarding header is trusted, so
    behind a TLS-terminating load balancer all instances share one bucket.
    The same buckets limit rejected credentials on `GET /v1/link` (`429`
-   `slow-down`), charged only on a `401` (see "The link").
+   `slow-down` for invalid credentials only, see "The link").
    IPv6 sources count per /64. The limiter holds at most 65536 sources;
    past that, new sources share one overflow bucket, so memory stays
    bounded. Refilled buckets are dropped from a full map at most once per

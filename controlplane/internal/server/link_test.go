@@ -467,17 +467,18 @@ func TestLinkRepeated401IsSlowedDown(t *testing.T) {
 	for i := 0; i < failBurst; i++ {
 		f.refusal(upgradeHeader(id+"."+secret(i), link.Subprotocol), 401, "unauthorized")
 	}
-	// Even a valid credential waits now: the source is limited.
-	h := f.refusal(upgradeHeader(cred, link.Subprotocol), 429, "slow-down")
+	// An invalid credential now gets 429 ...
+	h := f.refusal(upgradeHeader(id+"."+secret(99), link.Subprotocol), 429, "slow-down")
 	if h.Get("Retry-After") != "6" {
 		t.Errorf("Retry-After %q", h.Get("Retry-After"))
 	}
-	f.skew.Store(int64(failRefill))
-	f.link(id, cred)
-	// Valid upgrades are never charged: many from one source pass.
+	// ... but a valid one from the same source is never slowed down
+	// (C10 Transport rule 6), however often it comes.
 	for i := 0; i < 2*failBurst; i++ {
 		f.link(id, cred)
 	}
+	f.skew.Store(int64(failRefill))
+	f.refusal(upgradeHeader(id+"."+secret(98), link.Subprotocol), 401, "unauthorized")
 }
 
 func TestLinkOverLimitAndShuttingDown(t *testing.T) {

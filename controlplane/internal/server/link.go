@@ -14,8 +14,8 @@ import (
 
 // link serves GET /v1/link (C10 "Transport"). The refusals come before the
 // upgrade, each a problem detail, cheapest first: method, Origin, not a
-// WebSocket upgrade over HTTP/1.1, too many failed credentials from the
-// source (429), credential (401), link version (426), shutting down or
+// WebSocket upgrade over HTTP/1.1, credential (401, or 429 after
+// repeated 401 from the source), link version (426), shutting down or
 // full (503). Then link.Hub upgrades and runs the link.
 func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
@@ -34,20 +34,21 @@ func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 		s.problem(w, http.StatusBadRequest, "bad-request", msg, "")
 		return
 	}
-	// Repeated 401 from one source: 429, sharing the enrolment's failure
-	// buckets (C10 Transport rule 6). The bucket is only read here and
-	// charged on a 401, so concurrent valid upgrades from one address (a
-	// fleet behind NAT reconnecting) are never refused.
+	// Credential (401). Repeated 401 from one source turn into 429,
+	// sharing the enrolment's failure buckets (C10 Transport rule 6). Only
+	// an invalid credential is refused that way: a valid one is never
+	// slowed down, so one bad instance behind a NAT or load balancer does
+	// not lock out the others.
 	source := sourceAddr(r)
-	if wait := s.fails.wait(source, s.now()); wait > 0 {
-		secs := int((wait + time.Second - 1) / time.Second)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		s.problem(w, http.StatusTooManyRequests, "slow-down",
-			fmt.Sprintf("too many rejected credentials from %s: retry in %d s", source, secs), "")
-		return
-	}
 	id, hash, ok := s.authenticate(r)
 	if !ok {
+		if wait := s.fails.wait(source, s.now()); wait > 0 {
+			secs := int((wait + time.Second - 1) / time.Second)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			s.problem(w, http.StatusTooManyRequests, "slow-down",
+				fmt.Sprintf("credential rejected (401) too often from %s: retry in %d s", source, secs), "")
+			return
+		}
 		s.fails.take(source, s.now())
 		s.log.Info("link refused: credential rejected", "source", source)
 		s.problem(w, http.StatusUnauthorized, "unauthorized",
@@ -80,9 +81,9 @@ func upgradeProblem(r *http.Request) string {
 	const what = "GET /v1/link is a WebSocket upgrade over HTTP/1.1 (C10): "
 	switch {
 	case r.ProtoMajor != 1 || r.ProtoMinor != 1:
-		return what + r.Proto + " is not HTTP/1.1"
+		return what + r.Proto + " is not HTTP/1.1; a proxy in front of the control plane may speak only h2 to it"
 	case !hasToken(r.Header, "Connection", "upgrade") || !hasToken(r.Header, "Upgrade", "websocket"):
-		return what + "send Connection: Upgrade and Upgrade: websocket"
+		return what + "no Connection: Upgrade and Upgrade: websocket; a proxy in front of the control plane may drop them"
 	case r.Header.Get("Sec-WebSocket-Version") != "13":
 		return what + "send Sec-WebSocket-Version: 13"
 	}
