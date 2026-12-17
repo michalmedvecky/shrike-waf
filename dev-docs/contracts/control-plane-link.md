@@ -70,7 +70,12 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    scanners find), stored as a hash. A token for new instances allows 1
    use, or N set at creation, each use a new instance; one for an existing
    instance (rule 8) is single use. Tokens expire; each use is recorded
-   (instance, time, source). Failed enrolments are rate limited per source.
+   (instance, time, source). Failed enrolments are rate limited per source:
+   the TCP peer address (IPv6 per /64); no forwarding header is trusted,
+   so instances behind one load balancer share a bucket. Until the
+   control plane has a fleet API (roles, spec 16.2), tokens are created
+   with the `shrike-cp token` command on the control plane host; it has
+   `--output json` for agents.
 2. **Snippet.** The control plane returns, filled in (the docs show the
    same lines):
    ```sh
@@ -103,12 +108,16 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    `POST /v1/enrol`, and only on `201` makes it the active credential (with
    `instance_id`, `enrolled_at`) and clears `pending`. A lost answer, or
    `pending` at start with the same token, is retried with the same secret
-   and gets the same id; a new token gets a new secret.
+   and gets the same id (`201`, not counted as a use, also after the token
+   expired or ran out); a new token gets a new secret.
 7. **Answers.** `400` and `401` `enrolment-rejected` (with `reason`) set
    `last_error` and state `enrol_failed`, which waits for a restart; an
    active credential, if any, keeps its link (state `connected`, the
-   rejection in `last_error`). `429` and network, TLS or proxy failures
-   keep `enrolling` and retry (`Retry-After`, else backoff).
+   rejection in `last_error`). `429`, `500`, `503` and network, TLS or
+   proxy failures keep `enrolling` and retry (`Retry-After`, else
+   backoff). The `reason` `secret_mismatch` versus `used` is the control
+   plane's best guess (a spent token whose earlier use enrolled an
+   instance of the same name); only the message differs.
 8. **Re-enrolment** with a token created for an existing instance keeps
    its history; the control plane replaces the old hash (revoking the old
    credential) and closes its open link with `4001`.
