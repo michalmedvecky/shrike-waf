@@ -435,6 +435,7 @@ class Tiny(unittest.TestCase):
                 f"({where[i][2]} tokens, batch row {i % bundlecheck.GOLDEN_BATCH}); golden worst {worst:.3g}; "
                 f"cpu {export.cpu_flags()}")
         print(f"golden check: {note}")
+        _diag_137(model, rows, single, expected, where)
         self.assertLessEqual(worst, 1e-4, note)
         # Expected probabilities are ONNX Runtime's on one window per call.
         for r in recs[:3]:
@@ -465,6 +466,77 @@ class Tiny(unittest.TestCase):
         (other / "train" / "weights.npz").write_bytes(b"changed")
         with self.assertRaises(StageError):
             export.run(self.manifest, other, log=lambda *_: None)
+
+
+def _diag_137(model, rows, single, expected, where):
+    """Issue #137 diagnostics (not for merge): batched against one-window drift per session setting."""
+    import numpy as np
+    import onnxruntime as ort
+    import onnx
+    G = ort.GraphOptimizationLevel
+    m = onnx.load_from_string(model)
+    print("diag137 ort", ort.__version__, "ops", sorted({n.op_type for n in m.graph.node}), "cpu", export.cpu_flags())
+    try:
+        with open("/proc/cpuinfo") as f:
+            print("diag137 cpu model", next((l.strip() for l in f if l.startswith("model name")), "?"))
+    except OSError:
+        pass
+
+    def sess(level=G.ORT_ENABLE_ALL, det=False, entries=()):
+        o = ort.SessionOptions()
+        o.intra_op_num_threads = 1
+        o.inter_op_num_threads = 1
+        o.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        o.graph_optimization_level = level
+        o.use_deterministic_compute = det
+        for k, v in entries:
+            o.add_session_config_entry(k, v)
+        o.log_severity_level = 3
+        return ort.InferenceSession(model, o, providers=["CPUExecutionProvider"])
+
+    def run(s, b):
+        return np.concatenate([s.run(["probabilities"], {"tokens": rows[i:i + b]})[0]
+                               for i in range(0, len(rows), b)]).astype(np.float64)
+
+    configs = [("all", {}), ("extended", {"level": G.ORT_ENABLE_EXTENDED}), ("basic", {"level": G.ORT_ENABLE_BASIC}),
+               ("disable", {"level": G.ORT_DISABLE_ALL}), ("all+det", {"det": True}),
+               ("all-noprepack", {"entries": [("session.disable_prepacking", "1")]})] + [
+               (f"all-acc{lv}", {"entries": [("session.qdq_matmulnbits_accuracy_level", lv)]}) for lv in "0124"]
+    ref = sess(level=G.ORT_DISABLE_ALL)
+    ref1 = run(ref, 1)
+    import tempfile as _t
+    for lvl in (G.ORT_ENABLE_EXTENDED, G.ORT_ENABLE_ALL):
+        with _t.TemporaryDirectory() as d:
+            o = ort.SessionOptions()
+            o.graph_optimization_level = lvl
+            o.optimized_model_filepath = d + "/opt.onnx"
+            o.log_severity_level = 3
+            ort.InferenceSession(model, o, providers=["CPUExecutionProvider"])
+            g = onnx.load(d + "/opt.onnx")
+            print("diag137 optimised ops", lvl, sorted({(n.domain, n.op_type) for n in g.graph.node}), flush=True)
+    for name, kw in configs:
+        s = sess(**kw)
+        one = run(s, 1)
+        out = [f"{name}: single-vs-expected {np.abs(one - expected).max():.3g} single-vs-unoptimised {np.abs(one - ref1).max():.3g}"]
+        for b in (2, 8, 16, 31, 32, 64):
+            d = np.abs(run(s, b) - one).max(axis=1)
+            i = int(d.argmax())
+            out.append(f"b{b} {d[i]:.3g}@{where[i][0]}/{where[i][1]}")
+        print("diag137", "; ".join(out), flush=True)
+    # where the worst window lands: drift of row 30's window alone, in a batch with only itself repeated,
+    # and at each position of a batch of 32 of other windows
+    s = sess()
+    one = run(s, 1)
+    k = int(np.abs(run(s, 32) - one).max(axis=1).argmax())
+    rep = s.run(["probabilities"], {"tokens": np.repeat(rows[k:k + 1], 32, axis=0)})[0].astype(np.float64)
+    print("diag137 worst window", where[k], "repeated x32 drift", f"{np.abs(rep - one[k]).max():.3g}",
+          "logits-ish probs", np.round(one[k], 6).tolist(), flush=True)
+    pos = []
+    for p in range(0, 32, 4):
+        batch = rows[[j for j in range(32) if j != k][:31]].copy()
+        batch = np.insert(batch, p, rows[k], axis=0)
+        pos.append(f"{p}:{np.abs(s.run(['probabilities'], {'tokens': batch})[0][p] - one[k]).max():.3g}")
+    print("diag137 by position", " ".join(pos), flush=True)
 
 
 class TinyTestAttacks(unittest.TestCase):
