@@ -63,7 +63,7 @@
 #                             `run benign` (default target/deb): one
 #                             shrike_*_amd64.deb and one
 #                             shrike-nginx-1.22.1_*_amd64.deb, built on
-#                             Debian 12 with scripts/package-deb
+#                             Debian 12 with scripts/package-deb --capture
 #   SHRIKE_GATE_OUT           results folder of `run gate` (default
 #                             dev-docs/bench-results/hetzner-<type>-<location>/<date>)
 #   TF_VAR_<name>             any other variable of infra/hetzner/variables.tf
@@ -503,7 +503,7 @@ find_debs() {
         debs="$(cd "$debdir" && ls shrike_*_amd64.deb shrike-nginx-1.22.1_*_amd64.deb 2>/dev/null)" || true
     fi
     if [ "$(echo "$debs" | grep -c '^shrike_')" -ne 1 ] || [ "$(echo "$debs" | grep -c '^shrike-nginx-1.22.1_')" -ne 1 ]; then
-        die "SHRIKE_DEB_DIR ($debdir) must hold exactly one shrike_*_amd64.deb and one shrike-nginx-1.22.1_*_amd64.deb (scripts/package-deb on Debian 12)"
+        die "SHRIKE_DEB_DIR ($debdir) must hold exactly one shrike_*_amd64.deb and one shrike-nginx-1.22.1_*_amd64.deb (scripts/package-deb --capture on Debian 12)"
     fi
 }
 

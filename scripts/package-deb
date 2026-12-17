@@ -1,50 +1,77 @@
 #!/bin/sh
-# Builds the internal capture packages (dev-docs/packaging.md) on the Debian
-# release they are for: `shrike` (the daemon) and `shrike-nginx-<version>`
-# (the connector module for that release's nginx).
+# Builds the Debian packages (dev-docs/packaging.md, contract C9) on the
+# distribution release they are for: `shrike` (the daemon) and
+# `shrike-nginx-<version>` (the connector module for that release's nginx).
 #
-# Usage: scripts/package-deb [--version VERSION] [--out DIR]
+# Usage: scripts/package-deb --model BUNDLE [--version VERSION] [--out DIR]
+#        scripts/package-deb --capture [--version VERSION] [--out DIR]
 #
-# Runs on Debian 12 (bookworm, nginx 1.22.1) or Debian 13 (trixie, nginx
-# 1.26.3). Needs the pinned Rust toolchain (rustup), a C toolchain, clang
-# and libclang-dev (nginx bindings), libpcre2-dev, zlib1g-dev, libssl-dev
-# (nginx configure), curl and dpkg-dev. Writes the .deb files to DIR
-# (default target/deb). VERSION defaults to
+# The default is the release build: shriked with the ML engine and without
+# the no-op engine, ONNX Runtime 1.31.0, and BUNDLE (a .swm model bundle,
+# contract C6) as the built-in model `builtin:general`. --capture builds the
+# internal capture build of P3 instead: the no-op engine in detect mode and
+# every request recorded, for the benign lab and the honeypot only.
+#
+# Runs on Debian 12 (bookworm, nginx 1.22.1), Debian 13 (trixie, nginx
+# 1.26.3) or Ubuntu 24.04 (noble, nginx 1.24.0); scripts/package-deb-docker
+# runs it in a container of each. Needs the pinned Rust toolchain (rustup),
+# a C toolchain, clang and libclang-dev (nginx bindings), libpcre2-dev,
+# zlib1g-dev, libssl-dev (nginx configure), curl, binutils and dpkg-dev.
+# Writes the .deb files to DIR (default target/deb). VERSION defaults to
 # <workspace version>~git<commit time>.<commit>, which sorts in commit order,
-# with +dirty appended when tracked files have uncommitted changes.
+# with +dirty appended when tracked files have uncommitted changes. Cargo's
+# CARGO_TARGET_DIR is honoured (default target/).
 #
 # Built with dpkg-deb from a staged tree, not debhelper: there is no
 # debian/ directory to keep, the Rust and nginx builds stay what
 # scripts/check runs, and the maintainer scripts in packaging/deb are the
-# whole install behaviour, readable in one place. W15 may move to debhelper.
+# whole install behaviour, readable in one place.
 set -eu
 cd "$(dirname "$0")/.."
 
+usage() {
+    echo "usage: scripts/package-deb --model BUNDLE | --capture [--version VERSION] [--out DIR]" >&2
+    exit 2
+}
 version=""
 out="$PWD/target/deb"
+model=""
+capture=no
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --model) model="${2:?--model needs a bundle file}"; shift 2 ;;
+        --capture) capture=yes; shift ;;
         --version) version="${2:?--version needs a value}"; shift 2 ;;
         --out) out="${2:?--out needs a directory}"; shift 2 ;;
-        *) echo "usage: scripts/package-deb [--version VERSION] [--out DIR]" >&2; exit 2 ;;
+        *) usage ;;
     esac
 done
+if [ "$capture" = yes ] && [ -n "$model" ]; then
+    echo "scripts/package-deb: --capture ships no model; leave out --model" >&2
+    exit 2
+fi
+if [ "$capture" = no ] && [ -z "$model" ]; then
+    echo "scripts/package-deb: the release build needs the built-in model: --model BUNDLE (or --capture)" >&2
+    exit 2
+fi
 
-# The nginx of each supported Debian release: version, tarball checksum
-# (the same file as the orig tarball of Debian's nginx_1.22.1-9+deb12u9.dsc
-# and nginx_1.26.3-3+deb13u12.dsc), the ABI Debian's nginx package
-# provides, the module signature of Debian's binary, and the configure
-# flags of `nginx -V` that are built in (dynamic modules and paths left
-# out: they do not change what a module is compiled against).
-# shellcheck disable=SC1091 # present on every Debian
+# The nginx of each supported release: version, tarball checksum (the same
+# file as the orig tarball of the distribution's source package, checked
+# against nginx_1.22.1-9+deb12u9.dsc, nginx_1.26.3-3+deb13u12.dsc and
+# Ubuntu's nginx_1.24.0-2ubuntu7.23.dsc), the ABI the distribution's nginx
+# package provides, the module signature of its binary, and the configure
+# flags of `nginx -V` that are built in (dynamic modules and paths left out:
+# they do not change what a module is compiled against).
+# shellcheck disable=SC1091 # present on every Debian and Ubuntu
 . /etc/os-release
+NGINX_V3=""
 case "${VERSION_CODENAME:-}" in
     bookworm)
         NGINX_VERSION=1.22.1
         NGINX_SHA256=9ebb333a9e82b952acd3e2b4aeb1d4ff6406f72491bab6cd9fe69f0dea737f31
         NGINX_ABI=nginx-abi-1.22.1-7
         NGINX_SIGNATURE=8,4,8,0011111111010111001111111111111111
-        NGINX_V3=""
+        DIST="Debian 12"
         ;;
     trixie)
         NGINX_VERSION=1.26.3
@@ -52,9 +79,17 @@ case "${VERSION_CODENAME:-}" in
         NGINX_ABI=nginx-abi-1.26.3-1
         NGINX_SIGNATURE=8,4,8,0011111111010111011111111111111111
         NGINX_V3="--with-http_v3_module"
+        DIST="Debian 13"
+        ;;
+    noble)
+        NGINX_VERSION=1.24.0
+        NGINX_SHA256=77a2541637b92a621e3ee76776c8b7b40cf6d707e69ba53a940283e30ff2f55d
+        NGINX_ABI=nginx-abi-1.24.0-1
+        NGINX_SIGNATURE=8,4,8,0011111111010111001111111111111111
+        DIST="Ubuntu 24.04"
         ;;
     *)
-        echo "scripts/package-deb builds on Debian 12 or 13, not on '${PRETTY_NAME:-unknown}'" >&2
+        echo "scripts/package-deb builds on Debian 12 or 13 or Ubuntu 24.04, not on '${PRETTY_NAME:-unknown}'" >&2
         exit 1
         ;;
 esac
@@ -67,7 +102,11 @@ NGINX_FLAGS="--with-compat --with-debug --with-pcre-jit --with-threads
     --with-mail_ssl_module --with-stream_ssl_module --with-stream_ssl_preread_module
     --with-stream_realip_module"
 
+# Where the packages install ONNX Runtime (C9); compiled into shriked.
+ORT_LIB=/usr/lib/shrike/libonnxruntime.so.1.31.0
+
 arch="$(dpkg --print-architecture)"
+target="${CARGO_TARGET_DIR:-$PWD/target}"
 if [ -z "$version" ]; then
     base="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
     stamp="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd)"
@@ -78,14 +117,37 @@ if [ -z "$version" ]; then
     fi
 fi
 
-# 1. The daemon. The `noop` feature (the default) stays on: the capture
-# build runs the no-op engine in detect mode until the ML engine exists
-# (dev-docs/packaging.md).
-cargo build --release --locked -p shriked
-shriked="$PWD/target/release/shriked"
+# The model bundle: a plain tar of the four files of C6, nothing else. The
+# engine checks the rest when it loads it; this catches a wrong file early.
+if [ -n "$model" ]; then
+    [ -f "$model" ] || { echo "scripts/package-deb: $model is not a file" >&2; exit 1; }
+    entries="$(tar -tf "$model" 2>/dev/null | tr '\n' ' ')" || entries=""
+    if [ "$entries" != "manifest.json model.onnx vectors.jsonl MODEL_CARD.md " ]; then
+        echo "scripts/package-deb: $model is not a model bundle (contract C6)" >&2
+        exit 1
+    fi
+fi
 
-# 2. The module, against an nginx tree configured like Debian's nginx.
-tree_base="$PWD/target/nginx-deb"
+# 1. The daemon. ONNX Runtime's path is fixed at build time
+# (crates/engine-ml/README.md), so the binary does not embed the builder's
+# checkout. The release build leaves out the no-op engine (spec 4.2); the
+# capture build keeps it (dev-docs/packaging.md).
+if [ "$capture" = yes ]; then
+    SHRIKE_ONNXRUNTIME_LIB="$ORT_LIB" cargo build --release --locked -p shriked
+else
+    SHRIKE_ONNXRUNTIME_LIB="$ORT_LIB" cargo build --release --locked -p shriked --no-default-features
+fi
+shriked="$target/release/shriked"
+# Checked on the unstripped binary: its symbols name the crates linked in.
+symbols="$(nm "$shriked")"
+case "$symbols" in *engine_ml*) ;; *) echo "shriked has no ml engine" >&2; exit 1 ;; esac
+if [ "$capture" = no ]; then
+    case "$symbols" in *engine_noop*) echo "the release shriked contains the noop engine" >&2; exit 1 ;; esac
+fi
+grep -q -a -F "$ORT_LIB" "$shriked" || { echo "shriked does not load ONNX Runtime from $ORT_LIB" >&2; exit 1; }
+
+# 2. The module, against an nginx tree configured like the distribution's.
+tree_base="$target/nginx-deb"
 tarball="$tree_base/nginx-$NGINX_VERSION.tar.gz"
 mkdir -p "$tree_base"
 if [ ! -f "$tarball" ]; then
@@ -115,18 +177,21 @@ module="$tree_base/module/release/libngx_http_shrike_module.so"
 # rather than on the target.
 signature="$(grep -a -o '8,4,8,[01]*' "$module" | head -1)"
 if [ "$signature" != "$NGINX_SIGNATURE" ]; then
-    echo "module signature '$signature' differs from Debian's nginx '$NGINX_SIGNATURE'" >&2
+    echo "module signature '$signature' differs from $DIST's nginx '$NGINX_SIGNATURE'" >&2
     exit 1
 fi
 
-# Depends on the C library: the newest symbol version the binary uses.
-glibc_min() {
-    objdump -T "$1" | sed -n 's/.*GLIBC_\([0-9][0-9.]*\).*/\1/p' | sort -t. -k1,1n -k2,2n | tail -1
-}
-
-stage="$PWD/target/deb-stage"
+stage="$target/deb-stage"
 rm -rf "$stage"
-mkdir -p "$out"
+mkdir -p "$out" "$stage"
+
+# The shared libraries a staged tree needs, as a Depends list
+# (dpkg-shlibdeps wants a debian/control to read, so it gets a stub).
+shlibdeps() {
+    mkdir -p "$stage/shlibs/debian"
+    printf 'Source: shrike\n\nPackage: shrike\nArchitecture: any\n' >"$stage/shlibs/debian/control"
+    (cd "$stage/shlibs" && dpkg-shlibdeps --warnings=0 -O "$@") | sed -n 's/^shlibs:Depends=//p'
+}
 
 # Writes DEBIAN/control and builds the package from $1 (staged root).
 build_deb() {
@@ -151,23 +216,73 @@ EOF
     echo "$out/${name}_${version}_$arch.deb"
 }
 
+# The maintainer scripts, with the line that removes the capture build's
+# resources on upgrade (C9) in the release build. An empty prior version
+# makes dpkg-maintscript-helper try it on every upgrade: a capture build of
+# a later commit than the release build must lose the file too.
+maintscripts() {
+    root="$1" pkg="$2"
+    shift 2
+    if [ "$capture" = yes ]; then
+        helper="# (capture build: keeps /etc/shrike/resources/capture.yaml)"
+    else
+        helper='dpkg-maintscript-helper rm_conffile /etc/shrike/resources/capture.yaml -- "$@"'
+    fi
+    for s in "$@"; do
+        sed "s|^#MAINTSCRIPT#\$|$helper|" "packaging/deb/$pkg.$s" >"$root/DEBIAN/$s"
+    done
+}
+
 # shrike
 r="$stage/shrike"
 install -D -m 0755 "$shriked" "$r/usr/sbin/shriked"
 strip --strip-unneeded "$r/usr/sbin/shriked"
 install -D -m 0644 packaging/shriked.service "$r/usr/lib/systemd/system/shriked.service"
-install -D -m 0640 packaging/shriked.yaml "$r/etc/shrike/shriked.yaml"
-install -D -m 0640 packaging/resources/capture.yaml "$r/etc/shrike/resources/capture.yaml"
-install -D -m 0644 LICENSE "$r/usr/share/doc/shrike/copyright"
+install -d -m 0750 "$r/etc/shrike/resources"
 install -d "$r/DEBIAN"
-printf '%s\n' /etc/shrike/shriked.yaml /etc/shrike/resources/capture.yaml >"$r/DEBIAN/conffiles"
-for s in postinst prerm postrm; do cp "packaging/deb/shrike.$s" "$r/DEBIAN/$s"; done
-build_deb "$r" shrike "libc6 (>= $(glibc_min "$r/usr/sbin/shriked")), libgcc-s1, adduser, init-system-helpers" \
-    "Shrike web application firewall daemon (internal capture build)
+if [ "$capture" = yes ]; then
+    install -m 0640 packaging/capture/shriked.yaml "$r/etc/shrike/shriked.yaml"
+    install -m 0640 packaging/capture/capture.yaml "$r/etc/shrike/resources/capture.yaml"
+    printf '%s\n' /etc/shrike/shriked.yaml /etc/shrike/resources/capture.yaml >"$r/DEBIAN/conffiles"
+    install -D -m 0644 LICENSE "$r/usr/share/doc/shrike/copyright"
+    depends="$(shlibdeps "$r/usr/sbin/shriked")"
+    title="Shrike web application firewall daemon (internal capture build)"
+    about=" This internal build runs the no-op engine in detect mode and records
+ every request, redacted, in the local event store."
+else
+    install -m 0640 packaging/shriked.yaml "$r/etc/shrike/shriked.yaml"
+    printf '%s\n' /etc/shrike/shriked.yaml >"$r/DEBIAN/conffiles"
+    # ONNX Runtime, Microsoft's release file as it is (not stripped), with
+    # its licence and notices (C9).
+    ort_dir="$(dirname "$(dirname "$(scripts/fetch-onnxruntime)")")"
+    install -D -m 0644 "$ort_dir/lib/$(basename "$ORT_LIB")" "$r$ORT_LIB"
+    install -d "$r/usr/share/doc/shrike"
+    {
+        cat LICENSE
+        printf '\n%s\n\n' "--------------------------------------------------------------------------"
+        printf '%s\n' "$ORT_LIB is ONNX Runtime $(cat "$ort_dir/VERSION_NUMBER"), Microsoft's release" \
+            "build (commit $(cat "$ort_dir/GIT_COMMIT_ID")), under the MIT licence below." \
+            "Its third-party notices are in /usr/share/doc/shrike/onnxruntime/ThirdPartyNotices.txt.gz." ""
+        cat "$ort_dir/LICENSE"
+    } >"$r/usr/share/doc/shrike/copyright"
+    install -D -m 0644 "$ort_dir/ThirdPartyNotices.txt" "$r/usr/share/doc/shrike/onnxruntime/ThirdPartyNotices.txt"
+    gzip -9n "$r/usr/share/doc/shrike/onnxruntime/ThirdPartyNotices.txt"
+    # The built-in model, `builtin:general`, and the list of built-in
+    # digests (C9, "Built-in artifacts").
+    install -D -m 0644 "$model" "$r/usr/share/shrike/artifacts/general"
+    (cd "$r/usr/share/shrike/artifacts" && sha256sum general) >"$r/usr/share/shrike/builtin-artifacts.sha256"
+    chmod 0644 "$r/usr/share/shrike/builtin-artifacts.sha256"
+    depends="$(shlibdeps "$r/usr/sbin/shriked" "$r$ORT_LIB")"
+    title="Shrike web application firewall daemon"
+    about=" It runs the built-in ML model in detect mode: requests are scored,
+ never blocked, and flagged ones are recorded in the local event store."
+fi
+maintscripts "$r" shrike preinst postinst prerm postrm
+build_deb "$r" shrike "$depends, adduser, init-system-helpers" \
+    "$title
  shriked receives requests from web server connectors over a local socket,
- runs them through its engines and returns a verdict. This internal build
- runs the no-op engine in detect mode and records every request, redacted,
- in the local event store."
+ runs them through its engines and returns a verdict.
+$about"
 
 # shrike-nginx-<version>
 r="$stage/shrike-nginx"
@@ -178,9 +293,9 @@ install -D -m 0644 LICENSE "$r/usr/share/doc/shrike-nginx-$NGINX_VERSION/copyrig
 install -d "$r/DEBIAN"
 for s in postinst postrm; do cp "packaging/deb/shrike-nginx.$s" "$r/DEBIAN/$s"; done
 build_deb "$r" "shrike-nginx-$NGINX_VERSION" \
-    "libc6 (>= $(glibc_min "$r/usr/lib/nginx/modules/ngx_http_shrike_module.so")), shrike, $NGINX_ABI" \
-    "Shrike connector for nginx $NGINX_VERSION (internal build)
- The dynamic module ngx_http_shrike_module for Debian's nginx $NGINX_VERSION.
+    "$(shlibdeps "$r/usr/lib/nginx/modules/ngx_http_shrike_module.so"), shrike, $NGINX_ABI" \
+    "Shrike connector for nginx $NGINX_VERSION
+ The dynamic module ngx_http_shrike_module for $DIST's nginx $NGINX_VERSION.
  It sends requests to shriked and fails open when the daemon is down."
 
 rm -rf "$stage"

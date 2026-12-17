@@ -10,7 +10,7 @@
 # Usage (as root, from this folder): ./setup DEB_DIR BASTION_IP
 #
 # DEB_DIR holds shrike_<version>_amd64.deb and
-# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb on Debian 12).
+# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb --capture on Debian 12).
 # BASTION_IP is the bastion's private address: the lab's only route out, used
 # for image pulls during setup and removed at the end. Run once per server;
 # the servers are ephemeral (scripts/infra run attack).

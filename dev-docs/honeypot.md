@@ -73,7 +73,7 @@ About **€5–6 a month**, billed by the hour while the resources exist.
 
 3. **The internal capture packages** in `target/deb/` (or
    `SHRIKE_DEB_DIR`), built on Debian 12 as for the benign lab:
-   `scripts/package-deb --out <dir>` on dev-d12, then copy both `.deb`
+   `scripts/package-deb --capture --out <dir>` on dev-d12, then copy both `.deb`
    files over.
 
 4. Tools on the laptop: `tofu`, `ssh`, `python3`, `rclone` (for `pull`).

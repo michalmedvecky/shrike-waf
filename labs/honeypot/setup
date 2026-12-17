@@ -8,7 +8,7 @@
 # Usage (as root, from this folder): ./setup DEB_DIR DOMAIN [ACME_EMAIL]
 #
 # DEB_DIR holds shrike_<version>_amd64.deb and
-# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb on Debian 12).
+# shrike-nginx-1.22.1_<version>_amd64.deb (scripts/package-deb --capture on Debian 12).
 # Runs once per server; `scripts/infra honeypot rebuild` gives a new one.
 #
 # Fails closed: nothing is served to the internet until every check has
