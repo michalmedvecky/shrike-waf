@@ -23,7 +23,8 @@ auth.rs        token file, bearer check, rate limit, Host check
 problem.rs     RFC 9457 problem bodies (the C3 problem types)
 backend.rs     the Backend trait and the types it exchanges
 events.rs      the event endpoints: filters, list, get, summary, label
-artifacts.rs   uploaded and packaged artifacts on disk
+artifacts.rs   uploaded and packaged artifacts on disk; packaged ones checked
+               against builtin-artifacts.sha256 (C9)
 metrics.rs     the metrics registry and the text format 0.0.4 encoder
 process.rs     process_* metrics, read from /proc (Linux only)
 ```

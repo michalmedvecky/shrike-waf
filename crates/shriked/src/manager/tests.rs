@@ -127,7 +127,7 @@ fn first_start_seeds_the_defaults_as_revision_1() {
 #[test]
 fn defaults_that_do_not_build_are_not_seeded() {
     let env = Env::new();
-    // No model bundle is shipped yet (W13): the `ml` default, which uses
+    // The registry has no artifact store: the `ml` default, which uses
     // builtin:general, cannot be built.
     let m = ConfigManager::open(
         &env.state,

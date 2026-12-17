@@ -42,11 +42,12 @@ need `Conflicts:` with each other or per-version file names.
 | `/etc/shrike/api-token` | shrike:shrike, 0600 | created by postinst, kept on upgrade, removed on purge |
 | `/var/lib/shrike/` | shrike:shrike, 0700 | state: revisions, event store; removed on purge |
 | `/run/shrike/` | shrike:shrike, 0750 | systemd `RuntimeDirectory`; socket `shriked.sock` 0660 |
+| `/usr/share/shrike/` | root, 0755 | release build |
+| `/usr/share/shrike/artifacts/` | root, 0755 | release build |
+| `/usr/share/shrike/artifacts/general` | root, 0644 | release build; the model `builtin:general` |
+| `/usr/share/shrike/builtin-artifacts.sha256` | root, 0644 | release build; the list of built-in digests |
 | `/usr/lib/nginx/modules/ngx_http_shrike_module.so` | root, 0644 | module package |
 | `/usr/share/nginx/modules-available/mod-http-shrike.conf` | root, 0644 | module package; one `load_module` line |
-
-`/usr/share/shrike/artifacts/` (spec 13.1) appears with the built-in model
-(W12).
 
 **ONNX Runtime (note from W12, for W15).** The ML engine loads ONNX
 Runtime 1.31.0 at run time from a path fixed when `shriked` is built. The
@@ -66,6 +67,30 @@ ML engine, and an `ml` engine config there fails with a clear error.
 `/etc/shrike`. `www-data` is in that group (for the socket), so it can read
 the 0640 YAML files. Secrets (the API token today; TLS keys and control
 plane credentials later) are `shrike:shrike` 0600.
+
+## Built-in artifacts
+
+Each built-in artifact is a file `/usr/share/shrike/artifacts/<name>`,
+referenced as `builtin:<name>` (spec 6.6); the release build ships one,
+`general`, the model bundle given to the build. The model is a build
+input, not a file in the repository, until W13's bundle is final.
+
+The list of built-in digests that C6 ("Digest") asks of C9 is
+`/usr/share/shrike/builtin-artifacts.sha256`: one line per built-in
+artifact, `<64 lowercase hex digits>  <name>`, the format `sha256sum`
+writes (two spaces, or a space and `*`), names relative to the artifacts
+directory, each a valid `builtin:` name (so the backslash-escaped lines
+`sha256sum` writes for unusual file names never occur; empty lines are
+ignored), each line ending in a newline, so
+`cd /usr/share/shrike/artifacts && sha256sum -c ../builtin-artifacts.sha256`
+checks them; the list is at most 64 KiB.
+It sits outside the artifacts directory so that it is never listed as an
+artifact. The daemon finds the list in the parent of the artifact
+directory and serves a packaged file only when its SHA-256 equals the
+listed digest (C6 "Digest", check 1). A missing list, a missing entry, a
+malformed or duplicate line, or another digest is an error naming the
+problem: the engine refuses the reference, and the admin API (C3) neither
+lists nor finds the file.
 
 ## Install behaviour
 
