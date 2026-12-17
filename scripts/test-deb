@@ -11,9 +11,12 @@
 # seeded defaults (ml only, site default in detect mode, a clean request not
 # recorded) and its packaged files (owners, modes, digests), an attack
 # request through nginx to an upstream that passes and is recorded as an
-# event, in the release build block mode and a rollback (spec 14.3 steps 5
-# and 8) and a changed model refused by the admin API and accepted again
-# once restored, fail open with the daemon stopped, a reload
+# event, in the release build a cross-site scripting request recorded with
+# an xss finding, block mode and a rollback (spec 14.3 steps 5 and 8), a
+# false positive labelled legit (dry run, then exceptions: the request is no
+# longer recorded and passes in block mode while another attack is blocked;
+# a rollback removes the exceptions) and a changed model refused by the
+# admin API and accepted again once restored, fail open with the daemon stopped, a reload
 # refused by the check, reinstall over itself, upgrade (with the newer pair;
 # from a capture pair to a release pair the capture resources must go),
 # remove and install again, a new token through dpkg-reconfigure, purge,
@@ -199,16 +202,27 @@ check_tampered_model() {
     echo "restored model: GET 200, PUT 201, dpkg --verify clean, restart ready"
 }
 
-# Spec 14.3 steps 5 and 8, as docs/install.md gives them: one PATCH to block
-# mode makes the injection 403 while a clean request passes; a rollback to
-# the revision noted before restores detect mode.
-check_block_and_rollback() {
-    rev="$(get /v1/status | sed -n 's/.*"revision":\([0-9]*\).*/\1/p')"
-    [ -n "$rev" ] || fail "no revision in /v1/status"
+# The active revision: the first "revision" key of /v1/status (the only
+# one: the nested objects have none).
+revision() {
+    r="$(get /v1/status | grep -o '"revision":[0-9]*' | head -n 1 | cut -d: -f2)"
+    [ -n "$r" ] || fail "no revision in /v1/status"
+    echo "$r"
+}
+
+block_mode() {
     code="$(req PATCH /v1/policies/default/engines/ml-default -H 'Content-Type: application/json' -d '{"mode":"block"}')"
     [ "$code" = 200 ] || fail "PATCH to block mode answered $code: $(cat "$tmp")"
     objects_with "$(get /v1/policies/default)" '"config":"ml-default"' | grep -q '"mode":"block"' ||
         fail "policy default is not in block mode after the PATCH"
+}
+
+# Spec 14.3 steps 5 and 8, as docs/install.md gives them: one PATCH to block
+# mode makes the injection 403 while a clean request passes; a rollback to
+# the revision noted before restores detect mode.
+check_block_and_rollback() {
+    rev="$(revision)"
+    block_mode
     code="$(sqli_status)"
     [ "$code" = 403 ] || fail "in block mode the injection answered $code"
     code="$(clean_status)"
@@ -220,6 +234,86 @@ check_block_and_rollback() {
     code="$(sqli_status)"
     [ "$code" = 200 ] || fail "after the rollback the injection answered $code"
     echo "rollback to revision $rev: detect mode again, injection 200"
+}
+
+# Sends GET PATH?QUERY (the query percent-encoded) through nginx, where it
+# must pass, and waits up to 5 s for the event store to commit one more
+# event; then the event of PATH must have a finding of CLASS. Sets $event to
+# the event's id. The daemon is up and connected when this runs.
+flagged() {
+    p="$1" q="$2" class="$3"
+    before="$(written)"
+    body="$(curl -s "http://127.0.0.1:8081$p?$q")"
+    [ "$body" = upstream ] || fail "GET $p?$q through nginx answered '$body'"
+    i=0
+    until [ "$(written)" -gt "$before" ]; do
+        i=$((i + 1))
+        [ "$i" -lt 50 ] || fail "GET $p?$q: no event committed within 5 s"
+        sleep 0.1
+    done
+    events="$(get "/v1/events?path=$p")"
+    echo "$events" | grep -q "\"class\":\"$class\"" || fail "the event of $p has no $class finding: $events"
+    event="$(printf '%s' "$events" | grep -o '"id":"[0-9A-Z]*"' | head -n 1 | cut -d'"' -f4)"
+    [ -n "$event" ] || fail "no event id for $p: $events"
+    echo "$class: $(printf '%s' "$events" | grep -o '"findings":\[[^]]*\]' | head -n 1)"
+}
+
+# GET PATH?QUERY through nginx is not recorded (nothing flagged it).
+not_recorded() {
+    before="$(written)"
+    body="$(curl -s "http://127.0.0.1:8081$1?$2")"
+    [ "$body" = upstream ] || fail "GET $1?$2 through nginx answered '$body'"
+    sleep 2
+    [ "$(written)" -eq "$before" ] || fail "GET $1?$2 was recorded"
+}
+
+# A false positive, as docs/install.md "Before switching to block mode"
+# fixes it: the event of a flagged request labelled legit, first as a dry
+# run (nothing created), then for real (one exception on the query
+# parameter, on that path). The same request is then not recorded and
+# passes in block mode, while the same injection on another path is
+# blocked; a rollback to the revision noted first removes the exception and
+# block mode.
+check_false_positive() {
+    p="/shrike-fp-$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')"
+    q="id=1'%20OR%20'1'='1"
+    flagged "$p" "$q" sqli
+    rev="$(revision)"
+    label='{"label":"legit","create_exception":true}'
+    code="$(req POST "/v1/events/$event/label?dry_run=true" -H 'Content-Type: application/json' -d "$label")"
+    [ "$code" = 200 ] || fail "dry run label answered $code: $(cat "$tmp")"
+    grep -q '"dry_run":true' "$tmp" || fail "the dry run is not one: $(cat "$tmp")"
+    name="$(grep -o '"name":"event-[^"]*"' "$tmp" | head -n 1 | cut -d'"' -f4)"
+    [ -n "$name" ] || fail "the dry run lists no exception: $(cat "$tmp")"
+    [ "$(grep -o '"name":"event-[^"]*"' "$tmp" | sort -u | wc -l)" -eq 1 ] ||
+        fail "the dry run lists more than one exception: $(cat "$tmp")"
+    code="$(req GET "/v1/exceptions/$name")"
+    [ "$code" = 404 ] || fail "the dry run created $name ($code)"
+    [ "$(revision)" = "$rev" ] || fail "the dry run changed the revision"
+    echo "dry run: would create $name"
+    code="$(req POST "/v1/events/$event/label" -H 'Content-Type: application/json' -d "$label")"
+    [ "$code" = 200 ] || fail "label answered $code: $(cat "$tmp")"
+    grep -q '"exception_outcome":"created"' "$tmp" || fail "label created no exception: $(cat "$tmp")"
+    code="$(req GET "/v1/exceptions/$name")"
+    [ "$code" = 200 ] || fail "GET of $name answered $code: $(cat "$tmp")"
+    grep -q "\"value\":\"$p\"" "$tmp" || fail "$name does not match the path $p: $(cat "$tmp")"
+    grep -q '"name":"id"' "$tmp" || fail "$name does not skip the field id: $(cat "$tmp")"
+    [ "$(revision)" -gt "$rev" ] || fail "the label did not make a new revision"
+    not_recorded "$p" "$q"
+    echo "labelled legit: $name created, the same request not recorded"
+    block_mode
+    code="$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:8081$p?$q")"
+    [ "$code" = 200 ] || fail "in block mode the excepted request answered $code"
+    code="$(sqli_status)"
+    [ "$code" = 403 ] || fail "in block mode the injection on another path answered $code"
+    echo "block mode: the excepted request 200, the injection on another path 403"
+    code="$(req POST "/v1/revisions/$rev/rollback")"
+    [ "$code" = 200 ] || fail "rollback to revision $rev answered $code: $(cat "$tmp")"
+    code="$(req GET "/v1/exceptions/$name")"
+    [ "$code" = 404 ] || fail "after the rollback GET of $name answered $code"
+    check_release
+    flagged "$p" "$q" sqli
+    echo "rollback to revision $rev: $name gone, detect mode, the request recorded again"
 }
 
 # Sends an SQL injection with a fresh marker path through nginx to the
@@ -289,8 +383,12 @@ request_recorded
 exported "$marker"
 
 if [ "$release" = yes ]; then
+    step "cross-site scripting recorded"
+    flagged "/shrike-xss-$(od -An -tx1 -N6 /dev/urandom | tr -d ' \n')" 'q=%3Cscript%3Ealert(1)%3C/script%3E' xss
     step "block mode and rollback"
     check_block_and_rollback
+    step "a false positive labelled legit, then rolled back"
+    check_false_positive
     step "a changed built-in model is refused; restored, it works"
     check_tampered_model
 fi
@@ -339,6 +437,7 @@ if [ -n "$new_deb" ]; then
     request_recorded
     [ "$release" = no ] || clean_not_recorded
     [ "$release" = no ] || check_block_and_rollback
+    [ "$release" = no ] || check_false_positive
 fi
 
 cur_deb="${new_deb:-$deb}" cur_mod="${new_mod:-$mod}"
