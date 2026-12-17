@@ -1,0 +1,111 @@
+#!/bin/sh
+# Builds the Debian packages of one distribution release in a container of
+# that release (packaging/docker/Dockerfile): scripts/package-deb run on
+# Debian 12, Debian 13 or Ubuntu 24.04, from any host with Docker.
+#
+# Usage: scripts/package-deb-docker bookworm|trixie|noble [package-deb options]
+#
+# For example:
+#   scripts/package-deb-docker noble --model ~/bundles/general-0.7.0.swm
+#   scripts/package-deb-docker bookworm --capture
+#
+# The packages go to target/deb/<release>/ unless --out is given (a
+# directory inside the checkout). The version is computed here, from the
+# host's git, as scripts/package-deb would. Cargo's build and downloads
+# are kept in target/docker/, so a second run builds incrementally. The
+# container runs as the calling user. A proxy (HTTPS_PROXY, NO_PROXY) and
+# its CA (SSL_CERT_FILE) set on the host are passed on to the image build
+# and the container, which then use the host's network.
+set -eu
+cd "$(dirname "$0")/.."
+
+case "${1:-}" in
+    bookworm | trixie) base="debian:$1" ;;
+    noble) base="ubuntu:$1" ;;
+    *) echo "usage: scripts/package-deb-docker bookworm|trixie|noble [package-deb options]" >&2; exit 2 ;;
+esac
+release="$1"
+shift
+
+# The options for package-deb: the model is mounted into the container,
+# the version and the output directory get defaults.
+mounts=""
+version=""
+out=""
+n="$#"
+while [ "$n" -gt 0 ]; do
+    a="$1"
+    shift
+    n=$((n - 1))
+    case "$a" in
+        --model | --version | --out)
+            [ "$n" -gt 0 ] || { echo "scripts/package-deb-docker: $a needs a value" >&2; exit 2; }
+            v="$1"
+            shift
+            n=$((n - 1))
+            case "$a" in
+                --model)
+                    [ -f "$v" ] || { echo "scripts/package-deb-docker: $v is not a file" >&2; exit 1; }
+                    mounts="-v $(cd "$(dirname "$v")" && pwd)/$(basename "$v"):/model.swm:ro"
+                    v=/model.swm
+                    ;;
+                --version) version="$v" ;;
+                --out)
+                    out="$(mkdir -p "$v" && cd "$v" && pwd)"
+                    case "$out" in "$PWD"/*) ;; *) echo "scripts/package-deb-docker: --out must be inside $PWD" >&2; exit 2 ;; esac
+                    continue
+                    ;;
+            esac
+            set -- "$@" "$a" "$v"
+            ;;
+        *) set -- "$@" "$a" ;;
+    esac
+done
+if [ -z "$version" ]; then
+    # As scripts/package-deb: the git checkout may not be visible in the
+    # container (a worktree's .git points outside it).
+    base_version="$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)"
+    stamp="$(TZ=UTC git log -1 --date=format-local:%Y%m%d%H%M%S --format=%cd)"
+    version="$base_version~git$stamp.$(git rev-parse --short=10 HEAD)"
+    if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
+        version="$version+dirty"
+    fi
+    set -- "$@" --version "$version"
+fi
+out="${out:-$PWD/target/deb/$release}"
+mkdir -p "$out" target/docker/cargo-home
+
+# Proxy settings of the host, if any.
+net=""
+secret=""
+env_args=""
+build_args=""
+for v in HTTPS_PROXY https_proxy NO_PROXY no_proxy; do
+    eval "val=\${$v:-}"
+    # shellcheck disable=SC2154 # set by eval
+    if [ -n "$val" ]; then
+        env_args="$env_args -e $v"
+        build_args="$build_args --build-arg $v"
+        net="--network host"
+    fi
+done
+if [ -n "${SSL_CERT_FILE:-}" ] && [ -f "$SSL_CERT_FILE" ]; then
+    secret="--secret id=ca,src=$SSL_CERT_FILE"
+    mounts="$mounts -v $SSL_CERT_FILE:/etc/shrike-build-ca.crt:ro"
+    env_args="$env_args -e SSL_CERT_FILE=/etc/shrike-build-ca.crt -e CURL_CA_BUNDLE=/etc/shrike-build-ca.crt -e CARGO_HTTP_CAINFO=/etc/shrike-build-ca.crt"
+fi
+
+image="shrike-deb-build:$release"
+toolchain="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+# shellcheck disable=SC2086 # word lists
+docker build $net $secret $build_args -q -t "$image" --build-arg BASE="$base" \
+    --build-arg RUST_TOOLCHAIN="$toolchain" packaging/docker >/dev/null
+
+# shellcheck disable=SC2086 # word lists
+docker run --rm $net $env_args $mounts \
+    --user "$(id -u):$(id -g)" -e HOME=/tmp \
+    -v "$PWD:/src" -w /src \
+    -e CARGO_HOME=/src/target/docker/cargo-home \
+    -e CARGO_TARGET_DIR="/src/target/docker/$release" \
+    -e CARGO_BUILD_JOBS \
+    "$image" scripts/package-deb --out "/src/${out#"$PWD"/}" "$@"
