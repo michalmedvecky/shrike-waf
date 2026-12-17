@@ -6,9 +6,10 @@ How `controlplane/` is built and why. Owner: team 3. The behaviour is spec
 [control-plane-link/openapi.yaml](contracts/control-plane-link/openapi.yaml)),
 with decision [0012](decisions/0012-control-plane-link-transport.md).
 
-So far `shrike-cp` creates enrolment tokens and enrols instances. The
-WebSocket link (hello, liveness, status, conflict), then config sets and
-delivery, event upload and the gateway follow in later changes.
+So far `shrike-cp` creates enrolment tokens, enrols instances and serves
+the WebSocket link (`GET /v1/link`: hello, status, liveness, supersede,
+conflict). Config sets and delivery, event upload and the gateway follow
+in later changes.
 
 ## Packages
 
@@ -16,13 +17,14 @@ delivery, event upload and the gateway follow in later changes.
 cmd/shrike-cp/     command line: serve, token, instance
 internal/config/   shrike-cp.yaml
 internal/store/    Store interface, SQLite, migrations/NNNN_*.sql (embedded)
-internal/server/   HTTPS: POST /v1/enrol, rate limit, Authenticate
+internal/server/   HTTPS: POST /v1/enrol, rate limit, Authenticate, the refusals of GET /v1/link
+internal/link/     the WebSocket link: Hub (one link per instance), session (messages, liveness)
 internal/creds/    token and credential formats, SHA-256, constant-time check
+internal/ulid/     ULIDs of instances, tokens and link messages
 ```
 
-Planned, not present yet: `internal/link/` (the WebSocket and its
-messages), `internal/delivery/` (config sets, bundles, artifacts). Each
-adds its own tables as a new migration.
+Planned, not present yet: `internal/delivery/` (config sets, bundles,
+artifacts). It adds its own tables as a new migration.
 
 ## Configuration: `shrike-cp.yaml`
 
@@ -122,7 +124,11 @@ instance it re-enrols; `CHECK (instance_id IS NULL OR uses_allowed = 1)`
 makes a re-enrolment token single use for every caller, not only the
 CLI), `token_uses` (one row per use: token, instance,
 `SHA-256(secret)`, time, source address). Neither tokens nor secrets are
-stored, only their SHA-256.
+stored, only their SHA-256. Migration 0002 adds the link state to
+`instances`: the open link (`link_id`, `link_source`, `link_opened_at`),
+`last_contact_at`, the last status (`last_status` JSON, `last_status_at`,
+`clock_offset_ms`) and the conflict (`conflict_at`, `conflict_source_a`,
+`conflict_source_b`).
 
 ## Enrolment (`POST /v1/enrol`)
 
@@ -138,9 +144,125 @@ such as a bad `name`, an unknown key or the `Content-Type`, is cut to 64
 bytes.
 
 `Server.Authenticate` checks `Authorization: Bearer <instance id>.<secret>`
-for the link endpoints of the next change: it compares SHA-256 of the
-secret with the stored hash in constant time, and compares against a dummy
-when the instance is unknown or revoked.
+for the link endpoints: it compares SHA-256 of the secret with the stored
+hash in constant time, and compares against a dummy when the instance is
+unknown or revoked.
+
+## The link (`GET /v1/link`)
+
+C10 "Transport" and "Messages" are the rules; this is how the control
+plane side keeps them and what it chose where C10 leaves it open.
+
+**Before the upgrade**, cheapest first (`internal/server/link.go`), each a
+problem detail:
+
+| Check | Answer |
+| --- | --- |
+| Not `GET` | `405` `method-not-allowed` |
+| An `Origin` header (a daemon never sends one; a browser always does) | `403` `forbidden-origin`, as the admin API (C3) |
+| `Connection: Upgrade` and `Upgrade: websocket` missing | `400` `bad-request`, so that `426` only ever means the link version |
+| Shutting down, or `MaxLinks` places taken | `503` `control-plane-unavailable`, `Retry-After` 10 s (stopping) or 60 s (full) |
+| Credential (`Authenticate`) | `401` `unauthorized` |
+| `Sec-WebSocket-Protocol` does not list `shrike-link.1` (exact, case-sensitive) | `426` `unsupported-link-version` |
+
+Then `link.Hub.Serve` upgrades with `shrike-link.1`, no compression
+(an offered `permessage-deflate` is not accepted) and a read limit of
+2 MiB. The library (`github.com/coder/websocket`) counts bytes as they
+arrive, across frames, and closes with `1009` at the first byte over the
+limit, so no link ever buffers more than 2 MiB; it does not refuse a frame
+by its header length alone. A message of exactly 2 MiB passes.
+
+**After the upgrade** the credential and conflict are read again (one
+indexed read): a credential replaced meanwhile closes with `4001`, an
+instance in conflict with `4009`.
+
+**Timings and limits.** C10's values, and the control plane's own where
+C10 is silent:
+
+| What | Value | Source |
+| --- | --- | --- |
+| Silence (no frame of any kind, pings included) before the link is dropped without a close frame (the daemon sees `1006`) | 45 s | C10 |
+| Wait for `hello` after the upgrade, else `4003` | 10 s | ours: C10's `hello_ack` wait, mirrored |
+| Re-check of every open link's credential and conflict; write of last contacts | every 10 s | ours |
+| Sending one message | 10 s | ours |
+| Message | 2 MiB | C10 |
+| Close reason | 123 B | C10 |
+| Inbound messages per link after `hello` | a bucket of 10, refilled 1 per 5 s; over it `4003` | ours (a v1 daemon sends `status` at most once per 5 s) |
+| Supersedes before `conflict` | more than 3 in 10 min | C10 |
+| Open links plus upgrades in progress | 4096 | ours (`DefaultMaxLinks`) |
+| Close handshakes at shutdown | 5 s, then dropped | ours |
+
+The control plane does not ping; the daemon does (every 15 s). Every
+frame it receives, pings and pongs included, counts as contact.
+
+**Messages** (`internal/link/session.go`). Every message must be one text
+frame with a valid envelope (`type` a string, `id` a ULID, `reply_to`
+absent, `null` or a ULID, `body` an object); otherwise `4003`, because a
+message without a valid `id` cannot be answered. Unknown fields are
+ignored.
+
+| Received | Reaction |
+| --- | --- |
+| Anything before `hello` | `4003` |
+| `hello` | Required keys present and `instance_id` the credential's, else `4003`. Recorded (the open link, its source, the hello's `version` and `commit`, cut to 64 bytes), then `hello_ack` |
+| A second `hello` | `4003` |
+| `status` | `time` (RFC 3339) and `status` (an object) present, else `error` `bad_request`; stored as the last status (the C3 `Status` as sent, not validated further), with the clock offset |
+| `config_result`, `event_label_ack`, `api_response`, `error` | Answers: nothing is outstanding yet, so ignored (never answered) |
+| Any other `type` | `error` `unsupported` |
+
+`hello_ack` carries `capabilities: []`: this control plane serves none
+of `config`, `events`, `labels` or `api` yet, and a daemon uses only what
+the peer announced, so it uploads no events to an endpoint that does not
+exist. `events_cursor` is `null` (no event store yet). `name` and
+`labels` from `hello` are not stored yet; config set targeting will need
+them.
+
+**Close codes** the control plane sends: `1001` at shutdown and when the
+store fails while recording a link (the daemon then waits its wider
+window, as after a `503`); `1009` over the message limit; `4001`
+credential revoked or replaced; `4002` superseded; `4003` protocol error,
+no `hello` in time, or over the message rate; `4009` conflict. A silent
+link is dropped without a close frame.
+
+**One link per instance** (`internal/link/hub.go`). A new link
+supersedes the open one, which is closed with `4002`. Each supersede is
+remembered for 10 min in memory; the fourth within 10 min marks the
+instance `conflict` in the store with the source addresses of the old
+and the new link, and closes both with `4009`. Every later upgrade of the
+instance is closed with `4009` until `shrike-cp instance clear-conflict
+ID` or a re-enrolment clears it. The supersede memory starts empty at
+each start and after each conflict. A link that slips past the check while
+a conflict is being stored is closed by the next re-check.
+
+**Revocation and re-enrolment** (C10 enrolment rules 8 and 9). The CLI
+changes only the database. Every 10 s the server reads, for each open
+link, the instance's credential hash and conflict (one read by primary
+key per link) and closes with `4001` a link whose credential hash is no
+longer the one it authenticated with (revoked: no hash; re-enrolled: a
+new one), with `4009` an instance in conflict. So a revoke closes the
+link within 10 s.
+
+**Online.** `instance list` shows an instance online while the store
+records an open link (`link_id`) whose last contact is at most 60 s old
+(`store.OnlineWithin`). The server writes the last contact at `hello`,
+at each `status`, at close, and for every open link at each re-check (one
+transaction); a link silent for 45 s is dropped. So only a server that
+stopped without closing its links leaves an older contact, and `serve`
+clears every open link at start. Every write about a link names its
+`link_id`, so a superseded link that ends late never marks its successor
+offline, and a superseded link's late status is not stored.
+
+**Shutdown.** `Server.OnShutdown` hooks now run beside
+`http.Server.Shutdown`, and `ServeTLS` returns only once they have. The
+hub's hook refuses new upgrades (`503`, `Retry-After` 10 s), closes every
+link with `1001` (C10: the daemon waits 0 to 30 s, then backs off), and
+waits for every link to end, dropping those whose close handshake has not
+finished after 5 s. The database is closed after that.
+
+**Memory.** An idle link costs two goroutines and the library's buffers.
+A message is read whole before it is parsed, so the worst case is 2 MiB
+per link at once, bounded by the 4096 links; the instances are
+authenticated, so this is a bound, not an expected load.
 
 ## Running it locally
 
@@ -179,10 +301,21 @@ documented response.
 
 - **PostgreSQL.** Spec 15.5 wants it for larger setups; nothing needs it
   yet. The `Store` interface is kept narrow for it.
-- **Events, link, delivery, gateway.** Later changes; `github.com/coder/websocket`
-  (ISC) arrives with the link.
-- **Metrics and a health endpoint.** Added with the link, when there is
-  something to report.
+- **Events, delivery, gateway, label push.** Later changes. They slot in
+  as message types in `session.handle`, sent with `session.send`, and as
+  capabilities announced in `hello_ack` once served. Answers are matched
+  by `reply_to` against outstanding requests; they are bounded by the
+  requests the control plane sends, so they will bypass the rate bucket.
+- **Metrics and a health endpoint.** Not on this listener yet. The only
+  listener is the public one the instances reach, and putting `/metrics`
+  there unauthenticated would show the fleet to anyone who can reach the
+  control plane; a separate local listener or an auth rule is a decision
+  of its own (one more key). `instance list` answers "is it linked?"
+  meanwhile.
+- **More than one serving process per database.** The hub keeps the open
+  links and the supersede memory in memory, and `serve` clears every open
+  link in the store at start, so two `serve` processes on one database
+  would show each other's links offline. One process per database.
 
 ## Command line
 
@@ -202,6 +335,20 @@ Any other failure prints `shrike-cp: <what failed>: <the fix>` and exits 1.
 once), `snippet`, `state`, `uses`, `uses_allowed`, `instance_id`,
 `created_at`, `expires_at` (RFC 3339). Agents read `token` and `snippet`
 only; the shape changes to the fleet API's when it lands.
+
+`instance list` shows, per instance, `STATE` (`active`, `revoked`,
+`conflict`), `LINK` (`online` or `offline`, see "The link"), the last
+contact, the version (from the latest `hello`, else enrolment) and the
+source (the link's while online, else the latest enrolment's). Each
+instance in conflict gets a line after the table with both source
+addresses and the fix. `--output json` adds `online`, `link_source`,
+`last_contact_at`, `last_status_at`, `clock_offset_ms` (the daemon's
+clock minus the control plane's) and `conflict` (`{at, sources}` or
+`null`).
+
+`instance clear-conflict ID` clears a conflict; the next link of the
+instance is accepted. Enrol the copy as a new instance first, or the two
+hosts supersede each other into a conflict again.
 
 ## Choices
 
@@ -244,7 +391,6 @@ Where C10 leaves the control plane side open, the conservative option:
    labels, version and commit.
 8. **Tokens** carry 256 random bits (C10: at least 128); lifetime 24 h by
    default, at most 7 days.
-9. **Revocation through the CLI** changes the database only. Closing an
-    open link with `4001` (C10 rules 8 and 9) needs the serving process to
-    notice; the link change decides how (re-checking the credential is the
-    simplest).
+9. **Revocation through the CLI** changes the database only. The serving
+    process re-checks the credential of every open link every 10 s and
+    closes it with `4001` (see "The link").

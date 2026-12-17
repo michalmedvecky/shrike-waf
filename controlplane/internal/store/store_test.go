@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -125,19 +124,6 @@ func TestNotFound(t *testing.T) {
 		if !errors.Is(err, ErrNotFound) {
 			t.Errorf("%s: %v", name, err)
 		}
-	}
-}
-
-func TestNewID(t *testing.T) {
-	ulid := regexp.MustCompile(`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`)
-	at := time.UnixMilli(1734426930123)
-	a, b := newID(at), newID(at)
-	if !ulid.MatchString(a) || a == b {
-		t.Fatalf("%s %s", a, b)
-	}
-	// The first ten characters are the time: 1734426930123 ms.
-	if a[:10] != "01JF9YDAYB" {
-		t.Errorf("time part %s", a[:10])
 	}
 }
 

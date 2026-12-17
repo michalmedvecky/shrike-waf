@@ -7,6 +7,7 @@
 //	shrike-cp token revoke ID
 //	shrike-cp instance list [--output json]
 //	shrike-cp instance revoke ID
+//	shrike-cp instance clear-conflict ID
 //
 // Every command but serve works directly on the local database: only
 // someone with a shell on the control plane host administers it.
@@ -36,15 +37,17 @@ import (
 
 // usages is each command's usage line.
 var usages = map[string]string{
-	"serve":           "shrike-cp serve [--config PATH]",
-	"token create":    "shrike-cp token create [--uses N] [--expires 24h] [--instance ID] [--output json] [--config PATH]",
-	"token list":      "shrike-cp token list [--output json] [--config PATH]",
-	"token revoke":    "shrike-cp token revoke ID [--config PATH]",
-	"instance list":   "shrike-cp instance list [--output json] [--config PATH]",
-	"instance revoke": "shrike-cp instance revoke ID [--config PATH]",
+	"serve":                   "shrike-cp serve [--config PATH]",
+	"token create":            "shrike-cp token create [--uses N] [--expires 24h] [--instance ID] [--output json] [--config PATH]",
+	"token list":              "shrike-cp token list [--output json] [--config PATH]",
+	"token revoke":            "shrike-cp token revoke ID [--config PATH]",
+	"instance list":           "shrike-cp instance list [--output json] [--config PATH]",
+	"instance revoke":         "shrike-cp instance revoke ID [--config PATH]",
+	"instance clear-conflict": "shrike-cp instance clear-conflict ID [--config PATH]",
 }
 
-var order = []string{"serve", "token create", "token list", "token revoke", "instance list", "instance revoke"}
+var order = []string{"serve", "token create", "token list", "token revoke", "instance list", "instance revoke",
+	"instance clear-conflict"}
 
 // usageError is a wrong invocation: exit code 2, the problem and the
 // usage of the command (every command when cmd is unknown).
@@ -195,6 +198,8 @@ func run(args []string, out io.Writer) error {
 		return revoke(args[2:], out, "instance", func(s store.Store, id string) error {
 			return s.RevokeInstance(context.Background(), id, time.Now())
 		})
+	case verb == "instance clear-conflict":
+		return clearConflict(args[2:], out)
 	case args[0] == "token" || args[0] == "instance":
 		if len(args) == 1 {
 			return usageErr(args[0], "missing subcommand")
@@ -233,6 +238,10 @@ func serve(args []string) error {
 		return err
 	}
 	defer st.Close()
+	// No link survives a restart; a process that died left them marked.
+	if err := st.ResetLinks(context.Background()); err != nil {
+		return fmt.Errorf("database %s: %w", c.cfg.DatabaseFile, err)
+	}
 	log := newLogger()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -387,29 +396,88 @@ func instanceList(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
+	now := time.Now()
 	if c.json() {
 		list := []map[string]any{}
 		for _, in := range instances {
 			v := map[string]any{"id": in.ID, "name": in.Name, "labels": in.Labels, "version": in.Version,
 				"commit": in.Commit, "created_at": stamp(in.CreatedAt), "enrolled_at": stamp(in.EnrolledAt),
-				"revoked_at": nil, "last_source": in.LastSource}
-			if in.RevokedAt != nil {
-				v["revoked_at"] = stamp(*in.RevokedAt)
+				"revoked_at": stampOrNil(in.RevokedAt), "last_source": in.LastSource,
+				"online": in.Online(now), "link_source": nil, "last_contact_at": stampOrNil(in.LastContactAt),
+				"last_status_at": stampOrNil(in.LastStatusAt), "clock_offset_ms": nil, "conflict": nil}
+			if in.Online(now) {
+				v["link_source"] = in.LinkSource
+			}
+			if in.ClockOffset != nil {
+				v["clock_offset_ms"] = in.ClockOffset.Milliseconds()
+			}
+			if in.Conflict != nil {
+				v["conflict"] = map[string]any{"at": stamp(in.Conflict.At), "sources": in.Conflict.Sources[:]}
 			}
 			list = append(list, v)
 		}
 		return printJSON(out, list)
 	}
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tVERSION\tENROLLED\tSOURCE")
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tLINK\tLAST CONTACT\tVERSION\tSOURCE")
+	var conflicts []store.Instance
 	for _, in := range instances {
-		state := "active"
-		if in.RevokedAt != nil {
+		state, linked, source := "active", "offline", in.LastSource
+		switch {
+		case in.RevokedAt != nil:
 			state = "revoked"
+		case in.Conflict != nil:
+			state = "conflict"
+			conflicts = append(conflicts, in)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, dash(in.Version), stamp(in.EnrolledAt), dash(in.LastSource))
+		if in.Online(now) {
+			linked, source = "online", in.LinkSource
+		}
+		contact := "-"
+		if in.LastContactAt != nil {
+			contact = stamp(*in.LastContactAt)
+		}
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, linked, contact, dash(in.Version), dash(source))
 	}
-	return tw.Flush()
+	if err := tw.Flush(); err != nil {
+		return err
+	}
+	for _, in := range conflicts {
+		fmt.Fprintf(out, "\n%s is in conflict since %s: two hosts use its credential (%s and %s). "+
+			"Enrol the copy as a new instance (shrike-cp token create), then: shrike-cp instance clear-conflict %s\n",
+			in.ID, stamp(in.Conflict.At), dash(in.Conflict.Sources[0]), dash(in.Conflict.Sources[1]), in.ID)
+	}
+	return nil
+}
+
+func stampOrNil(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return stamp(*t)
+}
+
+// clearConflict clears an instance's conflict (C10 enrolment rule 12). The
+// serving process reads the conflict at each upgrade, so the next link of
+// the instance is accepted.
+func clearConflict(args []string, out io.Writer) error {
+	_, st, rest, err := open("instance clear-conflict", false, args, "the instance ID")
+	if err != nil {
+		return err
+	}
+	defer st.Close()
+	was, err := st.ClearConflict(context.Background(), rest[0])
+	if errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("no instance %s (see shrike-cp instance list)", rest[0])
+	} else if err != nil {
+		return err
+	}
+	if !was {
+		fmt.Fprintf(out, "instance %s is not in conflict\n", rest[0])
+		return nil
+	}
+	fmt.Fprintf(out, "cleared the conflict of instance %s\n", rest[0])
+	return nil
 }
 
 func revoke(args []string, out io.Writer, kind string, fn func(store.Store, string) error) error {
