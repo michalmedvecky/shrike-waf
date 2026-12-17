@@ -1,14 +1,32 @@
 # The released model bundle that a release (a tag vX.Y.Z) ships as
 # `builtin:general`: a .swm bundle (contract C6) published by team 2 (W13).
-# scripts/fetch-model downloads it and checks its SHA-256;
-# .github/workflows/packages.yml builds every release package with it and
-# attaches it to the GitHub release; so does an internal X.Y.Z~rcN
-# pre-release. Development (~git) builds use the test fixture
+# Changing this file is releasing a model (decision 0011: "released" means
+# shipped as builtin:general); who approves it and what the pull request
+# must show: contract C9, dev-docs/contracts/packaging.md, "The model lock".
+#
+# scripts/fetch-model downloads the bundle and checks it against this file;
+# scripts/package-deb refuses a release or ~rc build whose bundle differs
+# from it (sha256=, name=, version=, source_commit=), so the `general`
+# digest in /usr/share/shrike/builtin-artifacts.sha256 is sha256= below and
+# nothing else. .github/workflows/packages.yml builds every release, every
+# internal X.Y.Z~rcN pre-release, and every pull request that changes this
+# file, with it. Development (~git) builds use the test fixture
 # testdata/model-bundle/valid/tiny.swm instead.
 #
 # Empty until W13 publishes the first trained bundle: until then a tag
-# build fails, saying so. To set it: url= an https URL whose last path
-# segment is the file name (letters, digits, `.`, `_`, `-`, ending in
-# .swm), sha256= its SHA-256 in lowercase hex.
+# build fails, saying so. Keys, one line each, all set or url= and sha256=
+# both empty:
+#   url=            https://github.com/michalmedvecky/shrike-waf/releases/download/<tag>/<file>.swm,
+#                   an asset of the GitHub release of tag= in this repository
+#   sha256=         the file's SHA-256, 64 lowercase hex digits
+#   name=           the manifest's name (C6), for example general
+#   version=        the manifest's version, X.Y.Z
+#   tag=            model/<name>-<version>, for example model/general-0.7.0
+#   source_commit=  the manifest's source_commit, 40 lowercase hex digits:
+#                   the commit the tag marks
 url=
 sha256=
+name=
+version=
+tag=
+source_commit=

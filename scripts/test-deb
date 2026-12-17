@@ -538,6 +538,9 @@ step "all passed"
 # in the job summary.
 versions="$(dpkg-deb -f "$deb" Version)"
 [ -z "$new_deb" ] || versions="$versions -> $(dpkg-deb -f "$new_deb" Version)"
+# The installed model's digest, to compare with packaging/model.lock.
+model=""
+[ "$release" = no ] || model=", model sha256:$(sha256sum /usr/share/shrike/artifacts/general | cut -d' ' -f1)"
 echo "summary: $(sed -n "s/^VERSION_CODENAME=//p" /etc/os-release) $(dpkg --print-architecture)," \
-    "shrike $versions (release build: $release), nginx $(dpkg-query -W -f '${Version}' nginx)," \
+    "shrike $versions (release build: $release$model), nginx $(dpkg-query -W -f '${Version}' nginx)," \
     "exposure $score, module signature $got (as nginx's)"

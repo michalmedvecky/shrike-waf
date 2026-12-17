@@ -27,7 +27,9 @@
 # or X.Y.Z~rcN for a pre-release, with X.Y.Z the workspace version of
 # Cargo.toml. The release build prints the model bundle's name, version and
 # digest and records them in /usr/share/doc/shrike/MODEL; it refuses a test
-# fixture bundle unless VERSION is a ~git development version. Cargo's
+# fixture bundle unless VERSION is a ~git development version, and for a
+# release or ~rc version a bundle that is not the one packaging/model.lock
+# pins (digest, name, version, source commit). Cargo's
 # CARGO_TARGET_DIR is honoured (default target/).
 #
 # Built with dpkg-deb from a staged tree, not debhelper: there is no
@@ -242,6 +244,33 @@ if [ -n "$model" ]; then
             esac
             ;;
     esac
+    # A release or ~rc build ships the bundle packaging/model.lock pins, and
+    # the lock alone defines its digest (C9, "The model lock"): the bundle
+    # given must be that file, with the lock's name, version and source
+    # commit in its manifest. A ~git development build is not checked.
+    lock=packaging/model.lock
+    case "$version" in
+        *~git*) model_lock="" ;;
+        *)
+            for key in sha256 name version source_commit tag; do
+                want="$(sed -n "s/^$key=//p" "$lock")"
+                case "$key" in
+                    sha256) got="$model_digest" ;;
+                    name) got="$model_name" ;;
+                    version) got="$model_version" ;;
+                    source_commit) got="$model_commit" ;;
+                    tag) got="model/$model_name-$model_version" ;;
+                esac
+                if [ "$got" != "$want" ]; then
+                    echo "scripts/package-deb: $model does not match $lock: $key is '$got', the lock says '$want'" >&2
+                    echo "(a release or ~rc version ships only the locked model; fetch it with scripts/fetch-model)" >&2
+                    exit 1
+                fi
+            done
+            model_lock="$(grep -E '^(url|sha256|name|version|tag|source_commit)=' "$lock")"
+            echo "model: as $lock pins it"
+            ;;
+    esac
 fi
 
 # 1. The daemon and its client. ONNX Runtime's path is fixed at build time
@@ -420,8 +449,15 @@ else
     # The built-in model, `builtin:general`, and the list of built-in
     # digests (C9, "Built-in artifacts").
     install -D -m 0644 "$model" "$r/usr/share/shrike/artifacts/general"
-    printf 'builtin:general is the model %s %s, bundle sha256:%s\n' \
-        "$model_name" "$model_version" "$model_digest" >"$r/usr/share/doc/shrike/MODEL"
+    {
+        printf 'builtin:general is the model %s %s, bundle sha256:%s\n' \
+            "$model_name" "$model_version" "$model_digest"
+        if [ -n "$model_lock" ]; then
+            printf '\nAs packaging/model.lock pins it (contract C9, "The model lock"):\n%s\n' "$model_lock"
+        else
+            printf '\nThe development version %s: not checked against packaging/model.lock.\n' "$version"
+        fi
+    } >"$r/usr/share/doc/shrike/MODEL"
     (cd "$r/usr/share/shrike/artifacts" && sha256sum general) >"$r/usr/share/shrike/builtin-artifacts.sha256"
     chmod 0644 "$r/usr/share/shrike/builtin-artifacts.sha256"
     depends="$(shlibdeps "$r/usr/sbin/shriked" "$r/usr/bin/shrikectl" "$r$ORT_LIB")"

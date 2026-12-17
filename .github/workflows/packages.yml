@@ -44,7 +44,7 @@ on:
     inputs:
       prerelease_version:
         description: >-
-          Internal draft pre-release, run on main only: X.Y.Z~rcN (the
+          Internal draft pre-release, run on main only: X.Y.Z~rcN, N from 1 (the
           released model of packaging/model.lock) or X.Y.Z~git<letters,
           digits, dots> (the test fixture model). Empty: build and test only.
         required: false
@@ -82,6 +82,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # HEAD^1: the base of a pull request's merge commit, or the
+          # previous commit of a push; the version step compares model.lock.
+          fetch-depth: 2
       # Cargo's downloads and build, the nginx tarball and configured tree,
       # in target/docker/ (scripts/package-deb-docker). Written by main only,
       # a new entry per run (caches are immutable; the newest one matching a
@@ -103,14 +106,29 @@ jobs:
               echo "::error::an internal pre-release is built from main, not $GITHUB_REF"
               exit 1
             fi
-            if ! printf '%s\n' "$PRERELEASE" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+~(rc[0-9]+|git[0-9A-Za-z.]+)'; then
-              echo "::error::prerelease_version '$PRERELEASE' is not X.Y.Z~rcN or X.Y.Z~git<letters, digits, dots>"
+            # ~rc0 is the check of a model.lock change, never a pre-release.
+            if ! printf '%s\n' "$PRERELEASE" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+~(rc[1-9][0-9]*|git[0-9A-Za-z.]+)'; then
+              echo "::error::prerelease_version '$PRERELEASE' is not X.Y.Z~rcN (N from 1) or X.Y.Z~git<letters, digits, dots>"
               exit 1
             fi
             # Checks X.Y.Z against the workspace version for ~rcN.
             version="$(scripts/package-deb --print-version --version "$PRERELEASE")"
           else
             version="$(scripts/package-deb --print-version)"
+            # A pull request or push that changes packaging/model.lock, and
+            # whose lock names a bundle (or half of one, so fetch-model says
+            # what is missing), is built and tested with the locked model
+            # before it merges: version X.Y.Z~rc0, which package-deb checks
+            # against the lock and never names a published pre-release.
+            case "$GITHUB_EVENT_NAME:$GITHUB_REF_TYPE" in
+              pull_request:* | push:branch)
+                if ! git diff --quiet HEAD^1 HEAD -- packaging/model.lock &&
+                  grep -Eq '^(url|sha256)=.' packaging/model.lock; then
+                  version="$(scripts/package-deb --print-version --version "${version%%~git*}~rc0")"
+                  echo "packaging/model.lock changed: built with the locked model as $version"
+                fi
+                ;;
+            esac
           fi
           if [ "$GITHUB_REF_TYPE" = tag ] && [ "$version" != "${GITHUB_REF_NAME#v}" ]; then
             echo "::error::the tag $GITHUB_REF_NAME gives version $version; a release tag is vX.Y.Z with X.Y.Z the workspace version"
@@ -122,10 +140,10 @@ jobs:
           echo "release $version, capture $capture"
           echo "VERSION=$version" >>"$GITHUB_ENV"
           echo "CAPTURE_VERSION=$capture" >>"$GITHUB_ENV"
-      # A release or ~rc version ships the released model of
-      # packaging/model.lock (fails while it names none); a ~git development
-      # version the test fixture (scripts/package-deb refuses the fixture
-      # for anything else).
+      # A release or ~rc version (a tag, a pre-release, a model.lock
+      # change) ships the released model of packaging/model.lock (fails
+      # while it names none); a ~git development version the test fixture
+      # (scripts/package-deb refuses the fixture for anything else).
       - name: model bundle
         run: |
           case "$VERSION" in
@@ -259,11 +277,17 @@ jobs:
             # Git refuses ~ in a tag; internal-* never matches the v* trigger.
             tag="internal-${PRERELEASE//\~/-}"
             case "$PRERELEASE" in
-              *~git*) label="internal, test-fixture model, not for production" ;;
-              *) label="internal pre-release, not for production" ;;
+              *~git*)
+                label="internal, test-fixture model, not for production"
+                model="tiny.swm is the test fixture testdata/model-bundle/valid/tiny.swm, not a model."
+                ;;
+              *)
+                label="internal pre-release, not for production"
+                model="The .swm file is the model bundle packaging/model.lock pins."
+                ;;
             esac
             set -- --prerelease --target "$GITHUB_SHA" --title "Shrike $PRERELEASE ($label)" \
-              --notes "**${label^}.** Draft made by the packages workflow (run $run) from $GITHUB_SHA. Verify as docs/install.md with the identity .github/workflows/packages.yml@refs/heads/main."
+              --notes "**${label^}.** Draft made by the packages workflow (run $run) from $GITHUB_SHA. $model Verify as docs/install.md with the identity .github/workflows/packages.yml@refs/heads/main."
           else
             tag="$GITHUB_REF_NAME"
             set -- --verify-tag --title "Shrike ${GITHUB_REF_NAME#v}" \

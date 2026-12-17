@@ -91,8 +91,11 @@ artifact store (C1 `ArtifactStore`, `shrike-api` `Artifacts`) serves a
 missing list, a missing entry, a malformed line or a different digest fails
 check 1 (`bundle.artifact`) with a message naming the problem. The engine
 never trusts a packaged file on its own. Release bundles are not committed
-to git: the package build fetches them from the bucket and pins each digest
-in that list.
+to git: `packaging/model.lock` pins the released `builtin:general` bundle
+(URL, SHA-256, name, version, tag, source commit), `scripts/fetch-model`
+downloads it and checks the digest, and the list is derived from it; for a
+release or `~rc` package the list's digest is the lock's and nothing else's
+(C9, "Built-in artifacts" and "The model lock").
 
 The artifact store verifies the digest before the engine sees the bytes, so
 the engine does not hash the bundle again. The bundle does not contain its
