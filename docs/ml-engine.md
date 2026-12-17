@@ -8,8 +8,10 @@ inside `shriked`; nothing leaves the host.
 > `builtin:general`. Until then an engine config with
 > `model: builtin:general` is refused with
 > `bundle.artifact: builtin:general: no built-in model is shipped yet`, and
-> the `ml-default` config seeded on first start is skipped (the daemon logs
-> why). To use the engine now, upload a model bundle as below.
+> the built-in defaults (`ml-default`, Policy and Site `default`) are not
+> created; the daemon logs a line saying so at every start (a warning
+> unless a Site `default` exists). To use the engine now, upload a model
+> bundle as below.
 
 ## Use an uploaded model bundle
 
@@ -72,6 +74,38 @@ default). **Under fail mode `open` such a request is let through
 unscored**, so a client that keeps the engine busy gets traffic past it.
 Watch `shrike_engine_errors_total` with `reason="overloaded"` and raise
 `runtime.workers` if it grows.
+
+## Built-in defaults
+
+The daemon comes with three resources: EngineConfig `ml-default` (this
+engine with `builtin:general`), Policy `default` (detect mode) and Site
+`default` (every site name without a Site of its own). It creates each of
+them once, through the API, at the first start that can build them, and
+only if no resource of that name exists. After that they are ordinary
+resources: change them with the API, and a change, a `DELETE` or a
+rollback stays across restarts.
+
+- **Customise a default** with a file in `/etc/shrike/resources/` that
+  defines a resource of the same kind and name. The file takes its place;
+  when the file goes (and `sudo systemctl reload shriked`), the default
+  comes back as it was. A default that a file defined before it was ever
+  created is created at the first start after the file goes.
+- **Remove the defaults** through the API, in this order, because each one
+  uses the next:
+
+  ```sh
+  TOKEN=$(sudo cat /etc/shrike/api-token)
+  for path in sites/default policies/default engine-configs/ml-default; do
+    curl -s -X DELETE -H "Authorization: Bearer $TOKEN" \
+      http://127.0.0.1:7480/v1/$path
+  done
+  ```
+
+  They are not created again.
+- **Back up `/var/lib/shrike/` as a whole** (`state_dir`). The API
+  resources and the record of which defaults were created are kept in its
+  revision files; restoring part of it can bring back old resources or
+  defaults you removed.
 
 ## Metrics
 

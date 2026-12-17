@@ -861,9 +861,10 @@ type EngineConfig struct {
 
 	// Origin Where a resource comes from: `file` (loaded from `resources_dir`,
 	// read-only through the API) or `api` (created through the API, or one
-	// of the three defaults the daemon creates in revision 1 on first
-	// start). Read only; a value sent by a client is ignored. Milestone M5 adds a third
-	// value for resources delivered by the control plane.
+	// of the three defaults, which the daemon creates once, in the first
+	// revision whose start can build them, unless a resource of that name
+	// exists). Read only; a value sent by a client is ignored. Milestone
+	// M5 adds a third value for resources delivered by the control plane.
 	Origin *Origin `json:"origin,omitempty"`
 
 	// Spec Settings for the engine, validated against
@@ -1220,9 +1221,10 @@ type Exception struct {
 
 	// Origin Where a resource comes from: `file` (loaded from `resources_dir`,
 	// read-only through the API) or `api` (created through the API, or one
-	// of the three defaults the daemon creates in revision 1 on first
-	// start). Read only; a value sent by a client is ignored. Milestone M5 adds a third
-	// value for resources delivered by the control plane.
+	// of the three defaults, which the daemon creates once, in the first
+	// revision whose start can build them, unless a resource of that name
+	// exists). Read only; a value sent by a client is ignored. Milestone
+	// M5 adds a third value for resources delivered by the control plane.
 	Origin *Origin `json:"origin,omitempty"`
 
 	// Reason Why the exception exists, for people. At most 1024 bytes of UTF-8.
@@ -1433,9 +1435,10 @@ type NextCursor = string
 
 // Origin Where a resource comes from: `file` (loaded from `resources_dir`,
 // read-only through the API) or `api` (created through the API, or one
-// of the three defaults the daemon creates in revision 1 on first
-// start). Read only; a value sent by a client is ignored. Milestone M5 adds a third
-// value for resources delivered by the control plane.
+// of the three defaults, which the daemon creates once, in the first
+// revision whose start can build them, unless a resource of that name
+// exists). Read only; a value sent by a client is ignored. Milestone
+// M5 adds a third value for resources delivered by the control plane.
 type Origin string
 
 // PathMatch Matches the normalised `path` field (spec 3.2): the decoded path the
@@ -1477,9 +1480,10 @@ type Policy struct {
 
 	// Origin Where a resource comes from: `file` (loaded from `resources_dir`,
 	// read-only through the API) or `api` (created through the API, or one
-	// of the three defaults the daemon creates in revision 1 on first
-	// start). Read only; a value sent by a client is ignored. Milestone M5 adds a third
-	// value for resources delivered by the control plane.
+	// of the three defaults, which the daemon creates once, in the first
+	// revision whose start can build them, unless a resource of that name
+	// exists). Read only; a value sent by a client is ignored. Milestone
+	// M5 adds a third value for resources delivered by the control plane.
 	Origin *Origin `json:"origin,omitempty"`
 }
 
@@ -1690,9 +1694,10 @@ type Site struct {
 
 	// Origin Where a resource comes from: `file` (loaded from `resources_dir`,
 	// read-only through the API) or `api` (created through the API, or one
-	// of the three defaults the daemon creates in revision 1 on first
-	// start). Read only; a value sent by a client is ignored. Milestone M5 adds a third
-	// value for resources delivered by the control plane.
+	// of the three defaults, which the daemon creates once, in the first
+	// revision whose start can build them, unless a resource of that name
+	// exists). Read only; a value sent by a client is ignored. Milestone
+	// M5 adds a third value for resources delivered by the control plane.
 	Origin *Origin `json:"origin,omitempty"`
 
 	// Policy Name of the Policy this site uses.
@@ -3362,8 +3367,10 @@ type ClientInterface interface {
 	// exists) and activated as a new revision. Rolling back to a revision
 	// whose api-origin resources equal the active ones changes nothing.
 	// Api-origin resources created after that revision are deleted,
-	// including exceptions created by labelling; rolling back to revision
-	// 1 restores the three defaults as installed.
+	// including exceptions created by labelling and api-origin resources
+	// that a file resource shadows; the shadowed resources of the target
+	// revision are restored. Rolling back to revision 1 of a fresh install
+	// restores the three defaults as installed.
 	// `404` if the revision is no longer kept. No body.
 	//
 	// Corresponds with POST /v1/revisions/{revision}/rollback (the `RollbackRevision` operationId).
@@ -4240,8 +4247,10 @@ func (c *Client) GetRevision(ctx context.Context, revision RevisionPath, reqEdit
 // exists) and activated as a new revision. Rolling back to a revision
 // whose api-origin resources equal the active ones changes nothing.
 // Api-origin resources created after that revision are deleted,
-// including exceptions created by labelling; rolling back to revision
-// 1 restores the three defaults as installed.
+// including exceptions created by labelling and api-origin resources
+// that a file resource shadows; the shadowed resources of the target
+// revision are restored. Rolling back to revision 1 of a fresh install
+// restores the three defaults as installed.
 // `404` if the revision is no longer kept. No body.
 //
 // Corresponds with POST /v1/revisions/{revision}/rollback (the `RollbackRevision` operationId).
@@ -7242,8 +7251,10 @@ type ClientWithResponsesInterface interface {
 	// exists) and activated as a new revision. Rolling back to a revision
 	// whose api-origin resources equal the active ones changes nothing.
 	// Api-origin resources created after that revision are deleted,
-	// including exceptions created by labelling; rolling back to revision
-	// 1 restores the three defaults as installed.
+	// including exceptions created by labelling and api-origin resources
+	// that a file resource shadows; the shadowed resources of the target
+	// revision are restored. Rolling back to revision 1 of a fresh install
+	// restores the three defaults as installed.
 	// `404` if the revision is no longer kept. No body.
 	//
 	// Returns a wrapper object for the known response body format(s).
@@ -11709,8 +11720,10 @@ func (c *ClientWithResponses) GetRevisionWithResponse(ctx context.Context, revis
 // exists) and activated as a new revision. Rolling back to a revision
 // whose api-origin resources equal the active ones changes nothing.
 // Api-origin resources created after that revision are deleted,
-// including exceptions created by labelling; rolling back to revision
-// 1 restores the three defaults as installed.
+// including exceptions created by labelling and api-origin resources
+// that a file resource shadows; the shadowed resources of the target
+// revision are restored. Rolling back to revision 1 of a fresh install
+// restores the three defaults as installed.
 // `404` if the revision is no longer kept. No body.
 //
 // Returns a wrapper object for the known response body format(s).

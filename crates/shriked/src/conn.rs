@@ -83,6 +83,10 @@ pub(crate) struct Shared {
 /// Frames waiting for the writer, per connection. Verdicts are small; a
 /// full queue means the connector is not reading, and streams wait.
 const WRITE_QUEUE: usize = 1024;
+/// The verdict reason when the site name resolves to no Site and there is
+/// no Site `default` (#63 M3). Not one of the connector's own failure
+/// reasons (`timeout`, `unavailable`, `overloaded`, `error`).
+const UNKNOWN_SITE: &[u8] = b"unknown_site";
 /// REQ_BODY frames buffered per stream before the reader waits.
 const BODY_QUEUE: usize = 16;
 
@@ -668,18 +672,20 @@ impl StreamCtx {
         let active = self.shared.active.load_full();
         let id = tx.id().to_bytes();
         let Some(mut run) = active.start(tx.site(), &tx, received) else {
-            stats.unknown_site.fetch_add(1, Ordering::Relaxed);
             self.send_verdict(Verdict {
                 action: proto::Action::Allow,
                 status: 0,
                 id,
                 score: 0,
-                reason: b"",
+                reason: UNKNOWN_SITE,
                 body_limit: 0,
             })
             .await;
+            stats.unknown_site.fetch_add(1, Ordering::Relaxed);
+            stats.site_notices.unknown(tx.site());
             return;
         };
+        let fallback = **run.site().name() != *tx.site();
         let mut body_wait = Duration::ZERO;
         let outcome = match run.request_headers(&tx).await {
             Step::Done(o) => o,
@@ -710,6 +716,9 @@ impl StreamCtx {
         };
         drop(body_rx);
         self.send_verdict(verdict(&outcome, &run, id)).await;
+        if fallback {
+            stats.site_notices.fallback(tx.site());
+        }
         let site = Arc::clone(run.site());
         let (report, observer) = run.finish();
         stats.record(&site, &report, body_wait);

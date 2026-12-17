@@ -49,6 +49,11 @@ async fn no_site_allows_and_counts() {
     let mut c = d.connect().await;
     let v = c.get(1, "shop").await;
     assert_eq!(v.action(), Action::Allow);
+    // The reason tells the operator why nothing was inspected (#63 M3).
+    assert!(
+        matches!(&v, In::Verdict { reason, .. } if reason == "unknown_site"),
+        "{v:?}"
+    );
     assert_eq!(d.daemon().stats().unknown_site.load(Ordering::Relaxed), 1);
     d.stop().await;
 }

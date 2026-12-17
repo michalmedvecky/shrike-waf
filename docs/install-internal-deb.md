@@ -50,14 +50,14 @@ systemctl is-active shriked                 # prints: active
 curl http://127.0.0.1:7480/healthz          # prints: ok
 ```
 
-`journalctl -u shriked` shows two lines with `"level":"error"` at the
-first start. Both are expected in this build and need no action:
+No line with `"level":"warn"` or `"level":"error"` is expected. One
+`info` line at every start needs no action:
 
-- `default resources not seeded; starting without them`: the built-in
-  defaults use the ML engine, which this build does not have yet.
-- `resource is defined both in a file and through the API; the file wins`:
-  the capture site in `/etc/shrike/resources/capture.yaml` replaces the
-  built-in default site, as intended.
+- `the built-in default resources cannot be built in this daemon, so they
+  are not created`: the built-in defaults use the ML model, which this
+  build does not ship yet. The capture site `default` in
+  `/etc/shrike/resources/capture.yaml` inspects the traffic instead
+  (built-in defaults: [The ML engine](ml-engine.md#built-in-defaults)).
 
 ## 2. Enable the module in nginx
 
@@ -195,7 +195,7 @@ worker how many requests passed uninspected:
 | `/etc/shrike/shriked.yaml` | Daemon settings. `sudo -u shrike shriked --check && sudo systemctl restart shriked` after a change. |
 | `/etc/shrike/resources/capture.yaml` | The site, policy and engine. `sudo -u shrike shriked --check && sudo systemctl reload shriked` after a change. |
 | `/etc/shrike/api-token` | The admin API token. |
-| `/var/lib/shrike/` | The event store and configuration history. |
+| `/var/lib/shrike/` | The event store and configuration history (the API resources live there). Back it up as a whole. |
 | `/run/shrike/shriked.sock` | The socket nginx connects to. |
 
 Logs: `journalctl -u shriked`.

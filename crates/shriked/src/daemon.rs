@@ -218,6 +218,7 @@ impl Daemon {
             instance = self.shared.instance.as_str(),
             socket = %self.socket.display(),
             revision = self.manager.revision(),
+            sites = self.manager.sites(),
             engines = self.manager.registry().kinds().collect::<Vec<_>>().join(","),
             "shriked started"
         );

@@ -135,6 +135,16 @@ are checked by the daemon and the connector, not by the codec.
     it does not implement, including 3 `DECEIVE` until spec 15.9 is built,
     as BLOCK with the status given (falling back to 403 as in rule 17).
 
+The reason is free text for logs (`$shrike_reason` in nginx); connectors
+do not interpret it. It is the deciding engine's reason
+(`<engine>.<code>`, C4), empty when no engine decided, or one of the
+daemon's own reasons, which do not follow `<engine>.<code>`:
+
+- `deadline`, `engine_error`, `overloaded`: the site's fail mode applied
+  (C4 failure reasons);
+- `unknown_site`: ALLOW, because the site name has no Site and there is
+  no Site `default`, so the request was not inspected.
+
 ### ERROR
 
 20. **Error codes (gap fill).** Spec 5.4 names `OVERLOADED` but gives no

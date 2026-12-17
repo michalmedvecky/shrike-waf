@@ -60,7 +60,8 @@ so these three cover all traffic.
 
 > **Before the first release.** The packages do not ship the built-in model
 > yet, so the daemon cannot create these resources and logs
-> `default resources not seeded; starting without them`. Check:
+> `the built-in default resources cannot be built in this daemon, so they
+> are not created` at every start. Check:
 >
 > ```sh
 > curl -s -H "Authorization: Bearer $TOKEN" $API/v1/sites
@@ -288,7 +289,9 @@ changed through it:
 ```
 
 Use one way per resource. If a file and the API define a resource with the
-same name, the file wins and the daemon logs an error.
+same name, the file takes its place and the daemon logs an error (an `info`
+line when it is one of the default resources). The API version is kept and
+comes back when the file goes and you reload.
 
 ## The daemon settings: `shriked.yaml`
 

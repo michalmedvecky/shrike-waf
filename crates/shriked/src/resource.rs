@@ -613,7 +613,7 @@ impl Resource {
 }
 
 /// The resources a fresh installation starts with (spec 6.3 rule 5),
-/// seeded as api-origin resources in revision 1 (issue #46, C3).
+/// seeded as api-origin resources at start (issues #46, #63 M4, C3).
 pub const DEFAULTS_YAML: &str = include_str!("defaults.yaml");
 
 /// [`DEFAULTS_YAML`] parsed.

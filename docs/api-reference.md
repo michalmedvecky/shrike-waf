@@ -85,11 +85,20 @@ A client may send `origin` back unchanged; the server ignores it, so a
 `GET` body can be edited and sent with `PUT`.
 
 The three default resources of spec 6.3 (EngineConfig `ml-default`,
-Policy `default`, Site `default`) are api-origin. On first start, when
-`state_dir` holds no revision, the daemon creates them from a copy
-built into the daemon and activates them as revision
-1 (`cause: start`); `resources_dir` ships empty. So a fresh install can
-switch the engine to block with one `PATCH` and roll back to revision 1.
+Policy `default`, Site `default`) are api-origin, from a copy built
+into the daemon; `resources_dir` ships empty. The daemon creates each
+built-in default once, in the first revision whose start can build it
+(`cause: start`; on a fresh install, revision 1), unless a resource of
+that name exists; after that it is an ordinary api-origin resource,
+and a `DELETE` or a rollback that removes it is kept across restarts.
+So a fresh install can switch the engine to block with one `PATCH` and
+roll back to revision 1.
+
+A file resource with the kind and name of an api-origin resource takes
+its place while the file defines it; the api-origin resource is kept,
+cannot be changed meanwhile, and is active again once no file defines
+that name. A rollback restores the shadowed resources of the target
+revision.
 
 Request bodies must not contain unknown keys: the server rejects them
 with `422` (`validation-failed`), naming the key. Response schemas are
@@ -1650,8 +1659,10 @@ snapshot resource references a file-origin resource that no longer
 exists) and activated as a new revision. Rolling back to a revision
 whose api-origin resources equal the active ones changes nothing.
 Api-origin resources created after that revision are deleted,
-including exceptions created by labelling; rolling back to revision
-1 restores the three defaults as installed.
+including exceptions created by labelling and api-origin resources
+that a file resource shadows; the shadowed resources of the target
+revision are restored. Rolling back to revision 1 of a fresh install
+restores the three defaults as installed.
 `404` if the revision is no longer kept. No body.
 
 Parameters:
@@ -3064,9 +3075,10 @@ Type: string or null.
 
 Where a resource comes from: `file` (loaded from `resources_dir`,
 read-only through the API) or `api` (created through the API, or one
-of the three defaults the daemon creates in revision 1 on first
-start). Read only; a value sent by a client is ignored. Milestone M5 adds a third
-value for resources delivered by the control plane.
+of the three defaults, which the daemon creates once, in the first
+revision whose start can build them, unless a resource of that name
+exists). Read only; a value sent by a client is ignored. Milestone
+M5 adds a third value for resources delivered by the control plane.
 
 Type: string, one of `file`, `api`. Read only.
 
@@ -3152,7 +3164,7 @@ Binds a connector's site name to a policy.
 | --- | --- | --- | --- |
 | `kind` | `Site` | yes |  |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults the daemon creates in revision 1 on first start). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
+| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
 | `policy` | [Name](#schema-name) | yes | Name of the Policy this site uses. |
 | `fail_mode` | [FailMode](#schema-failmode) | no | `open` allows and `closed` blocks with status 503 when the deadline passes or an engine fails.<br>Default `open`. |
 | `deadline_ms` | integer | no | Time from receipt of the headers after which the daemon stops waiting for engines. Daemon limit 1 to 1000.<br>Default `20`; minimum 1; maximum 1000. |
@@ -3167,7 +3179,7 @@ An ordered list of engine entries and the request handling around them.
 | --- | --- | --- | --- |
 | `kind` | `Policy` | yes |  |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults the daemon creates in revision 1 on first start). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
+| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
 | `body` | [PolicyBody](#schema-policybody) | no |  |
 | `block` | [PolicyBlock](#schema-policyblock) | no |  |
 | `engines` | array of [PolicyEngine](#schema-policyengine) | yes | Engine entries in the order they run. Each `config` appears at most once. May be empty. |
@@ -3214,7 +3226,7 @@ Engine-specific settings, validated against the engine's schema.
 | --- | --- | --- | --- |
 | `kind` | `EngineConfig` | yes |  |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults the daemon creates in revision 1 on first start). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
+| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
 | `engine` | [EngineKind](#schema-enginekind) | yes | An engine kind, such as `ml` or `noop`. At most 62 characters, so that a reason `<kind>.<code>` fits in 64. |
 | `spec` | object | no | Settings for the engine, validated against `GET /v1/engines/{kind}/schema`. Omitted keys take the engine's defaults.<br>Default `{}`. |
 
@@ -3235,7 +3247,7 @@ sending the field, so it is rejected with `422` at `match.field`
 | --- | --- | --- | --- |
 | `kind` | `Exception` | yes |  |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults the daemon creates in revision 1 on first start). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
+| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
 | `site` | [Name](#schema-name) | yes | Name of the Site the exception applies to. |
 | `configs` | array of [Name](#schema-name) | yes | Names of the EngineConfigs the exception applies to.<br>Min items 1; unique items. |
 | `match` | [ExceptionMatch](#schema-exceptionmatch) | yes |  |
