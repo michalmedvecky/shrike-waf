@@ -866,7 +866,9 @@ class LaterLabRun(AttackLabBase):
         self.add_ingest({"attack-lab": lab, "attack-lab-test": test, "attack-lab-benign": []})
         extract.run(self.m, self.work)
         rep = split.run(self.m, self.work, "public", 0)
-        ids = {r["id"] for r in read(self.work / "split" / "train.jsonl.gz") if r["source"] == "attack-lab"}
+        # Both sides: with two groups, one goes to validation.
+        ids = {r["id"] for side in ("train", "validation") for r in read(self.work / "split" / f"{side}.jsonl.gz")
+               if r["source"] == "attack-lab"}
         return rep, (self.work / "split" / "test.jsonl.gz").read_bytes(), ids
 
     def test_a_later_run_gives_way_to_test(self):
