@@ -49,6 +49,13 @@
   dropped from test (training/data/README.md). Within one split, a key
   seen again in a later source is dropped too; when it carries another
   label, the report counts it under `label_conflicts`.
+- **A later lab run never changes the test set.** The attack lab's test
+  sources list their own `runs`. A record of a run that only the training
+  sources list gives way to the test set: when its key occurs in a test
+  source, and no other training record had already removed it from test,
+  the training record is left out instead of the test record
+  (`left_out_for_test`, per source and tool). Such keys are mostly
+  nikto's random paths, which deduplication folds to the same value.
 - **Attack requests with no prefilter-flagged field** (an attack-labelled
   request, `payload_fields` null, whose every field the prefilter cleared:
   a crawl, a plain first request, a neutral probe inside a tool's window)
@@ -229,6 +236,38 @@ def assign_groups(group_labels, validation_percent=VALIDATION_PERCENT, group_too
     return sides, moved, missing
 
 
+def _run(rec):
+    """The recorded run of an attack-lab record (from its id), or None for a source without runs."""
+    return rec["id"].split("/")[1] if tool_of(rec) is not None else None
+
+
+def later_run_overlap(manifest, inputs, line):
+    """{record id: (source, tool)} of the training records of later lab runs that would remove a test record.
+
+    A later run is one no test source lists. Its record is left out when its key occurs in a
+    test source and in no training record of another run or source (that key blocks test
+    already), so a new run leaves the test file byte-identical.
+    """
+    dests = {name: destination(manifest.source(name), line) for name, _ in inputs}
+    pinned = {r["run"] for name, d in dests.items() if d == "test" for r in manifest.source(name).get("runs") or []}
+    later = {r["run"] for name, d in dests.items() if d == "auto"
+             for r in manifest.source(name).get("runs") or []} - pinned
+    if not pinned or not later:
+        return {}
+    test_keys, other_keys, candidates = set(), set(), []
+    for name, path in inputs:
+        if dests[name] is None:
+            continue
+        for rec in records.read_jsonl_gz(path):
+            if dests[name] == "test":
+                test_keys.add(rec["dedup_key"])
+            elif _run(rec) in later:
+                candidates.append((rec["id"], rec["dedup_key"], name, tool_of(rec)))
+            else:
+                other_keys.add(rec["dedup_key"])
+    return {i: (name, tool) for i, k, name, tool in candidates if k in test_keys and k not in other_keys}
+
+
 def _sources(work, ext):
     return [(n, work / "extract" / f"{n}.jsonl.gz") for n in sorted(ext["report"]["sources"])]
 
@@ -241,6 +280,14 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
     windows.check_versions(ext, "extract")
     prefilter = windows.recorded_prefilter_version(ext)
     inputs = _sources(work, ext)
+    give_way = later_run_overlap(manifest, inputs, line)
+    left_out_for_test = {}
+    for name, tool in give_way.values():
+        counts = left_out_for_test.setdefault(name, {})
+        counts[tool] = counts.get(tool, 0) + 1
+
+    def read(path):
+        return (rec for rec in records.read_jsonl_gz(path) if rec["id"] not in give_way)
 
     # Pass 1: the groups of auto sources and their classes, then their sides.
     group_labels, group_tools, excluded = {}, {}, {}
@@ -248,7 +295,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         dest = destination(manifest.source(name), line)
         if dest == "test":
             continue
-        for rec in records.read_jsonl_gz(path):
+        for rec in read(path):
             if dest is None:
                 excluded[name] = excluded.get(name, 0) + 1
                 continue
@@ -279,7 +326,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
     for name, path in inputs:
         dest = destination(manifest.source(name), line)
         if dest == "auto":
-            for rec in records.read_jsonl_gz(path):
+            for rec in read(path):
                 side_ = sides[split_group(rec, group_buckets)]
                 if left_out(rec):
                     unflagged_keys.add(rec["dedup_key"])
@@ -304,6 +351,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         "line": line,
         "validation_percent": validation_percent,
         "excluded_by_line": excluded,
+        "left_out_for_test": left_out_for_test,
         "groups": {"attack_lab": "<source>/<tool>/<class>/b<bucket>, bucket = SHA-256 of the dedup key "
                                  "modulo group_buckets (issue #117); other sources: the record's group",
                    "group_buckets": group_buckets},
@@ -329,7 +377,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                 dest = destination(manifest.source(name), line)
                 if dest is None:
                     continue
-                for rec in records.read_jsonl_gz(path):
+                for rec in read(path):
                     if split_of(dest, rec) != split:
                         continue
                     k = rec["dedup_key"]
