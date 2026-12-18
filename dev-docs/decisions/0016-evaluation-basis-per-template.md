@@ -1,10 +1,9 @@
 # 0016 Evaluation basis: per-template labels, set-aside rules, recon never gated
 
-Status: **proposed, needs product owner approval.** It changes what the
-detection gates of spec 11.3 measure, and spec 16.4 says a gate is not
-lowered silently. PR #213 implements it and stays unmerged until the
-product owner decides, so until then the gates stay on the current basis.
-Owner: team 2. Issue #157, PR #213.
+Status: **accepted** (product owner approval, 2026-12-18). It changes
+what the detection gates of spec 11.3 measure, and spec 16.4 says a gate
+is not lowered silently, so the product owner decided it. PR #213
+implements it. Owner: team 2. Issue #157, PR #213.
 
 ## Context
 
@@ -100,10 +99,8 @@ The safeguards:
    requests".
 5. **The gates.** The detection gates of spec 11.3 (all classes, per
    class with 500 or more samples) are measured on the per-template
-   basis. If the product owner does not approve this, #213 changes to
-   report the per-template basis only and keep the gates on the current
-   one. The false positive, evasion, prefilter and regression gates do
-   not change.
+   basis, as the product owner approved. The false positive, evasion,
+   prefilter and regression gates do not change.
 6. **The residual is measured again** whenever a lab tool, template set
    or target changes: at least 100 cmdi requests and 50 of each other
    class (all of a class with fewer), on a sample not used to change
