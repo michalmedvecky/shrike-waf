@@ -59,6 +59,12 @@
   benign copy of the same request (the baseline's `GET /` beside nikto's)
   is still written, in the same split or the other one. Its key still
   blocks test.
+- **Recon** (issue #157): a request of a scanner (nikto, ZAP) that
+  carries no payload (`labels.recon`: payload-free scanner probes)
+  is class `recon`, not an attack. It is left out of train and validation
+  like an unflagged request, claims no key there, and is counted per
+  source and tool (`recon_requests`); test keeps it, and `evaluate`
+  reports its detection apart, never in a gate.
 - **Per-(tool, class) cap** (issue #110): train keeps at most
   TOOL_CLASS_CAP records of one (tool, class) pair, the ones with the
   lowest SHA-256 of their id, so one tool's volume cannot dominate a class.
@@ -86,7 +92,7 @@ copied to another machine.
 
 import hashlib
 
-from . import adapters, records, windows
+from . import adapters, labels, records, windows
 from .ingest import refusal
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 
@@ -132,6 +138,16 @@ def split_group(rec, buckets=GROUP_BUCKETS):
 def unflagged(rec):
     """True for an attack request none of whose fields the prefilter flagged (issue #110)."""
     return rec["label"] != "benign" and rec.get("payload_fields") is None and rec["windows"] == 0
+
+
+def recon(rec):
+    """True for a scanner's request that carries no payload (labels.recon, issue #157): class recon, not an attack."""
+    return rec["label"] != "benign" and labels.recon(rec, tool_of(rec))
+
+
+def left_out(rec):
+    """True for an attack request that is never trained or validated on: unflagged, or recon."""
+    return unflagged(rec) or recon(rec)
 
 
 def cap_selection(candidates, cap):
@@ -238,7 +254,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                 continue
             g = split_group(rec, group_buckets)
             labels = group_labels.setdefault(g, set())
-            if unflagged(rec):
+            if left_out(rec):
                 continue  # never written to train or validation: counts for no class or pair
             labels.add(rec["label"])
             tool = tool_of(rec)
@@ -265,7 +281,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         if dest == "auto":
             for rec in records.read_jsonl_gz(path):
                 side_ = sides[split_group(rec, group_buckets)]
-                if unflagged(rec):
+                if left_out(rec):
                     unflagged_keys.add(rec["dedup_key"])
                     continue
                 if rec["dedup_key"] not in keys[side_]:
@@ -305,7 +321,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         blocked = (set() if split == "train" else
                    keys["train"] | (keys["validation"] | unflagged_keys if split == "test" else set()))
         rep = {"sources": {}, "dropped_overlap": 0, "dropped_duplicate": 0, "label_conflicts": 0,
-               "unflagged_attack_requests": {}, "dropped_by_cap": 0}
+               "unflagged_attack_requests": {}, "recon_requests": {}, "dropped_by_cap": 0}
 
         def records_for(table, split=split, blocked=blocked, rep=rep):
             first_label, unflagged_seen = {}, set()
@@ -320,13 +336,14 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                     if k in blocked:
                         rep["dropped_overlap"] += 1
                         continue
-                    if split != "test" and unflagged(rec):
+                    if split != "test" and left_out(rec):
                         # Claims no key: a later benign copy is still written.
                         if k in first_label or k in unflagged_seen:
                             rep["dropped_duplicate"] += 1
                             continue
                         unflagged_seen.add(k)
-                        u = rep["unflagged_attack_requests"].setdefault(name, {})
+                        why = "unflagged_attack_requests" if unflagged(rec) else "recon_requests"
+                        u = rep[why].setdefault(name, {})
                         tool = tool_of(rec) or "(none)"
                         u[tool] = u.get(tool, 0) + 1
                         continue
@@ -382,7 +399,7 @@ def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GR
 
     With tool_class_cap, also that train holds at most that many records of
     one (tool, class) pair; with validation_cap_, the same for validation. Train and validation never hold an attack
-    request with no prefilter-flagged field.
+    request with no prefilter-flagged field, nor a recon request.
     """
     errors = []
     per_pair = {}
@@ -407,6 +424,13 @@ def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GR
             if split != "test" and unflagged(rec):
                 errors.append(f"{where}: an attack request with no prefilter-flagged field is never trained "
                               "or validated on (issue #110)")
+            try:
+                scan = split != "test" and recon(rec)
+            except StageError:
+                scan = False  # a malformed id: reported below
+            if scan:
+                errors.append(f"{where}: a scanner's request with no payload (recon) is never trained or validated "
+                              "on (issue #157)")
             try:
                 tool, group = tool_of(rec), split_group(rec, group_buckets)
             except StageError as e:

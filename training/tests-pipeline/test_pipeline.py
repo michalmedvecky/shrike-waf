@@ -5,6 +5,7 @@ only, a few seconds; the data is synthetic and built in a temporary
 directory (fixtures.py).
 """
 
+import ast
 import base64
 import contextlib
 import gzip
@@ -17,6 +18,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 import zlib
 import urllib.parse
 
@@ -27,7 +29,8 @@ sys.path.insert(0, str(HERE))
 import fixtures  # noqa: E402
 import shrike_core  # noqa: E402
 from shrike_training import (  # noqa: E402
-    adapters, augment, cli, evaluate, extract, ingest, placement, records, replay, split, stage, transforms, windows,
+    adapters, augment, cli, evaluate, extract, ingest, labels, placement, records, replay, split, stage, transforms,
+    windows,
 )
 from shrike_training.manifest import Manifest, ManifestError  # noqa: E402
 
@@ -937,29 +940,57 @@ class AttackLabSplit(AttackLabBase):
         self.assertEqual(attacks.label, ["sqli"])
         self.assertEqual(attacks.group, ["recorded"])
         self.assertEqual(attacks.tool, ["sqlmap"])
-        self.assertEqual(side["xss_set_aside_requests"], {r: {"requests": 0, "per_tool": {}} for r in
-                                                          evaluate.XSS_SET_ASIDE})
+        self.assertEqual(side["set_aside_requests"], {r: {"requests": 0, "per_class": {}} for r in labels.SET_ASIDE})
+        self.assertEqual(side["recon_requests"], {"requests": 0, "per_tool": {}})
+        self.assertEqual(side["relabelled_requests"], {})
         # Issue #153: the same request labelled xss, with nothing an XSS payload needs in any field, is payload-free:
-        # counted and set apart, not scored with the attacks. One `<` anywhere makes it an attack again.
+        # counted and set apart, not scored with the attacks. One `<` anywhere makes it an attack again. The fixture's
+        # tool is sqlmap, an injection tool whose requests are never set aside (labels.PAYLOAD_TOOLS): the
+        # set-aside checks run with that list empty, and the rule itself is checked after them.
+        no_payload_tools = unittest.mock.patch.object(labels, "PAYLOAD_TOOLS", frozenset())
+        no_payload_tools.start()
+        self.addCleanup(no_payload_tools.stop)
         for r in test:
             if r["id"].endswith("sqlmap/s0"):
                 r["label"] = "xss"
                 r["fields"] = [records.put_bytes({k: v for k, v in f.items() if not k.startswith("decoded")},
                                                  "decoded", b"Lookup DNS") for f in r["fields"]]
         records.write_jsonl_gz(copy, test)
-        side, aside = {}, {r: evaluate.Set(r) for r in evaluate.XSS_SET_ASIDE}
+        side, aside = {}, {r: evaluate.Set(r) for r in labels.SET_ASIDE}
         attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side, aside)
         self.assertEqual(attacks.requests, [])
-        self.assertEqual(side["xss_set_aside_requests"]["payload_free"], {"requests": 1, "per_tool": {"sqlmap": 1}})
-        self.assertEqual(side["xss_set_aside_requests"]["uninspected"]["requests"], 0)
+        self.assertEqual(side["set_aside_requests"]["payload_free"],
+                         {"requests": 1, "per_class": {"xss": {"requests": 1, "per_tool": {"sqlmap": 1}}}})
+        self.assertEqual(side["set_aside_requests"]["uninspected"]["requests"], 0)
         self.assertEqual((aside["payload_free"].label, aside["payload_free"].tool), (["xss"], ["sqlmap"]))
+        # Set aside on both bases: the current basis keeps its reason, for evaluate's both-bases table.
+        self.assertEqual(aside["payload_free"].current, [("xss", "payload_free")])
         for r in test:
             if r["id"].endswith("sqlmap/s0"):
                 records.put_bytes(r["fields"][-1], "decoded", b"Lookup <DNS")
         records.write_jsonl_gz(copy, test)
         side = {}
         attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side)
-        self.assertEqual((attacks.label, side["xss_set_aside_requests"]["payload_free"]["requests"]), (["xss"], 0))
+        self.assertEqual((attacks.label, side["set_aside_requests"]["payload_free"]["requests"]), (["xss"], 0))
+        # Issue #157: the same request labelled cmdi, with nothing a payload needs, is set aside under cmdi on the
+        # per-template basis; on the current basis it is still an attack.
+        for r in test:
+            if r["id"].endswith("sqlmap/s0"):
+                r["label"] = "cmdi"
+                records.put_bytes(r["fields"][-1], "decoded", b"Lookup DNS")
+        records.write_jsonl_gz(copy, test)
+        side, aside = {}, {r: evaluate.Set(r) for r in labels.SET_ASIDE}
+        attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side, aside)
+        self.assertEqual(attacks.requests, [])
+        self.assertEqual(side["set_aside_requests"]["payload_free"]["per_class"],
+                         {"cmdi": {"requests": 1, "per_tool": {"sqlmap": 1}}})
+        self.assertEqual(aside["payload_free"].current, [("cmdi", None)])
+        # The same payload-free request from sqlmap is never set aside: an attack on both bases.
+        no_payload_tools.stop()
+        side, aside = {}, {r: evaluate.Set(r) for r in labels.SET_ASIDE}
+        attacks, _cleared, _fields = evaluate._attack_sets(replay.Raw(self.work), copy, "attack-test", side, aside)
+        self.assertEqual((attacks.label, attacks.tool), (["cmdi"], ["sqlmap"]))
+        self.assertEqual(side["set_aside_requests"]["payload_free"]["requests"], 0)
 
     def test_xss_set_aside_rule(self):
         def rec(*fields, label="xss", payload_fields=None):
@@ -1046,6 +1077,190 @@ class AttackLabSplit(AttackLabBase):
         stage.write_stage(self.work, "split", self.m, doc["inputs"], doc["report"])
         errors = split.check(self.m, self.work)
         self.assertTrue(any("no prefilter-flagged field" in e for e in errors), errors)
+
+
+class AttackLabRecon(AttackLabBase):
+    """Issue #157: a scanner's payload-free request is recon, never trained or validated on; one with a payload is."""
+
+    def setUp(self):
+        super().setUp()
+        # The lab's browser User-Agent is what the prefilter flags in a nikto probe (adapters.LAB_USER_AGENTS).
+        ua = (b"User-Agent", adapters.LAB_USER_AGENTS[4])
+        lab = [records.request_record(
+            id=f"attack-lab/{self.RUN}/nikto/{ident}", source="attack-lab", licence="own", label="other_attack",
+            group=f"{self.RUN}/dvwa", method=b"GET", target=path, headers=[(b"Host", b"dvwa.lab.test"), ua], body=b"",
+            body_state="none") for ident, path in (("probe", b"/u9M4HxhN.bak"), ("pipe", b"/u9M4HxhN.pl%7Cdir"))]
+        self.add_ingest({"attack-lab": lab, "attack-lab-test": [], "attack-lab-benign": []})
+        extract.run(self.m, self.work)
+
+    def test_recon_is_left_out_of_train(self):
+        rep = split.run(self.m, self.work, "public", 0, group_buckets=1)
+        self.assertEqual(split.check(self.m, self.work), [])
+        train = {r["id"] for r in read(self.work / "split" / "train.jsonl.gz")}
+        self.assertIn(f"attack-lab/{self.RUN}/nikto/pipe", train)
+        self.assertNotIn(f"attack-lab/{self.RUN}/nikto/probe", train)
+        self.assertEqual(rep["splits"]["train"]["recon_requests"], {"attack-lab": {"nikto": 1}})
+        self.assertEqual(rep["splits"]["train"]["unflagged_attack_requests"], {})
+        # check() refuses a recon request in train.
+        probe = next(r for r in read(self.work / "extract" / "attack-lab.jsonl.gz") if r["id"].endswith("/probe"))
+        path = self.work / "split" / "train.jsonl.gz"
+        records.write_jsonl_gz(path, read(path) + [probe])
+        self.assertTrue(any("(recon) is never trained" in e for e in split.check_files(self.m, self.work / "split",
+                                                                                     "public")))
+
+
+class LabelRules(unittest.TestCase):
+    """Issue #157: the set-aside rule for every class, recon, and the per-template nuclei label."""
+
+    @staticmethod
+    def rec(*fields, label="cmdi", payload_fields=None):
+        """A record of (kind, value) fields, or (kind, value, name) for a header."""
+        return {"label": label, "payload_fields": payload_fields,
+                "fields": [records.put_bytes({"kind": f[0], "name": f[2] if len(f) > 2 else ""}, "decoded", f[1])
+                           for f in fields]}
+
+    def test_set_aside_every_class(self):
+        step = [("path", b"/wp-content/plugins/x/readme.txt"), ("query", b"76201"), ("form", b"wplf_submit"),
+                ("header", b"text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "Accept"),
+                ("header", b"http://mutillidae.lab.test/index.php?page=home.php", "Referer"),
+                ("query_name", b"_fields"), ("query", b"id"), ("query_name", b"page"), ("query", b"home.php"),
+                ("header", b"Basic YWRtaW46YWRtaW4=", "Authorization"), ("header", b"8.8.8.0", "X-Forwarded-For")]
+        for cls in ("sqli", "cmdi", "traversal", "ssti", "xxe", "other_attack"):
+            self.assertEqual(labels.set_aside(self.rec(*step, label=cls)), "payload_free", cls)
+        payloads = {
+            "sqli": (b"1 AND 5432=5432", b"1 or sleep(5)", b"1 ORDER BY 3", b"x' OR '1'='1"),
+            "cmdi": (b"example.org|id", b"$(whoami)", b"-c 'echo x | rev'", b"cat /etc/passwd"),
+            "traversal": (b"../../etc/passwd", b"c:/Windows/system.ini", b"WEB-INF/web.xml", b"/proc/self/environ"),
+            "ssti": (b"{{7*7}}", b"${7*7}", b"#{7*7}", b"*{7*7}", b"<%= 7*7 %>"),
+            "xxe": (b'<!DOCTYPE x [<!ENTITY y SYSTEM "file:///etc/passwd">]>',),
+            "other_attack": (b"http://oast.me", b"//oast.me", b"www.google.com/", b"oast.fun?", b"localhost:22",
+                             b"[$ne]", b"*)(uid=*"),
+        }
+        for cls, ps in payloads.items():
+            for p in ps:
+                self.assertIsNone(labels.set_aside(self.rec(*step, ("query", p), label=cls)), (cls, p))
+        # Open-redirect probes in the path; an outside host is a payload outside the path only.
+        for p in (b"//oast.me", b"/https:oast.me", b"/\\oast.me", b"///\\@oast.me", b"/index.php/interact.sh"):
+            self.assertIsNone(labels.set_aside(self.rec(("path", p), label="other_attack")), p)
+        self.assertEqual(labels.set_aside(self.rec(("path", b"/u9M4HxhN.com"), label="other_attack")), "payload_free")
+        # An upload with no payload in an inspected field: uninspected. A server-side script's name is a payload.
+        self.assertEqual(labels.set_aside(self.rec(("path", b"/upload.php"), ("multipart_filename", b"x.png"))),
+                         "uninspected")
+        self.assertIsNone(labels.set_aside(self.rec(("path", b"/upload.php"), ("multipart_filename", b"x.php"))))
+        # xss keeps issue #153's rule; benign and placed payloads are never set aside.
+        crawl = self.rec(("path", b"/https://www.paypal.com/cgi-bin/webscr"), label="xss")
+        self.assertEqual(labels.set_aside(crawl), labels.xss_set_aside(crawl))
+        self.assertIsNone(labels.set_aside(self.rec(*step, label="benign")))
+        self.assertIsNone(labels.set_aside(self.rec(*step, payload_fields=[0])))
+
+    def test_set_aside_review_families(self):
+        # The payloads the review of issue #157 found set aside: each one now keeps its request in the attack set.
+        P = lambda *fields: labels.set_aside(self.rec(("path", b"/index.php"), *fields))  # noqa: E731
+        cases = [
+            # sqlmap's boolean template, a numeric context closed, comment terminators, SQL in a custom header
+            [("query", b"(CASE WHEN 6749=6749 THEN 6749 ELSE NULL END)")], [("query", b"-165)")],
+            [("query", b"* from wp_users-- -")], [("query", b"wp_users --")],
+            [("header", b"tenant1; SELECT pg_sleep(8)--", "Site")],
+            # an environment variable as the parameter name; PHP callables, alone and nested
+            [("query_name", b"LD_DEBUG"), ("query", b"help")], [("query", b"phpinfo")], [("form", b"var_dump")],
+            [("query", b"what=-1&_controller=phpinfo")],
+            # admin creation
+            [("query", b"createadministrator")], [("query", b"wp_insert_user")], [("query", b"administrator")],
+            [("json", b"_admin")],
+            # expression and arithmetic probes
+            [("query", b"J4RipS%{128*128}")], [("query", b"[@225*40323%]")], [("query", b"8601*6460")],
+            [("json", b"$\\A{3*3333}")],
+            # a command at the end of a value, or as the value of a command parameter
+            [("query", b"nohup id")], [("form_name", b"cmd"), ("form", b"id")], [("json_name", b"entrypoint"),
+                                                                                 ("json", b"id")],
+            # encoded: base64 with bad padding, Basic credentials, a base64 path segment, elFinder, tilde-hex
+            [("query", b"YGlkID4gdWtwaGUudHh0YA===")], [("header", b"Basic JztsczsnOmRvZXNub3RtYXR0ZXI=",
+                                                         "Authorization")],
+            [("path", b"/volume/stream/Rmx1aWc=/P2ZpbGU9Li4vLi4vLi4vZXRjL3Bhc3N3ZA==")],
+            [("query", b"l1_Li8vLi4vLy4uLy8uLi9ldGMvcGFzc3dk")],
+            [("query", b"~31~27~20union~20all~20select~20~27x~27~2d~2d")],
+            # traversal in a header, a bare `..`, an upload's script name
+            [("header", b"///etc/passwd#.xml", "X-Forwarded-Host")], [("query", b"..")], [("query_name", b"/..")],
+            [("form_name", b"filename"), ("form", b"x.php")],
+            # SSRF and redirect in headers; a Jolokia-escaped URL; an HTTP.sys range overflow
+            [("header", b"interact.sh", "X-Forwarded-Host")], [("header", b"https://foo.nl", "X-Forwarded-Prefix")],
+            [("path", b"/jolokia/exec/x/reloadByURL/http:!/!/random:915!/")],
+            [("header", b"bytes=0-18446744073709551615", "Range")],
+        ]
+        for fields in cases:
+            self.assertIsNone(P(*fields), fields)
+        # Still payload-free: an ordinary id field, a page name, a lab Referer, Basic admin:admin, a random token.
+        for fields in ([("query_name", b"_fields"), ("query", b"id")],
+                       [("query_name", b"page"), ("query", b"home.php")],
+                       [("header", b"http://mutillidae.lab.test/", "Referer")],
+                       [("header", b"Basic YWRtaW46YWRtaW4=", "Authorization")],
+                       [("query", b"3NKSb3POXtKVLLd9x5bBvDJvvJI")]):
+            self.assertEqual(P(*fields), "payload_free", fields)
+
+    def test_payload_tools_never_set_aside(self):
+        step = self.rec(("path", b"/index.php"), ("query", b"user-info.php"), label="sqli")
+        self.assertEqual(labels.set_aside(step), "payload_free")
+        self.assertEqual(labels.evaluation_label(step, "nuclei"), ("sqli", "payload_free"))
+        for tool in ("sqlmap", "ghauri", "commix"):
+            self.assertEqual(labels.evaluation_label(step, tool), ("sqli", None), tool)
+
+    def test_recon(self):
+        crawl = (self.rec(("path", b"/u9M4HxhN.bak"), label="other_attack"),
+                 self.rec(("path", b"/styles/gritter/jquery.gritter.css"), label="other_attack"),
+                 self.rec(("path", b"/index.php"), ("query", b"register.php"), label="other_attack"),
+                 self.rec(("path", b"/includes/"), ("query", b"N;O=D"), label="other_attack"),
+                 self.rec(("path", b"/includes/"), ("query", b"thishouldnotexistandhopefullyitwillnot"),
+                          label="other_attack"))
+        for r in crawl:
+            self.assertTrue(labels.recon(r, "zap"), r)
+            self.assertTrue(labels.recon(r, "nikto"), r)
+            self.assertFalse(labels.recon(r, "nuclei-tags"), r)
+            self.assertEqual(labels.evaluation_label(r, "zap"), (labels.RECON, labels.RECON))
+        for p in (b"/WEB-INF/web.xml", b"http://www.google.com/", b"c:\\Windows\\system.ini", b"x;ls"):
+            r = self.rec(("path", b"/includes/"), ("query", p), label="other_attack")
+            self.assertFalse(labels.recon(r, "zap"), p)
+            self.assertEqual(labels.evaluation_label(r, "zap"), ("other_attack", None))
+        self.assertFalse(labels.recon(self.rec(("path", b"/u9M4HxhN.pl|dir"), label="other_attack"), "nikto"))
+
+    def test_nuclei_label(self):
+        table = pathlib.Path(tempfile.mkdtemp()) / "paths.tsv"
+        self.addCleanup(shutil.rmtree, table.parent)
+        table.write_text("# a test table\n"
+                         "phpwiki-lfi\txss,traversal\txss,traversal\t/phpwiki/index.php/{{}}\n"
+                         "x-redirect\txss,other_attack\txss,other_attack\t/logout.php\n"
+                         "any\tcmdi\tcmdi\t/{{}}\n"
+                         "cmd\tcmdi\tcmdi\t/cgi-bin/{{}}.cgi\n", encoding="utf-8")
+
+        def label(run, *fields):
+            r = self.rec(*fields, label=run)
+            return labels.nuclei_label(r, table), labels.evaluation_label(r, "nuclei-tags", table)
+        # The matched step's payload names the class of a template with two.
+        self.assertEqual(label("xss", ("path", b"/phpwiki/index.php/x"), ("query", b"../../etc/passwd"))[0],
+                         "traversal")
+        self.assertEqual(label("xss", ("path", b"/logout.php"), ("query", b"https://oast.me"))[0], "other_attack")
+        self.assertEqual(label("xss", ("path", b"/logout.php"), ("query", b"<script>"))[0], "xss")
+        # A payload-free step keeps the run's class, and is set aside.
+        self.assertEqual(label("xss", ("path", b"/phpwiki/index.php/passwd")),
+                         ("xss", ("xss", "payload_free")))
+        # A template of another run is not a candidate; a pattern that is only a variable says nothing.
+        self.assertEqual(label("sqli", ("path", b"/logout.php"), ("query", b"https://oast.me"))[0], "sqli")
+        self.assertEqual(label("xss", ("path", b"/anything"), ("query", b"$(id)"))[0], "xss")
+        self.assertEqual(label("cmdi", ("path", b"/cgi-bin/login.cgi"), ("query", b"80|id"))[0], "cmdi")
+        # No candidate: the run's class.
+        self.assertEqual(label("traversal", ("path", b"/other"), ("query", b"../x"))[0], "traversal")
+
+    def test_template_table_matches_the_driver(self):
+        drive = (HERE.parents[1] / "labs" / "attack" / "driver" / "drive.py").read_text(encoding="utf-8")
+        m = re.search(r"^NUCLEI_TAGS = (\{.*?\})$", drive, re.M | re.S)
+        self.assertEqual(ast.literal_eval(m.group(1)), labels.NUCLEI_TAGS)
+        rows = [line.split("\t") for line in labels.TEMPLATE_PATHS.read_text(encoding="utf-8").splitlines()
+                if line and not line.startswith("#")]
+        self.assertGreater(len(rows), 1000)
+        for row in rows:
+            self.assertGreaterEqual(len(row), 4, row)
+            self.assertTrue(set(row[1].split(",")) <= set(labels.NUCLEI_TAGS), row)
+            self.assertTrue(set(filter(None, row[2].split(","))) <= set(labels.NUCLEI_TAGS), row)
+            self.assertFalse(any("?" in p for p in row[3:]), row)
 
 
 class AttackLabGroups(AttackLabBase):

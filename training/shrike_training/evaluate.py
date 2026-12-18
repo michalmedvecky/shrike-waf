@@ -33,27 +33,32 @@ What is measured, all at `medium` sensitivity:
   is neither benign nor attack. It is left out of detection and reported
   as a count of its own, per source and per tool
   (`unflagged_requests`);
-- **xss requests set aside** (issue #153, a rule on the request, never a
-  score): a recorded attack request labelled `xss` that carries nothing an
-  XSS payload needs is not scored as an attack. Two reasons, reported
-  apart, per tool (`attack.xss_set_aside`):
-  - `payload_free`: no field value matches the XSS rule (`xss_payload`):
-    a metacharacter, entity, escape or encoding (`XSS_META`, also after
-    stripping tab, CR, LF and NUL from a scheme, and inside a value that
-    decodes as base64 to text, raw-inflated first when that works), a call, separator, traversal or URL in a
-    parameter, path or body value (`XSS_VALUE`, `XSS_URL`), or any CR or
-    LF. A tool's crawl, baseline or reflection probe: XSStrike sends 323
-    of its 726 test requests so at 0.6.0, and earlier models blocked them
-    only on the browser `Accept` string that only XSStrike sends in
-    training (#146). The rule errs wide: a false match keeps a probe in
-    the attack set, which is safe;
-  - `uninspected`: the same, but the request uploads a file
-    (`multipart_filename`), names an `.svg` (an upload or a remote
-    fetch), or sends a `SAMLRequest` or `SAMLResponse` whose base64 is
-    not text, so the payload may sit in a part the MVP does not inspect.
-  Field values are checked, header names are not (they are not fields).
-  The xss detection rate is reported on both bases
-  (`xss_both_bases`), so the change of basis stays traceable;
+- **recorded requests set aside, per template, recon** (issues #153 and
+  #157, rules on the request, never a score; `labels.py`):
+  - a nuclei tag-run request is labelled by the templates that could
+    have sent it (`labels.nuclei_label`, from
+    `data/nuclei-template-paths.tsv`), not by the run's tag;
+  - a recorded request that carries nothing a payload needs is not scored
+    as an attack, `payload_free` or `uninspected` (a file upload, an `.svg`
+    or an opaque SAML message, a part the MVP does not inspect), reported
+    per reason, class and tool (`attack.set_aside`). xss keeps the rule of
+    issue #153 (`xss_payload`): a metacharacter, entity, escape or
+    encoding, a call, separator, traversal or URL, also inside a value
+    that decodes as base64 to text; XSStrike sends 323 of its 726 test
+    requests without one at 0.6.0. The other classes add a file an
+    attack reads, SQL, shell, callable, expression and template syntax,
+    an open-redirect path or an outside host, also base64- or tilde-hex
+    encoded, in every field (`labels.payload`); sqlmap, ghauri and commix
+    are never set aside. The rules err wide: a false match keeps a
+    request in the attack set, which is safe. Decision 0016 has the
+    measured residual;
+  - a payload-free request of a scanner (nikto's and ZAP's probes for
+    files and pages, with no payload in them) is class `recon`: its
+    detection is reported (`attack.recon`), it is never in a gate.
+  The attack set and the gates use this per-template basis; the current
+  basis (recorded labels, only xss set aside) is reported beside it
+  from the same scores (`attack.both_bases`), so the change of basis
+  stays traceable;
 - **header values training never saw** (a shortcut report, not a gate):
   a recorded attack request whose flagged header (`Referer`, `Origin`,
   ...) holds a value that no train or validation request holds is
@@ -110,17 +115,17 @@ The Core Rule Set comparison of spec 11.3 needs the ModSecurity engine
 (M3) and is listed as not measured.
 """
 
-import base64
-import binascii
 import collections
 import hashlib
 import json
 import re
-import zlib
 
 import numpy as np
 
-from . import canaries, data, hardneg, probes, records, replay, split
+from . import canaries, data, hardneg, labels, probes, records, replay, split
+# The rules of issues #153 (xss) and #157 (every class, per template, recon) live in labels.py; the xss names stay
+# importable from here.
+from .labels import XSS_SET_ASIDE, xss_payload, xss_set_aside  # noqa: F401
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 from .transforms import EVASION
 
@@ -140,107 +145,33 @@ class Set:
 
     def __init__(self, name):
         self.name, self.requests, self.label, self.group, self.tool = name, [], [], [], []
+        self.current = []  # (class, set-aside reason) on the current basis (issue #153)
 
-    def add(self, req, label, group=None, tool=None):
+    def add(self, req, label, group=None, tool=None, current=None):
         self.requests.append(req)
         self.label.append(label)
         self.group.append(group)
         self.tool.append(tool)
+        self.current.append(current or (label, None))
 
 
-# What an XSS payload needs at least one of (issue #153). It errs wide: a false match keeps a crawl or probe request
-# in the attack set, which is safe; a miss would hide a real attack.
-XSS_META = re.compile(
-    rb"[<>\"'`]|\xef\xbc[\x9c\x9e]"                      # brackets and quotes, fullwidth < >
-    rb"|&#|&[a-z]{2,10};"                                   # numeric and named entities
-    rb"|\\u00[23]|\\u\{|\\x[0-9a-f]{2}|\\[0-7]{2,3}|%u00[23]|\+AD[w4]-|%[0-9a-f]{2}"  # escapes, leftover encoding, UTF-7
-    rb"|data:(?!image/(?:png|gif|jpe?g|webp))|\bon[a-z]{3,}\s*=|expression\s*\(|-moz-binding"
-    rb"|\b(?:alert|prompt|confirm|eval|print)\s*\)?\s*(?:\?\.\s*)?[(`/]|document\s*\.|window\s*\.|constructor"
-    rb"|\{\{|\$\{|#\{|\[/?script\]|[\r\n\x00]", re.I)
-XSS_SCHEME = re.compile(rb"(?:java|vb|live)script:", re.I)  # checked after stripping tab, CR, LF and NUL
-# In a parameter, path or body value (not a header, where browsers put such characters): a call, a statement or
-# pipe separator, a traversal; and, outside the path, a URL or a protocol-relative or backslash host.
-XSS_VALUE = re.compile(rb"[A-Za-z_$][\w$.]*\s*\)?\s*(?:\?\.\s*)?\(|\.\./|\.\.\\|[;|]")
-XSS_URL = re.compile(rb"[a-z][a-z0-9+.-]*://|^\s*(?://|/\\|\\\\)", re.I)
-XSS_BASE64 = re.compile(rb"^[A-Za-z0-9+/_ -]{12,}={0,2}$")
-UNINSPECTED = re.compile(rb"\.svgz?(?:[?#]|$)", re.I)
-SAML = {b"samlresponse", b"samlrequest"}  # parameters whose base64 value is an XML message, often deflated
+def _attack_sets(raw, path, name, report, set_aside=None, recon=None):
+    """(requests set, cleared count, attack fields) of the attack records of a split file, on the per-template basis
+    (labels.evaluation_label, issue #157).
 
-
-def _text(d):
-    return sum(32 <= c < 127 or c in b"\t\r\n" for c in d) >= 0.9 * len(d)
-
-
-def _base64_text(v):
-    """(text, opaque) of a value that looks like base64: the decoded text (raw-inflated first when that works), or
-    None and whether it decoded to bytes that are not text."""
-    if not XSS_BASE64.match(v):
-        return None, False
-    b64 = v.replace(b" ", b"+")
-    try:
-        d = base64.b64decode(b64 + b"=" * (-len(b64) % 4), altchars=b"-_" if b"-" in b64 or b"_" in b64 else None)
-    except (binascii.Error, ValueError):
-        return None, False
-    if _text(d):
-        return d, False
-    try:
-        d = zlib.decompressobj(-15).decompress(d, 1 << 20)
-    except zlib.error:
-        return None, True
-    return (d, False) if d and _text(d) else (None, True)
-
-
-def xss_payload(field):
-    """True when the field's value carries something an XSS payload needs (issue #153)."""
-    v = records.get_bytes(field, "decoded")
-    if XSS_META.search(v) or XSS_SCHEME.search(re.sub(rb"[\t\r\n\x00]", b"", v)):
-        return True
-    if field["kind"] == "header":
-        return False
-    if XSS_VALUE.search(v) or (field["kind"] != "path" and XSS_URL.search(v)):
-        return True
-    d, _opaque = _base64_text(v)
-    # Bytes that are not text, even after a raw inflate, are an id or a token, whatever they hold.
-    return bool(d and (XSS_META.search(d) or XSS_SCHEME.search(d) or XSS_VALUE.search(d) or XSS_URL.search(d)))
-
-
-def _saml_opaque(rec):
-    """True when a SAMLRequest or SAMLResponse value decodes to bytes that are not text: a message not inspected."""
-    name = None
-    for f in rec["fields"]:
-        v = records.get_bytes(f, "decoded")
-        if f["kind"].endswith("_name"):
-            name = v.lower()
-        elif name in SAML and _base64_text(v)[1]:
-            return True
-    return False
-
-
-def xss_set_aside(rec):
-    """None, or why a recorded xss attack request is not scored as an attack: `payload_free` or `uninspected`."""
-    if rec["label"] != "xss" or rec.get("payload_fields") is not None or any(xss_payload(f) for f in rec["fields"]):
-        return None
-    if _saml_opaque(rec) or any(f["kind"] == "multipart_filename" or (f["kind"] != "header" and UNINSPECTED.search(
-            records.get_bytes(f, "decoded"))) for f in rec["fields"]):
-        return "uninspected"
-    return "payload_free"
-
-
-XSS_SET_ASIDE = ("payload_free", "uninspected")
-
-
-def _attack_sets(raw, path, name, report, set_aside=None):
-    """(requests set, cleared count, attack fields) of the attack records of a split file.
-
-    xss requests set aside (issue #153) are counted in report, per reason, and added to set_aside[reason] (a Set)
-    when set_aside is given.
+    Recorded requests set aside (`payload_free`, `uninspected`) are counted in report per reason, class and tool,
+    and added to set_aside[reason] (a Set) when set_aside is given; recon requests likewise, to recon. Each request
+    of every Set also carries its class and set-aside reason on the current basis (issue #153), for `_both_bases`.
     """
     s = Set(name)
     cleared = fields = 0
     unflagged = {"requests": 0, "per_source": {}, "per_tool": {}}
     report["unflagged_requests"] = unflagged
-    aside = {r: {"requests": 0, "per_tool": {}} for r in XSS_SET_ASIDE}
-    report["xss_set_aside_requests"] = aside
+    aside = {r: {"requests": 0, "per_class": {}} for r in labels.SET_ASIDE}
+    report["set_aside_requests"] = aside
+    rc = {"requests": 0, "per_tool": {}}
+    report["recon_requests"] = rc
+    relabelled = collections.Counter()
     for rec in records.read_jsonl_gz(path):
         if rec["label"] == "benign":
             continue
@@ -251,18 +182,31 @@ def _attack_sets(raw, path, name, report, set_aside=None):
             unflagged["per_source"][rec["source"]] = unflagged["per_source"].get(rec["source"], 0) + 1
             unflagged["per_tool"][tool] = unflagged["per_tool"].get(tool, 0) + 1
             continue
-        reason = xss_set_aside(rec)
-        if reason:
-            # Not scored as an attack (issue #153): counted, and scored apart when asked.
-            tool = split.tool_of(rec) or "(none)"
-            aside[reason]["requests"] += 1
-            aside[reason]["per_tool"][tool] = aside[reason]["per_tool"].get(tool, 0) + 1
-            if set_aside is not None:
-                set_aside[reason].add(raw.request(rec), rec["label"], "recorded", tool)
-            continue
         if rec.get("payload_fields") is None:
-            # Which field holds the attack is unknown: not part of the prefilter count.
-            s.add(raw.request(rec), rec["label"], "recorded", split.tool_of(rec))
+            # A recorded request: which field holds the attack is unknown, so it is not part of the prefilter count.
+            tool = split.tool_of(rec)
+            label, reason = labels.evaluation_label(rec, tool)
+            current = (rec["label"], xss_set_aside(rec))
+            shown = tool or "(none)"
+            if reason == labels.RECON:
+                # A scanner's request with no payload: reported apart, never in a gate.
+                rc["requests"] += 1
+                rc["per_tool"][shown] = rc["per_tool"].get(shown, 0) + 1
+                if recon is not None:
+                    recon.add(raw.request(rec), labels.RECON, "recorded", shown, current)
+                continue
+            if label != rec["label"]:
+                relabelled[f"{rec['label']} -> {label}"] += 1
+            if reason:
+                # Not scored as an attack (issues #153, #157): counted, and scored apart when asked.
+                c = aside[reason]["per_class"].setdefault(label, {"requests": 0, "per_tool": {}})
+                aside[reason]["requests"] += 1
+                c["requests"] += 1
+                c["per_tool"][shown] = c["per_tool"].get(shown, 0) + 1
+                if set_aside is not None:
+                    set_aside[reason].add(raw.request(rec), label, "recorded", shown, current)
+                continue
+            s.add(raw.request(rec), label, "recorded", tool, current)
             continue
         fields += 1
         if rec["fields"][0]["windows"][1] == 0:
@@ -273,6 +217,7 @@ def _attack_sets(raw, path, name, report, set_aside=None):
             report["not_placeable"] = report.get("not_placeable", 0) + 1
             continue
         s.add(placed[0], rec["label"], placed[1])
+    report["relabelled_requests"] = dict(sorted(relabelled.items()))
     return s, cleared, fields
 
 
@@ -335,18 +280,20 @@ def _unseen_header_sets(raw, path, seen, manifest):
     s, w = Set("attack-test-unseen-headers"), Set("attack-test-without-unseen-headers")
     plain_only, per_header, per_value, kept = [], collections.Counter(), collections.Counter(), 0
     for rec in records.read_jsonl_gz(path):
-        if rec["label"] == "benign" or split.unflagged(rec) or rec.get("payload_fields") is not None \
-                or xss_set_aside(rec):
+        if rec["label"] == "benign" or split.unflagged(rec) or rec.get("payload_fields") is not None:
             continue
+        tool = split.tool_of(rec)
+        label, reason = labels.evaluation_label(rec, tool)
+        if reason:
+            continue  # set aside or recon (issue #157): not in the attack set
         names, unseen = unseen_header_names(rec, seen)
         kept += any(n in BODY_HEADERS for n, _v in unseen)
         if not names:
             continue
         stripped = {(n, v) for n, v in unseen if n in names}
         req = raw.request(rec)
-        tool = split.tool_of(rec)
-        s.add(req, rec["label"], "recorded", tool)
-        w.add(without_headers(req, names), rec["label"], "recorded", tool)
+        s.add(req, label, "recorded", tool)
+        w.add(without_headers(req, names), label, "recorded", tool)
         plain_only.append(all(PLAIN_URL.match(v) for _n, v in stripped))
         public = bool(manifest.source(rec["source"]).get("public_model"))
         for n, v in stripped:
@@ -452,28 +399,57 @@ def _accept_values(cand, workers, log, t, margin):
                                   key=lambda v: (-values[v]["score"], v))}
 
 
-def _set_aside_report(s, block, detect):
-    """xss requests set aside for one reason (issue #153): blocked and detected, in all and per tool. Never a gate."""
+def _set_aside_report(s, block, detect, idx=None):
+    """Requests set aside for one reason, or recon (issues #153, #157): blocked and detected, in all and per tool.
+    Never a gate. idx: the indices of s to count (all by default)."""
+    idx = range(len(s.requests)) if idx is None else idx
     per = {}
-    for tool, b, d in zip(s.tool, block, detect):
-        x = per.setdefault(tool, {"requests": 0, "blocked": 0, "detected": 0})
+    for i in idx:
+        x = per.setdefault(s.tool[i], {"requests": 0, "blocked": 0, "detected": 0})
         x["requests"] += 1
-        x["blocked"] += int(b)
-        x["detected"] += int(d)
-    return {"requests": len(s.requests),
-            "blocked": int(sum(int(b) for b in block)), "detected": int(sum(int(d) for d in detect)),
+        x["blocked"] += int(block[i])
+        x["detected"] += int(detect[i])
+    return {"requests": sum(x["requests"] for x in per.values()),
+            "blocked": sum(x["blocked"] for x in per.values()), "detected": sum(x["detected"] for x in per.values()),
             "per_tool": dict(sorted(per.items()))}
 
 
-def _xss_both_bases(attacks, block, detect, aside):
-    """xss detection at block and detect without the set-aside requests (the gate) and with them (before #153)."""
-    xs = [i for i, c in enumerate(attacks.label) if c == "xss"]
-    n, b, d = len(xs), int(sum(int(block[i]) for i in xs)), int(sum(int(detect[i]) for i in xs))
-    m = sum(x["requests"] for x in aside.values())
-    mb, md = sum(x["blocked"] for x in aside.values()), sum(x["detected"] for x in aside.values())
-    return {"set_aside_out": {"requests": n, "detection_at_block": _rate(b, n), "detection_at_detect": _rate(d, n)},
-            "set_aside_in": {"requests": n + m, "detection_at_block": _rate(b + mb, n + m),
-                             "detection_at_detect": _rate(d + md, n + m)}}
+def _set_aside_per_class(s, block, detect):
+    """_set_aside_report per class of the set-aside requests of one reason."""
+    by = collections.defaultdict(list)
+    for i, c in enumerate(s.label):
+        by[c].append(i)
+    return {c: _set_aside_report(s, block, detect, by[c]) for c in data.CLASSES[1:] if c in by}
+
+
+def _basis(labels_, block, detect):
+    """Detection at block and detect, in all and per class, of (class, blocked, detected) rows."""
+    n = len(labels_)
+    out = {"requests": n, "detection_at_block": _rate(sum(int(b) for b in block), n),
+           "detection_at_detect": _rate(sum(int(d) for d in detect), n), "per_class": {}}
+    for c in data.CLASSES[1:]:
+        xs = [i for i, x in enumerate(labels_) if x == c]
+        if xs:
+            out["per_class"][c] = {"samples": len(xs), "rate": _rate(sum(int(block[i]) for i in xs), len(xs)),
+                                   "rate_at_detect": _rate(sum(int(detect[i]) for i in xs), len(xs))}
+    return out
+
+
+def _both_bases(scored):
+    """The attack test set on both bases, from the same scored requests (issue #157): `current` (recorded labels,
+    xss set aside by issue #153's rule, scanners' requests in) and `per_template` (the gate basis).
+
+    scored: [(Set, block, detect)] of the per-template attack set, the set-aside sets and the recon set.
+    """
+    cur, new = [], []
+    for i, (s, block, detect) in enumerate(scored):
+        for j, (label, reason) in enumerate(s.current):
+            if reason is None:
+                cur.append((label, block[j], detect[j]))
+            if i == 0:
+                new.append((s.label[j], block[j], detect[j]))
+    return {"current": _basis(*zip(*cur)) if cur else _basis([], [], []),
+            "per_template": _basis(*zip(*new)) if new else _basis([], [], [])}
 
 
 def _per_source(s, block, detect):
@@ -534,14 +510,18 @@ def run(manifest, work, workers=None, log=print):
 
     # Attack test requests, and the prefilter count.
     side = {}
-    aside = {r: Set(f"attack-test-xss-{r.replace('_', '-')}") for r in XSS_SET_ASIDE}
-    attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", side, aside)
+    aside = {r: Set(f"attack-test-{r.replace('_', '-')}") for r in labels.SET_ASIDE}
+    recon = Set("attack-test-recon")
+    attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", side, aside,
+                                                   recon)
     a_block, a_detect = _score(cand, attacks, workers, log, t)
     rep["attack"] = _detection(attacks, a_block, a_detect)
     rep["attack"].update(side)
-    rep["attack"]["xss_set_aside"] = {r: _set_aside_report(x, *(_score(cand, x, workers, log, t) if x.requests
-                                                                 else ([], []))) for r, x in aside.items()}
-    rep["attack"]["xss_both_bases"] = _xss_both_bases(attacks, a_block, a_detect, rep["attack"]["xss_set_aside"])
+    scored = [(attacks, a_block, a_detect)] + [
+        (x, *(_score(cand, x, workers, log, t) if x.requests else ([], []))) for x in (*aside.values(), recon)]
+    rep["attack"]["set_aside"] = {r: _set_aside_per_class(x, b, d) for r, (x, b, d) in zip(aside, scored[1:])}
+    rep["attack"]["recon"] = _set_aside_report(*scored[-1])
+    rep["attack"]["both_bases"] = _both_bases(scored)
     # Shortcut report: detection that rests on header values training never saw.
     seen = _seen_headers([work / "split" / "train.jsonl.gz", work / "split" / "validation.jsonl.gz"])
     s, w, plain_only, per_header, per_value, kept = _unseen_header_sets(
@@ -902,22 +882,37 @@ def markdown(r):
             src = ", ".join(f"{k} {v}" for k, v in sorted(u["per_source"].items()))
             lines += ["", f"Left out: {u['requests']:,} attack requests with no prefilter-flagged field "
                       f"(issue #110), per source: {src}; per tool: {per}."]
-        why = {"payload_free": "payload-free xss requests (issue #153: no field value holds anything an XSS payload "
+        why = {"payload_free": "payload-free requests (issues #153, #157: no field value holds anything a payload "
                                "needs)",
-               "uninspected": "xss requests with no payload in an inspected field (issue #153: a file upload or an "
-                              "`.svg`, a part the MVP does not inspect)"}
-        for reason, f in (d.get("xss_set_aside") or d.get("xss_set_aside_requests") or {}).items():
-            if not f["requests"]:
-                continue
+               "uninspected": "requests with no payload in an inspected field (issues #153, #157: a file upload, an "
+                              "`.svg` or an opaque SAML message, a part the MVP does not inspect)"}
+        for reason, per_class in (d.get("set_aside") or {}).items():
+            for c, f in per_class.items():
+                per = ", ".join(f"{k} {v['requests']} ({v['blocked']} blocked, {v['detected']} detected)"
+                                for k, v in f["per_tool"].items())
+                lines += ["", f"Set aside, {c}: {f['requests']:,} {why[reason]}, per tool: {per}."]
+        rc = d.get("recon")
+        if rc and rc["requests"]:
             per = ", ".join(f"{k} {v['requests']} ({v['blocked']} blocked, {v['detected']} detected)"
-                            if isinstance(v, dict) else f"{k} {v}" for k, v in f["per_tool"].items())
-            lines += ["", f"Left out: {f['requests']:,} {why[reason]}, per tool: {per}."]
-        both = d.get("xss_both_bases")
+                            for k, v in rc["per_tool"].items())
+            lines += ["", f"Recon (reported only, never a gate): {rc['requests']:,} scanner requests with no payload, "
+                      f"{rc['blocked']:,} blocked, {rc['detected']:,} detected; per tool: {per}."]
+        if d.get("relabelled_requests"):
+            moved = ", ".join(f"{k} {v}" for k, v in d["relabelled_requests"].items())
+            lines += ["", f"Relabelled by their nuclei template (issue #157): {moved}."]
+        both = d.get("both_bases")
         if both:
-            o, i = both["set_aside_out"], both["set_aside_in"]
-            lines += ["", f"xss at block: {_fmt(o['detection_at_block'])} of {o['requests']:,} without the set-aside "
-                      f"requests (the gate), {_fmt(i['detection_at_block'])} of {i['requests']:,} with them; at "
-                      f"detect {_fmt(o['detection_at_detect'])} and {_fmt(i['detection_at_detect'])}."]
+            cur, new = both["current"], both["per_template"]
+            lines += ["", "Both bases (issue #157): the gates use the per-template basis.", "",
+                      "| Class | Current: requests | Current: at block | Per template: requests | "
+                      "Per template: at block |", "| --- | --- | --- | --- | --- |"]
+            lines += [f"| all | {cur['requests']:,} | {_fmt(cur['detection_at_block'])} | {new['requests']:,} | "
+                      f"{_fmt(new['detection_at_block'])} |"]
+            for c in data.CLASSES[1:]:
+                o, n = cur["per_class"].get(c), new["per_class"].get(c)
+                if o or n:
+                    lines.append(f"| {c} | {o['samples'] if o else 0:,} | {_fmt(o['rate']) if o else 'n/a'} | "
+                                 f"{n['samples'] if n else 0:,} | {_fmt(n['rate']) if n else 'n/a'} |")
         if d["per_class"]:
             lines += ["", "| Class | Requests | Detection at block |", "| --- | --- | --- |"]
             lines += [f"| {c} | {v['samples']} | {_fmt(v['rate'])} |" for c, v in d["per_class"].items()]

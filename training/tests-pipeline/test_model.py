@@ -32,7 +32,7 @@ except ImportError as e:  # the lock file installs all three
 
 import numpy as np  # noqa: E402
 import shrike_core  # noqa: E402
-from shrike_training import bundle, bundlecheck, cli, data, export, records, replay, train  # noqa: E402
+from shrike_training import bundle, bundlecheck, cli, data, export, labels, records, replay, train  # noqa: E402
 from shrike_training import model as M  # noqa: E402
 from shrike_training.manifest import Manifest  # noqa: E402
 from shrike_training.stage import StageError  # noqa: E402
@@ -709,14 +709,16 @@ class TinyDiagnose(unittest.TestCase):
         # The shortcut report: recorded attack requests whose flagged header value no train or validation
         # request holds (the lab Referer here; the persona user agent is in training, so it never counts) are
         # replayed without those headers, and the difference is reported, gross and net.
-        from shrike_training import evaluate
+        from shrike_training import evaluate, split
 
         rep = json.loads((self.work / "evaluate" / "stage.json").read_text())["report"]
         a, u = rep["sets"]["attack"], rep["sets"]["attack"]["unseen_headers"]
+        # Requests set aside on the per-template basis (issue #157; here commix's payload-free `/home`) are not in
+        # the attack set, so not in this report either.
         carrying = [r for r in records.read_jsonl_gz(self.work / "split" / "test.jsonl.gz")
-                    if r["label"] != "benign" and any(f["kind"] == "header" and f["windows"][1] and
-                                                      records.get_bytes(f, "name").lower() == b"referer"
-                                                      for f in r["fields"])]
+                    if r["label"] != "benign" and labels.evaluation_label(r, split.tool_of(r))[1] is None
+                    and any(f["kind"] == "header" and f["windows"][1] and
+                            records.get_bytes(f, "name").lower() == b"referer" for f in r["fields"])]
         self.assertGreater(len(carrying), 0)
         self.assertEqual(u["requests"], len(carrying))
         self.assertEqual(u["per_header"], {"referer": len(carrying)})  # never content-type or user-agent

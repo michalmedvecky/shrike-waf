@@ -669,17 +669,36 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   request is left out of that gate); recorded attack requests in which the
   prefilter flags no field are neither benign nor attack, so they are left
   out of detection and reported as a count per source and per tool
-  (`unflagged_requests`, issue #110). Recorded attack requests labelled
-  `xss` that carry nothing an XSS payload needs (`evaluate.xss_payload`:
+  (`unflagged_requests`, issue #110). Recorded attack requests are scored
+  on the per-template basis (`labels.py`, issue #157): a nuclei tag-run
+  request takes the class of the templates that could have sent it
+  (`labels.nuclei_label`, matched on the path against
+  `data/nuclei-template-paths.tsv`, which `scripts/nuclei_template_paths.py`
+  writes from the pinned nuclei-templates), not the run's tag; a recorded
+  request of any class that carries nothing a payload needs is left out of
+  detection and scored on its own, per reason, class and tool
+  (`set_aside`: `payload_free`, or `uninspected` when the request uploads
+  a file, names an `.svg`, or sends a SAML message whose base64 is not
+  text; xss keeps the rule of issue #153, `labels.xss_payload`:
   metacharacters, entities, escapes, leftover encoding, script schemes,
   calls, separators, traversals and URLs in parameter values, base64 of
-  any of these) are a tool's crawl, baseline or reflection probes; they
-  are left out of detection too and scored on their own, per tool and per
-  reason (`xss_set_aside`: `payload_free`, or `uninspected` when the
-  request uploads a file, names an `.svg`, or sends a SAML message
-  whose base64 is not text), and xss detection is given
-  with and without them (`xss_both_bases`, issue #153). The rule errs
-  wide and reads the request, never a
+  any of these; the other classes add files an attack reads or writes,
+  SQL keywords, conditions and comment terminators, shell commands, PHP
+  and Java callables, expression and arithmetic probes, accounts an
+  exploit creates, template and NoSQL operators, environment-variable
+  and argument parameter names, server-side script file names,
+  open-redirect paths and outside hosts, also inside base64 or a
+  tilde-hex encoding, in every field, a non-standard header's too,
+  `labels.payload`). A request of sqlmap, ghauri or commix is never set
+  aside: almost all of their requests carry a payload, and keeping their
+  few crawl and baseline requests as attacks errs against the model. A payload-free request of
+  a scanner (nikto's and ZAP's probes for files and pages, with no
+  payload in them) is class `recon`, whose detection is reported (`recon`)
+  and never gated. split leaves recon requests out of train and
+  validation too. Decision 0016 records the basis and the measured
+  residual. The gates use this basis; the current one (recorded
+  labels, only xss set aside) is reported beside it from the same scores
+  (`both_bases`). The rules err wide and read the request, never a
   score. The false positive rate is also
   given per benign test source, and detection of recorded attack-lab
   requests per (tool, class) (`per_tool_and_class`), so a class's rate

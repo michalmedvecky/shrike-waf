@@ -6,6 +6,7 @@ Usage (from training/, with the training virtual environment):
     python -I scripts/diagnose.py compare WORK MODEL_WORK [MODEL_WORK ...] [--at T ...]
     python -I scripts/diagnose.py fields WORK [--kind KIND]
     python -I scripts/diagnose.py ties WORK
+    python -I scripts/diagnose.py matched OUT.json WORK [WORK ...]
 
 - `compare` scores the test split of WORK with the exported int8 model
   (`export/model.onnx`) of each MODEL_WORK. For each model it prints the
@@ -31,6 +32,21 @@ Usage (from training/, with the training virtual environment):
   how many benign calibration requests score exactly the value the
   threshold was placed above, and which fields of those requests reach it.
 
+- `matched` gives the inputs of decision 0011 for runs of one test split:
+  per WORK (a finished run: export and calibrate), detection of the
+  recorded attack requests at exactly 3.10%, 3.38% and 1.00% benign FPR
+  (a point is unmatched when the achieved FPR is under 80% of it) and
+  their mean (the primary metric), on both evaluation bases (decision
+  0016): `current` (recorded labels, xss set aside by issue #153) and
+  `per_template` (`labels.evaluation_label`); per class at 3.10% and at
+  the run's own medium block threshold; recon; and commix. As in the seed
+  study of issue #151, a request's score leaves out its rows of a
+  `Referer` or `Origin` that names a lab host (a property of the
+  recording), and a request over the window budget is not counted as
+  detected. The labels of the first WORK are used for all of them (one
+  test split). Placed payload values are not in either basis. It writes
+  OUT.json and prints a line per run.
+
 A request's score is the highest window score over the windows the engine
 scores (`data.engine_rows`: the first 32 in field order), as in the
 engine; ONNX Runtime on the token tables gives the engine's window scores
@@ -43,13 +59,14 @@ import argparse
 import collections
 import json
 import pathlib
+import re
 import sys
 
 import numpy as np
 import onnxruntime as ort
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
-from shrike_training import adapters, bundlecheck, data, records  # noqa: E402
+from shrike_training import adapters, bundlecheck, data, labels, records  # noqa: E402
 
 WIDTH = 257
 
@@ -126,7 +143,11 @@ def compare(work, model_works, extra):
                 not_scored["payload-list values (evaluate places them into requests)"] += 1
                 continue
             else:
-                key = (_tool(rec) or rec["source"], rec["label"])
+                label, reason = labels.evaluation_label(rec, _tool(rec))
+                if reason:
+                    not_scored[f"{reason} (set aside, as in evaluate; issue #157)"] += 1
+                    continue
+                key = (_tool(rec) or rec["source"], label)
             s, partial = _request_score(rec, sc)
             a = agg[key]
             a[0] += 1
@@ -149,6 +170,74 @@ def compare(work, model_works, extra):
             print(f"  {g:37s} {a[0]:6d} " + " ".join(f"{100 * x / a[0]:7.2f}% ({x})" for x in a[1:]))
         for what, n in sorted(not_scored.items()):
             print(f"  not scored: {n} {what}")
+    return result
+
+
+TARGETS = (0.0310, 0.0338, 0.0100)  # decision 0011's primary points
+LAB_URL = re.compile(rb"^https?://[^/]*\.lab\.test(?:[:/?#]|$)", re.I)
+
+
+def _lab_header(f):
+    return (f["kind"] == "header" and records.get_bytes(f, "name").lower() in (b"referer", b"origin")
+            and bool(LAB_URL.match(records.get_bytes(f, "decoded"))))
+
+
+def _at(ben, target):
+    """The threshold whose achieved benign FPR is the highest at or below target."""
+    t = np.quantile(ben, 1 - target, method="higher")
+    return np.nextafter(t, 1.0) if (ben >= t).mean() > target else t
+
+
+def matched(out, works):
+    """Decision 0011's inputs on both bases (see the module docstring); writes out and returns the result."""
+    basis, result = None, {}
+    for w in works:
+        if result and _versions(w) != _versions(works[0]):
+            sys.exit(f"diagnose: {w} has other shrike_core versions or window settings than {works[0]}")
+        path, table = _load(w, "test")
+        sc, th = _scores(w, table), _thresholds(w)["medium"]
+        ben, rows, first = [], [], basis is None
+        basis = {} if first else basis
+        for rec in records.read_jsonl_gz(path):
+            rs = data.engine_rows(rec["fields"], 32, with_fields=True)
+            s = max((float(sc[r]) for r, f in rs if not _lab_header(f)), default=0.0)
+            if rec["label"] == "benign":
+                ben.append(s)
+                continue
+            if _unflagged(rec) or rec.get("payload_fields") is not None:
+                continue
+            if first:
+                tool = _tool(rec)
+                basis[rec["id"]] = (tool or rec["source"], rec["label"], labels.xss_set_aside(rec),
+                                    *labels.evaluation_label(rec, tool))
+            rows.append((rec["id"], s))
+        ben = np.array(ben)
+        ts = {t: _at(ben, t) for t in TARGETS}
+        r = {"seed": _stage(w, "train")["report"].get("seed"), "block": float(th["block"]),
+             "fpr_block": float((ben >= th["block"]).mean()),
+             "fpr": {f"{t:.4f}": float((ben >= x).mean()) for t, x in ts.items()},
+             "unmatched": [f"{t:.4f}" for t, x in ts.items() if (ben >= x).mean() < 0.8 * t]}
+        for name in ("current", "per_template"):
+            sel = collections.defaultdict(list)
+            for i, s in rows:
+                _tool_name, old, old_why, new, new_why = basis[i]
+                lab, why = (old, old_why) if name == "current" else (new, new_why)
+                if why == labels.RECON:
+                    sel[labels.RECON].append(s)
+                elif not why:
+                    sel[lab].append(s)
+                    sel["all"].append(s)
+            pts = {f"{t:.4f}": float(np.mean(np.array(sel["all"]) >= x)) for t, x in ts.items()}
+            r[name] = {"points": pts, "primary": float(np.mean(list(pts.values()))),
+                       "class_310": {c: [len(v), float(np.mean(np.array(v) >= ts[0.0310]))] for c, v in sel.items()},
+                       "class_own_block": {c: float(np.mean(np.array(v) >= th["block"])) for c, v in sel.items()}}
+        com = np.array([s for i, s in rows if basis[i][0] == "commix" and basis[i][4] is None])
+        r["commix"] = {"n": len(com), "at_310": float(np.mean(com >= ts[0.0310])) if len(com) else None,
+                       "at_own_block": float(np.mean(com >= th["block"])) if len(com) else None}
+        result[str(w)] = r
+        print(f"{w.name} seed {r['seed']} unmatched {r['unmatched']} primary current "
+              f"{100 * r['current']['primary']:.2f} per template {100 * r['per_template']['primary']:.2f}", flush=True)
+    out.write_text(json.dumps(result, indent=1, sort_keys=True))
     return result
 
 
@@ -233,8 +322,13 @@ def main(argv=None):
     f.add_argument("--kind")
     t = sub.add_parser("ties")
     t.add_argument("work", type=pathlib.Path)
+    m = sub.add_parser("matched")
+    m.add_argument("out", type=pathlib.Path)
+    m.add_argument("works", type=pathlib.Path, nargs="+")
     a = p.parse_args(argv)
-    if a.command == "compare":
+    if a.command == "matched":
+        matched(a.out, a.works)
+    elif a.command == "compare":
         compare(a.work, a.models, a.at)
     elif a.command == "fields":
         fields(a.work, a.kind)
