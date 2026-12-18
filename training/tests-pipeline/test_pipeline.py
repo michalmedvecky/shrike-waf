@@ -865,7 +865,7 @@ class LaterLabRun(AttackLabBase):
                 for i, p in (("t0", "/x?f=../../etc/passwd"), ("t1", "/y?f=../../etc/shadow"), ("t2", "/z?f=../../etc/group"))]
         self.add_ingest({"attack-lab": lab, "attack-lab-test": test, "attack-lab-benign": []})
         extract.run(self.m, self.work)
-        rep = split.run(self.m, self.work, "public", 0)
+        rep = split.run(self.m, self.work)
         # Both sides: with two groups, one goes to validation.
         ids = {r["id"] for side in ("train", "validation") for r in read(self.work / "split" / f"{side}.jsonl.gz")
                if r["source"] == "attack-lab"}
