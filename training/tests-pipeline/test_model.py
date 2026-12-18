@@ -35,7 +35,7 @@ import shrike_core  # noqa: E402
 from shrike_training import bundle, bundlecheck, cli, data, export, labels, records, replay, train  # noqa: E402
 from shrike_training import model as M  # noqa: E402
 from shrike_training.manifest import Manifest  # noqa: E402
-from shrike_training.stage import StageError  # noqa: E402
+from shrike_training.stage import StageError, sha256_file  # noqa: E402
 
 EPOCHS = "2"
 
@@ -467,6 +467,22 @@ class Tiny(unittest.TestCase):
         rep = export.verify_run(self.manifest, self.work)
         self.assertTrue(rep["passed"])
         self.assertIn(export.arch(), export.architectures_verified(self.manifest, self.work))
+
+    def test_verify_vectors_needs_only_export_and_stage_files(self):
+        slim = self.tmp / "slim"
+        shutil.copytree(self.work / "export", slim / "export")
+        for stage in ("split", "train"):
+            (slim / stage).mkdir(parents=True)
+            shutil.copy(self.work / stage / "stage.json", slim / stage / "stage.json")
+        rep = export.verify_run(self.manifest, slim)
+        self.assertTrue(rep["passed"])
+        self.assertEqual(rep["export_stage_sha256"], sha256_file(self.work / "export" / "stage.json"))
+        # A split stage.json other than the one export recorded is refused.
+        doc = json.loads((slim / "split" / "stage.json").read_text())
+        doc["report"]["tampered"] = True
+        (slim / "split" / "stage.json").write_text(json.dumps(doc))
+        with self.assertRaises(StageError):
+            export.verify_run(self.manifest, slim)
 
     def test_export_refuses_a_stale_train(self):
         other = self.tmp / "stale"

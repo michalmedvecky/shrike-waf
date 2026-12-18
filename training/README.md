@@ -793,9 +793,27 @@ make model RAW=~/data/raw WORK=~/data/work-w11 PYTHON=~/venv-w11/bin/python
 `requirements-gpu.lock` holds PyTorch 2.15.0 from PyPI (CUDA 13.2, kernels
 up to sm_120), which runs on the GB10 with the Spark's driver (CUDA 13.0);
 no container is needed. Only `train` uses the GPU; every other stage runs
-on the CPU. Before `bundle`, run `make verify-vectors` on an x86-64 Linux
-machine with the same `WORK/export/` (copy `WORK` there; it holds no live
-traffic on the public line), then copy `WORK/verify/x86_64.json` back.
+on the CPU. Before `bundle`, run the golden check on x86-64 (C6, both
+architectures). From the product owner's laptop, at the commit the
+pipeline ran at, with the Hetzner credentials of
+[infra/hetzner](../infra/hetzner/README.md):
+
+```sh
+spark=shrike@<training host>; r=data/work-w11    # WORK on the training host
+w=/tmp/work-w11 && mkdir -p $w/split $w/train
+scp -r $spark:$r/export $w/
+scp $spark:$r/split/stage.json $w/split/ && scp $spark:$r/train/stage.json $w/train/
+scripts/infra run verify $w          # what it would do
+scripts/infra run verify $w --yes    # one x86-64 server, make verify-vectors, deleted after
+ssh $spark "mkdir -p $r/verify" && scp $w/verify/x86_64.json $spark:$r/verify/
+```
+
+`verify-vectors` reads only `export/` and those two stage records: the
+model and its golden vectors (synthetic values and a few values from
+public sources, which the bundle publishes anyway) leave the training
+host, no training set does. `run verify` refuses an export of the private
+line and an export from another commit. About 15 minutes and
+a few cents.
 
 ## What comes next
 

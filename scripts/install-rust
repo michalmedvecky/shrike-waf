@@ -1,0 +1,28 @@
+#!/bin/sh
+# Installs rustup and the toolchain of rust-toolchain.toml for the calling
+# user, unless ~/.cargo/env exists already. For fresh build hosts such as
+# the Hetzner servers of scripts/bench ref and `scripts/infra run verify`.
+# rustup-init is a pinned release checked against its SHA-256
+# (static.rust-lang.org/rustup/archive/<version>/<target>/rustup-init.sha256),
+# as in packaging/docker/Dockerfile.
+#
+# Usage: scripts/install-rust     then: . ~/.cargo/env
+set -eu
+cd "$(dirname "$0")/.."
+[ ! -f "$HOME/.cargo/env" ] || exit 0
+
+RUSTUP_VERSION=1.29.3
+case "$(uname -m)" in
+    x86_64) sha=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55 ;;
+    aarch64) sha=9f608c142e0e38a78957d0661ba1dfaf0b6fb37184cfaa4b9a0aa57af6184282 ;;
+    *) echo "install-rust: no rustup-init digest for $(uname -m)" >&2; exit 1 ;;
+esac
+toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' rust-toolchain.toml)"
+[ -n "$toolchain" ] || { echo "install-rust: no channel in rust-toolchain.toml" >&2; exit 1; }
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+curl --proto '=https' --tlsv1.2 -fsSL -o "$tmp/rustup-init" \
+    "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/$(uname -m)-unknown-linux-gnu/rustup-init"
+echo "$sha  $tmp/rustup-init" | sha256sum -c --quiet
+chmod +x "$tmp/rustup-init"
+"$tmp/rustup-init" -y --no-modify-path --profile minimal --default-toolchain "$toolchain"

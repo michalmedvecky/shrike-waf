@@ -34,6 +34,11 @@ locals {
       "shrike-bastion" = { type = var.bastion_server_type, role = "bastion", public = true, ip = local.bastion_ip, image = var.benign_image }
       "shrike-lab"     = { type = var.attack_server_type, role = "attack", public = false, ip = cidrhost(local.subnet, 31), image = var.benign_image }
     }
+    # The x86-64 golden check of a model export (training/README.md): the
+    # export's files and stage records only, no training data.
+    verify = {
+      "shrike-x86" = { type = var.verify_server_type, role = "verify", public = true, ip = cidrhost(local.subnet, 41), image = var.image }
+    }
   }[var.run]
 
   ssh_public_key = trimspace(file(pathexpand(var.ssh_public_key_path)))

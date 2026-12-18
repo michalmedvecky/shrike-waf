@@ -25,6 +25,7 @@ internal capture packages are built for it; location `nbg1` (variable
 | --- | --- | --- | --- |
 | `gate` | `shrike-ref-a`, `shrike-ref-b`: CCX33 (8 dedicated vCPU, AVX2, 32 GB) | IPv4, SSH only | W9 gate run (spec 11.4): nginx and `shriked` on ref-a, load generator and stub upstream on ref-b; benchmark traffic over the private network |
 | `benign` | `shrike-benign`: CCX33 (`benign_server_type`), Debian 12 | IPv4, SSH only; outbound internet | Benign traffic lab and capture build (X13 #53, X9 #27; [labs/benign](../../labs/benign/README.md)) |
+| `verify` | `shrike-x86`: CCX23 (`verify_server_type`, 4 dedicated vCPU, 16 GB) | IPv4, SSH only; outbound internet | x86-64 golden check of a model export (contract C6; [training/README.md](../../training/README.md)) |
 | `attack` | `shrike-lab`: CCX33 (dedicated 8 vCPU, 32 GB; shared types were often unavailable in nbg1), Debian 12; `shrike-bastion`: CX23 (cheapest) | lab: **none**; bastion: IPv4, SSH only | Attack lab (#22, [labs/attack](../../labs/attack/README.md)), reached through the bastion |
 
 No IPv6 anywhere. Inbound SSH is allowed only from `ssh_allowed_cidrs`,
@@ -39,7 +40,8 @@ not `shrike`, because the `shrike` package creates that system user for
 the daemon (dev-docs/packaging.md). Gate hosts also get
 the distribution nginx (1.24.0, what the bench module is built for) with
 its service and the apt timers off, so that nothing else runs during a
-measurement.
+measurement, and the packages to build the binaries on `shrike-ref-a`.
+The verify host gets a C toolchain, libclang and `python3-venv`.
 
 ## Cost
 
@@ -51,6 +53,7 @@ billed by the hour.
 | --- | --- | --- |
 | `gate` | ~$0.44 (2 × CCX33 at ~$0.22) | ~10 h: ~$5 |
 | `benign` | ~$0.22 (CCX33; ~$0.13 with a shared 8 vCPU type) | ~40 h: ~$5–9 |
+| `verify` | ~$0.11 (CCX23) | one 15-minute run per model: cents |
 | `attack` | ~$0.22 (CCX33) plus the bastion (cheapest type, about a cent an hour) | a few 2 h runs: ~$2 |
 | Object Storage | base price, covers about 1 TB | ~$6 |
 
@@ -109,6 +112,7 @@ scripts/infra ssh-config gate    # entries for ~/.ssh/config
 scripts/infra down gate --yes    # destroy
 
 scripts/infra run gate --yes     # up, scripts/bench ref, results, down
+scripts/infra run verify WORK --yes   # up, x86-64 golden check of a model export, down
 scripts/infra run benign --yes --duration 60m   # up, lab, record, export, upload, down
 scripts/infra run attack --yes
 ```
@@ -122,6 +126,13 @@ scripts/infra run attack --yes
   `dev-docs/bench-results/hetzner-ccx33-nbg1/<date>/` (or
   `SHRIKE_GATE_OUT`), with `infra.txt` naming the server types and
   location. About 40 minutes.
+- **`run verify WORK`** creates one x86-64 server (CCX23), copies the
+  committed code and only `WORK/export/`, `WORK/split/stage.json` and
+  `WORK/train/stage.json`, installs Rust, uv and Python 3.14 with
+  `training/requirements.lock`, runs `make verify-vectors` and writes
+  `WORK/verify/x86_64.json`. It refuses an export of the private line or
+  from another commit than the checkout's
+  ([training/README.md](../../training/README.md)). About 15 minutes.
 - **`run benign`** installs the committed benign lab ([labs/benign](../../labs/benign/README.md))
   with the internal capture packages from `SHRIKE_DEB_DIR` (default
   `target/deb`), runs the personas for `--duration` (default `30m`, at

@@ -22,6 +22,10 @@ package_update: true
 # (scripts/bench ref; rustup comes with the build).
 packages: [nginx, curl, build-essential, clang, libclang-dev, libpcre2-dev, zlib1g-dev, libssl-dev]
 %{ endif ~}
+%{ if role == "verify" ~}
+# Builds shrike_core and ml-replay (make tools); uv comes with the run.
+packages: [build-essential, clang, libclang-dev, curl, git, make, python3-venv]
+%{ endif ~}
 %{ if role == "bastion" ~}
 # Serves the attack lab its time (chrony) and its only route to the internet
 # during setup (iptables NAT). The lab has no public interface.
