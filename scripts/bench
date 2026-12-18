@@ -5,9 +5,9 @@
 # Usage:
 #   scripts/bench smoke                   all on this host, low rate,
 #                                         correctness only (CI)
-#   scripts/bench ref [OUTDIR]            from a workstation: build on the
-#                                         build VM, deploy to the ref pair,
-#                                         run P1 to P3, write the report
+#   scripts/bench ref [OUTDIR]            from a workstation: build on host
+#                                         A, deploy to the pair, run P1 to
+#                                         P3, write the report
 #   scripts/bench server-start DIR SCENARIO LISTEN UPSTREAM
 #   scripts/bench server-stop DIR
 #   scripts/bench server-counts DIR       access-log counts as JSON
@@ -27,6 +27,9 @@
 #   BENCH_DEADLINE_MS (20, the default site deadline; the smoke uses 1000)
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
+# rustup-init for a build host without rustup (x86-64 only, like the hosts).
+RUSTUP_VERSION=1.29.3
+RUSTUP_INIT_SHA256=b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
 NGINX="${BENCH_NGINX:-/usr/sbin/nginx}"
 MODULE="${BENCH_MODULE:-$root/target/nginx/module/release/libngx_http_shrike_module.so}"
 SHRIKED="${BENCH_SHRIKED:-$root/target/release/shriked}"
@@ -271,9 +274,11 @@ ref() {
     out="${1:-$root/dev-docs/bench-results/shrike-ref-pair/$(date -u +%Y-%m-%d)}"
     # SSH destinations: host names from ~/.ssh/config (user, key and jump
     # host live there, see dev-docs/resources.md), or any user@host.
-    build="${BENCH_BUILD_HOST:-shrike-dev-u24}"
     host_a="${BENCH_HOST_A:-shrike-ref-a}" # nginx + shriked
     host_b="${BENCH_HOST_B:-shrike-ref-b}" # load generator + stub upstream
+    # The build runs on host A by default: the idle wait below lets its load
+    # settle before the first measurement.
+    build="${BENCH_BUILD_HOST:-$host_a}"
     repeats="${BENCH_REPEATS:-3}"
     warmup="${BENCH_WARMUP:-10}"
     duration="${BENCH_DURATION:-60}"
@@ -292,11 +297,24 @@ ref() {
 
     echo "== build $sha on $build"
     git -C "$root" archive HEAD | s "$build" 'mkdir -p ~/bench-build && tar -x -C ~/bench-build'
+    # The toolchain of rust-toolchain.toml, through rustup-init of a pinned
+    # rustup release checked against its SHA-256 (as packaging/docker/Dockerfile),
+    # unless the build host has rustup already.
+    toolchain="$(sed -n 's/^channel = "\(.*\)"$/\1/p' "$root/rust-toolchain.toml")"
+    s "$build" "[ -f ~/.cargo/env ] || {
+        curl --proto '=https' --tlsv1.2 -fsSL -o /tmp/rustup-init \
+            https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-gnu/rustup-init &&
+        echo '$RUSTUP_INIT_SHA256  /tmp/rustup-init' | sha256sum -c --quiet &&
+        chmod +x /tmp/rustup-init && /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain $toolchain &&
+        rm /tmp/rustup-init; }"
     # BENCH_BUILD_ENV: shell assignments for the build host, such as
     # NGINX_CC_OPT where the -dev packages are not installed.
+    # BENCH_BUILD_JOBS: parallel jobs (default: every CPU of the build host;
+    # 2 on a host with 4 GiB, where the linker runs out of memory).
     s "$build" "cd ~/bench-build && . ~/.cargo/env && ${BENCH_BUILD_ENV:-:} &&
-        cargo build --release --locked -j 2 -p shriked -p shrike-bench &&
-        CARGO_BUILD_JOBS=2 scripts/check nginx-release"
+        export CARGO_BUILD_JOBS=${BENCH_BUILD_JOBS:-\$(nproc)} &&
+        cargo build --release --locked -p shriked -p shrike-bench &&
+        scripts/check nginx-release"
     files="scripts/bench target/release/shriked target/release/shrike-bench target/nginx/module/release/libngx_http_shrike_module.so"
     for h in "$host_a" "$host_b"; do
         echo "== deploy to $h"

@@ -115,13 +115,13 @@ scripts/infra run attack --yes
 
 - **`run gate`** writes a temporary ssh config for the new hosts (own
   `known_hosts`, the user's `~/.ssh/config` for every other host), then
-  calls `scripts/bench ref` with the private addresses of the pair. The
-  build still happens on `BENCH_BUILD_HOST` (default `shrike-dev-u24`,
-  from `~/.ssh/config` or a file named by `SHRIKE_SSH_EXTRA_CONFIG`).
-  Results go to
+  calls `scripts/bench ref` with the private addresses of the pair.
+  `shrike-ref-a` builds the binaries itself (the toolchain and build
+  packages are installed at boot and by the script), then waits until its
+  load has settled before the first measurement. Results go to
   `dev-docs/bench-results/hetzner-ccx33-nbg1/<date>/` (or
   `SHRIKE_GATE_OUT`), with `infra.txt` naming the server types and
-  location. About 30 minutes.
+  location. About 40 minutes.
 - **`run benign`** installs the committed benign lab ([labs/benign](../../labs/benign/README.md))
   with the internal capture packages from `SHRIKE_DEB_DIR` (default
   `target/deb`), runs the personas for `--duration` (default `30m`, at

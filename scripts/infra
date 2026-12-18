@@ -57,8 +57,8 @@
 #                             AWS_ENDPOINT_URL and AWS_DEFAULT_REGION are
 #                             accepted for S3_ENDPOINT and S3_REGION
 #   SHRIKE_SSH_EXTRA_CONFIG   ssh config file included before ~/.ssh/config,
-#                             for hosts outside the run such as the build VM
-#                             of `run gate` (BENCH_BUILD_HOST)
+#                             for hosts outside the run (such as a separate
+#                             BENCH_BUILD_HOST for `run gate`)
 #   SHRIKE_DEB_DIR            folder with the internal capture packages for
 #                             `run benign` (default target/deb): one
 #                             shrike_*_bookworm_amd64.deb and one
@@ -335,7 +335,7 @@ run_gate() {
     [ -x "$root/scripts/bench" ] || die "scripts/bench is not in this checkout (W9, PR #67)"
     if [ "$1" != 1 ]; then
         echo "run gate --yes will: create the gate run below (2 servers), run 'scripts/bench ref' against them"
-        echo "(build on \${BENCH_BUILD_HOST:-shrike-dev-u24}), write the results locally, then destroy everything."
+        echo "(build on \${BENCH_BUILD_HOST:-shrike-ref-a}), write the results locally, then destroy everything."
         cmd_up gate 0
         exit 0
     fi

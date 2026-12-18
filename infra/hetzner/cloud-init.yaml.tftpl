@@ -18,7 +18,9 @@ manage_etc_hosts: true
 package_update: true
 %{ if role == "ref" ~}
 # nginx 1.24.0 from Ubuntu 24.04: the version the bench module is built for.
-packages: [nginx, curl]
+# The rest builds shriked, shrike-bench and the module on shrike-ref-a
+# (scripts/bench ref; rustup comes with the build).
+packages: [nginx, curl, build-essential, clang, libclang-dev, libpcre2-dev, zlib1g-dev, libssl-dev]
 %{ endif ~}
 %{ if role == "bastion" ~}
 # Serves the attack lab its time (chrony) and its only route to the internet

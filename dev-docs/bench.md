@@ -78,16 +78,17 @@ test.
 
 The spec's reference machine is an x86-64 VM with 8 dedicated vCPUs with
 AVX2 and 16 GB for nginx and `shriked`, and a second VM on the same network
-for the load generator and the stub upstream. It does not exist yet
-([resources.md](resources.md)). Until it does, the runs use the ref pair:
+for the load generator and the stub upstream. Gate runs use a pair of
+Hetzner Cloud CCX33 servers made to that spec, created for the run and
+deleted after it ([infra/hetzner](../infra/hetzner/README.md)):
 
-- `shrike-ref-a` (192.168.122.31): nginx and `shriked`.
-- `shrike-ref-b` (192.168.122.32): `shrike-bench load` and `upstream`.
+- `shrike-ref-a`: builds the binaries, then runs nginx and `shriked`.
+- `shrike-ref-b`: `shrike-bench load` and `upstream`.
 
-Both have 4 pinned vCPUs and 8 GB and share memory bandwidth and caches
-with other VMs on one KVM host. **Results from the ref pair are
-indicative: a gate passed there is not a gate passed.** Every results
-directory names its machines and records their description
+The first runs used a smaller pair of VMs on one shared KVM host (4
+pinned vCPUs, 8 GB); their results are indicative only
+([2026-12-07](bench-results/shrike-ref-pair/2026-12-07/README.md)). Every
+results directory names its machines and records their description
 (`machine-*.txt`: CPU, vCPUs, memory, kernel, steal time, nginx version).
 
 ## Reproduce
@@ -104,34 +105,51 @@ with status 200, no fail-open, every P2 and P3 request allowed by the daemon
 with no failure reason. CI runs it in the `nginx connector (nginx)` job. It
 never checks a gate: shared runners say nothing about latency.
 
-### Full run on the ref pair
+### Gate run
 
-From a workstation that reaches the hosts by SSH, on a commit
-(uncommitted changes are not deployed). The script uses the SSH host names
-`shrike-dev-u24`, `shrike-ref-a` and `shrike-ref-b`; user, key and jump
-host come from `~/.ssh/config` (an example is in
-[resources.md](resources.md#ssh-access)). Any `user@host` works through
-`BENCH_BUILD_HOST`, `BENCH_HOST_A` and `BENCH_HOST_B`, and `BENCH_SSH_OPTS`
-adds options to every ssh call (for example `-i KEY -J JUMP`).
+From the product owner's development laptop, on a commit (uncommitted
+changes are not deployed):
 
 ```sh
-scripts/bench ref     # -> dev-docs/bench-results/shrike-ref-pair/<date>/
+scripts/infra run gate --yes   # -> dev-docs/bench-results/hetzner-ccx33-nbg1/<date>/
 ```
 
-It builds `shriked`, `shrike-bench` and the release module on
-`shrike-dev-u24` (`cargo build --release -j 2`, `scripts/check
-nginx-release`), copies them to `~/bench` on both ref hosts, waits until both hosts
-have a load average below 0.5 (at most 5 minutes), starts the stub
-upstream on ref-b, runs every scenario 3 times, and writes the run files,
-access-log counts, machine descriptions and `report.md`/`report.json`.
-About 25 minutes. Environment overrides: `BENCH_BUILD_HOST`,
-`BENCH_HOST_A`, `BENCH_HOST_B`, `BENCH_SSH_OPTS`, `BENCH_ADDR_A`,
-`BENCH_ADDR_B` (the addresses the two hosts reach each other on; by
-default each host's first address), `BENCH_REPEATS`, `BENCH_WARMUP`,
-`BENCH_DURATION`, `BENCH_FORCE`, `BENCH_BUILD_ENV` (shell assignments run
-on the build host before building). The build host needs rustup in
-`~/.cargo`.
-Building nginx needs the pcre2, zlib and openssl headers; on a host without
+It creates the pair, runs `scripts/bench ref` against it, writes the
+results and deletes the pair, also when a step fails
+([infra/hetzner](../infra/hetzner/README.md)). About 40 minutes.
+
+### Full run on any pair of hosts
+
+`scripts/bench ref` is what the gate run calls. It works on any two x86-64
+Ubuntu 24.04 hosts that the workstation reaches by SSH. It uses the SSH
+host names `shrike-ref-a` and `shrike-ref-b` (user, key and jump host from
+`~/.ssh/config`); any `user@host` works through `BENCH_HOST_A` and
+`BENCH_HOST_B`, and `BENCH_SSH_OPTS` adds options to every ssh call (for
+example `-i KEY -J JUMP`).
+
+```sh
+scripts/bench ref [OUTDIR]   # default dev-docs/bench-results/shrike-ref-pair/<date>/
+```
+
+It builds `shriked`, `shrike-bench` and the release module on host A
+(`cargo build --release`, `scripts/check nginx-release`), first installing
+the toolchain of `rust-toolchain.toml` with a pinned, checksummed
+`rustup-init` if the host has no `~/.cargo`. It copies the binaries to
+`~/bench` on both hosts, waits until both hosts have a load average below
+0.5 (at most 5 minutes), starts the stub upstream on host B, runs every
+scenario 3 times, and writes the run files, access-log counts, machine
+descriptions and `report.md`/`report.json`. About 30 minutes.
+
+Environment overrides: `BENCH_HOST_A`, `BENCH_HOST_B`, `BENCH_SSH_OPTS`,
+`BENCH_ADDR_A`, `BENCH_ADDR_B` (the addresses the two hosts reach each
+other on; by default each host's first address), `BENCH_BUILD_HOST`
+(another host to build on; default host A), `BENCH_BUILD_JOBS` (default:
+every CPU of the build host; use 2 on a host with 4 GiB, where the linker
+runs out of memory), `BENCH_BUILD_ENV` (shell assignments run on the build
+host before building), `BENCH_REPEATS`, `BENCH_WARMUP`, `BENCH_DURATION`,
+`BENCH_FORCE`.
+Host A needs a C toolchain, libclang and the pcre2, zlib and openssl
+headers (the gate run's servers install them at boot); on a host without
 the -dev packages set `NGINX_CC_OPT`, `NGINX_LD_OPT` and
 `BINDGEN_EXTRA_CLANG_ARGS` as in tests/e2e/README.md.
 
@@ -164,5 +182,5 @@ that the CPU cost per request of the module and of the daemon can be
 compared with P1. Record the finding in the results directory and report
 it to the team 1 lead, who takes it to the product owner (spec 16.4:
 profiling, a shared-memory transport, or adjusting the gate). The first
-run on the ref pair has an example
+run on the old VM pair has an example
 ([2026-12-07](bench-results/shrike-ref-pair/2026-12-07/README.md)).
