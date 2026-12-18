@@ -139,9 +139,10 @@ address), and again before any traffic; the bastion's forwarding was off
 fail-open check passed halfway under full tool load (p99 at most 61 ms,
 during the hang). The upload went to `recordings/attack/20261211T115127Z/`
 (lab commit in `lab-commit.txt`); everything was destroyed and
-`scripts/infra reap --dry-run` showed nothing left. This is the only run the
-manifest lists; the earlier runs (the first 2 h run and the debugging runs,
-made with older drivers) are not read.
+`scripts/infra reap --dry-run` showed nothing left. It is the only run the
+test sources list, and one of two the training sources list (the other is
+20261218T073226Z, below); the earlier runs (the first 2 h run and the
+debugging runs, made with older drivers) are not read.
 
 296,000 events (16 MB gzip): 290,349 in a ground-truth window with their
 own host, 5,645 in the excluded fail-open window, none in a window of
@@ -199,3 +200,36 @@ The first 2 h run (2026-12-11 morning, the PR's earlier head) produced
 tag runs in training; the review found that, and it is not read.
 
 Cost: about $2.50 for all runs of this PR (the debugging runs included).
+
+## Run 20261218T073226Z (2 h, commix on the training sink)
+
+Recorded by the product owner from lab commit 7f479f0, the first with
+`COMMIX_TRAIN` (#214). It feeds **training only** (`attack-lab`,
+`attack-lab-benign`); the test sources stay on 20261211T115127Z, so models
+trained with and without it are compared on one test set.
+
+255,748 events: 251,463 in a ground-truth window with their own host, 4,279
+in the excluded fail-open window, 6 in no window (6 rounds, 354 runs). The
+containment and fail-open checks passed. The export's SHA-256 matches its
+manifest.
+
+Training records after dedup and the caps (1,000 per tool and class):
+
+| Tool, class | Before | With the run | What changed |
+| --- | ---: | ---: | --- |
+| commix, cmdi | 23 | 760 | 737 new, from the sink |
+| ghauri, sqli | 1,000 | 1,000 | at the cap; 178 swapped |
+| nikto, other_attack | 1,000 | 1,000 | at the cap; 6 swapped |
+| nuclei, xss | 34 | 49 | 15 new |
+| XSStrike, xss | 66 | 69 | 3 new |
+| ffuf, XXE posts, nuclei's other classes | 378 | 378 | none: the same requests again |
+| benign baseline | 208 | 208 | none: the same requests again |
+
+All cmdi training records together go from 578 to 1,315. A second run of
+the same driver otherwise adds almost nothing, because the tools repeat
+themselves: new training data needs new injection points, not more rounds.
+
+**Six of nikto's random paths** in this run (a 60-character path, a
+`/nikto-test-<random>.html`) fold to the dedup key of a test record and
+would have removed those six records from test. `split` now leaves such a
+training record out instead (`left_out_for_test`).
