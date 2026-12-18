@@ -72,9 +72,8 @@ About **€5–6 a month**, billed by the hour while the resources exist.
    router's WAN address). SSH reaches the honeypot only from there.
 
 3. **The internal capture packages** in `target/deb/` (or
-   `SHRIKE_DEB_DIR`), built on Debian 12 as for the benign lab:
-   `scripts/package-deb --capture --out <dir>` on dev-d12, then copy both `.deb`
-   files over.
+   `SHRIKE_DEB_DIR`): the Debian 12 capture pair that CI builds and tests,
+   fetched as for the benign lab ([labs/benign](../labs/benign/README.md#run-it)).
 
 4. Tools on the laptop: `tofu`, `ssh`, `python3`, `rclone` (for `pull`).
 
