@@ -16,12 +16,15 @@ download adapter.
 import gzip
 import hashlib
 import json
+import random
 import re
 import subprocess
 import urllib.parse
 
 from . import records
+from .dedup import fold as dedup_fold
 from .hardneg import HardNegatives
+from .placement import canonical, place
 from .stage import sha256_file
 
 
@@ -623,6 +626,129 @@ class GitPayloadList:
             report["files"][path] = {"label": label, "values": count, "sha256": hashlib.sha256(data).hexdigest()}
 
 
+class PlacedPayloadList(GitPayloadList):
+    """Payloads of a Git collection placed where the collection documents they travel (issue #139).
+
+    A payload list says what an attack looks like; for open redirects and SSRF the collection also says
+    where it goes: a redirect or fetch parameter, or a redirect path. Each payload becomes an attack
+    *request* record whose payload field is known (`payload`: kind, name and offset of the field;
+    extract turns it into `payload_fields`), so its windows are labelled and the rest of the request
+    is benign, like an augment variant. augment does not vary these records.
+
+    `files`: path -> (sha256 of the blob at the pin, top-level directory's placement key). The pin fixes
+    the content; the digests fix what was reviewed, so a changed selection fails ingest.
+    `placements`: key -> (label, [(field kind, parameter name or path prefix)], how many per payload).
+    Payloads come from the files, never from this module:
+    - a `.txt` list: every non-empty line, as GitPayloadList reads it;
+    - a Markdown page: the lines of its fenced code blocks that are a whole URL of one of URL_SCHEMES,
+      with no space and no template placeholder (`<user>`, `[host]`, `${VAR}`), and the value of a
+      documented `ssrf.php?url=` example. Prose, tool command lines and code are never read.
+    Each payload goes to `per_payload` of its documented locations, drawn from the SHA-256 of its
+    line's id, so the same pin always gives the same records. A record's group is a bucket of its
+    payload (`<source>/<directory>/b<n>`), so a page or list is spread over train and validation and
+    equal payloads share a side.
+    """
+
+    URL_SCHEMES = ("http", "https", "file", "dict", "sftp", "tftp", "ldap", "gopher", "netdoc", "jar")
+    BUCKETS = 16
+    _URL = re.compile(rb"^(?:%s):\S+$" % b"|".join(s.encode() for s in URL_SCHEMES))
+    _EXAMPLE = re.compile(rb"^\S*ssrf\.php\?url=(\S+)$")
+    _PLACEHOLDER = re.compile(rb"<|>|\$\{|\[[A-Za-z_]+\]")
+
+    def __init__(self, files, placements):
+        self.files = files
+        self.placements = placements
+
+    @classmethod
+    def payloads(cls, path, data):
+        """(line number, payload) of a selected file's content."""
+        lines = data.split(b"\n")
+        if not path.endswith(".md"):
+            return [(n, line.rstrip(b"\r")) for n, line in enumerate(lines, 1) if line.strip()]
+        out, fenced = [], False
+        for n, line in enumerate(lines, 1):
+            text = line.strip()
+            if text.startswith(b"```"):
+                fenced = not fenced
+                continue
+            if not fenced:
+                continue
+            m = cls._EXAMPLE.match(text)
+            value = m.group(1) if m else text if cls._URL.match(text) else None
+            if value and not cls._PLACEHOLDER.search(value):
+                out.append((n, value))
+        return out
+
+    def read(self, source, raw, manifest, report):
+        repo = raw / "sources" / source["name"]
+        if not repo.is_dir():
+            raise SourceError(f"{repo} is missing: clone {source['origin']} there")
+        pin = source["pin"]
+        _git(repo, "cat-file", "-e", f"{pin}^{{commit}}")
+        files = [p.decode("utf-8") for p in _git(repo, "ls-tree", "-r", "-z", "--name-only", pin).split(b"\0") if p]
+        chosen = sorted(select_paths(files, source.get("paths")))
+        if chosen != sorted(self.files):
+            raise SourceError(f"{source['name']}: paths select {chosen} at {pin}, the adapter reviewed "
+                              f"{sorted(self.files)}")
+        report["commit"] = pin
+        report["files"] = {}
+        for path in chosen:
+            want, key = self.files[path]
+            data = _git(repo, "cat-file", "blob", f"{pin}:{path}")
+            digest = hashlib.sha256(data).hexdigest()
+            if digest != want:
+                raise SourceError(f"{source['name']}: {path} at {pin} has sha256 {digest}, reviewed {want}")
+            label, locations, per_payload = self.placements[key]
+            top = path.split("/", 1)[0]
+            count = placed = 0
+            for n, payload in self.payloads(path, data):
+                count += 1
+                line_id = f"{source['name']}/{path}:{n}"
+                h = hashlib.sha256(line_id.encode()).digest()
+                order = sorted(range(len(locations)), key=lambda i: hashlib.sha256(h + bytes([i])).digest())
+                bucket = hashlib.sha256(dedup_fold(payload)).digest()[0] % self.BUCKETS
+                for i in order[:per_payload]:
+                    kind, where = locations[i]
+                    rng = random.Random(int.from_bytes(hashlib.sha256(h + b"place" + bytes([i])).digest()[:8], "big"))
+                    method, target, headers, body, state, (fkind, fname, offset) = place(
+                        kind, canonical(payload), rng, **({"prefix": where} if kind == "path" else {"name": where}))
+                    rec = records.request_record(
+                        id=f"{line_id}@{kind}:{where.decode()}", source=source["name"], licence=source["licence"],
+                        label=label, group=f"{source['name']}/{top}/b{bucket}", method=method, target=target,
+                        headers=headers, body=body, body_state=state)
+                    rec["payload"] = {"kind": fkind, "name": fname.decode(), "offset": offset}
+                    placed += 1
+                    yield rec
+            report["files"][path] = {"label": label, "values": count, "records": placed, "sha256": digest}
+
+
+# Open redirect: the parameters and paths of "Common Query Parameters" in Open Redirect/README.md at the
+# pin below. SSRF: the one parameter its pages show (`ssrf.php?url=`).
+OPEN_REDIRECT_LOCATIONS = [("query", n) for n in (
+    b"checkout_url", b"continue", b"dest", b"destination", b"go", b"image_url", b"next", b"redir",
+    b"redirect_uri", b"redirect_url", b"redirect", b"return_path", b"return_to", b"return", b"returnTo",
+    b"rurl", b"target", b"url", b"view")] + [("path", b"/"), ("path", b"/redirect/")]
+REDIRECT_SSRF = PlacedPayloadList(
+    files={
+        "Open Redirect/Intruder/Open-Redirect-payloads.txt":
+            ("eefa55734998c9a95f7ecd6c034498beb5a42161266107cea05c06683dae4b4d", "redirect"),
+        "Open Redirect/Intruder/open_redirect_wordlist.txt":
+            ("749ae61dcace2d0815d4512a27e93b28e1ed8d417819e8143fe0e4f7dc1eb19a", "redirect"),
+        "Open Redirect/Intruder/openredirects.txt":
+            ("fc7d3a814a89138fcf6b07bb357ce06aa4e7d0f755e38694d8ad64b13da5649d", "redirect"),
+        "Server Side Request Forgery/README.md":
+            ("91d3ecd0ca7c45382415de7fe676205162cd31bfd24453251fa3492e4fb80324", "ssrf"),
+        "Server Side Request Forgery/SSRF-Advanced-Exploitation.md":
+            ("59e7475347527cdb94edbb810856d56ef9e677c542f5b01246db328474f029e7", "ssrf"),
+        "Server Side Request Forgery/SSRF-Cloud-Instances.md":
+            ("f6b20e634d4ae9864a356146b2b5d66a5f17ac690c359fc4fdeb506976db8c17", "ssrf"),
+    },
+    placements={
+        "redirect": ("other_attack", OPEN_REDIRECT_LOCATIONS, 3),
+        "ssrf": ("other_attack", [("query", b"url")], 1),
+    })
+
+
 # PayloadsAllTheThings: top-level directory -> class of spec 9.2, for the
 # directories its manifest paths select at the pin.
 PAYLOADSALLTHETHINGS_CLASSES = {
@@ -647,5 +773,6 @@ ADAPTERS = {
     "attack-lab-benign": AttackLabExport("benign", "train"),
     "attack-lab-benign-test": AttackLabExport("benign", "test"),
     "payloadsallthethings": GitPayloadList(PAYLOADSALLTHETHINGS_CLASSES),
+    "payloadsallthethings-redirect-ssrf": REDIRECT_SSRF,
     "hard-negatives": HardNegatives(),
 }

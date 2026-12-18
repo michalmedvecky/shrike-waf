@@ -32,13 +32,22 @@ def fields_of(rec):
     """(fields, partial_parse, payload_fields) of a common record; fields are (kind, name, decoded).
 
     payload_fields lists the indices of the fields that carry the record's
-    label: the one field of a value record; None for a request, whose label
-    belongs to the request as a whole (training/README.md, "Record formats").
+    label: the one field of a value record; for a request, the one field its
+    `payload` names (kind and name), or None when it names none: the label
+    then belongs to the request as a whole (training/README.md, "Record formats").
     """
     if "request" in rec:
         method, target, headers, body, state = records.request_parts(rec)
         fields, partial = shrike_core.normalise(method, target, headers, body, state)
-        return [(k, n, d) for k, n, _raw, d in fields], partial, None
+        fields = [(k, n, d) for k, n, _raw, d in fields]
+        where = rec.get("payload")
+        if where is None:
+            return fields, partial, None
+        hits = [i for i, (k, n, _d) in enumerate(fields) if k == where["kind"] and n == where["name"].encode()]
+        if len(hits) != 1:
+            raise records.RecordError(f"record {rec['id']}: its payload field {where['kind']} "
+                                      f"{where['name']!r} is not exactly one field of the request")
+        return fields, partial, hits
     kind = rec["value"]["location"] or DEFAULT_LOCATION
     return [(kind, b"", shrike_core.decode(kind, records.get_bytes(rec["value"], "bytes")))], False, [0]
 
@@ -46,7 +55,7 @@ def fields_of(rec):
 def extracted(rec, fields, partial, payload, table, key=None):
     """The extracted record of a common record's fields, its windows written to table."""
     entries, total = table.fields(fields)
-    return {
+    out = {
         "id": rec["id"],
         "source": rec["source"],
         "licence": rec["licence"],
@@ -58,6 +67,9 @@ def extracted(rec, fields, partial, payload, table, key=None):
         "payload_fields": payload,
         "windows": total,
     }
+    if rec.get("payload", {}).get("offset"):
+        out["payload_offset"] = rec["payload"]["offset"]  # where the payload starts in its field (a path prefix)
+    return out
 
 
 def _extract(path, rep, table):

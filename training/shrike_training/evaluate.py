@@ -208,6 +208,10 @@ def _attack_sets(raw, path, name, report, set_aside=None, recon=None):
                 continue
             s.add(raw.request(rec), label, "recorded", tool, current)
             continue
+        if raw.is_request(rec):
+            # A request its source placed a payload in (issue #139): scored as it was ingested.
+            s.add(raw.request(rec), rec["label"], "placed", split.tool_of(rec))
+            continue
         fields += 1
         if rec["fields"][0]["windows"][1] == 0:
             cleared += 1
@@ -337,7 +341,8 @@ def _unseen_report(s, scored, plain_only, per_header, per_value, kept, attacks, 
 def _proxy_evasion(raw, path):
     s = Set("validation-proxy-evasion")
     for rec in records.read_jsonl_gz(path):
-        if rec["label"] == "benign" or rec.get("payload_fields") != [0] or rec["fields"][0]["windows"][1] == 0:
+        if rec["label"] == "benign" or rec.get("payload_fields") != [0] or rec["fields"][0]["windows"][1] == 0 \
+                or raw.is_request(rec):
             continue
         for t in EVASION:
             if not t.applies(rec["label"]):
