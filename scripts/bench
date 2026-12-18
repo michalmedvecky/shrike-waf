@@ -5,9 +5,9 @@
 # Usage:
 #   scripts/bench smoke                   all on this host, low rate,
 #                                         correctness only (CI)
-#   scripts/bench ref [OUTDIR]            from a workstation: build on the
-#                                         build VM, deploy to the ref pair,
-#                                         run P1 to P3, write the report
+#   scripts/bench ref [OUTDIR]            from a workstation: build on host
+#                                         A, deploy to the pair, run P1 to
+#                                         P3, write the report
 #   scripts/bench server-start DIR SCENARIO LISTEN UPSTREAM
 #   scripts/bench server-stop DIR
 #   scripts/bench server-counts DIR       access-log counts as JSON
@@ -271,9 +271,11 @@ ref() {
     out="${1:-$root/dev-docs/bench-results/shrike-ref-pair/$(date -u +%Y-%m-%d)}"
     # SSH destinations: host names from ~/.ssh/config (user, key and jump
     # host live there, see dev-docs/resources.md), or any user@host.
-    build="${BENCH_BUILD_HOST:-shrike-dev-u24}"
     host_a="${BENCH_HOST_A:-shrike-ref-a}" # nginx + shriked
     host_b="${BENCH_HOST_B:-shrike-ref-b}" # load generator + stub upstream
+    # The build runs on host A by default: the idle wait below lets its load
+    # settle before the first measurement.
+    build="${BENCH_BUILD_HOST:-$host_a}"
     repeats="${BENCH_REPEATS:-3}"
     warmup="${BENCH_WARMUP:-10}"
     duration="${BENCH_DURATION:-60}"
@@ -292,11 +294,16 @@ ref() {
 
     echo "== build $sha on $build"
     git -C "$root" archive HEAD | s "$build" 'mkdir -p ~/bench-build && tar -x -C ~/bench-build'
+    # The toolchain, unless the build host has rustup already.
+    s "$build" 'sh ~/bench-build/scripts/install-rust'
     # BENCH_BUILD_ENV: shell assignments for the build host, such as
     # NGINX_CC_OPT where the -dev packages are not installed.
+    # BENCH_BUILD_JOBS: parallel jobs (default: every CPU of the build host;
+    # 2 on a host with 4 GiB, where the linker runs out of memory).
     s "$build" "cd ~/bench-build && . ~/.cargo/env && ${BENCH_BUILD_ENV:-:} &&
-        cargo build --release --locked -j 2 -p shriked -p shrike-bench &&
-        CARGO_BUILD_JOBS=2 scripts/check nginx-release"
+        export CARGO_BUILD_JOBS=${BENCH_BUILD_JOBS:-\$(nproc)} &&
+        cargo build --release --locked -p shriked -p shrike-bench &&
+        scripts/check nginx-release"
     files="scripts/bench target/release/shriked target/release/shrike-bench target/nginx/module/release/libngx_http_shrike_module.so"
     for h in "$host_a" "$host_b"; do
         echo "== deploy to $h"
@@ -304,8 +311,6 @@ ref() {
         s "$build" "cd ~/bench-build && tar -c $files" | s "$h" 'mkdir -p ~/bench && tar -x -C ~/bench'
     done
 
-    a '~/bench/scripts/bench machine' >"$out/machine-ref-a.txt"
-    b '~/bench/scripts/bench machine' >"$out/machine-ref-b.txt"
     # Nothing else may run during a measurement. The 1-minute load average
     # still counts the build and the copy for a while: wait up to 5 minutes
     # for it to fall below 0.5.
@@ -319,6 +324,9 @@ ref() {
         done
     done
 
+    # After the idle wait: the description records the load average.
+    a '~/bench/scripts/bench machine' >"$out/machine-ref-a.txt"
+    b '~/bench/scripts/bench machine' >"$out/machine-ref-b.txt"
     echo "== stub upstream on $host_b ($addr_b), nginx on $host_a ($addr_a)"
     # Separate commands: `a && b & ...` would background a subshell that
     # keeps ssh's output open.

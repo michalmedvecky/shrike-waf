@@ -13,6 +13,10 @@
 #                                         the capture packages, personas for
 #                                         the duration, fail-open check,
 #                                         export, upload to S3, down
+#   scripts/infra run verify WORK [--yes] up one x86-64 server, golden check of
+#                                         the model export in WORK (make
+#                                         verify-vectors), result to
+#                                         WORK/verify/x86_64.json, down
 #   scripts/infra run attack [--yes] [--duration ...]
 #                                         up (bastion + no-egress lab), set up
 #                                         the attack lab (labs/attack) with the
@@ -34,7 +38,7 @@
 #   scripts/infra honeypot rebuild [--yes]  new server, same addresses
 #   scripts/infra honeypot down [--yes]   destroy it
 #
-# RUN is gate, benign or attack. Every command that creates or deletes
+# RUN is gate, benign, attack or verify. Every command that creates or deletes
 # prints exactly what it will do (the OpenTofu plan, or the list of
 # resources) and stops there unless --yes is given. `run` always destroys
 # what it created, also when a step fails or it is interrupted. One
@@ -57,13 +61,14 @@
 #                             AWS_ENDPOINT_URL and AWS_DEFAULT_REGION are
 #                             accepted for S3_ENDPOINT and S3_REGION
 #   SHRIKE_SSH_EXTRA_CONFIG   ssh config file included before ~/.ssh/config,
-#                             for hosts outside the run such as the build VM
-#                             of `run gate` (BENCH_BUILD_HOST)
+#                             for hosts outside the run (such as a separate
+#                             BENCH_BUILD_HOST for `run gate`)
 #   SHRIKE_DEB_DIR            folder with the internal capture packages for
-#                             `run benign` (default target/deb): one
-#                             shrike_*_bookworm_amd64.deb and one
-#                             shrike-nginx-1.22.1_*_bookworm_amd64.deb, built on
-#                             Debian 12 with scripts/package-deb --capture
+#                             `run benign|attack` and the honeypot (default
+#                             target/deb): one shrike_*_bookworm_amd64.deb and
+#                             one shrike-nginx-1.22.1_*_bookworm_amd64.deb, the
+#                             capture/ folder of CI's debs-bookworm-amd64
+#                             artifact (labs/benign/README.md)
 #   SHRIKE_GATE_OUT           results folder of `run gate` (default
 #                             dev-docs/bench-results/hetzner-<type>-<location>/<date>)
 #   TF_VAR_<name>             any other variable of infra/hetzner/variables.tf
@@ -88,19 +93,19 @@ set -eu
 set +x # never trace: the credential files are sourced below
 root="$(cd "$(dirname "$0")/.." && pwd -P)"
 tfdir="$root/infra/hetzner"
-RUNS="gate benign attack"
+RUNS="gate benign attack verify"
 REAP_HOURS=12
 
 die() { echo "infra: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed ($2)"; }
 tf() { tofu -chdir="$tfdir" "$@"; }
 
-usage() { sed -n '2,39p' "$0" >&2; exit 2; }
+usage() { sed -n '2,43p' "$0" >&2; exit 2; }
 
 check_run() {
     case " $RUNS " in
         *" $1 "*) ;;
-        *) die "unknown run '$1' (gate, benign, attack)" ;;
+        *) die "unknown run '$1' (gate, benign, attack, verify)" ;;
     esac
 }
 
@@ -335,7 +340,7 @@ run_gate() {
     [ -x "$root/scripts/bench" ] || die "scripts/bench is not in this checkout (W9, PR #67)"
     if [ "$1" != 1 ]; then
         echo "run gate --yes will: create the gate run below (2 servers), run 'scripts/bench ref' against them"
-        echo "(build on \${BENCH_BUILD_HOST:-shrike-dev-u24}), write the results locally, then destroy everything."
+        echo "(build on \${BENCH_BUILD_HOST:-shrike-ref-a}), write the results locally, then destroy everything."
         cmd_up gate 0
         exit 0
     fi
@@ -355,6 +360,75 @@ run_gate() {
         BENCH_ADDR_B="$(server_field shrike-ref-b private_ip)" \
         "$root/scripts/bench" ref "$out"
     echo "== results: $out"
+}
+
+# The x86-64 golden check of a model export (contract C6, "Both
+# architectures"; training/README.md): the training host is ARM64, and
+# `bundle` needs a pass on both. Copies only WORK/export/ and the stage.json
+# files of split and train (the golden vectors, the model and hashes; no
+# training data), and only from the public line, whose sources may leave
+# the training host. Runs `make verify-vectors` at this checkout's HEAD,
+# which must be the commit export ran at, and writes the result to
+# WORK/verify/x86_64.json. Always destroyed (start_run's trap).
+UV_VERSION=0.14.0
+UV_SHA256=db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66
+
+run_verify() {
+    [ -d "$2" ] || die "WORK is not a folder: $2"
+    w="$(cd "$2" && pwd -P)"
+    for f in export/stage.json split/stage.json train/stage.json; do
+        [ -f "$w/$f" ] || die "$w/$f is missing: copy WORK/export/ and the stage.json files of split and train from the training host"
+    done
+    # shellcheck disable=SC2046 # three words
+    set -- "$1" $(python3 -I -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+print(d["report"]["line"], d["code"]["commit"], "dirty" if d["code"]["dirty"] else "clean")' "$w/export/stage.json")
+    line="$2" commit="$3" state="$4"
+    [ "$line" = public ] ||
+        die "the export in $w is of the $line line: only the public line's files may leave the training host (AGENTS.md principle 5)"
+    [ "$state" = clean ] || die "export ran from a tree with changes; bundle would refuse it anyway"
+    head="$(git -C "$root" rev-parse HEAD)"
+    [ "$commit" = "$head" ] ||
+        die "export ran at $commit, this checkout is at $head: check out that commit (git checkout $commit)"
+    if [ "$1" != 1 ]; then
+        echo "run verify --yes will: create the verify run below (one x86-64 server), copy $(echo "$head" | cut -c1-10)"
+        echo "(committed files only) and $w/{export/,split/stage.json,train/stage.json}, build the tools,"
+        echo "run 'make verify-vectors', write $w/verify/x86_64.json, then destroy everything."
+        cmd_up verify 0
+        exit 0
+    fi
+    start_run verify
+    host=shrike-x86
+    wait_ready "$host"
+    echo "== copy the code ($(echo "$head" | cut -c1-10)) and the export to $host"
+    git -C "$root" archive --format=tar HEAD | rssh "$host" 'rm -rf ~/src && mkdir -p ~/src && tar -C ~/src -x'
+    COPYFILE_DISABLE=1 tar -C "$w" -c export split/stage.json train/stage.json |
+        rssh "$host" 'rm -rf ~/work && mkdir -p ~/work && tar -C ~/work -x'
+    echo "== toolchains: Rust, uv $UV_VERSION, Python 3.14, training/requirements.lock (about 5 minutes)"
+    # The lock was compiled with --index-strategy unsafe-best-match (its
+    # header): uv's default would take numpy and others only from the
+    # PyTorch CPU index.
+    rssh "$host" "set -e
+        sh ~/src/scripts/install-rust >/dev/null
+        python3 -m venv ~/uv
+        echo 'uv==$UV_VERSION --hash=sha256:$UV_SHA256' >/tmp/uv.txt
+        ~/uv/bin/pip install -q --require-hashes --only-binary :all: -r /tmp/uv.txt
+        ~/uv/bin/uv python install -q 3.14
+        ~/uv/bin/uv venv -q -p 3.14 ~/venv
+        ~/uv/bin/uv pip install -q -p ~/venv/bin/python --index-strategy unsafe-best-match \
+            --require-hashes --only-binary :all: -r ~/src/training/requirements.lock"
+    echo "== make verify-vectors"
+    rssh "$host" '. ~/.cargo/env && cd ~/src && make verify-vectors WORK=~/work PYTHON=~/venv/bin/python'
+    mkdir -p "$w/verify"
+    rssh "$host" 'cat ~/work/verify/x86_64.json' >"$w/verify/x86_64.json.part"
+    mv "$w/verify/x86_64.json.part" "$w/verify/x86_64.json"
+    python3 -I -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+print("x86_64 golden check:", "passed" if r["passed"] else "FAILED", "largest difference", r.get("largest_difference"))
+sys.exit(0 if r["passed"] else 1)' "$w/verify/x86_64.json" || die "the golden check failed on x86-64 ($w/verify/x86_64.json)"
+    echo "== result: $w/verify/x86_64.json (copy it to WORK/verify/ on the training host before bundle)"
 }
 
 # Attack lab only: fails unless the lab can neither resolve names nor
@@ -503,7 +577,7 @@ find_debs() {
         debs="$(cd "$debdir" && ls shrike_*_bookworm_amd64.deb shrike-nginx-1.22.1_*_bookworm_amd64.deb 2>/dev/null)" || true
     fi
     if [ "$(echo "$debs" | grep -c '^shrike_')" -ne 1 ] || [ "$(echo "$debs" | grep -c '^shrike-nginx-1.22.1_')" -ne 1 ]; then
-        die "SHRIKE_DEB_DIR ($debdir) must hold exactly one shrike_*_bookworm_amd64.deb and one shrike-nginx-1.22.1_*_bookworm_amd64.deb (scripts/package-deb --capture on Debian 12)"
+        die "SHRIKE_DEB_DIR ($debdir) must hold exactly one shrike_*_bookworm_amd64.deb and one shrike-nginx-1.22.1_*_bookworm_amd64.deb (the capture/ folder of CI's debs-bookworm-amd64 artifact, labs/benign/README.md)"
     fi
 }
 
@@ -969,9 +1043,10 @@ case "${1:-}" in
     down) [ $# -eq 2 ] || usage; cmd_down "$2" "$yes" ;;
     ssh-config) [ $# -eq 2 ] || usage; cmd_ssh_config "$2" ;;
     run)
-        [ $# -eq 2 ] || usage
+        [ $# -eq 2 ] || { [ $# -eq 3 ] && [ "$2" = verify ]; } || usage
         case "$2" in
             gate) tf_setup gate; run_gate "$yes" ;;
+            verify) [ $# -eq 3 ] || die "usage: scripts/infra run verify WORK [--yes]"; tf_setup verify; run_verify "$yes" "$3" ;;
             benign|attack) tf_setup "$2"; run_lab "$2" "$yes" ;;
             *) check_run "$2" ;;
         esac

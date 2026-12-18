@@ -61,8 +61,8 @@ packaged from there, so concurrent runs never remove or overwrite each
 other's files. The staged `DEBIAN/` and file modes do not depend on the
 caller's umask (`umask 022`).
 
-`scripts/package-deb` also runs directly on the release itself (the dev
-VMs `dev-d12`, `dev-d13`):
+`scripts/package-deb` also runs directly on a host of the release itself
+(Debian 12 or 13, Ubuntu 24.04):
 
 ```sh
 sudo apt install build-essential dpkg-dev clang libclang-dev libpcre2-dev zlib1g-dev libssl-dev curl git
@@ -456,7 +456,7 @@ v2 host the container gets `--cgroupns=private` and no bind mount of
 `/sys/fs/cgroup`; on a v1 or hybrid host it shares the host's cgroup
 namespace with `/sys/fs/cgroup` bind-mounted, as before. The JSON checks
 are independent of key order (each flat object is matched, then its keys
-one at a time; the test hosts have neither `jq` nor `python3`). On the dev VMs, which have a login account `shrike`, the
+one at a time; the test hosts have neither `jq` nor `python3`). On a host that has a login account `shrike`, the
 test also runs in a systemd-nspawn container:
 
 ```sh
@@ -649,5 +649,5 @@ both noop decisions in detect mode, action `allow` and the flag `sampled`.
   nginx reads every request body before passing the request on, also
   under `proxy_request_buffering off`; streaming uploads need
   `shrike off;`.
-- The dev VMs have a login account `shrike`, so the package cannot be
-  installed on them directly; test in a container as above.
+- On a host with a login account `shrike` (such as the old dev VMs) the
+  package cannot be installed directly; test in a container as above.

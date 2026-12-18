@@ -1,10 +1,10 @@
 variable "run" {
-  description = "Which run to create: gate (reference pair), benign (benign traffic lab) or attack (attack lab and its bastion). Must equal the workspace name."
+  description = "Which run to create: gate (reference pair), benign (benign traffic lab), attack (attack lab and its bastion) or verify (x86-64 golden check of a model export). Must equal the workspace name."
   type        = string
 
   validation {
-    condition     = contains(["gate", "benign", "attack"], var.run)
-    error_message = "run must be gate, benign or attack."
+    condition     = contains(["gate", "benign", "attack", "verify"], var.run)
+    error_message = "run must be gate, benign, attack or verify."
   }
 }
 
@@ -66,6 +66,12 @@ variable "attack_server_type" {
   description = "Type of the attack lab server. Needs at least 16 GB: it runs several deliberately vulnerable applications (two of them Java) plus the pinned tools and ZAP at once (labs/attack/README.md)."
   type        = string
   default     = "ccx33"
+}
+
+variable "verify_server_type" {
+  description = "Type of the x86-64 server of the verify run (golden check of a model export): dedicated AMD vCPUs, enough to build shrike_core in a few minutes."
+  type        = string
+  default     = "ccx23"
 }
 
 variable "bastion_server_type" {

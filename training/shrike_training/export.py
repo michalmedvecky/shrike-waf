@@ -46,7 +46,8 @@ exclude it (it does: only `public_model: true` sources are taken).
 
 **Both architectures**: `export` runs the golden check on its own machine;
 `verify-vectors` runs it on another one with the same files and writes
-`WORK/verify/<arch>.json`. The `bundle` stage requires a passing check on
+`WORK/verify/<arch>.json`. It reads only `export/` and the stage.json files
+of `split` and `train`, so no training set needs to reach that machine. The `bundle` stage requires a passing check on
 x86-64 and on ARM64 (aarch64).
 """
 
@@ -381,7 +382,11 @@ def verify_run(manifest, work):
     from . import windows  # needs shrike_core, like the golden check
 
     doc = read_stage(work, "export", manifest)
-    prefilter = windows.recorded_prefilter_version(read_stage(work, "split", manifest))
+    # Only split's stage.json, not its data: read_stage has just checked it
+    # against the hash export recorded, so WORK needs no more than export/,
+    # split/stage.json and train/stage.json on the other machine.
+    split_doc = json.loads((work / "split" / "stage.json").read_text(encoding="utf-8"))
+    prefilter = windows.recorded_prefilter_version(split_doc)
     model_bytes = (work / "export" / "model.onnx").read_bytes()
     vectors_bytes = (work / "export" / "vectors.jsonl").read_bytes()
     result = verify(model_bytes, vectors_bytes, prefilter)

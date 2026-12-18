@@ -310,9 +310,9 @@ infra() {
     lab="$lab $hp/setup $hp/egress $hp/containment-check $hp/boot-check $hp/tls $hp/export-daily $hp/status $hp/nginx-conf"
     at=labs/attack
     lab="$lab $at/setup $at/record $at/failopen-check $at/containment-check"
-    for f in scripts/infra $lab; do sh -n "$f"; done
+    for f in scripts/infra scripts/install-rust $lab; do sh -n "$f"; done
     # shellcheck disable=SC2086 # a word list
-    if command -v shellcheck >/dev/null; then shellcheck scripts/infra $lab; fi
+    if command -v shellcheck >/dev/null; then shellcheck scripts/infra scripts/install-rust $lab; fi
     python3 -I - labs/benign/summarize labs/benign/personas/*.py \
         labs/attack/summarize labs/attack/driver/drive.py labs/attack/sink/app.py <<'PY'
 import sys
