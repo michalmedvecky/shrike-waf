@@ -426,29 +426,25 @@ class Tiny(unittest.TestCase):
         batched = np.concatenate([s.run(["probabilities"], {"tokens": rows[i:i + bundlecheck.GOLDEN_BATCH]})[0]
                                   for i in range(0, len(rows), bundlecheck.GOLDEN_BATCH)]).astype(np.float64)
         drift = np.abs(batched - single).max(axis=1)
-        # 3. A row never depends on its batch (C6, "The model"). With graph optimisation on, ONNX Runtime
-        # 1.31 fuses each weight `DequantizeLinear` and its `MatMul` into `MatMulNBits`, whose default
-        # accuracy level (4) quantises the activations to int8 inside the kernel (issue #137). Its
-        # one-row and many-row int8 paths differ by CPU: 1.5e-4 on x86-64 with AVX2 only, about 1e-7
-        # with AVX-512 VNNI and on ARM64. So the model's own batch independence is checked on float
-        # activations (accuracy level 1, which runs the same graph in float), where it is float
-        # rounding on every CPU; and the int8 path's batch drift on the engine's session is bounded by
-        # that path's own distance from float, the error the int8 activations already bring. Neither
-        # bound replaces the 0.02 above, which is what a bundle must meet.
-        f = _float_activation_session(model)
-        f_single = np.array([f.run(["probabilities"], {"tokens": r[None]})[0][0] for r in rows], dtype=np.float64)
-        f_batched = np.concatenate([f.run(["probabilities"], {"tokens": rows[i:i + bundlecheck.GOLDEN_BATCH]})[0]
-                                    for i in range(0, len(rows), bundlecheck.GOLDEN_BATCH)]).astype(np.float64)
-        f_drift = float(np.abs(f_batched - f_single).max())
-        int8_error = float(np.abs(single - f_single).max())
+        # 3. A row never depends on its batch (C6, "The model"). The engine's session keeps activations
+        # float (bundlecheck.SESSION_CONFIG: `MatMulNBits` at accuracy level 1, issues #137 and #210), so
+        # batched and one-window results differ by float rounding only, on every CPU.
+        # 4. ONNX Runtime's default for that fused kernel (accuracy level 4) quantises activations to int8,
+        # with code that differs by CPU class: 1.5e-4 batched against one window on x86-64 with AVX2 only.
+        # Measured here for the record, with a ceiling: if it grew past 2e-3 (6.5e-4 to 8.5e-4 on the CPUs
+        # seen so far), the Tiny model would no longer show what the setting is for.
+        q = bundlecheck.session(model, config=_with_int8_activations(bundlecheck.SESSION_CONFIG))
+        q_single = np.array([q.run(["probabilities"], {"tokens": r[None]})[0][0] for r in rows], dtype=np.float64)
+        int8_error = float(np.abs(q_single - single).max())
         i = int(drift.argmax())
         note = (f"batched against one-window drift {drift[i]:.3g} at vector {where[i][0]!r} window {where[i][1]} "
                 f"({where[i][2]} tokens, batch row {i % bundlecheck.GOLDEN_BATCH}); golden worst {worst:.3g}; "
-                f"int8 activations against float {int8_error:.3g}; float batched against one-window "
-                f"{f_drift:.3g}; cpu {export.cpu_flags()}")
+                f"int8 activations against the engine's float {int8_error:.3g}; cpu {export.cpu_flags()}")
         print(f"golden check: {note}")
-        self.assertLessEqual(f_drift, 1e-6, note)
-        self.assertLessEqual(max(worst, float(drift.max())), max(int8_error, 1e-6), note)
+        # 1e-6 holds for the Tiny model (about 6e-8); it is not a bound for real bundles: the full-size
+        # general 0.6.0 reaches 1.5e-6 batched against one window on ARM64. C6's 0.02 is the bundle bound.
+        self.assertLessEqual(max(worst, float(drift.max())), 1e-6, note)
+        self.assertLessEqual(int8_error, 2e-3, note)
         # Expected probabilities are ONNX Runtime's on one window per call.
         for r in recs[:3]:
             seqs = shrike_core.tokens(r["kind"], base64.b64decode(r["value_base64"]))
@@ -480,19 +476,11 @@ class Tiny(unittest.TestCase):
             export.run(self.manifest, other, log=lambda *_: None)
 
 
-def _float_activation_session(model):
-    """The engine's session settings (bundlecheck.session) with `MatMulNBits` at accuracy level 1 (float)."""
-    import onnxruntime as ort
-
-    opts = ort.SessionOptions()
-    opts.intra_op_num_threads = 1
-    opts.inter_op_num_threads = 1
-    opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
-    opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    opts.add_session_config_entry("session.load_model_format", "ONNX")
-    opts.add_session_config_entry("session.qdq_matmulnbits_accuracy_level", "1")
-    opts.log_severity_level = 3
-    return ort.InferenceSession(model, opts, providers=["CPUExecutionProvider"])
+def _with_int8_activations(config):
+    """The engine's session config with `MatMulNBits` at ONNX Runtime's default accuracy level (4, int8)."""
+    key = "session.qdq_matmulnbits_accuracy_level"
+    assert (key, "1") in config
+    return tuple((k, "4" if k == key else v) for k, v in config)
 
 
 class TinyTestAttacks(unittest.TestCase):
@@ -990,6 +978,47 @@ class Units(unittest.TestCase):
                                              providers=["CPUExecutionProvider"])
             got = s.run(["probabilities"], {"tokens": tokens})[0]
             self.assertLess(float(np.abs(got - ref).max()), tolerance, f"quantised={quantised}")
+
+    def test_engine_sessions_keep_activations_float(self):
+        # Issues #137 and #210: with all graph optimisations, ONNX Runtime fuses each weight DequantizeLinear and
+        # its MatMul into MatMulNBits, which by default quantises the activations to int8 with code that differs
+        # by CPU class. The engine's sessions (and bundlecheck.session, which export and the golden check use)
+        # set accuracy level 1, so a quantised model computes as its unoptimised float graph does.
+        torch.manual_seed(0)
+        net = M.torch_model()
+        net.eval()
+        rng = np.random.default_rng(2)
+        tokens = np.full((32, M.SEQUENCE), M.PADDING, np.int64)
+        for i in range(32):
+            n = int(rng.integers(1, M.SEQUENCE))
+            tokens[i, 0] = 256 + rng.integers(0, 14)
+            tokens[i, 1:1 + n] = rng.integers(0, 256, n)
+        model = M.onnx_model(M.folded_weights(net.state_dict()), quantised=True).SerializeToString()
+
+        plain = onnxruntime.SessionOptions()
+        plain.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_DISABLE_ALL
+        reference = onnxruntime.InferenceSession(model, plain, providers=["CPUExecutionProvider"]).run(
+            ["probabilities"], {"tokens": tokens})[0].astype(np.float64)
+
+        def run(config):
+            return bundlecheck.session(model, config=config).run(
+                ["probabilities"], {"tokens": tokens})[0].astype(np.float64)
+
+        self.assertLess(float(np.abs(run(bundlecheck.SESSION_CONFIG) - reference).max()), 1e-6)
+        # At ONNX Runtime's default level the same model moves: the test notices if the fusion or the setting's
+        # meaning changes.
+        int8 = run(_with_int8_activations(bundlecheck.SESSION_CONFIG))
+        self.assertGreater(float(np.abs(int8 - reference).max()), 1e-5)
+
+    def test_session_config_matches_the_engine(self):
+        # bundlecheck.SESSION_CONFIG and engine-ml's session::SESSION_CONFIG are one list (C6 "The model").
+        import re
+
+        src = (HERE.parent.parent / "crates" / "engine-ml" / "src" / "session.rs").read_text(encoding="utf-8")
+        block = re.search(r"pub const SESSION_CONFIG: &\[\(&str, &str\)\] = &\[(.*?)\];", src, re.S).group(1)
+        rust = tuple(re.findall(r'\("([^"]+)", "([^"]*)"\)', block))
+        self.assertEqual(rust, bundlecheck.SESSION_CONFIG)
+        self.assertIn(("session.qdq_matmulnbits_accuracy_level", "1"), rust)
 
     def test_threshold_at_fpr(self):
         scores = [i / 100 for i in range(100)]

@@ -630,18 +630,35 @@ def _runtime():
     return np, ort, core
 
 
-def session(model):
-    """An ONNX Runtime session as the engine builds one: CPU, one thread, sequential, ONNX format only."""
+# The config entries the engine sets on every session (engine-ml `session::SESSION_CONFIG`, C6 "The model";
+# a test checks that the two lists agree). Accuracy level 1 keeps `MatMulNBits`, which ONNX Runtime fuses from
+# a weight `DequantizeLinear` and its `MatMul`, on float activations: at its default (4) it quantises them to
+# int8 with code that differs by CPU class (issues #137, #210).
+SESSION_CONFIG = (
+    ("session.load_model_format", "ONNX"),
+    ("session.qdq_matmulnbits_accuracy_level", "1"),
+)
+
+
+def session_options(config=SESSION_CONFIG):
+    """The engine's ONNX Runtime session options: CPU, one thread, sequential, all graph optimisations, `config`."""
     _np, ort, _core_ = _runtime()
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
     opts.inter_op_num_threads = 1
     opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
-    opts.add_session_config_entry("session.load_model_format", "ONNX")
+    for key, value in config:
+        opts.add_session_config_entry(key, value)
     opts.log_severity_level = 3
+    return opts
+
+
+def session(model, config=SESSION_CONFIG):
+    """An ONNX Runtime session as the engine builds one (`session_options`). Only tests pass another `config`."""
+    _np, ort, _core_ = _runtime()
     try:
-        return ort.InferenceSession(model, opts, providers=["CPUExecutionProvider"])
+        return ort.InferenceSession(model, session_options(config), providers=["CPUExecutionProvider"])
     except Exception as e:  # ONNX Runtime raises several exception types
         raise BundleError("bundle.model", f"ONNX Runtime refused the model: {str(e)[:200]}") from None
 

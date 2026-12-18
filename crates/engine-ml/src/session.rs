@@ -114,9 +114,29 @@ pub fn load() -> Result<(), String> {
     environment().map(|_| ())
 }
 
+/// The session config entries the engine sets on every session (C6, "The
+/// model"), besides threads and optimisation level.
+///
+/// - `session.load_model_format` = `ONNX`: see [`build`].
+/// - `session.qdq_matmulnbits_accuracy_level` = `1`: with all graph
+///   optimisations, ONNX Runtime fuses a weight `DequantizeLinear` and its
+///   `MatMul` into `MatMulNBits`. At its default accuracy level (4) that
+///   kernel quantises the activations to int8, and its int8 code differs by
+///   CPU class (x86-64 with AVX2 only, with AVX-512 VNNI, ARM64): scores
+///   then depend on the machine (issues #137, #210). Level 1 asks for
+///   float32, so the activations stay float as C6 describes. No latency
+///   change was measured on ARM64 and on GitHub-hosted x86-64 runners (AVX2
+///   only and AVX-512 VNNI); the spec 11.4 reference machine is measured at
+///   the next model's gate run.
+pub const SESSION_CONFIG: &[(&str, &str)] = &[
+    ("session.load_model_format", "ONNX"),
+    ("session.qdq_matmulnbits_accuracy_level", "1"),
+];
+
 /// Builds a session from model bytes in memory with the engine's settings:
 /// CPU provider, one intra-op thread per call (spec 9.2), sequential
-/// execution (so no inter-op threads), all graph optimisations. Sessions of
+/// execution (so no inter-op threads), all graph optimisations, and the
+/// config entries of [`SESSION_CONFIG`]. Sessions of
 /// one bundle share `weights`, the pre-packed copies of their initialisers.
 ///
 /// Only the ONNX protobuf format is accepted: without
@@ -126,7 +146,12 @@ pub fn load() -> Result<(), String> {
 pub fn build(model: &[u8], weights: &PrepackedWeights) -> Result<Session, String> {
     let env = environment()?;
     let mut builder = Session::builder(env)
-        .and_then(|b| Ok(b.with_config_entry("session.load_model_format", "ONNX")?))
+        .and_then(|mut b| {
+            for (key, value) in SESSION_CONFIG {
+                b = b.with_config_entry(*key, *value)?;
+            }
+            Ok(b)
+        })
         .and_then(|b| Ok(b.with_intra_threads(1)?))
         // Has no effect with sequential execution; set so that no default
         // thread pool is created either way.
@@ -223,4 +248,29 @@ pub fn run(session: &mut Session, tokens: &[i64], rows: usize) -> Result<Vec<f32
         ));
     }
     Ok(data.to_vec())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SESSION_CONFIG;
+
+    #[test]
+    fn sessions_run_matmulnbits_on_float_activations() {
+        // C6 "The model": the key and value are part of the contract; the
+        // training pipeline's sessions set the same (bundlecheck.session).
+        assert!(SESSION_CONFIG.contains(&("session.qdq_matmulnbits_accuracy_level", "1")));
+    }
+
+    #[test]
+    fn sessions_load_the_onnx_format_only() {
+        assert!(SESSION_CONFIG.contains(&("session.load_model_format", "ONNX")));
+    }
+
+    #[test]
+    fn no_config_key_is_set_twice() {
+        let mut keys: Vec<&str> = SESSION_CONFIG.iter().map(|(k, _)| *k).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), SESSION_CONFIG.len());
+    }
 }
