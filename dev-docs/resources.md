@@ -36,13 +36,11 @@ product owner for access.
 | `shrike-ref-b` | .32 | Ubuntu 24.04 | 4, pinned | 8 GiB | 40 GB | yes | Benchmarks: load generator and stub upstream |
 | `shrike-lab` | .36 | Debian 12 | 2 | 4 GiB | 100 GB | **no** | Attack lab; reachable only from the dev VMs and the hypervisor |
 
-Known limits:
+Known limits, as they were:
 
-- **The ref pair is smaller than the reference machine of spec 11.4** (4
-  instead of 8 vCPU, 8 instead of 16 GB) and shares memory bandwidth and
-  cache with other VMs on the host. Use it to build and tune `shrike-bench`
-  and for indicative numbers. Benchmark results always name the machine; a
-  gate passed here is not a gate passed on the reference machine.
+- **The ref pair was smaller than the reference machine of spec 11.4** (4
+  instead of 8 vCPU, 8 instead of 16 GB) and shared memory bandwidth and
+  cache with other VMs on the host: its results are indicative only.
 - Dev VMs have 4 GiB RAM: limit parallel Rust builds (`cargo build -j 2`)
   or add swap if the linker runs out of memory.
 - `shrike-lab` has no time source (its clock drifts) and can still resolve

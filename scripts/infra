@@ -100,7 +100,7 @@ die() { echo "infra: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "$1 is not installed ($2)"; }
 tf() { tofu -chdir="$tfdir" "$@"; }
 
-usage() { sed -n '2,46p' "$0" >&2; exit 2; }
+usage() { sed -n '2,43p' "$0" >&2; exit 2; }
 
 check_run() {
     case " $RUNS " in
@@ -406,11 +406,18 @@ print(d["report"]["line"], d["code"]["commit"], "dirty" if d["code"]["dirty"] el
     COPYFILE_DISABLE=1 tar -C "$w" -c export split/stage.json train/stage.json |
         rssh "$host" 'rm -rf ~/work && mkdir -p ~/work && tar -C ~/work -x'
     echo "== toolchains: Rust, uv $UV_VERSION, Python 3.14, training/requirements.lock (about 5 minutes)"
-    rssh "$host" "set -e; sh ~/src/scripts/install-rust >/dev/null
-        python3 -m venv ~/uv && echo 'uv==$UV_VERSION --hash=sha256:$UV_SHA256' >/tmp/uv.txt
+    # The lock was compiled with --index-strategy unsafe-best-match (its
+    # header): uv's default would take numpy and others only from the
+    # PyTorch CPU index.
+    rssh "$host" "set -e
+        sh ~/src/scripts/install-rust >/dev/null
+        python3 -m venv ~/uv
+        echo 'uv==$UV_VERSION --hash=sha256:$UV_SHA256' >/tmp/uv.txt
         ~/uv/bin/pip install -q --require-hashes --only-binary :all: -r /tmp/uv.txt
-        ~/uv/bin/uv python install -q 3.14 && ~/uv/bin/uv venv -q -p 3.14 ~/venv
-        ~/uv/bin/uv pip install -q -p ~/venv/bin/python --require-hashes --only-binary :all: -r ~/src/training/requirements.lock"
+        ~/uv/bin/uv python install -q 3.14
+        ~/uv/bin/uv venv -q -p 3.14 ~/venv
+        ~/uv/bin/uv pip install -q -p ~/venv/bin/python --index-strategy unsafe-best-match \
+            --require-hashes --only-binary :all: -r ~/src/training/requirements.lock"
     echo "== make verify-vectors"
     rssh "$host" '. ~/.cargo/env && cd ~/src && make verify-vectors WORK=~/work PYTHON=~/venv/bin/python'
     mkdir -p "$w/verify"

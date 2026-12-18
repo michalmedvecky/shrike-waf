@@ -32,6 +32,9 @@ cost and isolation):
 gh run download -R michalmedvecky/shrike-waf -n debs-bookworm-amd64 -D target/deb-ci \
   "$(gh run list -R michalmedvecky/shrike-waf -w packages.yml -b main -s success -L 1 --json databaseId -q '.[0].databaseId')"
 export SHRIKE_DEB_DIR=target/deb-ci/capture
+# That is main's newest passing build (artifacts are kept 7 days); its
+# capture/ version names the commit. If main's run is older or failing,
+# start one: gh workflow run packages.yml -R michalmedvecky/shrike-waf
 export SHRIKE_INFRA_ENV_DIR=~/.config/shrike/hetzner/hetzner-shrike-dev
 export SHRIKE_SSH_ALLOWED_CIDRS=203.0.113.7/32   # your public address
 scripts/infra run attack                         # shows what it would do

@@ -311,8 +311,6 @@ ref() {
         s "$build" "cd ~/bench-build && tar -c $files" | s "$h" 'mkdir -p ~/bench && tar -x -C ~/bench'
     done
 
-    a '~/bench/scripts/bench machine' >"$out/machine-ref-a.txt"
-    b '~/bench/scripts/bench machine' >"$out/machine-ref-b.txt"
     # Nothing else may run during a measurement. The 1-minute load average
     # still counts the build and the copy for a while: wait up to 5 minutes
     # for it to fall below 0.5.
@@ -326,6 +324,9 @@ ref() {
         done
     done
 
+    # After the idle wait: the description records the load average.
+    a '~/bench/scripts/bench machine' >"$out/machine-ref-a.txt"
+    b '~/bench/scripts/bench machine' >"$out/machine-ref-b.txt"
     echo "== stub upstream on $host_b ($addr_b), nginx on $host_a ($addr_a)"
     # Separate commands: `a && b & ...` would background a subshell that
     # keeps ssh's output open.
