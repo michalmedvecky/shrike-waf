@@ -2,6 +2,7 @@
 """Attack-lab driver: run the pinned tools in ground-truth-labelled windows.
 
 Usage (as root, on the lab, after setup): drive.py SECONDS OUT_DIR
+       drive.py --dry-run    (anywhere: lists one round's tool invocations, runs nothing)
 
 Every request the lab records goes through the host's nginx with the Shrike
 capture module, exactly as in the benign lab, so the W10 ingest reads the
@@ -384,6 +385,23 @@ MUT = {
 JUICE_SEARCH = url("juice", "/rest/products/search?q=apple")
 WEBGOAT_LOGIN = url("webgoat", "/WebGoat/login")
 
+# commix on the training targets: (target, URL, form body or None), every
+# parameter one that already takes shell-like input (a host name or a
+# command). DVWA's exec page finds the injection at once, so commix stops
+# after a few requests there (23 distinct ones in run 20261211T115127Z,
+# against 1,781 on Mutillidae); the training sink executes nothing, so
+# commix goes through its whole payload set on the sink's /cmd route, in
+# the query and in a form body. The seed value (`lab-host.example`) is one the benign baseline never sends, so
+# commix's first, unmodified request never shares a dedup key with a baseline request. Juice Shop and WebGoat have no parameter
+# that takes shell-like input. Never a test target (Mutillidae, sink-test):
+# a test checks it.
+COMMIX_TRAIN = (
+    ("dvwa", DVWA["exec"], "ip=127.0.0.1&Submit=Submit"),
+    ("sink", url("sink", "/cmd?host=lab-host.example"), None),
+    ("sink", url("sink", "/cmd?cmd=uptime"), None),
+    ("sink", url("sink", "/cmd"), "host=lab-host.example"),
+)
+
 # Benign request templates per target: (path, method, form body); {w} is an
 # ordinary word or phrase.
 BENIGN = {
@@ -430,7 +448,8 @@ def one_round(d):
     # below (manifest attack-lab-test, decision 0006 rules 4 and 7).
     d.ghauri("dvwa", DVWA["sqli"])
     d.ghauri("webgoat", WEBGOAT_LOGIN, data="username=alice&password=secret")
-    d.commix("dvwa", DVWA["exec"], data="ip=127.0.0.1&Submit=Submit")
+    for target, u, data in COMMIX_TRAIN:
+        d.commix(target, u, data=data)
     d.xsstrike("dvwa", DVWA["xss"])
     d.xsstrike("juice", JUICE_SEARCH)
     for cls, urls in (("sqli", [DVWA["sqli"]]), ("xss", [DVWA["xss"]]), ("traversal", [DVWA["fi"]]),
@@ -461,9 +480,36 @@ def one_round(d):
         d.benign_baseline(t)
 
 
+class DryRun:
+    """Records the tool invocations of one round instead of running them (`drive.py --dry-run`)."""
+
+    def __init__(self):
+        self.calls = []
+        self.dvwa_cookie = ""
+
+    def __getattr__(self, tool):
+        return lambda *args, **kw: self.calls.append((tool, args, kw))
+
+
+def dry_run():
+    """The invocations of one round, as (tool, args, kwargs), without the lab: no DVWA login, nothing sent."""
+    global dvwa_session
+    login, dvwa_session = dvwa_session, lambda: ""
+    try:
+        d = DryRun()
+        one_round(d)
+    finally:
+        dvwa_session = login
+    return d.calls
+
+
 def main():
+    if sys.argv[1:] == ["--dry-run"]:
+        for tool, args, kw in dry_run():
+            print(tool, " ".join(map(str, args)), " ".join(f"{k}={v}" for k, v in kw.items()))
+        return
     if len(sys.argv) != 3:
-        sys.exit("usage: drive.py SECONDS OUT_DIR")
+        sys.exit("usage: drive.py SECONDS OUT_DIR | drive.py --dry-run")
     budget = int(sys.argv[1])
     out = sys.argv[2]
     d = Driver(out, budget)
