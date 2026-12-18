@@ -222,7 +222,7 @@ Training records after dedup and the caps (1,000 per tool and class):
 | nikto, other_attack | 1,000 | 1,000 | at the cap; 6 swapped |
 | nuclei, xss | 34 | 49 | 15 new |
 | XSStrike, xss | 66 | 69 | 3 new |
-| ffuf, XXE posts, nuclei's other classes | 378 | 378 | none: the same requests again |
+| ffuf, XXE posts, nuclei's other classes | 390 | 390 | none: the same requests again |
 | benign baseline | 208 | 208 | none: the same requests again |
 
 All cmdi training records together go from 578 to 1,315. A second run of
