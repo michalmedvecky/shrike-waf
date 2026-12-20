@@ -233,3 +233,11 @@ themselves: new training data needs new injection points, not more rounds.
 `/nikto-test-<random>.html`) fold to the dedup key of a test record and
 would have removed those six records from test. `split` now leaves such a
 training record out instead (`left_out_for_test`).
+
+**Effect** (decision 0011, main against main plus this run; per-seed tables
+in the PR that added the run). commix detection on Mutillidae at 3.10% FPR
+goes from 14 to 99% across five seeds to 90 to 99%. The primary metric on
+the per-template basis gains 4.2 pp on the four comparable seeds, 2.9 pp
+over all five trained. Almost all of it is commix: without commix's
+requests, detection of all attacks at 3.10% FPR moves by 0.7 pp and 0.2 pp.
+commix is held out by target only, so this is not general cmdi robustness.
