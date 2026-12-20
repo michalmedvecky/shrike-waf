@@ -47,7 +47,7 @@ Each stage is a command with declared inputs and outputs (spec 10.2):
 | `train` | `WORK/augment/train`, `WORK/split/validation` | `WORK/train/` (`model.pt`, `weights.npz`, `log.jsonl`) | Trains the spec 9.2 model with fixed seeds; logs each epoch to `log.jsonl`. |
 | `export` | `WORK/train/`, `WORK/split/validation` | `WORK/export/` (`model.onnx`, `model-float.onnx`, `vectors.jsonl`) | Writes the ONNX graph, quantises the weights to int8, checks the quantisation cost, generates and checks the golden vectors. |
 | `calibrate` | `WORK/export/`, `WORK/split/validation`, `WORK/ingest/` | `WORK/calibrate/` (`thresholds` in the report, `candidate.swm`, `scores.jsonl`) | Replays the benign validation requests through the ML engine and fits the six thresholds of spec 9.4. |
-| `evaluate` | `WORK/calibrate/`, `WORK/split/test`, `WORK/augment/test-evasion`, `WORK/ingest/` | `WORK/evaluate/` (`report.json`, `report.md`) | Replays the test set through the ML engine at `medium` and reports the gates of spec 11.3. |
+| `evaluate` | `WORK/calibrate/`, `WORK/split/test`, `WORK/augment/test-evasion`, `WORK/ingest/` | `WORK/evaluate/` (`report.json`, `report.md`) | Replays the test set through the ML engine at `medium` and reports the gates of spec 11.3; cmdi must pass its gate with and without commix (decision 0017). |
 | `bundle` | every stage above | `WORK/bundle/<name>-<version>.swm` | Builds the `.swm` bundle and its model card exactly as contract C6 says, and checks it as the engine does. |
 
 Every stage also writes `WORK/<stage>/stage.json`: the manifest's hash, the

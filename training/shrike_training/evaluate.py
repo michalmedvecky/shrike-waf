@@ -95,6 +95,9 @@ What is measured, all at `medium` sensitivity:
   flags all of them. When either set has at least NEAR_THRESHOLD_SHARE of
   its requests there, it is a known weakness (0.5.0: 992 calibration and
   2,795 test requests at `Accept: */*`, 0.02 below detect);
+- **cmdi without commix** (decision 0017): the per-class gate for cmdi
+  must pass on all cmdi requests and on those of every other tool than
+  commix, each with at least 500 requests, else it is `not measured`;
 - **gates** of spec 11.3, each `pass`, `fail`, `not measured` or `not
   applicable`. A gate without test data does not pass. The false positive
   gate on fewer benign requests than the one million of spec 10.3 is `not
@@ -134,6 +137,9 @@ NEAR_THRESHOLD_SHARE = 0.01
 NEAR_THRESHOLD_TOLERANCE = 1e-9
 GATES = {"fpr": 0.0002, "detection": 0.90, "per_class": 0.80, "per_class_min_samples": 500, "evasion": 0.70,
          "prefilter": 0.001, "regression": 0.01}
+# Decision 0017: the per-class gate of these classes must also pass without the requests of these tools, whose test
+# payloads are nearly all in training too.
+CLASS_GATE_WITHOUT = {"cmdi": ("commix",)}
 
 
 def _rate(hits, n):
@@ -481,6 +487,15 @@ def _detection(s, hit, det):
             "per_tool_and_class": per_tool}
 
 
+def _without_tools(s, hit):
+    """Detection per class of CLASS_GATE_WITHOUT on its requests from every other tool (decision 0017)."""
+    out = {}
+    for c, tools in CLASS_GATE_WITHOUT.items():
+        hits = [bool(h) for h, cls, t in zip(hit, s.label, s.tool) if cls == c and t not in tools]
+        out[c] = {"without": list(tools), "samples": len(hits), "rate": _rate(sum(hits), len(hits))}
+    return out
+
+
 def run(manifest, work, workers=None, log=print):
     sp = read_stage(work, "split", manifest)
     aug = read_stage(work, "augment", manifest)
@@ -517,6 +532,7 @@ def run(manifest, work, workers=None, log=print):
     a_block, a_detect = _score(cand, attacks, workers, log, t)
     rep["attack"] = _detection(attacks, a_block, a_detect)
     rep["attack"].update(side)
+    rep["attack"]["per_class_without_tools"] = _without_tools(attacks, a_block)
     scored = [(attacks, a_block, a_detect)] + [
         (x, *(_score(cand, x, workers, log, t) if x.requests else ([], []))) for x in (*aside.values(), recon)]
     rep["attack"]["set_aside"] = {r: _set_aside_per_class(x, b, d) for r, (x, b, d) in zip(aside, scored[1:])}
@@ -719,6 +735,16 @@ def _gates(rep, n_benign):
     worst = min((v["rate"] for v in big.values()), default=None)
     gate("Detection per class with 500 or more samples", "at least 80% each", worst,
          bool(big) and worst >= GATES["per_class"], bool(big))
+    for c, w in a["per_class_without_tools"].items():
+        for name, v in ((f"Detection, {c}, all requests", a["per_class"].get(c, {"samples": 0, "rate": None})),
+                        (f"Detection, {c}, without {', '.join(w['without'])}", w)):
+            n = v["samples"]
+            enough = n >= GATES["per_class_min_samples"]
+            gate(name, "at least 80%", v["rate"], enough and v["rate"] >= GATES["per_class"], enough)
+            gates[-1]["measured"] = f"{_fmt(v['rate'])} on {n:,} requests" if n else "no data"
+            if has_attacks and not enough:
+                gaps.append(f"{name}: {n:,} test requests, fewer than the {GATES['per_class_min_samples']} a per-class "
+                            "gate needs, so the gate is not measured (decision 0017).")
     gate("Detection on the evasion subset", "at least 70%", e["detection_at_block"],
          e["requests"] > 0 and e["detection_at_block"] >= GATES["evasion"], e["requests"] > 0)
     frac = _rate(a["fields_cleared_by_prefilter"], a["fields"])
