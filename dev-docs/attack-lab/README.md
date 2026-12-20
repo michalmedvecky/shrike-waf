@@ -217,7 +217,7 @@ Training records after dedup and the caps (1,000 per tool and class):
 
 | Tool, class | Before | With the run | What changed |
 | --- | ---: | ---: | --- |
-| commix, cmdi | 23 | 760 | 737 new, from the sink |
+| commix, cmdi | 23 | 760 | 737 new, nearly all from one sink point (below) |
 | ghauri, sqli | 1,000 | 1,000 | at the cap; 178 swapped |
 | nikto, other_attack | 1,000 | 1,000 | at the cap; 6 swapped |
 | nuclei, xss | 34 | 49 | 15 new |
@@ -229,15 +229,56 @@ All cmdi training records together go from 578 to 1,315. A second run of
 the same driver otherwise adds almost nothing, because the tools repeat
 themselves: new training data needs new injection points, not more rounds.
 
-**Six of nikto's random paths** in this run (a 60-character path, a
-`/nikto-test-<random>.html`) fold to the dedup key of a test record and
+**Six of nikto's random paths** in this run (`/nikto-test-<random>.html`,
+or random characters followed by a fixed payload) fold to the dedup key of a test record and
 would have removed those six records from test. `split` now leaves such a
 training record out instead (`left_out_for_test`).
 
-**Effect** (decision 0011, main against main plus this run; per-seed tables
-in the PR that added the run). commix detection on Mutillidae at 3.10% FPR
-goes from 14 to 99% across five seeds to 90 to 99%. The primary metric on
-the per-template basis gains 4.2 pp on the four comparable seeds, 2.9 pp
-over all five trained. Almost all of it is commix: without commix's
-requests, detection of all attacks at 3.10% FPR moves by 0.7 pp and 0.2 pp.
-commix is held out by target only, so this is not general cmdi robustness.
+**Only one of the three new sink points worked.** After extraction the run
+has 860 commix records on `/cmd?cmd=` and 17 on the two `host` points
+(query and form together). 11 of those 17 carry a payload, and it is
+commix's one fixed WAF check in an extra, random parameter. None has a
+payload in `host`. In all six rounds commix left the `host` points by
+itself after about 5.5 seconds (exit 0), while `cmd` ran to its time cap.
+The tool logs show why: commix (the pinned 4.1) compares the parameter's
+name with the HTTP headers it can test, takes `host` for the `Host` header
+("Setting HTTP Header parameter 'host' for tests"), and ends after the
+basic check without putting one payload into the parameter. A future
+recording needs another parameter name there; `ip` and `target_host` work on DVWA and Mutillidae.
+
+**commix's test requests are now nearly all in training, as templates.**
+With commix's random six-letter tag, the digits and the original value
+masked, 1,764 of the 1,784 commix test requests (98.9%) have an identical
+payload in training. Before this run it was 34 (1.9%). No payload is
+identical unmasked, so deduplication does not see it. Decision 0006 allows
+it (commix is a training tool, held out by target only), but it changes
+what the gates mean:
+
+- commix is 1,784 of the 3,226 requests of the cmdi test class (55%). The
+  cmdi gate, and part of the gate on all attacks, now mostly measure
+  templates seen in training. cmdi with commix is no evidence about unseen
+  command injection.
+- Every report on a model trained with this run gives **cmdi without
+  commix** beside the gate value.
+
+**Effect** (decision 0011, main against main plus this run, per-template
+basis; per-seed tables in PR #216):
+
+| | Four comparable seeds | All five seeds |
+| --- | ---: | ---: |
+| Primary metric | +4.16 pp (t 4.15, resolved) | +2.95 pp (t 2.04, not resolved) |
+| Primary metric without commix | +1.07 pp (t 1.78, not resolved) | +0.46 pp (t 0.60, not resolved) |
+| cmdi at 3.10% FPR | +32.5 pp | +24.9 pp |
+| cmdi without commix at 3.10% FPR | +5.3 pp (t 1.36, not resolved) | +1.9 pp (t 0.43, not resolved) |
+| cmdi without commix at the own block threshold | -1.7 pp | -2.7 pp |
+
+Seed 2 is not in the first column: with the run its 3.10% point reached
+only 1.90% FPR (unmatched), so decision 0011 replaced it with seed 4 in
+both arms. Seed 2 was also the only seed whose primary metric fell
+(-1.91 pp), and its replacement gained the most (+6.30 pp), so read both
+columns. Over all five seeds the 3.0 pp that 0011 asks of a release is not
+met, and every model of both arms fails the gates of spec 11.3 anyway.
+
+What the run does give is stable commix detection on Mutillidae: 90 to 99%
+at 3.10% FPR across five seeds, from 14 to 99%. It shows no general gain in
+command injection.
