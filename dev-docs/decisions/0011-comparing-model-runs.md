@@ -1,10 +1,13 @@
 # 0011 Comparing model runs: seeds, matched FPR, release condition
 
 Status: rules 1, 2, 3, 5 and 6 accepted by the team 2 lead (2026-12-16,
-issue #151). **Rule 4 and the regression-gate measurement in rule 7 are
-proposed, for the product owner.** They decide releases, and release gates
-belong to the spec (AGENTS.md; spec 14: "The gate is not lowered
-silently"). Owner: team 2.
+issue #151). Rules 4 and 7 accepted by the lead under the product owner's
+standing mandate for P4 (2026-12-17, [comment on
+#155](https://github.com/michalmedvecky/shrike-waf/pull/155#issuecomment-7805000855)).
+They decide releases, and release gates belong to the spec (AGENTS.md; spec
+14: "The gate is not lowered silently"): rule 4 only adds a condition, and
+rule 7 measures the existing 1 pp gate on seed means without lowering it.
+Owner: team 2.
 
 ## Context
 
@@ -71,10 +74,9 @@ Words used here:
 3. **Pairing.** Arms are paired by seed. The report gives each arm's mean
    and standard deviation, the per-seed differences, their mean, and a
    paired t value.
-4. **Release condition (proposed, for the product owner).** A candidate is
-   released only if it **improves** on the current release's arm by at
-   least 3.0 pp on the primary metric, measured as in rules 1 to 3 with at
-   least 4 seeds per arm.
+4. **Release condition.** A candidate is released only if it **improves**
+   on the current release's arm by at least 3.0 pp on the primary metric,
+   measured as in rules 1 to 3 with at least 4 seeds per arm.
    - **Primary metric:** computed per seed, then across seeds. For each
      seed, the run's primary value is the mean of its detection at 3.10%,
      3.38% and 1.00% (rule 2). The arm difference for that seed is the
@@ -104,18 +106,16 @@ Words used here:
    detect mode).
 6. **Experiments stay experiments.** Extra-seed runs build no bundle and
    push no tag. Runs on the shared GPU are sequential, one job at a time.
-7. **The 11.3 regression gate (proposed, for the product owner).**
+7. **The 11.3 regression gate.**
    - Spec 11.3 allows at most 1 pp of regression against the previous
      released model at an equal FPR. C6 records it as
      `previous.detection_rate_delta`.
    - With a seed spread of about 2 pp per run, a single-run difference of
      1 pp is noise, and 4 seeds per arm cannot resolve 1 pp either: they
      resolve about 3 pp.
-   - **Proposal:** measure that gate and that field on the seed means of
-     the two arms (rules 1 to 3, primary metric) instead of on the release
-     seed's run alone.
-   - Until the product owner decides, the field keeps its current meaning,
-     and reports state the seed spread beside it.
+   - That gate and that field are therefore measured on the seed means of
+     the two arms (rules 1 to 3, primary metric), not on the release seed's
+     run alone. Reports state the seed spread beside it.
 
 ## Consequences
 
