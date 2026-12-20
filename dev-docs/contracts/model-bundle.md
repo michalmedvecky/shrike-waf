@@ -424,7 +424,7 @@ Required keys:
 | `evasion_requests` | Requests in the evasion subset. |
 | `prefilter_cleared_attack_fields` | Fraction of attack fields the prefilter clears. |
 | `quantisation_detection_loss` | Detection lost at the `medium` block threshold by quantising (spec 10.2 `export`: at most 0.005). |
-| `previous` | `null`, or `{"version": v, "detection_rate_delta": d}`: the previous released model of the same name and line, and this model's detection minus its, at an equal false positive rate (spec 11.3). |
+| `previous` | `null`, or `{"version": v, "detection_rate_delta": d}`: the previous released model of the same name and line, and the difference in detection at equal false positive rates (spec 11.3). `d` is the mean over the training seeds of this model's data minus the mean over the seeds of the previous model's, on the primary metric of [decision 0011](../decisions/0011-comparing-model-runs.md) (rule 7). It is not the difference between the two released bundles. |
 | `gates_passed` | Whether every gate of spec 11.3 passed. Shown as a label of `shrike_ml_model_info` (C8). |
 
 Other keys may be added inside `evaluation` (such as the Core Rule Set
