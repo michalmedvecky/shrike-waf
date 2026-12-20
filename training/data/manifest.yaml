@@ -278,11 +278,13 @@ sources:
       class, target, host). nikto's requests count since the product
       owner's decision of 2026-12-12 (decision 0006 rule 4). Run
       20261211T115127Z has commix on DVWA's exec page only (23 distinct
-      requests); from the lab commit that adds COMMIX_TRAIN to the driver,
-      commix also runs on the training sink's /cmd route (query host and
-      cmd, form host), commix's own generated traffic, never a test target.
-      Such a run is listed under runs once it is recorded, here and under
-      attack-lab-benign only; the test sources keep their own runs list.
+      requests). Run 20261218T073226Z also has commix on the training sink's
+      /cmd route (COMMIX_TRAIN in the driver), commix's own generated
+      traffic, never a test target: 860 records on query cmd; on query and
+      form host only 17, none with a payload in host, because commix takes
+      that name for the Host header. A later
+      run is listed here and, by the shared list, under attack-lab-benign
+      only; the test sources keep their own runs list.
     kind: attack
     origin: local
     pin: null
@@ -358,6 +360,8 @@ sources:
     runs: &attack_runs
       - run: 20261211T115127Z
         lab_commit: 6bac2cf2bd123567451d4de212fcf61e47dea9dc
+      - run: 20261218T073226Z
+        lab_commit: 7f479f02728d01e6dfc1d32cc1087bb1b435def6
     licence_review:
       outcome: cleared
       notes: >-
@@ -519,7 +523,7 @@ sources:
     public_model: true
     # Thin same-application negatives; most benign volume is benign-lab and
     # benign-apps. Measured per run in the data README.
-    expected_requests: 1440
+    expected_requests: 2400
 
   - name: attack-lab-benign-test
     description: >-

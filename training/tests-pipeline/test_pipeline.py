@@ -851,6 +851,48 @@ class AttackLabBase(Base):
         stage.write_stage(self.work, "ingest", self.m, doc["inputs"], doc["report"])
 
 
+class LaterLabRun(AttackLabBase):
+    """A lab run that only the training sources list adds training records and leaves the test file unchanged."""
+
+    LATER = "20261218T073226Z"
+
+    def later(self, ident, path):
+        rec = self.request("attack-lab", "nikto", ident, "other_attack", "dvwa", path)
+        return dict(rec, id=rec["id"].replace(self.RUN, self.LATER), group=rec["group"].replace(self.RUN, self.LATER))
+
+    def split_with(self, lab):
+        test = [self.request("attack-lab-test", "nikto", i, "other_attack", "mutillidae", p)
+                for i, p in (("t0", "/x?f=../../etc/passwd"), ("t1", "/y?f=../../etc/shadow"), ("t2", "/z?f=../../etc/group"))]
+        self.add_ingest({"attack-lab": lab, "attack-lab-test": test, "attack-lab-benign": []})
+        extract.run(self.m, self.work)
+        rep = split.run(self.m, self.work)
+        # Both sides: with two groups, one goes to validation.
+        ids = {r["id"] for side in ("train", "validation") for r in read(self.work / "split" / f"{side}.jsonl.gz")
+               if r["source"] == "attack-lab"}
+        return rep, (self.work / "split" / "test.jsonl.gz").read_bytes(), ids
+
+    def test_a_later_run_gives_way_to_test(self):
+        # t0's key is already a training key of the first run, so test lost it before the later run came.
+        first = [self.request("attack-lab", "nikto", "a0", "other_attack", "dvwa", "/x?f=../../etc/passwd")]
+        rep, before, _ = self.split_with(first)
+        self.assertEqual(rep["left_out_for_test"], {})
+        rep, after, ids = self.split_with(first + [self.later("n1", "/y?f=../../etc/shadow"),
+                                                   self.later("n2", "/new?f=../../etc/hosts")])
+        self.assertEqual(before, after)
+        self.assertEqual(rep["left_out_for_test"], {"attack-lab": {"nikto": 1}})
+        self.assertEqual(ids, {f"attack-lab/{self.RUN}/nikto/a0", f"attack-lab/{self.LATER}/nikto/n2"})
+        test = {r["id"].rsplit("/", 1)[1] for r in read(self.work / "split" / "test.jsonl.gz")
+                if r["source"] == "attack-lab-test"}
+        self.assertEqual(test, {"t1", "t2"})
+
+    def test_a_run_the_test_sources_list_still_wins_over_test(self):
+        # The old direction is unchanged: a key of the shared run leaves test, not train.
+        rep, _, ids = self.split_with([self.request("attack-lab", "nikto", "a1", "other_attack", "dvwa", "/y?f=../../etc/shadow")])
+        self.assertEqual(rep["left_out_for_test"], {})
+        self.assertEqual(ids, {f"attack-lab/{self.RUN}/nikto/a1"})
+        self.assertEqual(rep["splits"]["test"]["sources"]["attack-lab-test"], {"other_attack": 2})
+
+
 class AttackLabSplit(AttackLabBase):
     """Issue #110: the per-(tool, class) cap and unflagged attack requests, on attack-lab records.
 

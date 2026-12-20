@@ -195,7 +195,13 @@ same `pip install` of the lock file), with `shrike_core` built there from
   - a record whose deduplication key occurs in train is dropped from
     validation, and one whose key occurs in train or validation is dropped
     from test; a key repeated across sources of one split is kept once,
-    and counted under `label_conflicts` when its labels differ.
+    and counted under `label_conflicts` when its labels differ;
+  - a lab run that only the training sources list (a later run) never
+    changes the test file: where its record's key would remove a test
+    record that the other training records leave in, the training record is
+    left out instead (`left_out_for_test`, per source and tool). Models
+    trained with and without the run are then compared on the same test set
+    (decision 0011);
   - an attack request in which the prefilter flags no field (`payload_fields`
     null, no windows: a crawl, a plain first request or a neutral probe
     inside a tool's window) is neither benign nor attack: it is left out of

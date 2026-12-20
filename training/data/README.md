@@ -158,6 +158,9 @@ manifest:
   from each other heavily (about a quarter of the selected lines of
   SecLists and PayloadsAllTheThings also occur in FuzzDB), and ghauri's
   templates resemble sqlmap's.
+  One exception, with the same result: a record of a lab run that no test
+  source lists is left out of training instead, so that a new run does not
+  change the test set.
 - Carry each record's source name and licence (spec 10.2, `ingest`), and
   write the `attribution` of every training source into the model card.
 - Fail `ingest` when a download's `sha256` does not match.

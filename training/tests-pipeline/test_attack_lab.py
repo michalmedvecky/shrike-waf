@@ -410,6 +410,8 @@ class DriverPlan(unittest.TestCase):
         for name in ("attack-lab-test", "attack-lab-benign-test"):
             self.assertEqual([r["run"] for r in m.source(name)["runs"]], ["20261211T115127Z"], name)
         self.assertIsNot(m.source("attack-lab-test")["runs"], m.source("attack-lab")["runs"])
+        for name in ("attack-lab", "attack-lab-benign"):
+            self.assertIn("20261218T073226Z", [r["run"] for r in m.source(name)["runs"]], name)
 
 
 if __name__ == "__main__":
