@@ -414,6 +414,11 @@ test set. A test checks that they share no name, path or file data with the
 code that makes the Nextcloud traffic. The held-out `hard-negatives-test` is not built yet
 (#118).
 
+**Known cost of `uploads`:** training holds no attack in a binary body, so
+these records lower detection there. Of the 12 such attacks in the test
+set, models blocked 55% without the family and 12 to 15% with it (mean of
+5 seeds, at their own thresholds; issue #217).
+
 ### Deduplication
 
 Two records are duplicates when their normalised fields are equal after
