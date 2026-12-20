@@ -841,6 +841,39 @@ def _weaknesses(rep):
     return out
 
 
+# What each evasion transform needs of the application to be an attack at all. No variant was run against a target.
+EVASION_WORKS_IF = {
+    "fullwidth": "the application folds fullwidth letters to ASCII (NFKC or a best-fit conversion)",
+    "overlong_utf8": "a decoder of the application accepts invalid UTF-8",
+    "html_entities": "the application decodes HTML entities before the value is used",
+    "sql_versioned_comments": "the database is MySQL or MariaDB",
+}
+
+
+def _without(e, transform):
+    """(requests, detection at block) of an evasion set without one transform; (0, None) when nothing is left."""
+    rest = [v for g, v in e["per_group"].items() if g != transform and v["samples"]]
+    n = sum(v["samples"] for v in rest)
+    return n, sum(v["samples"] * v["rate"] for v in rest) / n if n else None
+
+
+def _evasion_lines(e):
+    """Beside the evasion gate: the rate per transform and without fullwidth, and what the numbers do not say."""
+    if not e["requests"]:
+        return []
+    n, rate = _without(e, "fullwidth")
+    lines = ["### The evasion gate, per transform (issue #218)", "",
+             "**An evasion variant is not a verified working attack.** It is a recorded or listed payload after one "
+             "transform, and none was run against a target. A miss counts only for an application that undoes the "
+             "transform, and a hit can be on a variant that could not work. The gate reads the first row.", "",
+             "| Variants | Requests | At block | An attack only if |", "| --- | --- | --- | --- |",
+             f"| all (the gate) | {e['requests']:,} | {_fmt(e['detection_at_block'])} | |",
+             f"| all without `fullwidth` | {n:,} | {_fmt(rate)} | |"]
+    lines += [f"| `{g}` | {v['samples']:,} | {_fmt(v['rate'])} | {EVASION_WORKS_IF.get(g, 'not described')} |"
+              for g, v in sorted(e["per_group"].items())]
+    return lines + [""]
+
+
 def _cell(text):
     """Text for a Markdown table cell: no pipe, backtick or line break can break the table."""
     return text.replace("|", "\\|").replace("`", "'").replace("\n", " ").replace("\r", " ")
@@ -852,6 +885,7 @@ def markdown(r):
              "## Gates (spec 11.3)", "", "| Gate | Threshold | Measured | Result |", "| --- | --- | --- | --- |"]
     lines += [f"| {g['gate']} | {g['threshold']} | {g['measured']} | {g['result']} |" for g in r["gates"]]
     lines += ["", f"Gates passed: **{r['evaluation']['gates_passed']}**", ""]
+    lines += _evasion_lines(s["evasion"])
     ties = r.get("calibration_ties")
     if ties:
         lines += ["## Threshold margins (calibrate, issue #124)", "",

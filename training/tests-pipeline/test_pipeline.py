@@ -1305,6 +1305,27 @@ class LabelRules(unittest.TestCase):
             self.assertFalse(any("?" in p for p in row[3:]), row)
 
 
+class EvasionReport(unittest.TestCase):
+    """The evasion gate's value is never shown alone (issue #218)."""
+
+    def test_rates_per_transform_and_the_caveat_stand_beside_the_gate(self):
+        self.assertEqual(set(evaluate.EVASION_WORKS_IF), {t.name for t in transforms.EVASION})
+        e = {"requests": 400, "detection_at_block": 0.65, "per_group": {
+            "fullwidth": {"samples": 100, "rate": 0.0}, "html_entities": {"samples": 200, "rate": 1.0},
+            "overlong_utf8": {"samples": 100, "rate": 0.6}}}
+        self.assertEqual(evaluate._without(e, "fullwidth")[0], 300)
+        self.assertAlmostEqual(evaluate._without(e, "fullwidth")[1], 260 / 300)
+        text = "\n".join(evaluate._evasion_lines(e))
+        self.assertIn("not a verified working attack", text)
+        self.assertIn(f"| all (the gate) | 400 | {evaluate._fmt(0.65)} |", text)
+        self.assertIn(f"| all without `fullwidth` | 300 | {evaluate._fmt(260 / 300)} |", text)
+        self.assertIn(f"| `overlong_utf8` | 100 | {evaluate._fmt(0.6)} |", text)
+        self.assertEqual(evaluate._evasion_lines({"requests": 0, "per_group": {}}), [])
+        only = {"requests": 1, "detection_at_block": 0.0, "per_group": {"fullwidth": {"samples": 1, "rate": 0.0}}}
+        self.assertEqual(evaluate._without(only, "fullwidth"), (0, None))
+        self.assertTrue(evaluate._evasion_lines(only))
+
+
 class AttackField(AttackLabBase):
     """Issue #218: the field of a recorded attack request that holds the attack, found from the tool's start request."""
 

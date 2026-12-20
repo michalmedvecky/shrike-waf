@@ -303,7 +303,19 @@ same `pip install` of the lock file), with `shrike_core` built there from
     alone in the same location of a new request, at most 500 different
     values per tool and class (`augment.RECORDED_CAP`), drawn by hash. The
     test requests themselves do not change; the report says per tool how
-    many have a known field and why the others have none (`recorded_fields`);
+    many have a known field and why the others have none (`recorded_fields`).
+    **A variant is not a verified working attack:** none was run against a
+    target. `fullwidth` works only if the application folds it to ASCII
+    (NFKC or a best-fit conversion), `overlong_utf8` only if a decoder
+    accepts invalid UTF-8, `html_entities` only if the application decodes
+    entities before it uses the value, and `sql_versioned_comments` only on
+    MySQL or MariaDB (elsewhere the keyword becomes a comment). A miss is
+    real only for such an application, and a hit can be on a variant that
+    could not work. `evaluate` therefore prints the rate per transform, and
+    the rate without `fullwidth`, next to the gate value. The `xss` rate of
+    the subset is not to be quoted: many of its few values are markers.
+    The prefilter gate counts the same fields, and 99.5% of them are from
+    sqlmap, ghauri and commix, so a pass says little about other classes.
     They are chosen to share no structure with a training transform (no
     hexadecimal escape, no inline comment, no whitespace). Only test
     attacks are transformed with them; training data never is. The report
