@@ -1789,7 +1789,7 @@ class HardNegatives(Base):
         self.assertEqual(set(hardneg.RESERVED_TLDS), {"test", "invalid"})
 
     # The families written after the benign test set's false positives were read (issue #217).
-    GUIDED = ("uploads",)
+    GUIDED = ("uploads", "base64_tokens")
 
     def test_uploads_are_readable_files(self):
         # Issue #217: the family stands for real uploads, so the files have to be files, not a magic number and noise.
@@ -1829,6 +1829,25 @@ class HardNegatives(Base):
                     self.assertTrue(data.endswith(b"\xff\xd9"))
                 elif kind == "pdf":
                     self.assertTrue(data[int(data.split(b"startxref\n")[1].split(b"\n")[0]):].startswith(b"xref\n"))
+
+    def test_base64_tokens_are_random_base64_only(self):
+        # Issue #217: the family teaches opaque values with `/` and `+`, never a path or a URL.
+        import base64
+        import random
+
+        from shrike_training import hardneg
+
+        values = [hardneg.base64_token(random.Random(i)) for i in range(5000)]
+        self.assertEqual(len(set(values)), len(values))
+        for v in values:
+            self.assertGreaterEqual(len(base64.b64decode(v, validate=True)), 12)
+            self.assertRegex(v, r"[/+]")
+            self.assertNotIn("//", v)
+            self.assertNotIn("..", v)
+        self.assertGreater(sum("/" in v for v in values), 3000)
+        cookies = sum(any(k == "Cookie" and "/" in v for k, v in hardneg.base64_tokens(i)[2])
+                      for i in range(hardneg.COUNTS["base64_tokens"]))
+        self.assertGreater(cookies, 400)
 
     def test_guided_families_reach_train_and_validation_with_other_values(self):
         # Calibration takes the thresholds from benign validation, so it has to see these shapes too (issue #217).

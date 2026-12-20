@@ -79,6 +79,14 @@ templates and a seeded generator, never from captured traffic:
   (spec 3.2), so a multipart request adds its part and file names only.
   Some raw bodies carry `application/octet-stream` or no content type, as
   simple clients send them.
+- `base64_tokens` (generator version 7, issue #217): random standard
+  base64 with at least one `/` or `+`, of 12 to 96 random bytes, in
+  cookies, headers, query parameters, form fields and JSON fields. The
+  `tokens` family has such values too, but only a few with a `/` at a
+  given length, and a session cookie of that shape was 10% of the false
+  positives on the benign test set: `/` in the middle of random letters
+  looked like a path. A cookie carries the value as it is, quoted or
+  percent-encoded, as servers differ.
 
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
@@ -118,10 +126,10 @@ import zlib
 
 from . import binfiles, records
 
-GENERATOR_VERSION = 6
+GENERATOR_VERSION = 7
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
-          "uploads": 2000}
+          "uploads": 2000, "base64_tokens": 2000}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -674,8 +682,46 @@ def uploads(i):
     return method, path, headers, data, "complete"
 
 
+# --------------------------------------------------------------- base64_tokens
+
+TOKEN_COOKIES = ("session", "sid", "auth", "token", "remember", "ticket", "csrf", "device", "login", "app_session")
+TOKEN_FIELDS = ("token", "csrf_token", "signature", "nonce", "state", "digest", "key", "cursor", "hash", "ticket")
+TOKEN_HEADERS = ("X-CSRF-Token", "X-Signature", "X-Session-Token", "X-Device-Token", "X-Content-Digest")
+
+
+def base64_token(rng):
+    """Random standard base64 that holds a `/` or a `+`, with its padding."""
+    n = rng.choice((12, 15, 16, 18, 20, 24, 24, 30, 32, 32, 36, 40, 48, 64, 96))
+    while True:
+        value = _b64(rng, n)
+        if ("/" in value or "+" in value) and "//" not in value:  # `//` starts a host-relative URL
+            return value
+
+
+def base64_tokens(i):
+    rng = _rng("base64_tokens", i)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
+    place = rng.randrange(4)
+    if place <= 1 or rng.random() < 0.3:
+        cookies = []
+        for name in rng.sample(TOKEN_COOKIES, rng.choice((1, 1, 2, 3))):
+            v, style = base64_token(rng), rng.randrange(10)
+            cookies.append(f"{name}=" + (f'"{v}"' if style == 0 else urllib.parse.quote(v, safe="") if style <= 3 else v))
+        headers.append(("Cookie", "; ".join(cookies)))
+    if rng.random() < 0.3:
+        headers.append((rng.choice(TOKEN_HEADERS), base64_token(rng)))
+    path = rng.choice(("/", "/account", "/api/v1/session", "/dashboard", "/api/v1/messages", "/settings", "/orders"))
+    if place <= 1:
+        return "GET", path, headers, b"", "none"
+    values = [(name, base64_token(rng)) for name in rng.sample(TOKEN_FIELDS, rng.choice((1, 1, 2)))]
+    if rng.random() < 0.5:
+        values.append((rng.choice(("name", "title", "q")), rng.choice(NAME_WORDS)))
+    return _send(rng, path, values, headers)
+
+
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
-            "referers": referers, "uploads": uploads}
+            "referers": referers, "uploads": uploads,
+            "base64_tokens": base64_tokens}
 
 
 class HardNegatives:
