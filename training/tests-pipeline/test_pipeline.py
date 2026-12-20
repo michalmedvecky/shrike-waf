@@ -1714,6 +1714,51 @@ class HardNegatives(Base):
         self.assertTrue(found, "the Nextcloud persona sends tz names; this test should see them")
 
 
+class CmdiGate(unittest.TestCase):
+    """Decision 0017: the cmdi gate must pass on all cmdi requests and on those without commix."""
+
+    ALL, WITHOUT = "Detection, cmdi, all requests", "Detection, cmdi, without commix"
+
+    def gates(self, commix, other):
+        """(gate name -> gate, gaps) for (requests, blocked) of commix and of nuclei-tags, all cmdi."""
+        s, hit = evaluate.Set("attack-test"), []
+        for tool, (n, blocked) in (("commix", commix), ("nuclei-tags", other)):
+            for i in range(n):
+                s.add({}, "cmdi", "recorded", tool)
+                hit.append(i < blocked)
+        hit = evaluate.np.array(hit, dtype=bool)
+        attack = evaluate._detection(s, hit, hit) | {
+            "per_class_without_tools": evaluate._without_tools(s, hit), "fields": 0, "fields_cleared_by_prefilter": 0}
+        benign = {"false_positive_rate": 0.0, "false_positives_at_block": 0, "sources": ["x"]}
+        gates, gaps = evaluate._gates({"benign": benign, "attack": attack,
+                                       "evasion": {"requests": 0, "detection_at_block": None}}, 1000)
+        return {g["gate"]: g for g in gates}, gaps
+
+    def results(self, commix, other):
+        g, _gaps = self.gates(commix, other)
+        return g[self.ALL]["result"], g[self.WITHOUT]["result"]
+
+    def test_one_passes_and_the_other_fails(self):
+        # commix lifts cmdi to 85%; without it 70%.
+        self.assertEqual(self.results((1000, 1000), (1000, 700)), ("pass", "fail"))
+        # commix pulls cmdi down to 45%; without it 90%. The per-class gate fails too.
+        self.assertEqual(self.results((1000, 0), (1000, 900)), ("fail", "pass"))
+        g, _gaps = self.gates((1000, 0), (1000, 900))
+        self.assertEqual(g["Detection per class with 500 or more samples"]["result"], "fail")
+
+    def test_both_and_the_limit(self):
+        self.assertEqual(self.results((1000, 900), (1000, 800)), ("pass", "pass"))
+        self.assertEqual(self.results((1000, 700), (1000, 799)), ("fail", "fail"))
+
+    def test_each_value_needs_500_requests(self):
+        self.assertEqual(self.results((1000, 1000), (499, 499)), ("pass", "not measured"))
+        self.assertEqual(self.results((1000, 1000), (500, 500)), ("pass", "pass"))
+        self.assertEqual(self.results((100, 100), (399, 399)), ("not measured", "not measured"))
+        g, gaps = self.gates((1000, 1000), (499, 499))
+        self.assertIn("499 requests", g[self.WITHOUT]["measured"])
+        self.assertTrue(any(x.startswith(self.WITHOUT) for x in gaps), gaps)
+
+
 class Units(unittest.TestCase):
     def test_select_paths(self):
         files = ["a/Intruder/x.txt", "a/Intruder/FUZZDB_y.txt", "b/c/Intruders/z.txt", "a/README.md", "top.txt"]

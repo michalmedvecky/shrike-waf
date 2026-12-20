@@ -692,7 +692,7 @@ Measured on the test set of 10.4, through the real engine, at `medium` sensitivi
 | --- | --- |
 | False positive rate at the block threshold, benign test set | at most 0.02% of requests |
 | Detection rate at the block threshold, all attack classes together | at least 90% |
-| Detection rate per class with 500 or more test samples | at least 80% |
+| Detection rate per class with 500 or more test samples | at least 80%; for `cmdi` on all its requests and also without commix's (decision 0017) |
 | Detection rate on the evasion subset | at least 70% |
 | Attack fields cleared by the prefilter | at most 0.1% |
 | Regression against the previous released model, detection at equal false positive rate | at most 1 percentage point worse |
