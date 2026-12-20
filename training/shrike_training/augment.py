@@ -90,14 +90,20 @@ def variant_id(of, transform, kind):
 
 
 def payload_of(rec):
-    """The decoded payload of an attack value record or a variant (without a path prefix)."""
+    """The decoded payload of an attack value record, a placed request or a variant (without a path prefix)."""
     value = records.get_bytes(rec["fields"][rec["payload_fields"][0]], "decoded")
-    return value[rec.get("augment", {}).get("payload_offset", 0):]
+    return value[rec.get("augment", {}).get("payload_offset", rec.get("payload_offset", 0)):]
 
 
 def is_attack_value(rec):
     """An attack value record of extract (not a variant): its one field is the payload."""
     return rec["label"] != "benign" and rec.get("payload_fields") == [0] and "augment" not in rec
+
+
+def is_placed_request(rec):
+    """An attack request of extract whose payload field its source placed (adapters.PlacedPayloadList)."""
+    return (rec["label"] != "benign" and rec.get("payload_fields") is not None and rec["payload_fields"] != [0]
+            and "augment" not in rec)
 
 
 def attack_payloads(rec):
@@ -162,8 +168,9 @@ def _train_records(work, raw, rep, table, blocked_keys, blocked_payloads, train_
     seen = {rec["dedup_key"] for rec in records.read_jsonl_gz(path)}
     for rec in records.read_jsonl_gz(path):
         attack_value = is_attack_value(rec)
-        if attack_value and payload_hash(payload_of(rec)) in blocked_payloads:
-            # The same payload is a validation or test attack elsewhere.
+        if (attack_value or is_placed_request(rec)) and payload_hash(payload_of(rec)) in blocked_payloads:
+            # The same payload is a validation or test attack elsewhere (for a placed request: issue #139,
+            # the dedup check against the test split).
             rep["dropped_originals_payload_overlap"] += 1
             continue
         rec["fields"], rec["windows"] = table.fields(windows.fields_of_record(rec))
@@ -337,7 +344,7 @@ def check_files(manifest, work, line):
             errors.extend(_provenance(rec, train_originals, training, "training", where))
         elif rec["dedup_key"] not in split_train:
             errors.append(f"{where}: neither a split train record nor a variant")
-        if "augment" in rec or is_attack_value(rec):
+        if "augment" in rec or is_attack_value(rec) or is_placed_request(rec):
             h = payload_hash(payload_of(rec))
             if h in eval_payloads:
                 errors.append(f"{where}: its payload occurs in a validation or test attack")

@@ -70,6 +70,46 @@ sources:
     live_traffic: false
     public_model: true
 
+  - name: payloadsallthethings-redirect-ssrf
+    description: >-
+      The Open Redirect and SSRF payloads of PayloadsAllTheThings, placed
+      where the collection documents they travel (issue #139): open
+      redirect payloads in the redirect parameters and paths of its "Common
+      Query Parameters", SSRF payloads in `url`. Each becomes an attack
+      request whose payload field is known. Open Redirect payloads come
+      from its Intruder lists; SSRF has no list, so its payloads are the
+      whole-URL lines of the code blocks of its three pages, never prose,
+      commands or code (adapters.PlacedPayloadList). Nothing is written by
+      hand.
+    kind: attack
+    origin: https://github.com/swisskyrepo/PayloadsAllTheThings
+    pin: 08ea40e77db3f42ef8f20c65196f3936a19b6c86
+    paths:
+      - "Open Redirect/Intruder/*"
+      - "Server Side Request Forgery/README.md"
+      - "Server Side Request Forgery/SSRF-Advanced-Exploitation.md"
+      - "Server Side Request Forgery/SSRF-Cloud-Instances.md"
+    licence: MIT
+    licence_url: https://github.com/swisskyrepo/PayloadsAllTheThings/blob/08ea40e77db3f42ef8f20c65196f3936a19b6c86/LICENSE
+    attribution: PayloadsAllTheThings, Copyright (c) 2019 Swissky, MIT License
+    licence_review:
+      outcome: cleared
+      notes: >-
+        MIT, the same repository and pin as payloadsallthethings (decision
+        0006, rule 3). The three Open Redirect Intruder lists are already
+        read by that source as plain values; here they are placed in
+        requests. The SSRF pages are the collection's own text under its
+        licence; only whole-URL lines of their code blocks are read (about
+        100 values: localhost and metadata addresses, scheme examples).
+        No file is a copy of a program's data file (rule 4). The adapter
+        pins each selected file by its sha256 at the pin, so a changed
+        selection fails ingest. The selection was checked against the tree
+        at the pin (6 files).
+      reviewed_at: "2026-12-17"
+    split: auto
+    live_traffic: false
+    public_model: true
+
   - name: seclists
     description: >-
       Injection payload lists from SecLists, as an explicit include list.
@@ -952,7 +992,7 @@ sources:
     description: >-
       Generated locally by the W10 generator (training/shrike_training/
       hardneg.py): ordinary requests that look dangerous to a naive model,
-      spec 10.3. Generator version 5 builds WebDAV, CalDAV and CardDAV
+      spec 10.3. Generator version 6 builds WebDAV, CalDAV and CardDAV
       requests with their XML bodies, other XML API bodies (SOAP, XML-RPC,
       Atom, data documents), opaque tokens (base64, JWT, hex, UUID) in
       cookies, headers, query and form fields, slash-separated
@@ -961,7 +1001,10 @@ sources:
       names as values (capitalised segments only from version 5, issue
       #142), and Referer and Origin headers ending in script
       pages on invented hosts (no URL in a parameter, form or JSON value
-      from version 4, issue #139): 8,000 requests, from templates only. Still to
+      from version 4, issue #139), and from version 6 (issue #164) the
+      same page URLs in ordinary page and link fields (`page_url`,
+      `website`, never a documented redirect or fetch parameter): 9,000
+      requests, from templates only. Still to
       build: names with apostrophes, prose about SQL or shell, code in
       forum posts, Markdown, maths, long URLs, and text from the inputs.
     kind: benign

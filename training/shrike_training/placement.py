@@ -75,23 +75,27 @@ def _header_value(payload):
     return _pct(lead, frozenset()) + core + _pct(trail, frozenset())
 
 
-def place(kind, payload, rng):
+def place(kind, payload, rng, name=None, prefix=None):
     """(method, target, headers, body, body_state, (field kind, field name, offset)) of payload at kind.
+
+    name (query, form, json) and prefix (path) replace the drawn parameter name and path prefix: a source
+    that documents where its payloads travel places them there (adapters.PlacedPayloadList). Without them
+    the draws, and so every variant augment makes, are unchanged.
 
     The last item says which field of the normalised request holds the
     payload, which augment finds by kind and name, and where in its decoded
     value the payload starts (after the path prefix for `path`, else 0).
     """
     if kind == "query":
-        name = rng.choice(PARAM_NAMES)
+        name = rng.choice(PARAM_NAMES) if name is None else name
         target = rng.choice(PATHS) + b"?" + name + b"=" + _pct(payload, _QUERY)
         return b"GET", target, [HOST], b"", "none", ("query", name, 0)
     if kind == "form":
-        name = rng.choice(PARAM_NAMES)
+        name = rng.choice(PARAM_NAMES) if name is None else name
         headers = [HOST, (b"Content-Type", b"application/x-www-form-urlencoded")]
         return b"POST", rng.choice(PATHS), headers, name + b"=" + _pct(payload, _QUERY), "complete", ("form", name, 0)
     if kind == "json":
-        name = rng.choice(PARAM_NAMES)
+        name = rng.choice(PARAM_NAMES) if name is None else name
         body = b'{"' + name + b'":"' + _json_string(payload) + b'"}'
         return b"POST", rng.choice(PATHS), [HOST, (b"Content-Type", b"application/json")], body, "complete", ("json", name, 0)
     if kind == "header":
@@ -101,6 +105,6 @@ def place(kind, payload, rng):
         name = rng.choice(COOKIE_NAMES)
         return b"GET", rng.choice(PATHS), [HOST, (b"Cookie", name + b"=" + _pct(payload, _COOKIE))], b"", "none", ("cookie", name, 0)
     if kind == "path":
-        prefix = rng.choice(PATH_PREFIXES)
+        prefix = rng.choice(PATH_PREFIXES) if prefix is None else prefix
         return b"GET", prefix + _pct(payload, _PATH), [HOST], b"", "none", ("path", b"", len(prefix))
     raise ValueError(f"no placement for kind {kind!r}; placements are {', '.join(PLACEMENTS)}")
