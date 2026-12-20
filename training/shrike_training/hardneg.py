@@ -69,14 +69,24 @@ templates and a seeded generator, never from captured traffic:
   address, `localhost`, port, userinfo, `//` host-relative form,
   backslash, `%`, `@`, `file:` or `data:`, and a query of one
   `word=alnum` pair at most.
+- `uploads` (generator version 6, issue #217): files of common binary
+  formats (`binfiles.py`: PNG, JPEG, GIF, PDF, ZIP, DOCX, XLSX, gzip, MP3,
+  MP4, SQLite, unformatted bytes), three in four as a raw PUT or POST body
+  and the rest as a multipart file part. No benign training or validation
+  request had a binary body, and 80% of the false positives on the benign
+  test set were such uploads: the only bodies like them in training were
+  attacks. The normaliser does not pass the content of a file part on
+  (spec 3.2), so a multipart request adds its part and file names only.
+  Some raw bodies carry `application/octet-stream` or no content type, as
+  simple clients send them.
 
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
 occur anywhere in a request of any family (target, body, header names and
 values), nor any stem or singular of them (`HELD_OUT_STEMS`: `upload`,
 `photo`, ...), so that set still measures folder names the model has not
-seen. Every family draws its words from `NAME_WORDS`, and random base64 is
-drawn again when it spells a stem. A test checks the lists against the
+seen. Every family draws its words from `NAME_WORDS`, and random base64 and
+files are drawn again when they spell a stem. A test checks the lists against the
 persona and the seed, and every whole request for the stems as substrings
 in any case, raw and percent-decoded.
 
@@ -94,7 +104,8 @@ that, but that does not make the Nextcloud test set independent. Held-out
 families for `hard-negatives-test` are #118.
 
 Deterministic: one seed (SEED), a generator per family and request, so the
-same code gives byte-identical records. The generator's version is in the
+same code and zlib library give byte-identical records (`binfiles.py`). The
+library's version and the generator's version are in the
 ingest report; raise GENERATOR_VERSION on any change to the output.
 """
 
@@ -103,12 +114,14 @@ import hashlib
 import json
 import random
 import urllib.parse
+import zlib
 
-from . import records
+from . import binfiles, records
 
-GENERATOR_VERSION = 5
+GENERATOR_VERSION = 6
 SEED = 20261211
-COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000}
+COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
+          "uploads": 2000}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -605,8 +618,64 @@ def referers(i):
     return _send(rng, path, [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS))], headers)
 
 
+# --------------------------------------------------------------------- uploads
+
+UPLOAD_PART_NAMES = ("file", "files[]", "attachment", "document", "image", "media", "data", "avatar", "content")
+# Never in a generated file, though chance could spell them: a held-out stem, and what an attack on files carries.
+FILE_MARKERS = (b"../", b"file:", b"<!doctype", b"<!entity")
+
+
+def binary_file(rng):
+    """(format, bytes) of one generated file."""
+    kind = rng.choice(("png", "png", "jpeg", "jpeg", "pdf", "pdf", "blob") + binfiles.FORMATS)
+    while True:
+        data = binfiles.MAKE[kind](rng, NAME_WORDS)
+        low = data.lower()
+        if not held_out(data.decode("utf-8", "replace")) and not any(m in low for m in FILE_MARKERS):
+            return kind, data
+
+
+def uploads(i):
+    rng = _rng("uploads", i)
+    kind, data = binary_file(rng)
+    name = f"{rng.choice(NAME_WORDS)}{rng.choice(('', '-', '_', ' '))}{rng.randrange(1, 10 ** rng.randrange(1, 7))}" \
+           f".{binfiles.EXTENSIONS.get(kind, kind)}"
+    headers = [("Host", "storage.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
+    # Hexadecimal and JWT only: base64 tokens are a family of their own, so its effect can be measured apart.
+    auth = rng.randrange(4)
+    if auth == 0:
+        headers.append(("Authorization", f"Bearer {_jwt(rng)}"))
+    elif auth == 1:
+        headers.append(("Cookie", f"session={_hex(rng, 32)}"))
+    if i % 4 == 3:
+        boundary = rng.choice(("----WebKitFormBoundary" + _hex(rng, 16), _hex(rng, 32), "-" * 26 + _hex(rng, 24)))
+        head = f'--{boundary}\r\nContent-Disposition: form-data; name="'
+        text = "".join(f'{head}{k}"\r\n\r\n{v}\r\n' for k, v in rng.sample(
+            (("title", rng.choice(NAME_WORDS)), ("csrf_token", _hex(rng, 32)), ("album", str(rng.randrange(1, 999))),
+             ("description", " ".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(2, 12))))),
+            rng.randrange(0, 4)))
+        body = (f'{text}{head}{rng.choice(UPLOAD_PART_NAMES)}"; filename="{name}"\r\n'
+                f"Content-Type: {binfiles.MEDIA_TYPES[kind]}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        path = rng.choice(("/files", "/api/v1/attachments", "/media", "/profile/avatar", "/import"))
+        headers += [("Content-Type", f"multipart/form-data; boundary={boundary}"), ("Content-Length", str(len(body)))]
+        return "POST", path, headers, body, "complete"
+    quoted = urllib.parse.quote(name)
+    method, path = rng.choice((
+        ("PUT", f"/bucket/{rng.choice(NAME_WORDS)}/{quoted}"), ("PUT", f"/objects/{_uuid(rng)}"),
+        ("PUT", f"/storage/{rng.choice(NAME_WORDS)}/{rng.choice(NAME_WORDS)}/{quoted}"),
+        ("PUT", f"/api/v1/blobs/{_hex(rng, 40)}"), ("POST", f"/api/v1/media?name={quoted}"),
+        ("POST", f"/attachments/{rng.randrange(1, 10 ** 5)}/content"), ("PATCH", f"/transfers/{_uuid(rng)}")))
+    label = rng.random()
+    if label < 0.75:
+        headers.append(("Content-Type", binfiles.MEDIA_TYPES[kind]))
+    elif label < 0.95:
+        headers.append(("Content-Type", "application/octet-stream"))
+    headers.append(("Content-Length", str(len(data))))
+    return method, path, headers, data, "complete"
+
+
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
-            "referers": referers}
+            "referers": referers, "uploads": uploads}
 
 
 class HardNegatives:
@@ -615,7 +684,8 @@ class HardNegatives:
     def read(self, source, raw, manifest, report):
         if source["kind"] != "benign":
             raise ValueError(f"{source['name']}: hard negatives are benign, not {source['kind']}")
-        report["generator"] = {"version": GENERATOR_VERSION, "seed": SEED, "families": dict(COUNTS)}
+        report["generator"] = {"version": GENERATOR_VERSION, "seed": SEED, "families": dict(COUNTS),
+                               "zlib": zlib.ZLIB_RUNTIME_VERSION}
         for family, n in COUNTS.items():
             make = FAMILIES[family]
             for i in range(n):

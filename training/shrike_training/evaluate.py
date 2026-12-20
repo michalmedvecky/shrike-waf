@@ -859,7 +859,7 @@ def _weaknesses(rep):
         if v["rate"] is not None and v["rate"] < 0.8:
             out.append(f"Placement `{g}`: {_fmt(v['rate'])} detection on {v['samples']} validation proxy requests.")
     out.append("Hard negatives cover only WebDAV and other XML bodies, opaque tokens, slash-separated identifiers "
-               "and folder names as values, and referers to script pages "
+               "and folder names as values, referers to script pages, and generated binary uploads "
                f"({sum(hardneg.COUNTS.values()):,} generated requests "
                "of the 500,000 the manifest expects; no prose about SQL or shell, no code in forum posts), and the "
                "benign traffic comes from a few lab applications: false positives on other sites are likely higher "

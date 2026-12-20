@@ -1788,6 +1788,110 @@ class HardNegatives(Base):
         self.assertGreater(len(seen), 20)
         self.assertEqual(set(hardneg.RESERVED_TLDS), {"test", "invalid"})
 
+    # The families written after the benign test set's false positives were read (issue #217).
+    GUIDED = ("uploads",)
+
+    def test_uploads_are_readable_files(self):
+        # Issue #217: the family stands for real uploads, so the files have to be files, not a magic number and noise.
+        import gzip
+        import io
+        import random
+        import zipfile
+        import zlib
+
+        from shrike_training import binfiles, hardneg
+
+        magic = {"png": b"\x89PNG\r\n\x1a\n", "jpeg": b"\xff\xd8\xff", "gif": b"GIF89a", "pdf": b"%PDF-1.", "zip": b"PK\3\4",
+                 "docx": b"PK\3\4", "xlsx": b"PK\3\4", "gzip": b"\x1f\x8b\x08", "mp3": b"ID3\3", "sqlite": b"SQLite format 3\0"}
+        for table in (binfiles.MAKE, binfiles.MEDIA_TYPES):
+            self.assertEqual(set(table), set(binfiles.FORMATS))
+        for kind in binfiles.FORMATS:
+            for i in range(20):
+                data = binfiles.MAKE[kind](random.Random(i), hardneg.NAME_WORDS)
+                self.assertEqual(data, binfiles.MAKE[kind](random.Random(i), hardneg.NAME_WORDS), kind)
+                self.assertTrue(data.startswith(magic.get(kind, b"")), kind)
+                if kind in ("zip", "docx", "xlsx"):
+                    self.assertIsNone(zipfile.ZipFile(io.BytesIO(data)).testzip())
+                elif kind == "gzip":
+                    self.assertTrue(gzip.decompress(data))
+                elif kind == "png":
+                    pos, idat = 8, b""
+                    while pos < len(data):
+                        n = int.from_bytes(data[pos:pos + 4], "big")
+                        body = data[pos + 4:pos + 8 + n]
+                        self.assertEqual(int.from_bytes(data[pos + 8 + n:pos + 12 + n], "big"), zlib.crc32(body))
+                        idat += body[4:] if body[:4] == b"IDAT" else b""
+                        pos += 12 + n
+                    w, h, _depth, colour = data[16:20], data[20:24], data[24], data[25]
+                    w, h, ch = int.from_bytes(w, "big"), int.from_bytes(h, "big"), {0: 1, 2: 3, 3: 1, 6: 4}[colour]
+                    self.assertEqual(len(zlib.decompress(idat)), h * (1 + w * ch))
+                elif kind == "jpeg":
+                    self.assertTrue(data.endswith(b"\xff\xd9"))
+                elif kind == "pdf":
+                    self.assertTrue(data[int(data.split(b"startxref\n")[1].split(b"\n")[0]):].startswith(b"xref\n"))
+
+    def test_guided_families_reach_train_and_validation_with_other_values(self):
+        # Calibration takes the thresholds from benign validation, so it has to see these shapes too (issue #217).
+        from shrike_training import hardneg, split
+
+        for family in self.GUIDED:
+            sides = {"train": [], "validation": []}
+            for i in range(hardneg.COUNTS[family]):
+                _m, target, headers, body, _s = hardneg.FAMILIES[family](i)
+                values = [body] + [v for k, v in headers if k == "Cookie"]
+                sides[split.side(f"{family}/{i // hardneg.GROUP_SIZE}")].append((target, *values))
+            self.assertGreater(len(sides["validation"]), hardneg.COUNTS[family] // 25, family)
+            self.assertGreater(len(sides["train"]), hardneg.COUNTS[family] // 2, family)
+            self.assertFalse(set(sides["train"]) & set(sides["validation"]), family)
+            if family == "uploads":
+                self.assertFalse({v[1] for v in sides["train"]} & {v[1] for v in sides["validation"]})
+
+    def test_guided_families_copy_nothing_from_the_benign_test_set(self):
+        # These families were written because of the false positives on Nextcloud (issue #217). They may share its
+        # shapes, never its names, paths, headers or files. The strings come from the code that makes that traffic.
+        import ast
+        import random
+        import sys
+
+        from shrike_training import hardneg
+
+        personas = fixtures.TRAINING.parent / "labs" / "benign" / "personas"
+        sent = set()
+        for name, functions in (("lab_traffic.py", {"cloud_web", "cloud_dav"}), ("seed.py", {"seed_nextcloud"})):
+            for node in ast.walk(ast.parse((personas / name).read_text(encoding="utf-8"))):
+                if isinstance(node, ast.FunctionDef) and node.name in functions:
+                    functions.discard(node.name)
+                    sent |= {c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+            self.assertFalse(functions, name)
+        # Path segments and names that belong to Nextcloud or to the lab; ordinary HTTP words are not evidence.
+        words = {w for s in sent for w in re.findall(r"[A-Za-z_][A-Za-z0-9_.-]{3,}", s)}
+        ours = {w for w in words if re.search(r"(?i)nextcloud|owncloud|remote|ocs|nc_|oc-|lab|requesttoken|files_sharing|"
+                                              r"fileid|shareType|propfind", w)}
+        self.assertTrue({"remote.php", "cloud.lab.test", "X-OC-Mtime", "files_sharing"} <= ours, ours)
+        names = {n.lower() for n in ours} | {"nc_token", "nc_session_id", "nc_username", "oc_sessionpassphrase",
+                                             "requesttoken", "nextcloud", "/ocs/", "/apps/files", "/dav/"}
+        sys.path.insert(0, str(personas))
+        try:
+            import labdata
+        finally:
+            sys.path.remove(str(personas))
+        # The lab's own file maker: no 32-byte piece of its files. What the format itself fixes is taken out first:
+        # runs of one byte, and PDF's lines between objects and its cross-reference table.
+        fixed = re.compile(rb"^[0-9 nf\n]+$|(.)\1{15}|0 65535 f|0 obj\n|endobj\n|startxref\n|\nendstream", re.S)
+        lab = [labdata.a_file(random.Random(i))[1] for i in range(400)]
+        pieces = {d[p:p + 32] for d in lab for p in range(0, min(len(d), 4000) - 31)}
+        pieces = {p for p in pieces if not fixed.search(p)}
+        self.assertGreater(len(pieces), 1000)
+        for family in self.GUIDED:
+            for i in range(hardneg.COUNTS[family]):
+                method, target, headers, body, _s = hardneg.FAMILIES[family](i)
+                head = "\n".join([method, target] + [f"{k}: {v}" for k, v in headers]).lower()
+                text = head + "\n" + body.decode("latin1").lower()
+                for n in names:
+                    self.assertNotIn(n, head if len(n) < 5 else text, (family, i))
+                windows = {body[p:p + 32] for p in range(min(len(body), 4000) - 31)}
+                self.assertFalse(windows & pieces, (family, i))
+
     def test_no_family_puts_a_url_in_a_value(self):
         # Issue #139: parameter names are not model input, so a benign absolute URL in a query, form or JSON
         # value teaches every URL there as benign, open-redirect and SSRF targets included (0.5.0 lost 111
