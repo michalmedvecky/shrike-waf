@@ -105,6 +105,33 @@ def _brief(v):
     return f"normaliser {v['normaliser_version']} prefilter {v['prefilter_version']}"
 
 
+def starts(length):
+    """Where the windows the engine scores begin in a decoded value of this length, in the order of its rows (C6)."""
+    s = shrike_core
+    if length <= s.WINDOW_BYTES:
+        return [0] if length else []
+    total = 1 - (s.WINDOW_BYTES - length) // s.WINDOW_STRIDE  # 1 + ceil((length - window) / stride)
+    used = range(total) if total <= s.MAX_WINDOWS_PER_FIELD else [*range(s.WINDOW_HEAD), *range(total - s.WINDOW_TAIL, total)]
+    return [i * s.WINDOW_STRIDE for i in used]
+
+
+# A window holds a long payload when it has at least this much of it.
+PAYLOAD_PART = 128
+
+
+def payload_windows(length, offset, size):
+    """(holding, touching): positions of the scored windows that hold the payload at offset, and that hold only a
+    smaller part of it. A window holds it with all its bytes, or with PAYLOAD_PART of them."""
+    holding, touching = [], []
+    for i, start in enumerate(starts(length)):
+        part = min(start + shrike_core.WINDOW_BYTES, offset + size) - max(start, offset)
+        if part >= min(size, PAYLOAD_PART):
+            holding.append(i)
+        elif part > 0:
+            touching.append(i)
+    return holding, touching
+
+
 def table_path(records_path):
     name = records_path.name
     if not name.endswith(".jsonl.gz"):

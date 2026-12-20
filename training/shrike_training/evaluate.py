@@ -128,7 +128,7 @@ import re
 
 import numpy as np
 
-from . import attackfield, canaries, data, hardneg, labels, probes, records, replay, split
+from . import attackfield, bodies, canaries, data, hardneg, labels, probes, records, replay, split
 # The rules of issues #153 (xss) and #157 (every class, per template, recon) live in labels.py; the xss names stay
 # importable from here.
 from .labels import XSS_SET_ASIDE, xss_payload, xss_set_aside  # noqa: F401
@@ -594,6 +594,7 @@ def run(manifest, work, workers=None, log=print):
     # Score-only probes (probes.py): reports, never gates.
     rep["referer_probes"] = _referer_probes(cand, workers, log, t)
     rep["traversal_probes"] = _traversal_probes(cand, workers, log, t)
+    rep["body_probes"] = _body_probes(cand, work, workers, log, t)
     # Benign mass near a threshold, and common Accept values (issue #140): reports, never gates.
     margin = cal["report"].get("tie_margin", 0.02)
     cal_scores = np.array([json.loads(line)["score"] for line in
@@ -695,6 +696,19 @@ def _traversal_probes(cand, workers, log, t):
     """Absolute-path traversal targets (probes.py): attacks, so the values not blocked are listed."""
     return _probe_set(cand, workers, log, t, "traversal-probes", probes.traversal_probes(), probes.TRAVERSAL_PLACES,
                       len(probes.TRAVERSAL_TARGETS), probes.TRAVERSAL_BASELINE, missed=True)
+
+
+def _body_probes(cand, work, workers, log, t):
+    """Payloads inside generated binary files, with clean twins (bodies.py, issue #217): a report, never a gate."""
+    path = work / "augment" / bodies.PROBE_FILE
+    if not path.is_file():
+        return None
+    s, probes_ = Set("body-probes"), []
+    for rec in records.read_jsonl_gz(path):
+        s.add(rec["request"], rec["label"])
+        probes_.append(rec["probe"])
+    block, _detect = _score(cand, s, workers, log, t) if s.requests else ([], [])
+    return bodies.summary(probes_, block)
 
 
 def _ties(cal):
@@ -1050,6 +1064,17 @@ def markdown(r):
             lines.append(f"| {p} | {v['requests']} | {base} | {got} |")
         if c["blocked_values"]:
             lines += ["", "Blocked: " + ", ".join(f"`{v}`" for v in c["blocked_values"]) + "."]
+    for name, tables in (s.get("body_probes") or {}).items():
+        lines += ["", f"## Attacks in binary bodies, {name} payloads (issue #217, not a gate)", "",
+                  "Payloads training does not hold, inside generated files, and clean files with harmless text in the "
+                  "same places. Blocks of clean files are false positives. The engine scores a body of up to 1,600 "
+                  "bytes whole and only about 1.5 KB at the two ends of a longer one, and never the content of a "
+                  "file part: the `middle` and `file part` rows are missed whatever the model does.", "",
+                  "| | Attacks | Blocked | Clean files | Blocked |", "| --- | --- | --- | --- | --- |"]
+        for table in ("all", "class", "size and place", "payload offset", "how"):
+            for k, v in sorted(tables.get(table, {}).items()):
+                lines.append(f"| {k} | {v['attacks']} | {_fmt(_rate(v['blocked'], v['attacks']))} | {v['clean']} | "
+                             f"{_fmt(_rate(v['clean_blocked'], v['clean']))} |")
     for key, title, note in (
             ("referer_probes", "Referer probes (not a gate)",
              "ordinary referers to script and index pages on invented .com, .org and .net hosts, in a `Referer` "

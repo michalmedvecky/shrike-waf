@@ -379,8 +379,8 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
 ### The hard negatives
 
 `hard-negatives` (split `auto`) is generated, not read from RAW
-(`shrike_training/hardneg.py`, generator version 7, one fixed seed): 12,000
-benign requests in eight families, `webdav` (WebDAV, CalDAV and CardDAV
+(`shrike_training/hardneg.py`, generator version 8, one fixed seed): 14,500
+benign requests in nine families, `webdav` (WebDAV, CalDAV and CardDAV
 methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
 documents), `tokens` (opaque values in cookies, bearer and CSRF
 headers, query and form fields; `text/plain` and octet-stream bodies) and
@@ -395,9 +395,12 @@ pages, `…/index.php`, on invented hosts under `.test` and `.invalid`,
 version 3),
 `uploads` (files of common binary formats, built by
 `shrike_training/binfiles.py`, as raw PUT and POST bodies and as multipart
-parts, version 6; issue #217) and
+parts, version 6; issue #217),
 `base64_tokens` (random base64 with `/` or `+` in cookies, headers and
-fields, version 7; issue #217). No family puts a URL in a parameter, form or JSON value
+fields, version 7; issue #217) and
+`upload_text` (the same files with harmless text in their comments, tags
+and stored members or between two bytes, version 8; the benign side of
+"Attacks in binary bodies"). No family puts a URL in a parameter, form or JSON value
 (from version 4, issue #139): parameter names are not model input, so a
 benign URL there teaches every URL there, open-redirect and SSRF
 targets included; a test checks it. The header values keep a shape a
@@ -409,15 +412,42 @@ whole request.
 Groups are 25 consecutive requests of one family. No document has a
 DOCTYPE, an entity or an external reference. The families came from the
 false positives of model 0.1.0 on Nextcloud, so Nextcloud is a development
-set from then on; `uploads` and `base64_tokens` came from a second look at the same
+set from then on; `uploads`, `base64_tokens` and `upload_text` came from a second look at the same
 test set. A test checks that they share no name, path or file data with the
 code that makes the Nextcloud traffic. The held-out `hard-negatives-test` is not built yet
 (#118).
 
-**Known cost of `uploads`:** training holds no attack in a binary body, so
-these records lower detection there. Of the 12 such attacks in the test
-set, models blocked 55% without the family and 12 to 15% with it (mean of
-5 seeds, at their own thresholds; issue #217).
+**Known cost of `uploads`:** with benign files alone in binary bodies, the
+model learns to clear such bodies. Of the 12 test attacks in one, models
+blocked 55% without the family and 12 to 15% with it (mean of 5 seeds, at
+their own thresholds; issue #217). The next section is the answer to that.
+
+### Attacks in binary bodies
+
+`augment` also places training payloads inside generated files
+(`shrike_training/bodies.py`, issue #217): up to 400 records per class, a
+payload at most four times, byte for byte as its list has it, in a raw body
+or in a text part beside a file part. The benign family `upload_text` puts
+harmless text of similar length into the same kinds of files through the
+same function, so neither the file nor the place tells an attack. Payloads
+that are ordinary in a file are left out: under 8 bytes, plain web addresses
+and file names, and a word with one quote. Only the windows that hold the payload get its class; the rest of the
+body is benign.
+
+**What the engine reads of a body.** Up to 1,600 bytes, all of it. Of a
+longer body, the first 832 bytes and the last 577 to 832: about 9% of
+16 KB, 2.5% of 64 KB. A body is cut at 131,072 bytes before that. The
+content of a file part is never scored (spec 3.2). An attack elsewhere is
+missed whatever the model does, so none is trained there.
+
+**The probe set** (`augment/body-probes.jsonl.gz`) is reported by
+`evaluate` and read by no gate. Its payloads are not in training: from the
+recorded test attacks (per-template basis, without commix, one per
+payload), for `xxe` half of the validation list, and, as a set of its own,
+the rest of the validation lists (no `cmdi` and no `ssti`: validation has
+none). Each attack has a clean file beside it, built the same way. The
+report gives both per class, size, place and payload offset, the places the
+engine does not read included.
 
 ### Deduplication
 

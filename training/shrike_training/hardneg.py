@@ -124,12 +124,15 @@ import random
 import urllib.parse
 import zlib
 
-from . import binfiles, records
+import shrike_core
 
-GENERATOR_VERSION = 7
+from . import binfiles, records, windows
+
+GENERATOR_VERSION = 8
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
-          "uploads": 2000, "base64_tokens": 2000}
+          "uploads": 2000, "base64_tokens": 2000,
+          "upload_text": 2500}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -646,6 +649,11 @@ def binary_file(rng):
 def uploads(i):
     rng = _rng("uploads", i)
     kind, data = binary_file(rng)
+    return send_file(rng, kind, data, i % 4 == 3)
+
+
+def send_file(rng, kind, data, part, extra=None):
+    """The request that sends a file: raw body, or a file part, with the bytes of extra in a text part beside it."""
     name = f"{rng.choice(NAME_WORDS)}{rng.choice(('', '-', '_', ' '))}{rng.randrange(1, 10 ** rng.randrange(1, 7))}" \
            f".{binfiles.EXTENSIONS.get(kind, kind)}"
     headers = [("Host", "storage.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
@@ -655,14 +663,16 @@ def uploads(i):
         headers.append(("Authorization", f"Bearer {_jwt(rng)}"))
     elif auth == 1:
         headers.append(("Cookie", f"session={_hex(rng, 32)}"))
-    if i % 4 == 3:
+    if part:
         boundary = rng.choice(("----WebKitFormBoundary" + _hex(rng, 16), _hex(rng, 32), "-" * 26 + _hex(rng, 24)))
         head = f'--{boundary}\r\nContent-Disposition: form-data; name="'
         text = "".join(f'{head}{k}"\r\n\r\n{v}\r\n' for k, v in rng.sample(
             (("title", rng.choice(NAME_WORDS)), ("csrf_token", _hex(rng, 32)), ("album", str(rng.randrange(1, 999))),
              ("description", " ".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(2, 12))))),
-            rng.randrange(0, 4)))
-        body = (f'{text}{head}{rng.choice(UPLOAD_PART_NAMES)}"; filename="{name}"\r\n'
+            rng.randrange(0, 4))).encode()
+        if extra is not None:
+            text += f'{head}{rng.choice(TEXT_PART_NAMES)}"\r\n\r\n'.encode() + extra + b"\r\n"
+        body = text + (f'{head}{rng.choice(UPLOAD_PART_NAMES)}"; filename="{name}"\r\n'
                 f"Content-Type: {binfiles.MEDIA_TYPES[kind]}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
         path = rng.choice(("/files", "/api/v1/attachments", "/media", "/profile/avatar", "/import"))
         headers += [("Content-Type", f"multipart/form-data; boundary={boundary}"), ("Content-Length", str(len(body)))]
@@ -680,6 +690,112 @@ def uploads(i):
         headers.append(("Content-Type", "application/octet-stream"))
     headers.append(("Content-Length", str(len(data))))
     return method, path, headers, data, "complete"
+
+
+# ----------------------------------------------------------------- upload_text
+
+TEXT_PART_NAMES = ("caption", "comment", "summary", "keywords")
+INSPECTED = 1600  # a decoded body up to this size is scored whole; of a longer one only its two ends (C6)
+MAX_BODY = 131_072  # the default largest body prefix the pipeline inspects
+
+
+def harmless_text(rng, size, markup=True):
+    """Exactly size bytes of what programs and people write into a file's text areas. No URL without markup."""
+    w = lambda: rng.choice(NAME_WORDS)  # noqa: E731
+    makers = [
+        lambda: f"{w().capitalize()} {w()} of the {w()}, {w()} and {w()}. ",
+        lambda: f"{rng.choice(USERS).capitalize()}'s {w()} - \"{w()} {w()}\" (v{rng.randrange(1, 9)}); ",
+        lambda: f"Please select the {w()} from the list, update the {w()} or drop it where {w()} = {rng.randrange(99)}. ",
+        lambda: f"Exposure 1/{rng.choice((60, 125, 250))} sec; f/{rng.randrange(2, 16)}.{rng.randrange(10)}; "
+                f"ISO {rng.choice((100, 200, 400, 800))}; {rng.randrange(18, 200)} mm\n",
+        lambda: f"{w()}={rng.randrange(10 ** 4)}; {w()}={w()}; quality={rng.randrange(60, 100)}%\n",
+        lambda: json.dumps({w(): w(), "pages": rng.randrange(90), "tags": [w(), w()], "final": rng.random() < 0.5}) + "\n",
+        lambda: f"Created with {w().capitalize()} Writer {rng.randrange(1, 9)}.{rng.randrange(10)} (x86_64); "
+                f"build {_hex(rng, 8)}\n",
+        lambda: f"{w()}/{rng.randrange(2010, 2027)}/{w()}.{rng.choice(EXTENSIONS)} | {w()} & {w()} | $"
+                f"{rng.randrange(900)}.{rng.randrange(10, 99)}\n",
+        lambda: f"2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}T{rng.randrange(24):02d}:15:00Z,{w()},"
+                f"{rng.randrange(10 ** 5)},{w()}\n"]
+    if markup:
+        makers += [
+            lambda: f"<p>{w().capitalize()} <b>{w()}</b> {w()}</p>\n",
+            lambda: '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                    f'<rdf:Description dc:title="{w()} {w()}" xmlns:dc="http://purl.org/dc/elements/1.1/"/></rdf:RDF>'
+                    "</x:xmpmeta>\n"]
+    out = ""
+    while len(out) < size:
+        out += rng.choice(makers)()
+    return out[:size].encode()
+
+
+def _size(rng, low, high):
+    """A generated file of low to high bytes: one that has such a size, or media data grown to it."""
+    grown = high > INSPECTED and rng.random() < (0.8 if low > 8000 else 0.15)
+    while True:
+        kind, data = binary_file(rng)
+        if grown:
+            data = binfiles.grow(rng, kind, data, rng.randrange(low, high))
+        if data is not None and low <= len(data) <= high:
+            return kind, data
+
+
+def file_with_text(rng, text, low=0, high=MAX_BODY - 4096, place=None):
+    """(kind, body, offset of text in the decoded body, how) of a generated file that holds text, or None.
+
+    The text is in a text area of the format or between any two bytes of the file. The text is the same bytes in
+    the body, and its decoded form is found once in the decoded body; place asks where the scored windows
+    (windows.payload_windows) have it: `head` or `tail` of a long body, `middle`, which no window reads, or None:
+    anywhere a window holds it. Attacks and harmless text go through this one function, so where a text sits, and
+    in what file, says nothing about what it is.
+    """
+    want = shrike_core.decode("body_raw", text)
+    for _ in range(40):
+        kind, data = _size(rng, low, high)
+        how, end = "text area", rng.random() < 0.5 if place in (None, "middle") else place == "tail"
+        body = binfiles.with_text(kind, data, text, end) if place != "middle" and rng.random() < 0.6 else None
+        if body is None:
+            how = "between bytes"
+            if place == "middle" or (place is None and rng.random() < 0.2):
+                at = rng.randrange(len(data) + 1)
+            elif end:
+                at = len(data) - rng.randrange(min(len(data), 600) + 1)
+            else:
+                at = rng.randrange(min(len(data), 800) + 1)
+            body = data[:at] + text + data[at:]
+        decoded = shrike_core.decode("body_raw", body)
+        if len(body) > MAX_BODY or decoded.count(want) != 1:
+            continue
+        at = decoded.index(want)
+        holding, touching = windows.payload_windows(len(decoded), at, len(want))
+        if place == "middle":
+            if holding or touching:
+                continue
+        elif not holding or place == "head" and holding[0] >= 4 or place == "tail" and holding[-1] < 4:
+            continue
+        return kind, body, at, how
+    return None
+
+
+# Lengths of the harmless texts: about the quantiles of the training payloads.
+TEXT_SIZES = ((8, 22), (22, 37), (37, 66), (66, 114), (114, 300))
+
+
+def upload_text(i):
+    rng = _rng("upload_text", i)
+    size = rng.randrange(*rng.choice(TEXT_SIZES)) if rng.random() < 0.95 else rng.randrange(300, 1050)
+    part = i % 5 == 4
+    while True:
+        text = harmless_text(rng, size, markup=not part)
+        if part:
+            kind, body = binary_file(rng)
+        else:
+            made = file_with_text(rng, text)
+            if made is None:
+                continue
+            kind, body = made[:2]
+        low = body.lower()
+        if not held_out(body.decode("utf-8", "replace")) and not any(m in low for m in FILE_MARKERS):
+            return send_file(rng, kind, body, part, text if part else None)
 
 
 # --------------------------------------------------------------- base64_tokens
@@ -721,7 +837,7 @@ def base64_tokens(i):
 
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
             "referers": referers, "uploads": uploads,
-            "base64_tokens": base64_tokens}
+            "base64_tokens": base64_tokens, "upload_text": upload_text}
 
 
 class HardNegatives:

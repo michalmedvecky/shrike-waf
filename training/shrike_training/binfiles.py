@@ -15,6 +15,7 @@ records the library's version.
 """
 
 import io
+import re
 import struct
 import zipfile
 import zlib
@@ -362,3 +363,105 @@ def blob(rng, _words):
 
 MAKE = {"png": png, "jpeg": jpeg, "gif": gif, "pdf": pdf, "zip": zip_, "docx": docx, "xlsx": xlsx, "gzip": gzip_,
         "mp3": mp3, "mp4": mp4, "sqlite": sqlite, "blob": blob}
+
+
+# ------------------------------------------------------------------ text areas
+
+def _png_text(data, text, end):
+    body = b"tEXtComment\0" + text
+    chunk = struct.pack(">I", len(body) - 4) + body + struct.pack(">I", zlib.crc32(body))
+    at = len(data) - 12 if end else 33  # before IEND, or after IHDR
+    return None if b"\0" in text else data[:at] + chunk + data[at:]
+
+
+def _jpeg_text(data, text, end):
+    at = len(data) - 2 if end else 2  # before EOI, or after SOI
+    return data[:at] + b"\xff\xfe" + struct.pack(">H", len(text) + 2) + text + data[at:]
+
+
+def _gif_text(data, text, end):
+    # A comment is cut into blocks of 255 bytes: a longer text would be altered.
+    at = len(data) - 1 if end else 13 + 768
+    return None if len(text) > 255 else data[:at] + b"\x21\xfe" + bytes([len(text)]) + text + b"\0" + data[at:]
+
+
+def _pdf_text(data, text, end):
+    """An embedded text stream, uncompressed, as the first or last object; the cross-reference table follows."""
+    xref = data.rindex(b"\nxref\n") + 1
+    head, table = data[:xref], data[xref:]
+    size = int(re.match(rb"xref\n0 (\d+)\n", table).group(1))
+    obj = b"%d 0 obj\n<< /Type /EmbeddedFile /Length %d >>\nstream\n" % (size, len(text)) + text + b"\nendstream\nendobj\n"
+    at = len(head) if end else head.index(b"\n", head.index(b"\n") + 1) + 1
+    entries = [int(m) for m in re.findall(rb"(\d{10}) 00000 n \n", table)]
+    moved = [e + len(obj) if e >= at else e for e in entries] + [at]
+    trailer = table[table.index(b"trailer\n"):table.rindex(b"startxref\n")]
+    trailer = re.sub(rb"/Size ?%d" % size, b"/Size %d" % (size + 1), trailer)
+    return (head[:at] + obj + head[at:] + b"xref\n0 %d\n0000000000 65535 f \n" % (size + 1)
+            + b"".join(b"%010d 00000 n \n" % m for m in moved) + trailer
+            + b"startxref\n%d\n%%%%EOF\n" % (len(head) + len(obj)))
+
+
+def _zip_text(data, text, end):
+    if end:  # the archive comment
+        return data[:-2] + struct.pack("<H", len(text)) + text
+    buf = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(data)) as old, zipfile.ZipFile(buf, "w") as new:
+        first = old.infolist()[0]
+        info = zipfile.ZipInfo("summary.txt", first.date_time)
+        info.create_system = 3
+        new.writestr(info, text)  # stored, not compressed
+        for m in old.infolist():
+            new.writestr(m, old.read(m))
+    return buf.getvalue()
+
+
+def _gzip_text(data, text, _end):
+    if b"\0" in text:
+        return None
+    name = data.index(b"\0", 10) + 1
+    return data[:3] + bytes([data[3] | 16]) + data[4:name] + text + b"\0" + data[name:]
+
+
+def _mp3_text(data, text, _end):
+    body = b"\0eng\0" + text
+    size = (data[8] << 7 | data[9]) + 10 + len(body)
+    if b"\0" in text:
+        return None
+    frame = b"COMM" + struct.pack(">I", len(body)) + b"\0\0" + body
+    return data[:6] + bytes((0, size >> 14 & 127, size >> 7 & 127, size & 127)) + frame + data[10:]
+
+
+def _mp4_text(data, text, end):
+    box = struct.pack(">I", len(text) + 8) + b"free" + text
+    at = len(data) if end else int.from_bytes(data[:4], "big")
+    return data[:at] + box + data[at:]
+
+
+def _sqlite_text(data, text, _end):
+    # The unallocated space of page 1, where a deleted row's text stays.
+    return None if len(text) > 900 else data[:1024 - len(text)] + text + data[1024:]
+
+
+TEXT_AREAS = {"png": _png_text, "jpeg": _jpeg_text, "gif": _gif_text, "pdf": _pdf_text, "zip": _zip_text,
+              "docx": _zip_text, "xlsx": _zip_text, "gzip": _gzip_text, "mp3": _mp3_text, "mp4": _mp4_text,
+              "sqlite": _sqlite_text}
+
+
+def with_text(kind, data, text, end=False):
+    """The file with text, byte for byte, in a text area its format has: a comment, a tag, a stored member.
+
+    end: the area near the end of the file, where the format has two. None when the format has no area that can
+    hold this text unaltered.
+    """
+    area = TEXT_AREAS.get(kind)
+    return area(data, text, end) if area else None
+
+
+def grow(rng, kind, data, size):
+    """The file made at least size bytes long with media data the format allows; None for the other formats."""
+    more = max(0, size - len(data))
+    if kind == "mp4":
+        return data + struct.pack(">I", more + 8) + b"mdat" + rng.randbytes(more)
+    if kind == "mp3":
+        return data + b"".join(b"\xff\xfb\x90\x64" + rng.randbytes(413) for _ in range(more // 417 + 1))
+    return data + rng.randbytes(more) if kind == "blob" else None

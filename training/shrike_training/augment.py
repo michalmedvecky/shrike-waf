@@ -10,6 +10,10 @@ Reads the split and, for the raw payload bytes, the ingest output. Writes
   the payload as it is at every placement, then each training transform
   that applies to its class, once, at a placement drawn by the seeded
   generator. Benign records and attack requests are copied, never varied.
+  Last come training payloads inside generated binary files (`bodies.py`,
+  issue #217).
+- `body-probes.jsonl.gz`: whole requests with payloads training does not
+  hold inside such files, and clean twins: reported, never a gate.
 - `test-evasion.jsonl.gz`: the evasion subset. Each attack value record of
   the test split, once per transform of `transforms.EVASION`, at a drawn
   placement. A recorded attack request whose attack field is known
@@ -43,7 +47,7 @@ import random
 
 import shrike_core
 
-from . import attackfield, dedup, records, split, windows
+from . import attackfield, bodies, dedup, records, split, windows
 from .extract import extracted
 from .ingest import refusal
 from .placement import PLACEMENTS, canonical, place
@@ -110,7 +114,9 @@ def variant_id(of, transform, kind):
 def payload_of(rec):
     """The decoded payload of an attack value record or a variant (without a path prefix)."""
     value = records.get_bytes(rec["fields"][rec["payload_fields"][0]], "decoded")
-    return value[rec.get("augment", {}).get("payload_offset", 0):]
+    a = rec.get("augment", {})
+    start = a.get("payload_offset", 0)
+    return value[start:start + a["payload_length"]] if "payload_length" in a else value[start:]
 
 
 def is_attack_value(rec):
@@ -135,6 +141,13 @@ def _raw_values(work, sources):
             if "value" in rec and rec["label"] != "benign":
                 out[rec["id"]] = (canonical(records.get_bytes(rec["value"], "bytes")), rec["value"]["location"])
     return out
+
+
+def _listed_bytes(work, sources):
+    """id -> the bytes of the attack value records of the ingest output, exactly as their list has them."""
+    return {rec["id"]: records.get_bytes(rec["value"], "bytes") for name in sorted(sources)
+            for rec in records.read_jsonl_gz(work / "ingest" / f"{name}.jsonl.gz")
+            if "value" in rec and rec["label"] != "benign"}
 
 
 def _split_sets(work, splits):
@@ -175,8 +188,9 @@ def _emit(v, rep, seen, blocked_keys, blocked_payloads):
     return True
 
 
-def _train_records(work, raw, rep, table, blocked_keys, blocked_payloads, train_payloads):
+def _train_records(work, raw, listed, rep, table, blocked_keys, blocked_payloads, train_payloads):
     path = work / "split" / "train.jsonl.gz"
+    in_files = []
     seen = {rec["dedup_key"] for rec in records.read_jsonl_gz(path)}
     for rec in records.read_jsonl_gz(path):
         attack_value = is_attack_value(rec)
@@ -216,6 +230,39 @@ def _train_records(work, raw, rep, table, blocked_keys, blocked_payloads, train_
             if _emit(v, rep, seen, blocked_keys, blocked_payloads):
                 train_payloads.add(payload_hash(payload_of(v)))
                 yield v
+        in_files.append(({k: v for k, v in rec.items() if k != "fields"}, listed[rec["id"]]))
+    # After every other record, so those keep their rows: the same payloads inside generated files (issue #217).
+    for v in bodies.training_records(in_files, table):
+        if _emit(v, rep, seen, blocked_keys, blocked_payloads):
+            c = rep["in_files"].setdefault(v["label"], {"records": 0, "payloads": set()})
+            c["records"] += 1
+            c["payloads"].add(v["augment"]["of"])
+            train_payloads.add(payload_hash(payload_of(v)))
+            yield v
+    for c in rep["in_files"].values():
+        c["payloads"] = len(c["payloads"])
+
+
+def _body_probes(work, listed, train_payloads, rep):
+    """The reported-only probe set (bodies.py): payloads that training does not hold."""
+    found = bodies.test_payloads(work / "split" / "test.jsonl.gz", train_payloads)
+    validation = {}
+    for rec in records.read_jsonl_gz(work / "split" / "validation.jsonl.gz"):
+        if not is_attack_value(rec) or rec["id"] not in listed:
+            continue
+        value = listed[rec["id"]]
+        if not bodies.usable(value) or len(value) > bodies.PROBE_MAX_PAYLOAD or payload_hash(payload_of(rec)) in train_payloads:
+            continue
+        # xxe has almost no test payloads: half of validation's go to the probe, the other half stay.
+        to_probe = rec["label"] == "xxe" and int(hashlib.sha256(rec["id"].encode()).hexdigest(), 16) % 2
+        (found if to_probe else validation).setdefault(rec["label"], []).append((rec["id"], rec["source"], value))
+    sets = {"probe": found, "validation": validation}
+    rep["payloads"] = {s: {c: len(v) for c, v in sorted(d.items())} for s, d in sets.items()}
+    rep["requests"], rep["not_placed"] = 0, 0
+    for r in bodies.probe_records(sets):
+        rep["requests" if r else "not_placed"] += 1
+        if r:
+            yield r
 
 
 def _recorded_values(work, rep):
@@ -296,13 +343,14 @@ def run(manifest, work):
         "evasion_transforms": {t.name: t.describe() for t in EVASION},
     }
 
+    listed = _listed_bytes(work, ing["report"]["sources"])
     train_payloads = set()
     rep = _counter() | {"copied": 0, "dropped_originals_payload_overlap": 0, "not_varied_requests": 0,
-                        "not_placeable": 0, "decodes_to_plain": {}}
+                        "not_placeable": 0, "decodes_to_plain": {}, "in_files": {}}
     path = out / "train.jsonl.gz"
     with windows.TokenTable(windows.table_path(path), prefilter) as table:
         rep["records"] = records.write_jsonl_gz(
-            path, _train_records(work, raw, rep, table, eval_keys, eval_payloads, train_payloads))
+            path, _train_records(work, raw, listed, rep, table, eval_keys, eval_payloads, train_payloads))
     rep["windows"] = table.stats
     report["train"] = rep
 
@@ -315,6 +363,8 @@ def run(manifest, work):
             path, _evasion_records(work, raw, rep, table, train_keys | val_keys, train_payloads | val_payloads))
     rep["windows"] = table.stats
     report["test_evasion"] = rep
+    rep = report["body_probes"] = {}
+    records.write_jsonl_gz(out / bodies.PROBE_FILE, _body_probes(work, listed, train_payloads, rep))
 
     errors = check_files(manifest, work, sp["report"]["line"])
     if errors:
@@ -348,14 +398,16 @@ def _provenance(rec, originals, allowed, list_name, where):
     errors = []
     if a.get("transform") not in allowed:
         errors.append(f"{where}: transform {a.get('transform')} is not in the {list_name} list")
-    if a.get("placement") not in PLACEMENTS:
+    in_file = a.get("placement") == bodies.PLACEMENT and list_name == "training"
+    if a.get("placement") not in PLACEMENTS and not in_file:
         errors.append(f"{where}: placement {a.get('placement')} is not one of {', '.join(PLACEMENTS)}")
     orig = originals.get(a.get("of"))
     if orig is None:
         errors.append(f"{where}: made from {a.get('of')}, which is not an attack value record of this split")
     elif orig != (rec["source"], rec["label"], rec["group"]):
         errors.append(f"{where}: source, label or group differ from those of {a['of']}")
-    if rec["id"] != variant_id(a.get("of"), a.get("transform"), a.get("placement")):
+    if rec["id"] != (bodies.variant_id(a.get("of"), a.get("copy")) if in_file
+                     else variant_id(a.get("of"), a.get("transform"), a.get("placement"))):
         errors.append(f"{where}: id does not match its provenance")
     return errors
 
@@ -417,6 +469,9 @@ def check_files(manifest, work, line):
             errors.append(f"{where}: dedup key also occurs in train or validation")
         if "augment" in rec and payload_hash(payload_of(rec)) in train_payloads:
             errors.append(f"{where}: its payload occurs in train")
+    for rec in records.read_jsonl_gz(d / bodies.PROBE_FILE):
+        if rec["probe"]["twin"] == "attack" and payload_hash(bodies.probe_payload(rec)) in train_payloads:
+            errors.append(f"body-probes: the payload of {rec['id']} occurs in train")
     for name in OUTPUTS:
         errors.extend(windows.check_file(d / f"{name}.jsonl.gz"))
     return errors
