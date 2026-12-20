@@ -12,8 +12,12 @@ Reads the split and, for the raw payload bytes, the ingest output. Writes
   generator. Benign records and attack requests are copied, never varied.
 - `test-evasion.jsonl.gz`: the evasion subset. Each attack value record of
   the test split, once per transform of `transforms.EVASION`, at a drawn
-  placement. Nothing of the training list is applied to test data, and
-  nothing of the evasion list to train or validation.
+  placement. A recorded attack request whose attack field is known
+  (`attackfield.py`, issue #218) gives variants too: the field's value is
+  transformed and placed in the same location, at most RECORDED_CAP
+  different values per (tool, class), drawn by hash. Nothing of the
+  training list is applied to test data, and nothing of the evasion list
+  to train or validation.
 
 Validation and test are not copied: later stages read them from split/.
 The variants are deterministic: one fixed SEED, and the generator of each
@@ -39,7 +43,7 @@ import random
 
 import shrike_core
 
-from . import dedup, records, windows
+from . import attackfield, dedup, records, split, windows
 from .extract import extracted
 from .ingest import refusal
 from .placement import PLACEMENTS, canonical, place
@@ -50,6 +54,8 @@ from .transforms import EVASION, TRAINING, check_lists
 # every variant, so it is recorded in the report.
 SEED = 20261210
 OUTPUTS = ("train", "test-evasion")
+# Recorded attack values per (tool, class) in the evasion subset: one tool sends thousands of near-equal payloads.
+RECORDED_CAP = 500
 
 
 def _rng(record_id, purpose):
@@ -69,10 +75,20 @@ def placements_for(location):
     return (location,) if location in PLACEMENTS else ()
 
 
-def variant(rec, payload, transform, kind, table):
-    """The extracted record of rec's payload, transformed, at placement kind; None if not placeable."""
+def literal(data):
+    """Bytes that decode to data in every placement: a recorded value is decoded already (C5), so its `%` and `+`
+    mean themselves, where those of a payload list are the attacker's encoding."""
+    return data.replace(b"%", b"%25").replace(b"+", b"%2B")
+
+
+def variant(rec, payload, transform, kind, table, recorded=False):
+    """The extracted record of rec's payload, transformed, at placement kind; None if not placeable.
+
+    recorded: the payload is the decoded value of a recorded request's field; the record then carries it, because
+    the ingest output holds the whole request only."""
     tag = transform.name if transform else "plain"
     data = transform(payload, _rng(rec["id"], tag + "/transform")) if transform else payload
+    data = literal(data) if recorded else data
     method, target, headers, body, state, (fkind, fname, offset) = place(
         kind, data, _rng(rec["id"], f"{tag}/{kind}/place"))
     fields, partial = shrike_core.normalise(method, target, headers, body, state)
@@ -82,6 +98,8 @@ def variant(rec, payload, transform, kind, table):
         return None
     out = extracted(dict(rec, id=variant_id(rec["id"], tag, kind)), fields, partial, hits, table)
     out["augment"] = {"of": rec["id"], "transform": tag, "placement": kind, "payload_offset": offset}
+    if recorded:
+        records.put_bytes(out["augment"], "recorded", payload)
     return out
 
 
@@ -200,15 +218,45 @@ def _train_records(work, raw, rep, table, blocked_keys, blocked_payloads, train_
                 yield v
 
 
+def _recorded_values(work, rep):
+    """id -> (decoded value, location) of the recorded test attacks the evasion subset transforms."""
+    values, why = {}, {}
+    for rec in records.read_jsonl_gz(work / "split" / "test.jsonl.gz"):
+        tool = split.tool_of(rec)
+        if rec["label"] == "benign" or rec.get("payload_fields") is not None or tool is None:
+            continue
+        index, reason = attackfield.attack_field(rec, tool)
+        if index is not None and rec["fields"][index]["kind"] not in PLACEMENTS:
+            index, reason = None, "location without a placement"
+        counts = why.setdefault(tool, {})
+        counts[reason or "found"] = counts.get(reason or "found", 0) + 1
+        if index is None:
+            continue
+        f = rec["fields"][index]
+        value = records.get_bytes(f, "decoded")
+        # One request per folded value: the tools repeat a payload with other numbers.
+        order = hashlib.sha256(rec["id"].encode()).hexdigest()
+        kept = values.setdefault((tool, rec["label"]), {})
+        key = (f["kind"], payload_hash(value))
+        if key not in kept or order < kept[key][0]:
+            kept[key] = (order, rec["id"], value, f["kind"])
+    rep["recorded_fields"] = {t: dict(sorted(c.items())) for t, c in sorted(why.items())}
+    rep["recorded_values"] = {f"{t}/{c}": {"distinct": len(k), "used": min(len(k), RECORDED_CAP)}
+                              for (t, c), k in sorted(values.items())}
+    return {i: (v, kind) for kept in values.values() for _o, i, v, kind in sorted(kept.values())[:RECORDED_CAP]}
+
+
 def _evasion_records(work, raw, rep, table, blocked_keys, blocked_payloads):
     seen = set()
+    recorded = _recorded_values(work, rep)
     for rec in records.read_jsonl_gz(work / "split" / "test.jsonl.gz"):
         if rec["label"] == "benign":
             continue
-        if not is_attack_value(rec) or rec["id"] not in raw:
+        from_request = rec["id"] in recorded
+        if not from_request and (not is_attack_value(rec) or rec["id"] not in raw):
             rep["not_varied_requests"] += 1
             continue
-        payload, location = raw[rec["id"]]
+        payload, location = recorded[rec["id"]] if from_request else raw[rec["id"]]
         kinds = placements_for(location)
         if not kinds:
             rep["not_placeable"] += 1
@@ -220,7 +268,8 @@ def _evasion_records(work, raw, rep, table, blocked_keys, blocked_payloads):
             if t(payload, _rng(rec["id"], t.name + "/transform")) == payload:
                 rep["no_op"] += 1
                 continue
-            v = variant(rec, payload, t, _rng(rec["id"], t.name + "/placement").choice(kinds), table)
+            v = variant(rec, payload, t, _rng(rec["id"], t.name + "/placement").choice(kinds), table,
+                        recorded=from_request)
             if _emit(v, rep, seen, blocked_keys, blocked_payloads):
                 yield v
 
@@ -283,10 +332,12 @@ def check(manifest, work):
     return check_files(manifest, work, doc["report"]["line"])
 
 
-def _attack_values(work, split):
-    """id -> (source, label, group) of the attack value records of a split file."""
+def _attack_values(work, name, requests=False):
+    """id -> (source, label, group) of the attack value records of a split file, and of its recorded attack
+    requests when requests is set."""
     return {r["id"]: (r["source"], r["label"], r["group"])
-            for r in records.read_jsonl_gz(work / "split" / f"{split}.jsonl.gz") if is_attack_value(r)}
+            for r in records.read_jsonl_gz(work / "split" / f"{name}.jsonl.gz")
+            if is_attack_value(r) or (requests and r["label"] != "benign" and r.get("payload_fields") is None)}
 
 
 def _provenance(rec, originals, allowed, list_name, where):
@@ -320,7 +371,7 @@ def check_files(manifest, work, line):
     split_keys = {s: _split_sets(work, (s,))[0] for s in ("validation", "test")}
     _, eval_payloads = _split_sets(work, ("validation", "test"))
     train_originals = _attack_values(work, "train")
-    test_originals = _attack_values(work, "test")
+    test_originals = _attack_values(work, "test", requests=True)
 
     train_keys, train_payloads = set(), set()
     for rec in records.read_jsonl_gz(d / "train.jsonl.gz"):
@@ -346,8 +397,15 @@ def check_files(manifest, work, line):
         errors.append(f"train: dedup key {k} also occurs in validation or test")
 
     evasion_keys, seen_keys = set(), train_keys | split_keys["validation"]
+    recorded = _recorded_values(work, {})
     for rec in records.read_jsonl_gz(d / "test-evasion.jsonl.gz"):
         where = f"test-evasion: record {rec['id']}"
+        a = rec.get("augment", {})
+        if a.get("of") in recorded or "recorded" in a or "recorded_base64" in a:
+            value, kind = recorded.get(a.get("of"), (None, None))
+            stored = records.get_bytes(a, "recorded") if "recorded" in a or "recorded_base64" in a else None
+            if value is None or kind != a.get("placement") or stored != value:
+                errors.append(f"{where}: its recorded value or location is not that of {a.get('of')}")
         src = manifest.sources.get(rec["source"])
         if src is None or src["split"] != "test":
             errors.append(f"{where}: source {rec['source']} is not a test source")

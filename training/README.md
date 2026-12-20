@@ -296,6 +296,26 @@ same `pip install` of the lock file), with `shrike_core` built there from
     `html_entities` (ASCII punctuation as decimal `&#NN;`),
     `overlong_utf8` (two-byte overlong UTF-8 of ASCII punctuation, which
     C5 keeps as bytes), `fullwidth` (printable ASCII as U+FF01 to U+FF5E).
+    A recorded attack request gives variants too when its attack field is
+    known (`attackfield.py`, issue #218): the driver gives each injection
+    tool one start request, and the field is the one value that differs
+    from it and carries a payload. Its value is transformed and placed
+    alone in the same location of a new request, at most 500 different
+    values per tool and class (`augment.RECORDED_CAP`), drawn by hash. The
+    test requests themselves do not change; the report says per tool how
+    many have a known field and why the others have none (`recorded_fields`).
+    **A variant is not a verified working attack:** none was run against a
+    target. `fullwidth` works only if the application folds it to ASCII
+    (NFKC or a best-fit conversion), `overlong_utf8` only if a decoder
+    accepts invalid UTF-8, `html_entities` only if the application decodes
+    entities before it uses the value, and `sql_versioned_comments` only on
+    MySQL or MariaDB (elsewhere the keyword becomes a comment). A miss is
+    real only for such an application, and a hit can be on a variant that
+    could not work. `evaluate` therefore prints the rate per transform, and
+    the rate without `fullwidth`, next to the gate value. The `xss` rate of
+    the subset is not to be quoted: many of its few values are markers.
+    The prefilter gate counts the same fields, and 99.5% of them are from
+    sqlmap, ghauri and commix, so a pass says little about other classes.
     They are chosen to share no structure with a training transform (no
     hexadecimal escape, no inline comment, no whitespace). Only test
     attacks are transformed with them; training data never is. The report
@@ -671,8 +691,9 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   rebuilt byte for byte from augment and checked against its records, in
   all and per transform (issue #102 point 3); attack values the prefilter
   clears are counted on their own and left out of detection (#102 point
-  2; only fields known to hold the attack count, so a recorded attack
-  request is left out of that gate); recorded attack requests in which the
+  2; only fields known to hold the attack count: of a recorded attack
+  request, the one `attackfield.py` names; `attack_fields` in the report
+  says per tool how many requests have one, issue #218); recorded attack requests in which the
   prefilter flags no field are neither benign nor attack, so they are left
   out of detection and reported as a count per source and per tool
   (`unflagged_requests`, issue #110). Recorded attack requests are scored
@@ -827,10 +848,9 @@ a few cents.
   sources (SecLists, FuzzDB, CRS regression tests, the research datasets,
   the text corpora, the remaining hard-negative families and the held-out
   `hard-negatives-test` generator, #118); the isolated attack lab that records
-  attack traffic through `shriked` (#22), which also gives the evasion
-  subset its first test attacks (no test attack source has an adapter yet,
-  so `test-evasion` is empty on real data today); variants of attack
-  requests (not only payload-list values); more evasion transforms; and
+  attack traffic through `shriked` (#22); training variants of attack
+  requests (not only payload-list values; the evasion subset has them,
+  issue #218); more evasion transforms; and
   the benign test set of at least one million requests, or a written
   statement of what is missing to reach it.
 - **W11, after the first model:** a test attack source (the attack lab,

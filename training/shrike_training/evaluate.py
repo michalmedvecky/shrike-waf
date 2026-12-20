@@ -25,8 +25,11 @@ What is measured, all at `medium` sensitivity:
   no windows and can never be scored, so they are counted on their own
   (the gate of at most 0.1% of attack fields) and left out of detection
   (a divergence from spec 11.3, training/README.md). Only fields known to
-  hold the attack count: a recorded attack request (attack lab) does not
-  say which field that is, so it is left out of the prefilter gate;
+  hold the attack count: a payload-list value, and the field of a recorded
+  attack request that `attackfield.py` names (issue #218). Requests whose
+  every field the prefilter cleared are counted here too, or the gate
+  would leave out its own failures; `attack_fields` in the report says per
+  tool how many requests have a known field, and why the others have none;
 - **attack requests with no prefilter-flagged field** (issue #110): a
   recorded attack request whose every field the prefilter cleared (a
   crawl, a plain first request, a neutral probe inside a tool's window)
@@ -125,7 +128,7 @@ import re
 
 import numpy as np
 
-from . import canaries, data, hardneg, labels, probes, records, replay, split
+from . import attackfield, canaries, data, hardneg, labels, probes, records, replay, split
 # The rules of issues #153 (xss) and #157 (every class, per template, recon) live in labels.py; the xss names stay
 # importable from here.
 from .labels import XSS_SET_ASIDE, xss_payload, xss_set_aside  # noqa: F401
@@ -178,9 +181,24 @@ def _attack_sets(raw, path, name, report, set_aside=None, recon=None):
     rc = {"requests": 0, "per_tool": {}}
     report["recon_requests"] = rc
     relabelled = collections.Counter()
+    known = report["attack_fields"] = {}
     for rec in records.read_jsonl_gz(path):
         if rec["label"] == "benign":
             continue
+        if rec.get("payload_fields") is None:
+            # The prefilter count, before the unflagged requests are left out.
+            tool = split.tool_of(rec)
+            index, why = attackfield.attack_field(rec, tool)
+            k = known.setdefault(tool or "(none)", {"requests": 0, "found": 0, "cleared": 0, "not_found": {}})
+            k["requests"] += 1
+            if index is None:
+                k["not_found"][why] = k["not_found"].get(why, 0) + 1
+            else:
+                fields += 1
+                k["found"] += 1
+                if rec["fields"][index]["windows"][1] == 0:
+                    cleared += 1
+                    k["cleared"] += 1
         if split.unflagged(rec):
             # Neither benign nor attack (issue #110): counted, not scored.
             tool = split.tool_of(rec) or "(none)"
@@ -189,7 +207,6 @@ def _attack_sets(raw, path, name, report, set_aside=None, recon=None):
             unflagged["per_tool"][tool] = unflagged["per_tool"].get(tool, 0) + 1
             continue
         if rec.get("payload_fields") is None:
-            # A recorded request: which field holds the attack is unknown, so it is not part of the prefilter count.
             tool = split.tool_of(rec)
             label, reason = labels.evaluation_label(rec, tool)
             current = (rec["label"], xss_set_aside(rec))
@@ -554,9 +571,12 @@ def run(manifest, work, workers=None, log=print):
     for rec in records.read_jsonl_gz(work / "augment" / "test-evasion.jsonl.gz"):
         req = replay.variant_request(raw, rec)
         errors += replay.check_variant(rec, req)
-        evasion.add(req, rec["label"], rec["augment"]["transform"])
+        evasion.add(req, rec["label"], rec["augment"]["transform"],
+                    split.tool_of(dict(rec, id=rec["augment"]["of"])))
     if errors:
         raise StageError("evasion requests could not be rebuilt:\n" + "\n".join(errors[:20]))
+    if not evasion.requests:
+        log("evaluate: warning: the evasion subset is empty, its gate is not measured")
     rep["evasion"] = _detection(evasion, *_score(cand, evasion, workers, log, t))
 
     # Validation proxy (information only).
@@ -847,6 +867,39 @@ def _weaknesses(rep):
     return out
 
 
+# What each evasion transform needs of the application to be an attack at all. No variant was run against a target.
+EVASION_WORKS_IF = {
+    "fullwidth": "the application folds fullwidth letters to ASCII (NFKC or a best-fit conversion)",
+    "overlong_utf8": "a decoder of the application accepts invalid UTF-8",
+    "html_entities": "the application decodes HTML entities before the value is used",
+    "sql_versioned_comments": "the database is MySQL or MariaDB",
+}
+
+
+def _without(e, transform):
+    """(requests, detection at block) of an evasion set without one transform; (0, None) when nothing is left."""
+    rest = [v for g, v in e["per_group"].items() if g != transform and v["samples"]]
+    n = sum(v["samples"] for v in rest)
+    return n, sum(v["samples"] * v["rate"] for v in rest) / n if n else None
+
+
+def _evasion_lines(e):
+    """Beside the evasion gate: the rate per transform and without fullwidth, and what the numbers do not say."""
+    if not e["requests"]:
+        return []
+    n, rate = _without(e, "fullwidth")
+    lines = ["### The evasion gate, per transform (issue #218)", "",
+             "**An evasion variant is not a verified working attack.** It is a recorded or listed payload after one "
+             "transform, and none was run against a target. A miss counts only for an application that undoes the "
+             "transform, and a hit can be on a variant that could not work. The gate reads the first row.", "",
+             "| Variants | Requests | At block | An attack only if |", "| --- | --- | --- | --- |",
+             f"| all (the gate) | {e['requests']:,} | {_fmt(e['detection_at_block'])} | |",
+             f"| all without `fullwidth` | {n:,} | {_fmt(rate)} | |"]
+    lines += [f"| `{g}` | {v['samples']:,} | {_fmt(v['rate'])} | {EVASION_WORKS_IF.get(g, 'not described')} |"
+              for g, v in sorted(e["per_group"].items())]
+    return lines + [""]
+
+
 def _cell(text):
     """Text for a Markdown table cell: no pipe, backtick or line break can break the table."""
     return text.replace("|", "\\|").replace("`", "'").replace("\n", " ").replace("\r", " ")
@@ -858,6 +911,7 @@ def markdown(r):
              "## Gates (spec 11.3)", "", "| Gate | Threshold | Measured | Result |", "| --- | --- | --- | --- |"]
     lines += [f"| {g['gate']} | {g['threshold']} | {g['measured']} | {g['result']} |" for g in r["gates"]]
     lines += ["", f"Gates passed: **{r['evaluation']['gates_passed']}**", ""]
+    lines += _evasion_lines(s["evasion"])
     ties = r.get("calibration_ties")
     if ties:
         lines += ["## Threshold margins (calibrate, issue #124)", "",
@@ -902,6 +956,10 @@ def markdown(r):
         d = s[name]
         lines += ["", f"## {title}", "", f"{d['requests']:,} requests: {_fmt(d['detection_at_block'])} at block, "
                   f"{_fmt(d['detection_at_detect'])} at detect."]
+        k = d.get("attack_fields") if name == "attack" else None
+        if k:
+            lines += ["", "Recorded requests with a known attack field (prefilter gate, evasion subset; issue #218): "
+                      + "; ".join(f"`{t}` {v['found']:,} of {v['requests']:,}" for t, v in sorted(k.items())) + "."]
         u = d.get("unflagged_requests")
         if u and u["requests"]:
             per = ", ".join(f"{k} {v}" for k, v in sorted(u["per_tool"].items()))

@@ -29,7 +29,7 @@ sys.path.insert(0, str(HERE))
 import fixtures  # noqa: E402
 import shrike_core  # noqa: E402
 from shrike_training import (  # noqa: E402
-    adapters, augment, cli, evaluate, extract, ingest, labels, placement, records, replay, split, stage, transforms,
+    adapters, attackfield, augment, cli, evaluate, extract, ingest, labels, placement, records, replay, split, stage, transforms,
     windows,
 )
 from shrike_training.manifest import Manifest, ManifestError  # noqa: E402
@@ -1303,6 +1303,157 @@ class LabelRules(unittest.TestCase):
             self.assertTrue(set(row[1].split(",")) <= set(labels.NUCLEI_TAGS), row)
             self.assertTrue(set(filter(None, row[2].split(","))) <= set(labels.NUCLEI_TAGS), row)
             self.assertFalse(any("?" in p for p in row[3:]), row)
+
+
+class EvasionReport(unittest.TestCase):
+    """The evasion gate's value is never shown alone (issue #218)."""
+
+    def test_rates_per_transform_and_the_caveat_stand_beside_the_gate(self):
+        self.assertEqual(set(evaluate.EVASION_WORKS_IF), {t.name for t in transforms.EVASION})
+        e = {"requests": 400, "detection_at_block": 0.65, "per_group": {
+            "fullwidth": {"samples": 100, "rate": 0.0}, "html_entities": {"samples": 200, "rate": 1.0},
+            "overlong_utf8": {"samples": 100, "rate": 0.6}}}
+        self.assertEqual(evaluate._without(e, "fullwidth")[0], 300)
+        self.assertAlmostEqual(evaluate._without(e, "fullwidth")[1], 260 / 300)
+        text = "\n".join(evaluate._evasion_lines(e))
+        self.assertIn("not a verified working attack", text)
+        self.assertIn(f"| all (the gate) | 400 | {evaluate._fmt(0.65)} |", text)
+        self.assertIn(f"| all without `fullwidth` | 300 | {evaluate._fmt(260 / 300)} |", text)
+        self.assertIn(f"| `overlong_utf8` | 100 | {evaluate._fmt(0.6)} |", text)
+        self.assertEqual(evaluate._evasion_lines({"requests": 0, "per_group": {}}), [])
+        only = {"requests": 1, "detection_at_block": 0.0, "per_group": {"fullwidth": {"samples": 1, "rate": 0.0}}}
+        self.assertEqual(evaluate._without(only, "fullwidth"), (0, None))
+        self.assertTrue(evaluate._evasion_lines(only))
+
+
+class AttackField(AttackLabBase):
+    """Issue #218: the field of a recorded attack request that holds the attack, found from the tool's start request."""
+
+    QUERY = "/index.php?page={page}&username={user}&password=x&user-info-php-submit-button=View+Account+Details"
+    SQL = "1%27%20AND%20SLEEP(5)--%20"
+
+    def q(self, page="user-info.php", user="bob"):
+        return self.QUERY.format(page=page, user=user)
+
+    @staticmethod
+    def rec(*fields, label="sqli"):
+        return LabelRules.rec(("path", b"/index.php"), *fields, label=label)
+
+    def test_start_requests_are_the_drivers(self):
+        tree = ast.parse((HERE.parent.parent / "labs" / "attack" / "driver" / "drive.py").read_text(encoding="utf-8"))
+        mut = next(n.value for n in tree.body if isinstance(n, ast.Assign) and n.targets[0].id == "MUT")
+        urls = {k.value: v.args[1].value for k, v in zip(mut.keys, mut.values)}
+        params = {k: {n.encode(): v.encode() for n, v in urllib.parse.parse_qsl(u.split("?", 1)[1])}
+                  for k, u in urls.items()}
+        self.assertEqual({u.split("?", 1)[0].encode() for u in urls.values()}, {attackfield.START_PATH})
+        calls = {}
+        for n in ast.walk(tree):
+            if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.args
+                    and isinstance(n.args[0], ast.Constant) and n.args[0].value == "mutillidae" and len(n.args) > 1
+                    and isinstance(n.args[1], ast.Subscript)):
+                continue
+            start = dict(params[n.args[1].slice.value])
+            for kw in n.keywords:
+                if kw.arg == "data":
+                    start.update({a.encode(): b.encode() for a, b in urllib.parse.parse_qsl(kw.value.value)})
+            calls[n.func.attr] = (start,)
+        self.assertEqual(calls, {t: s for t, s in attackfield.START.items() if t != "nuclei"})
+        self.assertEqual(list(attackfield.START["nuclei"]), [params["sqli"], params["xss"], params["fi"]])
+
+    def test_find(self):
+        base = [("query", b"user-info.php", "page"), ("query", b"x", "password")]
+        bob, sql = ("query", b"bob", "username"), b"bob' AND SLEEP(5)-- "
+        cookies = [("cookie", b"a252117b505d10aea51200fb5651a276", "PHPSESSID"), ("cookie", b"1", "showhints")]
+        find, hold = attackfield.find, attackfield.attack_field
+        changed = self.rec(*base, ("query", sql, "username"), *cookies)
+        self.assertEqual(find(changed, "sqlmap"), (3, None))
+        self.assertEqual(hold(changed, "sqlmap"), (3, None))
+        # The application's redirect to its login page is not a change by the tool.
+        login = self.rec(("query", b"login.php", "page"), ("query", b"user-info.php", "redirectPage"),
+                         ("query", sql, "username"))
+        self.assertEqual(find(login, "sqlmap"), (3, None))
+        # A cookie of the application that the tool changed is.
+        self.assertEqual(find(self.rec(*base, bob, ("cookie", b"1' AND SLEEP(5)", "showhints")), "sqlmap"), (4, None))
+        # A header, when every parameter is as in the start request; the lab's own Referer is not one.
+        ref = ("header", b"http://mutillidae.lab.test/index.php?page=home.php'", "Referer")
+        self.assertEqual(find(self.rec(*base, bob, ref, ("header", sql, "User-Agent")), "sqlmap"), (5, None))
+        self.assertEqual(find(self.rec(*base, bob, ref), "sqlmap"), (None, "nothing differs"))
+        self.assertEqual(find(self.rec(*base, ("query", sql, "username"), ("query", sql, "q")), "sqlmap"),
+                         (None, "several differ"))
+        # A neutral value is named by find and is no attack field.
+        neutral = self.rec(*base, ("query", b"v3dm0s", "username"))
+        self.assertEqual(find(neutral, "sqlmap"), (3, None))
+        self.assertEqual(hold(neutral, "sqlmap"), (None, "neutral value"))
+        self.assertEqual(find(changed, "nikto"), (None, "no start request"))
+        crawl = LabelRules.rec(("path", b"/robots.txt"), ("query", sql, "username"), label="sqli")
+        self.assertEqual(find(crawl, "sqlmap"), (None, "another path"))
+        for r, tool in ((changed, "sqlmap"), (changed, "nikto"), (crawl, "sqlmap"), (login, "ghauri")):
+            why = find(r, tool)[1]
+            self.assertTrue(why is None or why in attackfield.NO_FIELD, why)
+
+    def test_evasion_and_prefilter_count_on_recorded_requests(self):
+        S = "attack-lab-test"
+        test = [self.request(S, "sqlmap", "user", "sqli", "mutillidae", self.q(user="bob" + self.SQL)),
+                self.request(S, "sqlmap", "like", "sqli", "mutillidae",
+                             self.q(user="bob%27%20AND%20x%20LIKE%20%27%25a%2Bb%25")),
+                self.request(S, "sqlmap", "start", "sqli", "mutillidae", self.q()),
+                self.request(S, "nikto", "probe", "other_attack", "mutillidae", "/index.php?page=../../etc/passwd")]
+        self.add_ingest({"attack-lab": [], S: test, "attack-lab-benign": []})
+        extract.run(self.m, self.work)
+        split.run(self.m, self.work, "public", 0)
+        before = (self.work / "split" / "test.jsonl.gz").read_bytes()
+        rep = augment.run(self.m, self.work)["test_evasion"]
+        self.assertEqual((self.work / "split" / "test.jsonl.gz").read_bytes(), before)
+        self.assertEqual(rep["recorded_fields"], {"nikto": {"no start request": 1},
+                                                  "sqlmap": {"found": 2, "nothing differs": 1}})
+        self.assertEqual(rep["recorded_values"], {"sqlmap/sqli": {"distinct": 2, "used": 2}})
+        path = self.work / "augment" / "test-evasion.jsonl.gz"
+        recs = read(path)
+        self.assertEqual(len(recs), 8)  # two values, four transforms
+        raw = replay.Raw(self.work)
+        by_name = {t.name: t for t in transforms.EVASION}
+        for r in recs:
+            a = r["augment"]
+            self.assertEqual(a["placement"], "query")
+            # The model sees the transformed value exactly, `%` and `+` included, and the request rebuilds.
+            value = records.get_bytes(a, "recorded")
+            want = by_name[a["transform"]](value, augment._rng(a["of"], a["transform"] + "/transform"))
+            self.assertEqual(augment.payload_of(r), want)
+            self.assertEqual(replay.check_variant(r, replay.variant_request(raw, r)), [])
+        self.assertIn(b"bob' AND x LIKE '%a+b%", {records.get_bytes(r["augment"], "recorded") for r in recs})
+        # check refuses a value that is not the recorded one, and a missing one.
+        bad = [dict(r, augment=dict(r["augment"])) for r in recs]
+        bad[0]["augment"]["recorded"] = "other"
+        del bad[1]["augment"]["recorded"]
+        records.write_jsonl_gz(path, bad)
+        errors = [e for e in augment.check_files(self.m, self.work, "public") if "recorded value" in e]
+        self.assertEqual(len(errors), 2, errors)
+
+        # The prefilter count takes the named fields, also of a request the prefilter cleared as a whole.
+        copy = self.tmp / "cleared.jsonl.gz"
+        split_test = read(self.work / "split" / "test.jsonl.gz")
+        for r in split_test:
+            if r["id"].endswith("/user"):
+                r["fields"] = [dict(f, windows=[0, 0]) for f in r["fields"]]
+                r["windows"] = 0
+        records.write_jsonl_gz(copy, split_test)
+        side = {}
+        _attacks, cleared, fields = evaluate._attack_sets(raw, copy, "attack-test", side)
+        self.assertEqual((cleared, fields), (1, 2))
+        self.assertEqual(side["attack_fields"]["sqlmap"],
+                         {"requests": 3, "found": 2, "cleared": 1, "not_found": {"nothing differs": 1}})
+
+    def test_recorded_values_are_capped(self):
+        S = "attack-lab-test"
+        words = ("alpha", "bravo", "charlie", "delta", "echo")
+        self.add_ingest({"attack-lab": [], "attack-lab-benign": [], S: [
+            self.request(S, "sqlmap", w, "sqli", "mutillidae", self.q(user=f"{w}{self.SQL}")) for w in words]})
+        extract.run(self.m, self.work)
+        split.run(self.m, self.work, "public", 0)
+        with unittest.mock.patch.object(augment, "RECORDED_CAP", 2):
+            rep = augment.run(self.m, self.work)["test_evasion"]
+        self.assertEqual(rep["recorded_values"], {"sqlmap/sqli": {"distinct": 5, "used": 2}})
+        self.assertEqual(rep["attacks"], 2)
 
 
 class AttackLabGroups(AttackLabBase):

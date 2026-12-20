@@ -90,12 +90,14 @@ def as_request(method, target, headers, body, state):
 def variant_request(raw, rec):
     """The raw request augment normalised into this variant record."""
     a = rec["augment"]
-    payload, _location = raw.payload(rec, a["of"])
+    recorded = any(k.startswith("recorded") for k in a)  # a recorded request's field value, kept in the record
+    payload = records.get_bytes(a, "recorded") if recorded else raw.payload(rec, a["of"])[0]
     t = TRANSFORMS.get(a["transform"]) if a["transform"] != "plain" else None
     if a["transform"] != "plain" and t is None:
         raise StageError(f"{rec['id']}: unknown transform {a['transform']!r}")
     tag = t.name if t else "plain"
     data = t(payload, augment._rng(a["of"], tag + "/transform")) if t else payload
+    data = augment.literal(data) if recorded else data
     parts = place(a["placement"], data, augment._rng(a["of"], f"{tag}/{a['placement']}/place"))
     return as_request(*parts[:5])
 
