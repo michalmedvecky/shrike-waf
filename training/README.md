@@ -420,7 +420,9 @@ code that makes the Nextcloud traffic. The held-out `hard-negatives-test` is not
 **Known cost of `uploads`:** with benign files alone in binary bodies, the
 model learns to clear such bodies. Of the 12 test attacks in one, models
 blocked 55% without the family and 12 to 15% with it (mean of 5 seeds, at
-their own thresholds; issue #217). The next section is the answer to that.
+their own thresholds; issue #217). With the attacks of the next section, 32%.
+These 12 hold 7 distinct bodies: serialised Java objects, a `.jar` and an
+SVG in a ZIP are not text payloads, and most of them stay lost.
 
 ### Attacks in binary bodies
 
