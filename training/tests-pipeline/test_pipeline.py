@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import pathlib
+import random
 import re
 import shutil
 import sys
@@ -29,8 +30,8 @@ sys.path.insert(0, str(HERE))
 import fixtures  # noqa: E402
 import shrike_core  # noqa: E402
 from shrike_training import (  # noqa: E402
-    adapters, attackfield, augment, bodies, cli, evaluate, extract, ingest, labels, placement, records, replay, split,
-    stage, transforms,
+    adapters, attackfield, augment, bodies, cli, evaluate, extract, hardneg, ingest, labels, placement, records, replay,
+    scriptnames, split, stage, transforms,
     windows,
 )
 from shrike_training.manifest import Manifest, ManifestError  # noqa: E402
@@ -124,7 +125,8 @@ class EndToEnd(Base):
         self.assertEqual(
             set(pat["files"]),
             {"SQL Injection/Intruder/fixture-sqli.txt", "XSS Injection/Intruders/fixture-xss.txt",
-             "Directory Traversal/Intruder/fixture-traversal.txt", "Command Injection/Intruder/fixture-cmdi.txt"},
+             "Directory Traversal/Intruder/fixture-traversal.txt", "Command Injection/Intruder/fixture-cmdi.txt",
+             "Upload Insecure Files/Extension PHP/extensions.lst"},
         )
         self.assertEqual(pat["files"]["SQL Injection/Intruder/fixture-sqli.txt"]["values"], 3)
 
@@ -184,7 +186,9 @@ class EndToEnd(Base):
         extract.run(self.manifest(), self.work)
         decoded = {r["fields"][0]["decoded"] for r in read(self.work / "extract" / "payloadsallthethings.jsonl.gz")}
         self.assertIn("../../etc/passwd", decoded)  # from ..%2f..%2fetc%2fpasswd
-        self.assertTrue(all(len(r["fields"]) == 1 and r["fields"][0]["kind"] == "query"
+        # A value without a location is a query value; the extension lists name file names (CmdiData).
+        self.assertTrue(all(len(r["fields"]) == 1 and r["fields"][0]["kind"] == (
+            "multipart_filename" if r["group"].startswith("payloadsallthethings/Upload Insecure Files/") else "query")
                             for r in read(self.work / "extract" / "payloadsallthethings.jsonl.gz")))
 
 
@@ -378,12 +382,18 @@ class Augment(Base):
         variants = [r for r in train if "augment" in r]
         self.assertEqual(len(variants), rep["train"]["variants"])
         # Payloads in generated files have tests of their own (BinaryBodies).
+        # Uploads of script names come last of all (ScriptNames).
+        scripts = [v for v in variants if v["augment"]["placement"] == scriptnames.PLACEMENT]
+        self.assertGreater(len(scripts), 0)
+        self.assertEqual(variants[len(variants) - len(scripts):], scripts, "after every other record")
+        self.assertEqual(len(scripts), rep["train"]["script_names"]["records"])
+        variants = variants[:len(variants) - len(scripts)]
         in_files = [v for v in variants if v["augment"]["placement"] == bodies.PLACEMENT]
         self.assertEqual(variants[len(variants) - len(in_files):], in_files, "after every other record")
         self.assertEqual(len(in_files), sum(c["records"] for c in rep["train"]["in_files"].values()))
         variants = variants[:len(variants) - len(in_files)]
         self.assertGreater(len(variants), 0)
-        attacks = {r["id"]: r for r in split_train if r["label"] != "benign"}
+        attacks = {r["id"]: r for r in split_train if r["label"] != "benign" and not scriptnames.wanted(r)}
         for v in variants:
             a = v["augment"]
             self.assertIn(a["of"], attacks)
@@ -399,7 +409,8 @@ class Augment(Base):
         # Every payload as it is at every placement, unless it collapsed into a duplicate.
         plain = {(v["augment"]["of"], v["augment"]["placement"]) for v in variants if v["augment"]["transform"] == "plain"}
         self.assertGreaterEqual(len(plain) + rep["train"]["dropped_duplicate"], len(attacks) * len(placement.PLACEMENTS))
-        self.assertEqual(set(rep["train"]["by_placement"]) - {bodies.PLACEMENT}, set(placement.PLACEMENTS))
+        self.assertEqual(set(rep["train"]["by_placement"]) - {bodies.PLACEMENT, scriptnames.PLACEMENT},
+                         set(placement.PLACEMENTS))
         self.assertLessEqual(set(rep["train"]["by_transform"]), self.TRAINING)
         self.assertFalse(any(v["label"] == "benign" for v in variants))
         self.assertEqual(augment.check(m, self.work), [])
@@ -421,7 +432,7 @@ class Augment(Base):
         n = 0
         for v in read(self.work / "augment" / "train.jsonl.gz"):
             a = v.get("augment", {})
-            if a.get("transform") == "plain":
+            if a.get("transform") == "plain" and a["placement"] != scriptnames.PLACEMENT:  # names: CmdiData
                 payload, _ = raw[a["of"]]
                 self.assertEqual(augment.payload_of(v), shrike_core.decode("query", payload), v["id"])
                 n += a["placement"] == "path"
@@ -2284,3 +2295,171 @@ class Units(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CmdiData(Base):
+    """Issue #226: script-name uploads, benign upload names, a value before a cmdi payload."""
+
+    EXTENSIONS = (b".php", b".phtml", b".php%00.gif")
+
+    def run_all(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        extract.run(m, self.work)
+        split.run(m, self.work, "public", 40)
+        return m, augment.run(m, self.work)
+
+    def test_extension_lists_are_cmdi_file_names(self):
+        ingest.run(self.manifest(), self.raw, self.work, ["payloadsallthethings"])
+        recs = [r for r in read(self.work / "ingest" / "payloadsallthethings.jsonl.gz")
+                if r["group"].startswith("payloadsallthethings/Upload Insecure Files/")]
+        self.assertEqual([records.get_bytes(r["value"], "bytes").strip() for r in recs], list(self.EXTENSIONS))
+        self.assertEqual({(r["label"], r["value"]["location"]) for r in recs}, {("cmdi", "multipart_filename")})
+        self.assertTrue(all(r["group"].endswith("/extensions.lst") for r in recs), "shell.php is not read")
+
+    def test_script_name_uploads_train_only_and_ends_with_a_listed_extension(self):
+        m, rep = self.run_all()
+        for side in ("validation", "test"):
+            self.assertFalse([r for r in read(self.work / "split" / f"{side}.jsonl.gz") if split.train_only(r)])
+        exts = {r["id"]: r for r in read(self.work / "split" / "train.jsonl.gz") if scriptnames.wanted(r)}
+        self.assertEqual(len(exts), len(self.EXTENSIONS))
+        scripts = [r for r in read(self.work / "augment" / "train.jsonl.gz")
+                   if r.get("augment", {}).get("placement") == scriptnames.PLACEMENT]
+        self.assertEqual(len(scripts), rep["train"]["script_names"]["records"])
+        self.assertGreater(len(scripts), len(exts) * scriptnames.PER_EXTENSION * 0.9)
+        for r in scripts:
+            orig = exts[r["augment"]["of"]]
+            self.assertEqual((r["label"], r["group"], r["source"]), ("cmdi", orig["group"], orig["source"]))
+            (i,) = r["payload_fields"]
+            f = r["fields"][i]
+            name = records.get_bytes(f, "decoded")
+            self.assertEqual(f["kind"], "multipart_filename")
+            ext = records.get_bytes(orig["fields"][0], "decoded")
+            self.assertTrue(name.endswith(ext) and len(name) > len(ext), name)
+            self.assertEqual(sum(g["kind"] == "multipart_filename" for g in r["fields"]), 1)
+        self.assertEqual(augment.check(m, self.work), [])
+
+    def test_benign_upload_names_are_never_scripts(self):
+        names = []
+        for i in range(400):
+            method, target, headers, body, state = hardneg.upload_names(i)
+            fields, _ = shrike_core.normalise(method.encode(), target.encode(),
+                                              [(k.encode(), v.encode()) for k, v in headers], body, state)
+            got = [d for k, _n, _r, d in fields if k == "multipart_filename"]
+            self.assertEqual(len(got), 1)
+            names.append(got[0])
+        for name in names:
+            self.assertIsNone(labels.SCRIPT_FILE.search(name), name)
+            self.assertIn(name.rsplit(b".", 1)[1].decode(), hardneg.UPLOAD_EXTENSIONS)
+            self.assertFalse(hardneg.held_out(name.decode()))
+        self.assertGreater(len({n.rsplit(b".", 1)[1] for n in names}), 15)
+
+    def test_context_prefix_puts_an_ordinary_value_before_a_separator(self):
+        (t,) = [t for t in transforms.TRAINING if t.name == "context_prefix"]
+        self.assertEqual((t.applies("cmdi"), t.applies("sqli")), (True, False))
+        self.assertNotIn(t.family, {e.family for e in transforms.EVASION})
+        for i, p in enumerate((b";id", b"|cat /etc/passwd", b"`id`", b"$(id)", b"\nid", b"'; id #")):
+            out = t(p, random.Random(i))
+            self.assertTrue(out.endswith(p))
+            self.assertRegex(out[:-len(p)], rb"^[\w.-]+$")
+        for p in (b"id", b"cat /etc/passwd", b"/bin/ls"):
+            self.assertEqual(t(p, random.Random(0)), p)
+        self.assertEqual(transforms.check_lists(), [])
+
+
+CRS_TEST = """rule_id: {rule}
+tests:
+  - test_id: 1
+    stages:
+      - input:
+          method: GET
+          headers: {{Host: localhost, User-Agent: OWASP CRS test agent}}
+          uri: "/get?{rule}-1={payload}"
+        output: {{log: {{expect_ids: [{rule}]}}}}
+  - test_id: 2
+    stages:
+      - input:
+          method: POST
+          headers: {{Host: localhost, Content-Type: application/x-www-form-urlencoded}}
+          uri: /post
+          data: "{rule}-2={word}"
+        output: {{log: {{no_expect_ids: [{rule}]}}}}
+  - test_id: 3
+    stages:
+      - input:
+          encoded_request: R0VUIC8gSFRUUC8xLjENCg0K
+        output: {{log: {{expect_ids: [{rule}]}}}}
+"""
+
+
+class CrsTests(AttackLabBase):
+    """Issue #226: the CRS regression tests as a train-only source."""
+
+    FILES = {f"tests/regression/tests/{d}/{r}.yaml": CRS_TEST.format(rule=r, payload=p, word=w) for d, r, p, w in (
+        ("REQUEST-932-APPLICATION-ATTACK-RCE", 932100, "%3Bcat%20%2Fetc%2Fpasswd", "ping"),
+        ("REQUEST-934-APPLICATION-ATTACK-GENERIC", 934160, "x", "y"),
+        ("REQUEST-934-APPLICATION-ATTACK-GENERIC", 934180, "%7B%7B7%2A7%7D%7D", "hello"),
+        ("REQUEST-941-APPLICATION-ATTACK-XSS", 941100, "x", "y"))}
+
+    def setUp(self):
+        super().setUp()
+        import yaml
+
+        self.crs_pin = fixtures.payload_repo(self.raw / "sources" / "crs-regression-tests", self.FILES)
+        with open(fixtures.REAL_MANIFEST, encoding="utf-8") as f:
+            real = {s["name"]: s for s in yaml.safe_load(f)["sources"]}["crs-regression-tests"]
+        real["licence_url"] = real["licence_url"].replace(real["pin"], self.crs_pin)
+        real["pin"] = self.crs_pin
+        with open(self.manifest_path, encoding="utf-8") as f:
+            doc = yaml.safe_load(f)
+        doc["sources"].append(real)
+        with open(self.manifest_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(doc, f, sort_keys=False)
+        self.m = Manifest(self.manifest_path)
+        self.blobs = {p: t.encode() for p, t in self.FILES.items() if "REQUEST-941" not in p}
+
+    def ingest_crs(self):
+        with unittest.mock.patch.object(adapters, "CRS_DIGEST", adapters.crs_digest(self.blobs)):
+            doc = json.loads((self.work / "ingest" / "stage.json").read_text())
+            rep = {}
+            recs = list(adapters.ADAPTERS["crs-regression-tests"].read(self.m.source("crs-regression-tests"), self.raw,
+                                                                       self.m, rep))
+            records.write_jsonl_gz(self.work / "ingest" / "crs-regression-tests.jsonl.gz", recs)
+            doc["report"]["sources"]["crs-regression-tests"] = rep | {"records": len(recs)}
+            stage.write_stage(self.work, "ingest", self.m, doc["inputs"], doc["report"])
+        return recs, rep
+
+    def test_stages_become_labelled_requests(self):
+        recs, rep = self.ingest_crs()
+        got = sorted((r["id"].split("/")[-1], r["label"]) for r in recs)
+        self.assertEqual(got, [("932100.yaml:1:0", "cmdi"), ("932100.yaml:2:0", "benign"),
+                               ("934180.yaml:1:0", "ssti"), ("934180.yaml:2:0", "benign")])
+        self.assertEqual(rep["stages_not_read"], {"encoded request": 2, "rule not read": 1})
+        post = next(r for r in recs if r["id"].endswith("932100.yaml:2:0"))
+        self.assertEqual(records.request_parts(post)[3], b"932100-2=ping")
+
+    def test_a_changed_selection_fails_the_digest(self):
+        with self.assertRaises(adapters.SourceError):
+            list(adapters.ADAPTERS["crs-regression-tests"].read(self.m.source("crs-regression-tests"), self.raw,
+                                                                self.m, {}))
+
+    def test_train_only_and_gives_way_to_test(self):
+        test = [self.request("attack-lab-test", "nuclei-tags", "t0", "cmdi", "mutillidae",
+                             "/get?932100-1=%3Bcat%20%2Fetc%2Fpasswd"),
+                self.request("attack-lab-test", "nuclei-tags", "t1", "cmdi", "mutillidae", "/x?a=%3Bcat%20%2Fetc%2Fshadow")]
+        self.add_ingest({"attack-lab": [], "attack-lab-test": test, "attack-lab-benign": []})
+        extract.run(self.m, self.work)
+        split.run(self.m, self.work)
+        before = (self.work / "split" / "test.jsonl.gz").read_bytes()
+        self.ingest_crs()
+        extract.run(self.m, self.work)
+        rep = split.run(self.m, self.work)
+        self.assertEqual((self.work / "split" / "test.jsonl.gz").read_bytes(), before)
+        crs = {s: [r["id"].split("/")[-1] for r in read(self.work / "split" / f"{s}.jsonl.gz")
+                   if r["source"] == "crs-regression-tests"] for s in split.SPLITS}
+        self.assertEqual((crs["validation"], crs["test"]), ([], []))
+        # The cmdi stage carries the payload of test request t0's query field, so it gives way; the rest train.
+        self.assertNotIn("932100.yaml:1:0", crs["train"])
+        self.assertEqual(sorted(crs["train"]), ["932100.yaml:2:0", "934180.yaml:1:0", "934180.yaml:2:0"])
+        self.assertEqual(rep["left_out_train_only"], {"crs-regression-tests": {"payload": 1}})
+        self.assertEqual(split.check(self.m, self.work), [])

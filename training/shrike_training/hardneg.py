@@ -87,6 +87,15 @@ templates and a seeded generator, never from captured traffic:
   positives on the benign test set: `/` in the middle of random letters
   looked like a path. A cookie carries the value as it is, quoted or
   percent-encoded, as servers differ.
+- `upload_names` (generator version 9, issue #226): multipart uploads
+  whose file names are ordinary: documents, pictures, media and text
+  formats applications accept (`.txt`, `.json`, `.csv`, `.xml`, `.yaml`,
+  `.md`, `.log`), never a server-side script. augment trains script names
+  as cmdi (`scriptnames.py`) with the same bases (`upload_base`) and the
+  same requests (`named_upload`), so only the extension differs. No
+  benign request of train, validation or test uploads a script name, so
+  the false-positive cost of training them cannot be measured on our
+  benign data.
 
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
@@ -128,11 +137,11 @@ import shrike_core
 
 from . import binfiles, records, windows
 
-GENERATOR_VERSION = 8
+GENERATOR_VERSION = 9
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
           "uploads": 2000, "base64_tokens": 2000,
-          "upload_text": 2500}
+          "upload_text": 2500, "upload_names": 2000}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -652,10 +661,14 @@ def uploads(i):
     return send_file(rng, kind, data, i % 4 == 3)
 
 
-def send_file(rng, kind, data, part, extra=None):
-    """The request that sends a file: raw body, or a file part, with the bytes of extra in a text part beside it."""
-    name = f"{rng.choice(NAME_WORDS)}{rng.choice(('', '-', '_', ' '))}{rng.randrange(1, 10 ** rng.randrange(1, 7))}" \
-           f".{binfiles.EXTENSIONS.get(kind, kind)}"
+def send_file(rng, kind, data, part, extra=None, name=None, media_type=None):
+    """The request that sends a file: raw body, or a file part, with the bytes of extra in a text part beside it.
+
+    name and media_type: the file part's name and type (default: from the words and the format)."""
+    drawn = f"{rng.choice(NAME_WORDS)}{rng.choice(('', '-', '_', ' '))}{rng.randrange(1, 10 ** rng.randrange(1, 7))}" \
+            f".{binfiles.EXTENSIONS.get(kind, kind)}"
+    name = drawn if name is None else name
+    media_type = binfiles.MEDIA_TYPES[kind] if media_type is None else media_type
     headers = [("Host", "storage.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
     # Hexadecimal and JWT only: base64 tokens are a family of their own, so its effect can be measured apart.
     auth = rng.randrange(4)
@@ -673,7 +686,7 @@ def send_file(rng, kind, data, part, extra=None):
         if extra is not None:
             text += f'{head}{rng.choice(TEXT_PART_NAMES)}"\r\n\r\n'.encode() + extra + b"\r\n"
         body = text + (f'{head}{rng.choice(UPLOAD_PART_NAMES)}"; filename="{name}"\r\n'
-                f"Content-Type: {binfiles.MEDIA_TYPES[kind]}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+                f"Content-Type: {media_type}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
         path = rng.choice(("/files", "/api/v1/attachments", "/media", "/profile/avatar", "/import"))
         headers += [("Content-Type", f"multipart/form-data; boundary={boundary}"), ("Content-Length", str(len(body)))]
         return "POST", path, headers, body, "complete"
@@ -798,6 +811,54 @@ def upload_text(i):
             return send_file(rng, kind, body, part, text if part else None)
 
 
+# ---------------------------------------------------------------- upload_names
+
+# The bases of uploaded file names (issue #226), for benign names here and for the script names augment builds
+# (scriptnames.py) alike, so a base says nothing about the class: words, random letters as upload forms and tools
+# make them, camera and export names.
+UPLOAD_BASE_WORDS = NAME_WORDS + ("image", "file", "document", "avatar", "data", "doc", "export", "img", "pic",
+                                  "attachment", "profile", "banner", "logo", "readme", "config", "index", "test")
+# Benign extensions: documents, pictures and media, and text formats applications accept (no server-side script).
+UPLOAD_TEXT_TYPES = {"txt": "text/plain", "json": "application/json", "csv": "text/csv", "xml": "application/xml",
+                     "yaml": "application/yaml", "md": "text/markdown", "log": "text/plain"}
+UPLOAD_EXTENSIONS = ("jpg", "jpeg", "png", "gif", "webp", "heic", "pdf", "docx", "xlsx", "odt", "zip", "mp4", "mp3") \
+    + tuple(UPLOAD_TEXT_TYPES)
+
+
+def upload_base(rng):
+    """The base of an uploaded file's name (without extension)."""
+    k = rng.randrange(10)
+    letters = "abcdefghijklmnopqrstuvwxyz"
+    if k < 4:
+        return rng.choice(UPLOAD_BASE_WORDS) + rng.choice(("", "", "_" + str(rng.randrange(1, 100)), "-final", "(1)"))
+    if k < 7:
+        alphabet = letters + (letters.upper() if rng.random() < 0.5 else "") + ("0123456789" if rng.random() < 0.5 else "")
+        return "".join(rng.choice(alphabet) for _ in range(rng.randrange(2, 13)))
+    if k < 8:
+        return f"{rng.choice(('IMG', 'DSC', 'Screenshot', 'scan', 'PXL'))}_{rng.randrange(10 ** 3, 10 ** 8)}"
+    if k < 9:
+        return _hex(rng, rng.choice((8, 16, 32)))
+    return _uuid(rng)
+
+
+def named_upload(rng, name):
+    """A multipart upload of a file called name; its content as `uploads` and `upload_text` draw it."""
+    if rng.random() < 0.3:
+        text = harmless_text(rng, rng.randrange(20, 900), markup=False)
+        return send_file(rng, "blob", text, True, name=name, media_type=rng.choice(tuple(UPLOAD_TEXT_TYPES.values())))
+    kind, data = binary_file(rng)
+    return send_file(rng, kind, data, True, name=name,
+                     media_type=rng.choice((binfiles.MEDIA_TYPES[kind], "application/octet-stream")))
+
+
+def upload_names(i):
+    rng = _rng("upload_names", i)
+    while True:
+        name = f"{upload_base(rng)}.{rng.choice(UPLOAD_EXTENSIONS)}"
+        if not held_out(name):
+            return named_upload(rng, name)
+
+
 # --------------------------------------------------------------- base64_tokens
 
 TOKEN_COOKIES = ("session", "sid", "auth", "token", "remember", "ticket", "csrf", "device", "login", "app_session")
@@ -837,7 +898,7 @@ def base64_tokens(i):
 
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
             "referers": referers, "uploads": uploads,
-            "base64_tokens": base64_tokens, "upload_text": upload_text}
+            "base64_tokens": base64_tokens, "upload_text": upload_text, "upload_names": upload_names}
 
 
 class HardNegatives:

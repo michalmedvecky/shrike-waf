@@ -146,12 +146,14 @@ PAYLOAD_FILES = {
     "Directory Traversal/Intruder/dotdotpwn.txt": "excluded by the manifest's paths\n",
     "Command Injection/Intruder/fixture-cmdi.txt": ";id\n|cat /etc/passwd\n",
     "SQL Injection/README.md": "not selected by paths\n",
+    "Upload Insecure Files/Extension PHP/extensions.lst": ".php\r\n.phtml\r\n.php%00.gif\r\n",
+    "Upload Insecure Files/Extension PHP/shell.php": "not selected by paths\n",
 }
 
 
-def payload_repo(path):
-    """A Git repository like PayloadsAllTheThings; returns its commit."""
-    for rel, text in PAYLOAD_FILES.items():
+def payload_repo(path, files=None):
+    """A Git repository like PayloadsAllTheThings (or of files, path -> text); returns its commit."""
+    for rel, text in (PAYLOAD_FILES if files is None else files).items():
         f = path / rel
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(text)
