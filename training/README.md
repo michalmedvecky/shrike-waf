@@ -439,7 +439,10 @@ body is benign.
 **What the engine reads of a body.** Up to 1,600 bytes, all of it. Of a
 longer body, the first 832 bytes and the last 577 to 832: about 9% of
 16 KB, 2.5% of 64 KB. A body is cut at 131,072 bytes before that. The
-content of a file part is never scored (spec 3.2). An attack elsewhere is
+content of a well-formed file part is never scored (spec 3.2). Where parsers
+could disagree (`filename*`, two dispositions, a missing name) the
+normaliser inspects a part's content, and a bare boundary line inside the
+body makes the whole body one `body_raw` field (C5). An attack elsewhere is
 missed whatever the model does, so none is trained there.
 
 **The probe set** (`augment/body-probes.jsonl.gz`) is reported by
@@ -449,7 +452,38 @@ payload), for `xxe` half of the validation list, and, as a set of its own,
 the rest of the validation lists (no `cmdi` and no `ssti`: validation has
 none). Each attack has a clean file beside it, built the same way. The
 report gives both per class, size, place and payload offset, the places the
-engine does not read included.
+engine does not read included. "Not in training" holds by payload hash:
+37 of the 787 distinct probe payloads of 16 bytes or more occur inside a
+longer training attack value.
+
+**Result (issue #217, PR #222), against the plan.** Five seeds per arm:
+N without the attack files, U and T with the `uploads` and token families,
+A with the attack files as well. The two pre-registered criteria failed as
+written:
+
+1. Probe attacks blocked at each run's own threshold: A 65.4%, N 77.0%.
+2. The 12 test attacks in binary bodies: A blocked 3, 4, 4, 4 and 4, N
+   5, 4, 10, 4 and 10.
+
+N's 77% is mostly blocking binary bodies, not detecting attacks. It
+blocks 52% of the clean twins, and 74% of the attacks placed where no
+window reads. The comparison at 0.02% FPR was a secondary measure in the
+plan, promoted to the deciding one after the results were in. At 0.02%
+FPR, A blocks 54.1% of the probe attacks and 0.0% of the clean files, N
+24.0% and 5.6%, and T 27.0% and 1.4%. A against T isolates the attack data:
+54.1% against 27.0% at 0.02%, and 65.4% against 29.2% at the own threshold,
+better in every seed.
+
+**Rule for future plans:** probe attacks are compared against their clean
+twins at a matched FPR, never at each run's own threshold alone.
+
+**Known regression:** A raises the tail of the scores on the Referer
+probes. It is caused by this data, not seed noise: A's highest probe score
+is 0.95 to 0.98 in three seeds, against at most 0.79 in the other 15 runs,
+and seed 1 blocks 18 of 96. A likely cause is that 287 of the 2,539
+attack file records hold a URL (145 of the 399 `other_attack` ones), while
+benign files have URLs only inside markup. Issue #227 tracks it; it must be
+fixed before any release built on this data.
 
 ### Deduplication
 
