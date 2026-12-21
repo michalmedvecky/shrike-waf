@@ -235,7 +235,7 @@ sources:
     split: auto
     live_traffic: false
     public_model: true
-    expected_requests: 300
+    expected_requests: 1828
 
   - name: sqlmap-payload-files
     description: >-
