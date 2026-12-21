@@ -87,6 +87,9 @@ templates and a seeded generator, never from captured traffic:
   positives on the benign test set: `/` in the middle of random letters
   looked like a path. A cookie carries the value as it is, quoted or
   percent-encoded, as servers differ.
+- `upload_text` holds an ordinary page's web address in 30% of its raw
+  bodies from generator version 10 (issue #227), as the attack files of
+  `bodies.py` hold URLs in 287 of 2,539 records.
 - `upload_names` (generator version 9, issue #226): multipart uploads
   whose file names are ordinary: documents, pictures, media and text
   formats applications accept (`.txt`, `.json`, `.csv`, `.xml`, `.yaml`,
@@ -137,7 +140,7 @@ import shrike_core
 
 from . import binfiles, records, windows
 
-GENERATOR_VERSION = 9
+GENERATOR_VERSION = 10
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
           "uploads": 2000, "base64_tokens": 2000,
@@ -793,12 +796,27 @@ def file_with_text(rng, text, low=0, high=MAX_BODY - 4096, place=None):
 TEXT_SIZES = ((8, 22), (22, 37), (37, 66), (66, 114), (114, 300))
 
 
+# Share of the raw-body texts of upload_text that hold a web address (issue #227): 287 of the 2,539 attack file
+# records of #222 hold a URL, and benign files had URLs only inside markup, so a URL in a file had become a sign of an
+# attack, and the Referer probes' scores rose. Only raw bodies: no family puts a URL in a parameter value (#139).
+URL_TEXT_SHARE = 0.3
+
+
+def text_with_url(rng, size):
+    """About size bytes of harmless text with an ordinary page's address (page_url) between two of its sentences."""
+    url = page_url(rng)
+    head = harmless_text(rng, rng.randrange(0, max(1, size - len(url))), markup=False)
+    tail = harmless_text(rng, max(0, size - len(url) - len(head) - 1), markup=False)
+    return head + url.encode() + rng.choice((b" ", b"\n", b"; ")) + tail
+
+
 def upload_text(i):
     rng = _rng("upload_text", i)
     size = rng.randrange(*rng.choice(TEXT_SIZES)) if rng.random() < 0.95 else rng.randrange(300, 1050)
     part = i % 5 == 4
     while True:
-        text = harmless_text(rng, size, markup=not part)
+        with_url = not part and rng.random() < URL_TEXT_SHARE
+        text = text_with_url(rng, size) if with_url else harmless_text(rng, size, markup=not part)
         if part:
             kind, body = binary_file(rng)
         else:

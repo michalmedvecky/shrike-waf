@@ -2463,3 +2463,30 @@ class CrsTests(AttackLabBase):
         self.assertEqual(sorted(crs["train"]), ["932100.yaml:2:0", "934180.yaml:1:0", "934180.yaml:2:0"])
         self.assertEqual(rep["left_out_train_only"], {"crs-regression-tests": {"payload": 1}})
         self.assertEqual(split.check(self.m, self.work), [])
+
+
+class UrlTwins(unittest.TestCase):
+    """Issue #227: benign files hold web addresses as the attack files do, in raw bodies only."""
+
+    def test_upload_text_holds_page_urls_in_raw_bodies(self):
+        url = re.compile(rb"https?://[a-z0-9.-]+\.(?:test|invalid)\b")
+        raw = with_url = 0
+        for i in range(1000):
+            _method, _target, headers, body, _state = hardneg.upload_text(i)
+            ctype = dict(headers).get("Content-Type", "")
+            if ctype.startswith("multipart/"):
+                # The text parts beside a file are form values: no URL there (#139).
+                self.assertNotRegex(body.split(b"filename=")[0], url, i)
+                continue
+            raw += 1
+            with_url += bool(url.search(body))
+            self.assertNotRegex(body, rb"://(?:\d+\.){3}\d+|localhost", i)
+        self.assertAlmostEqual(with_url / raw, hardneg.URL_TEXT_SHARE, delta=0.06)
+
+    def test_text_with_url_keeps_its_size(self):
+        for i in range(200):
+            rng = random.Random(i)
+            size = rng.randrange(8, 1050)
+            t = hardneg.text_with_url(rng, size)
+            self.assertLessEqual(abs(len(t) - size), max(60, size // 4) + 120, i)
+            self.assertIn(b"://", t)
