@@ -379,8 +379,8 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
 ### The hard negatives
 
 `hard-negatives` (split `auto`) is generated, not read from RAW
-(`shrike_training/hardneg.py`, generator version 5, one fixed seed): 8,000
-benign requests in six families, `webdav` (WebDAV, CalDAV and CardDAV
+(`shrike_training/hardneg.py`, generator version 8, one fixed seed): 14,500
+benign requests in nine families, `webdav` (WebDAV, CalDAV and CardDAV
 methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
 documents), `tokens` (opaque values in cookies, bearer and CSRF
 headers, query and form fields; `text/plain` and octet-stream bodies) and
@@ -392,7 +392,15 @@ version 3 `Etc/` zones with invented names; issue #125), `folders`
 capitalised segments only from version 5, issue #142) and
 `referers` (`Referer` and `Origin` headers ending in script and index
 pages, `…/index.php`, on invented hosts under `.test` and `.invalid`,
-version 3). No family puts a URL in a parameter, form or JSON value
+version 3),
+`uploads` (files of common binary formats, built by
+`shrike_training/binfiles.py`, as raw PUT and POST bodies and as multipart
+parts, version 6; issue #217),
+`base64_tokens` (random base64 with `/` or `+` in cookies, headers and
+fields, version 7; issue #217) and
+`upload_text` (the same files with harmless text in their comments, tags
+and stored members or between two bytes, version 8; the benign side of
+"Attacks in binary bodies"). No family puts a URL in a parameter, form or JSON value
 (from version 4, issue #139): parameter names are not model input, so a
 benign URL there teaches every URL there, open-redirect and SSRF
 targets included; a test checks it. The header values keep a shape a
@@ -404,8 +412,78 @@ whole request.
 Groups are 25 consecutive requests of one family. No document has a
 DOCTYPE, an entity or an external reference. The families came from the
 false positives of model 0.1.0 on Nextcloud, so Nextcloud is a development
-set from then on. The held-out `hard-negatives-test` is not built yet
+set from then on; `uploads`, `base64_tokens` and `upload_text` came from a second look at the same
+test set. A test checks that they share no name, path or file data with the
+code that makes the Nextcloud traffic. The held-out `hard-negatives-test` is not built yet
 (#118).
+
+**Known cost of `uploads`:** with benign files alone in binary bodies, the
+model learns to clear such bodies. Of the 12 test attacks in one, models
+blocked 55% without the family and 12 to 15% with it (mean of 5 seeds, at
+their own thresholds; issue #217). With the attacks of the next section, 32%.
+These 12 hold 7 distinct bodies: serialised Java objects, a `.jar` and an
+SVG in a ZIP are not text payloads, and most of them stay lost.
+
+### Attacks in binary bodies
+
+`augment` also places training payloads inside generated files
+(`shrike_training/bodies.py`, issue #217): up to 400 records per class, a
+payload at most four times, byte for byte as its list has it, in a raw body
+or in a text part beside a file part. The benign family `upload_text` puts
+harmless text of similar length into the same kinds of files through the
+same function, so neither the file nor the place tells an attack. Payloads
+that are ordinary in a file are left out: under 8 bytes, plain web addresses
+and file names, and a word with one quote. Only the windows that hold the payload get its class; the rest of the
+body is benign.
+
+**What the engine reads of a body.** Up to 1,600 bytes, all of it. Of a
+longer body, the first 832 bytes and the last 577 to 832: about 9% of
+16 KB, 2.5% of 64 KB. A body is cut at 131,072 bytes before that. The
+content of a well-formed file part is never scored (spec 3.2). Where parsers
+could disagree (`filename*`, two dispositions, a missing name) the
+normaliser inspects a part's content, and a bare boundary line inside the
+body makes the whole body one `body_raw` field (C5). An attack elsewhere is
+missed whatever the model does, so none is trained there.
+
+**The probe set** (`augment/body-probes.jsonl.gz`) is reported by
+`evaluate` and read by no gate. Its payloads are not in training: from the
+recorded test attacks (per-template basis, without commix, one per
+payload), for `xxe` half of the validation list, and, as a set of its own,
+the rest of the validation lists (no `cmdi` and no `ssti`: validation has
+none). Each attack has a clean file beside it, built the same way. The
+report gives both per class, size, place and payload offset, the places the
+engine does not read included. "Not in training" holds by payload hash:
+37 of the 787 distinct probe payloads of 16 bytes or more occur inside a
+longer training attack value.
+
+**Result (issue #217, PR #222), against the plan.** Five seeds per arm:
+N without the attack files, U and T with the `uploads` and token families,
+A with the attack files as well. The two pre-registered criteria failed as
+written:
+
+1. Probe attacks blocked at each run's own threshold: A 65.4%, N 77.0%.
+2. The 12 test attacks in binary bodies: A blocked 3, 4, 4, 4 and 4, N
+   5, 4, 10, 4 and 10.
+
+N's 77% is mostly blocking binary bodies, not detecting attacks. It
+blocks 52% of the clean twins, and 74% of the attacks placed where no
+window reads. The comparison at 0.02% FPR was a secondary measure in the
+plan, promoted to the deciding one after the results were in. At 0.02%
+FPR, A blocks 54.1% of the probe attacks and 0.0% of the clean files, N
+24.0% and 5.6%, and T 27.0% and 1.4%. A against T isolates the attack data:
+54.1% against 27.0% at 0.02%, and 65.4% against 29.2% at the own threshold,
+better in every seed.
+
+**Rule for future plans:** probe attacks are compared against their clean
+twins at a matched FPR, never at each run's own threshold alone.
+
+**Known regression:** A raises the tail of the scores on the Referer
+probes. It is caused by this data, not seed noise: A's highest probe score
+is 0.95 to 0.98 in three seeds, against at most 0.79 in the other 15 runs,
+and seed 1 blocks 18 of 96. A likely cause is that 287 of the 2,539
+attack file records hold a URL (145 of the 399 `other_attack` ones), while
+benign files have URLs only inside markup. Issue #227 tracks it; it must be
+fixed before any release built on this data.
 
 ### Deduplication
 

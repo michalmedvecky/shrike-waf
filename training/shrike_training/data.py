@@ -12,6 +12,10 @@ field it belongs to:
   augment placed into a request) labels the windows of those fields with the
   record's class, and every other field benign: the rest of a variant is the
   benign request augment built around the payload;
+  With `payload_windows` (a payload inside a generated file, bodies.py,
+  issue #217) only the windows that hold the payload get the class; a
+  window with a smaller part of it gets no label, and the field's other
+  windows are benign;
 - an attack *request* without `payload_fields` (the attack lab, #22) does
   not say which field holds the attack, so its windows get no window label
   (counted as `attack_requests_skipped`: skipped by the window labels).
@@ -251,7 +255,12 @@ def load(records_path, width, manifest, requests=False, allow_test=False, bags=F
         for i, f in enumerate(rec["fields"]):
             start, count = f["windows"]
             if i in attack_fields:
-                for r in range(start, start + count):
+                held = rec.get("payload_windows")
+                if held is not None and count:
+                    # A payload inside a file: the body's other windows are benign, and one that cuts it is neither.
+                    rest = [r for r in range(count) if r not in held["holding"] and r not in held["touching"]]
+                    benign[[start + r for r in rest]] = True
+                for r in range(start, start + count) if held is None else [start + r for r in held["holding"]]:
                     if attack[r] == -1:
                         attack[r] = cls
                         first_field[r] = (rec, f)

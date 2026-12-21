@@ -69,14 +69,32 @@ templates and a seeded generator, never from captured traffic:
   address, `localhost`, port, userinfo, `//` host-relative form,
   backslash, `%`, `@`, `file:` or `data:`, and a query of one
   `word=alnum` pair at most.
+- `uploads` (generator version 6, issue #217): files of common binary
+  formats (`binfiles.py`: PNG, JPEG, GIF, PDF, ZIP, DOCX, XLSX, gzip, MP3,
+  MP4, SQLite, unformatted bytes), three in four as a raw PUT or POST body
+  and the rest as a multipart file part. No benign training or validation
+  request had a binary body, and 80% of the false positives on the benign
+  test set were such uploads: the only bodies like them in training were
+  attacks. The normaliser does not pass the content of a file part on
+  (spec 3.2), so a multipart request adds its part and file names only.
+  Some raw bodies carry `application/octet-stream` or no content type, as
+  simple clients send them.
+- `base64_tokens` (generator version 7, issue #217): random standard
+  base64 with at least one `/` or `+`, of 12 to 96 random bytes, in
+  cookies, headers, query parameters, form fields and JSON fields. The
+  `tokens` family has such values too, but only a few with a `/` at a
+  given length, and a session cookie of that shape was 10% of the false
+  positives on the benign test set: `/` in the middle of random letters
+  looked like a path. A cookie carries the value as it is, quoted or
+  percent-encoded, as servers differ.
 
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
 occur anywhere in a request of any family (target, body, header names and
 values), nor any stem or singular of them (`HELD_OUT_STEMS`: `upload`,
 `photo`, ...), so that set still measures folder names the model has not
-seen. Every family draws its words from `NAME_WORDS`, and random base64 is
-drawn again when it spells a stem. A test checks the lists against the
+seen. Every family draws its words from `NAME_WORDS`, and random base64 and
+files are drawn again when they spell a stem. A test checks the lists against the
 persona and the seed, and every whole request for the stems as substrings
 in any case, raw and percent-decoded.
 
@@ -94,7 +112,8 @@ that, but that does not make the Nextcloud test set independent. Held-out
 families for `hard-negatives-test` are #118.
 
 Deterministic: one seed (SEED), a generator per family and request, so the
-same code gives byte-identical records. The generator's version is in the
+same code and zlib library give byte-identical records (`binfiles.py`). The
+library's version and the generator's version are in the
 ingest report; raise GENERATOR_VERSION on any change to the output.
 """
 
@@ -103,12 +122,17 @@ import hashlib
 import json
 import random
 import urllib.parse
+import zlib
 
-from . import records
+import shrike_core
 
-GENERATOR_VERSION = 5
+from . import binfiles, records, windows
+
+GENERATOR_VERSION = 8
 SEED = 20261211
-COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000}
+COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
+          "uploads": 2000, "base64_tokens": 2000,
+          "upload_text": 2500}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -605,8 +629,215 @@ def referers(i):
     return _send(rng, path, [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS))], headers)
 
 
+# --------------------------------------------------------------------- uploads
+
+UPLOAD_PART_NAMES = ("file", "files[]", "attachment", "document", "image", "media", "data", "avatar", "content")
+# Never in a generated file, though chance could spell them: a held-out stem, and what an attack on files carries.
+FILE_MARKERS = (b"../", b"file:", b"<!doctype", b"<!entity")
+
+
+def binary_file(rng):
+    """(format, bytes) of one generated file."""
+    kind = rng.choice(("png", "png", "jpeg", "jpeg", "pdf", "pdf", "blob") + binfiles.FORMATS)
+    while True:
+        data = binfiles.MAKE[kind](rng, NAME_WORDS)
+        low = data.lower()
+        if not held_out(data.decode("utf-8", "replace")) and not any(m in low for m in FILE_MARKERS):
+            return kind, data
+
+
+def uploads(i):
+    rng = _rng("uploads", i)
+    kind, data = binary_file(rng)
+    return send_file(rng, kind, data, i % 4 == 3)
+
+
+def send_file(rng, kind, data, part, extra=None):
+    """The request that sends a file: raw body, or a file part, with the bytes of extra in a text part beside it."""
+    name = f"{rng.choice(NAME_WORDS)}{rng.choice(('', '-', '_', ' '))}{rng.randrange(1, 10 ** rng.randrange(1, 7))}" \
+           f".{binfiles.EXTENSIONS.get(kind, kind)}"
+    headers = [("Host", "storage.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
+    # Hexadecimal and JWT only: base64 tokens are a family of their own, so its effect can be measured apart.
+    auth = rng.randrange(4)
+    if auth == 0:
+        headers.append(("Authorization", f"Bearer {_jwt(rng)}"))
+    elif auth == 1:
+        headers.append(("Cookie", f"session={_hex(rng, 32)}"))
+    if part:
+        boundary = rng.choice(("----WebKitFormBoundary" + _hex(rng, 16), _hex(rng, 32), "-" * 26 + _hex(rng, 24)))
+        head = f'--{boundary}\r\nContent-Disposition: form-data; name="'
+        text = "".join(f'{head}{k}"\r\n\r\n{v}\r\n' for k, v in rng.sample(
+            (("title", rng.choice(NAME_WORDS)), ("csrf_token", _hex(rng, 32)), ("album", str(rng.randrange(1, 999))),
+             ("description", " ".join(rng.choice(NAME_WORDS) for _ in range(rng.randrange(2, 12))))),
+            rng.randrange(0, 4))).encode()
+        if extra is not None:
+            text += f'{head}{rng.choice(TEXT_PART_NAMES)}"\r\n\r\n'.encode() + extra + b"\r\n"
+        body = text + (f'{head}{rng.choice(UPLOAD_PART_NAMES)}"; filename="{name}"\r\n'
+                f"Content-Type: {binfiles.MEDIA_TYPES[kind]}\r\n\r\n").encode() + data + f"\r\n--{boundary}--\r\n".encode()
+        path = rng.choice(("/files", "/api/v1/attachments", "/media", "/profile/avatar", "/import"))
+        headers += [("Content-Type", f"multipart/form-data; boundary={boundary}"), ("Content-Length", str(len(body)))]
+        return "POST", path, headers, body, "complete"
+    quoted = urllib.parse.quote(name)
+    method, path = rng.choice((
+        ("PUT", f"/bucket/{rng.choice(NAME_WORDS)}/{quoted}"), ("PUT", f"/objects/{_uuid(rng)}"),
+        ("PUT", f"/storage/{rng.choice(NAME_WORDS)}/{rng.choice(NAME_WORDS)}/{quoted}"),
+        ("PUT", f"/api/v1/blobs/{_hex(rng, 40)}"), ("POST", f"/api/v1/media?name={quoted}"),
+        ("POST", f"/attachments/{rng.randrange(1, 10 ** 5)}/content"), ("PATCH", f"/transfers/{_uuid(rng)}")))
+    label = rng.random()
+    if label < 0.75:
+        headers.append(("Content-Type", binfiles.MEDIA_TYPES[kind]))
+    elif label < 0.95:
+        headers.append(("Content-Type", "application/octet-stream"))
+    headers.append(("Content-Length", str(len(data))))
+    return method, path, headers, data, "complete"
+
+
+# ----------------------------------------------------------------- upload_text
+
+TEXT_PART_NAMES = ("caption", "comment", "summary", "keywords")
+INSPECTED = 1600  # a decoded body up to this size is scored whole; of a longer one only its two ends (C6)
+MAX_BODY = 131_072  # the default largest body prefix the pipeline inspects
+
+
+def harmless_text(rng, size, markup=True):
+    """Exactly size bytes of what programs and people write into a file's text areas. No URL without markup."""
+    w = lambda: rng.choice(NAME_WORDS)  # noqa: E731
+    makers = [
+        lambda: f"{w().capitalize()} {w()} of the {w()}, {w()} and {w()}. ",
+        lambda: f"{rng.choice(USERS).capitalize()}'s {w()} - \"{w()} {w()}\" (v{rng.randrange(1, 9)}); ",
+        lambda: f"Please select the {w()} from the list, update the {w()} or drop it where {w()} = {rng.randrange(99)}. ",
+        lambda: f"Exposure 1/{rng.choice((60, 125, 250))} sec; f/{rng.randrange(2, 16)}.{rng.randrange(10)}; "
+                f"ISO {rng.choice((100, 200, 400, 800))}; {rng.randrange(18, 200)} mm\n",
+        lambda: f"{w()}={rng.randrange(10 ** 4)}; {w()}={w()}; quality={rng.randrange(60, 100)}%\n",
+        lambda: json.dumps({w(): w(), "pages": rng.randrange(90), "tags": [w(), w()], "final": rng.random() < 0.5}) + "\n",
+        lambda: f"Created with {w().capitalize()} Writer {rng.randrange(1, 9)}.{rng.randrange(10)} (x86_64); "
+                f"build {_hex(rng, 8)}\n",
+        lambda: f"{w()}/{rng.randrange(2010, 2027)}/{w()}.{rng.choice(EXTENSIONS)} | {w()} & {w()} | $"
+                f"{rng.randrange(900)}.{rng.randrange(10, 99)}\n",
+        lambda: f"2026-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}T{rng.randrange(24):02d}:15:00Z,{w()},"
+                f"{rng.randrange(10 ** 5)},{w()}\n"]
+    if markup:
+        makers += [
+            lambda: f"<p>{w().capitalize()} <b>{w()}</b> {w()}</p>\n",
+            lambda: '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                    f'<rdf:Description dc:title="{w()} {w()}" xmlns:dc="http://purl.org/dc/elements/1.1/"/></rdf:RDF>'
+                    "</x:xmpmeta>\n"]
+    out = ""
+    while len(out) < size:
+        out += rng.choice(makers)()
+    return out[:size].encode()
+
+
+def _size(rng, low, high):
+    """A generated file of low to high bytes: one that has such a size, or media data grown to it."""
+    grown = high > INSPECTED and rng.random() < (0.8 if low > 8000 else 0.15)
+    while True:
+        kind, data = binary_file(rng)
+        if grown:
+            data = binfiles.grow(rng, kind, data, rng.randrange(low, high))
+        if data is not None and low <= len(data) <= high:
+            return kind, data
+
+
+def file_with_text(rng, text, low=0, high=MAX_BODY - 4096, place=None):
+    """(kind, body, offset of text in the decoded body, how) of a generated file that holds text, or None.
+
+    The text is in a text area of the format or between any two bytes of the file. The text is the same bytes in
+    the body, and its decoded form is found once in the decoded body; place asks where the scored windows
+    (windows.payload_windows) have it: `head` or `tail` of a long body, `middle`, which no window reads, or None:
+    anywhere a window holds it. Attacks and harmless text go through this one function, so where a text sits, and
+    in what file, says nothing about what it is.
+    """
+    want = shrike_core.decode("body_raw", text)
+    for _ in range(40):
+        kind, data = _size(rng, low, high)
+        how, end = "text area", rng.random() < 0.5 if place in (None, "middle") else place == "tail"
+        body = binfiles.with_text(kind, data, text, end) if place != "middle" and rng.random() < 0.6 else None
+        if body is None:
+            how = "between bytes"
+            if place == "middle" or (place is None and rng.random() < 0.2):
+                at = rng.randrange(len(data) + 1)
+            elif end:
+                at = len(data) - rng.randrange(min(len(data), 600) + 1)
+            else:
+                at = rng.randrange(min(len(data), 800) + 1)
+            body = data[:at] + text + data[at:]
+        decoded = shrike_core.decode("body_raw", body)
+        if len(body) > MAX_BODY or decoded.count(want) != 1:
+            continue
+        at = decoded.index(want)
+        holding, touching = windows.payload_windows(len(decoded), at, len(want))
+        if place == "middle":
+            if holding or touching:
+                continue
+        elif not holding or place == "head" and holding[0] >= 4 or place == "tail" and holding[-1] < 4:
+            continue
+        return kind, body, at, how
+    return None
+
+
+# Lengths of the harmless texts: about the quantiles of the training payloads.
+TEXT_SIZES = ((8, 22), (22, 37), (37, 66), (66, 114), (114, 300))
+
+
+def upload_text(i):
+    rng = _rng("upload_text", i)
+    size = rng.randrange(*rng.choice(TEXT_SIZES)) if rng.random() < 0.95 else rng.randrange(300, 1050)
+    part = i % 5 == 4
+    while True:
+        text = harmless_text(rng, size, markup=not part)
+        if part:
+            kind, body = binary_file(rng)
+        else:
+            made = file_with_text(rng, text)
+            if made is None:
+                continue
+            kind, body = made[:2]
+        low = body.lower()
+        if not held_out(body.decode("utf-8", "replace")) and not any(m in low for m in FILE_MARKERS):
+            return send_file(rng, kind, body, part, text if part else None)
+
+
+# --------------------------------------------------------------- base64_tokens
+
+TOKEN_COOKIES = ("session", "sid", "auth", "token", "remember", "ticket", "csrf", "device", "login", "app_session")
+TOKEN_FIELDS = ("token", "csrf_token", "signature", "nonce", "state", "digest", "key", "cursor", "hash", "ticket")
+TOKEN_HEADERS = ("X-CSRF-Token", "X-Signature", "X-Session-Token", "X-Device-Token", "X-Content-Digest")
+
+
+def base64_token(rng):
+    """Random standard base64 that holds a `/` or a `+`, with its padding."""
+    n = rng.choice((12, 15, 16, 18, 20, 24, 24, 30, 32, 32, 36, 40, 48, 64, 96))
+    while True:
+        value = _b64(rng, n)
+        if ("/" in value or "+" in value) and "//" not in value:  # `//` starts a host-relative URL
+            return value
+
+
+def base64_tokens(i):
+    rng = _rng("base64_tokens", i)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS))]
+    place = rng.randrange(4)
+    if place <= 1 or rng.random() < 0.3:
+        cookies = []
+        for name in rng.sample(TOKEN_COOKIES, rng.choice((1, 1, 2, 3))):
+            v, style = base64_token(rng), rng.randrange(10)
+            cookies.append(f"{name}=" + (f'"{v}"' if style == 0 else urllib.parse.quote(v, safe="") if style <= 3 else v))
+        headers.append(("Cookie", "; ".join(cookies)))
+    if rng.random() < 0.3:
+        headers.append((rng.choice(TOKEN_HEADERS), base64_token(rng)))
+    path = rng.choice(("/", "/account", "/api/v1/session", "/dashboard", "/api/v1/messages", "/settings", "/orders"))
+    if place <= 1:
+        return "GET", path, headers, b"", "none"
+    values = [(name, base64_token(rng)) for name in rng.sample(TOKEN_FIELDS, rng.choice((1, 1, 2)))]
+    if rng.random() < 0.5:
+        values.append((rng.choice(("name", "title", "q")), rng.choice(NAME_WORDS)))
+    return _send(rng, path, values, headers)
+
+
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
-            "referers": referers}
+            "referers": referers, "uploads": uploads,
+            "base64_tokens": base64_tokens, "upload_text": upload_text}
 
 
 class HardNegatives:
@@ -615,7 +846,8 @@ class HardNegatives:
     def read(self, source, raw, manifest, report):
         if source["kind"] != "benign":
             raise ValueError(f"{source['name']}: hard negatives are benign, not {source['kind']}")
-        report["generator"] = {"version": GENERATOR_VERSION, "seed": SEED, "families": dict(COUNTS)}
+        report["generator"] = {"version": GENERATOR_VERSION, "seed": SEED, "families": dict(COUNTS),
+                               "zlib": zlib.ZLIB_RUNTIME_VERSION}
         for family, n in COUNTS.items():
             make = FAMILIES[family]
             for i in range(n):

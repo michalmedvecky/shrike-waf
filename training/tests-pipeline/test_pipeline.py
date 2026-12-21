@@ -29,7 +29,8 @@ sys.path.insert(0, str(HERE))
 import fixtures  # noqa: E402
 import shrike_core  # noqa: E402
 from shrike_training import (  # noqa: E402
-    adapters, attackfield, augment, cli, evaluate, extract, ingest, labels, placement, records, replay, split, stage, transforms,
+    adapters, attackfield, augment, bodies, cli, evaluate, extract, ingest, labels, placement, records, replay, split,
+    stage, transforms,
     windows,
 )
 from shrike_training.manifest import Manifest, ManifestError  # noqa: E402
@@ -369,13 +370,18 @@ class Augment(Base):
     def test_train_variants(self):
         m, rep = self.run_all()
         self.assertEqual(sorted(p.name for p in (self.work / "augment").iterdir()),
-                         ["stage.json", "test-evasion.jsonl.gz", "test-evasion.tokens.gz", "train.jsonl.gz", "train.tokens.gz"])
+                         ["body-probes.jsonl.gz", "stage.json", "test-evasion.jsonl.gz", "test-evasion.tokens.gz", "train.jsonl.gz", "train.tokens.gz"])
         train = read(self.work / "augment" / "train.jsonl.gz")
         split_train = read(self.work / "split" / "train.jsonl.gz")
         originals = [r for r in train if "augment" not in r]
         self.assertEqual([r["id"] for r in originals], [r["id"] for r in split_train])
         variants = [r for r in train if "augment" in r]
         self.assertEqual(len(variants), rep["train"]["variants"])
+        # Payloads in generated files have tests of their own (BinaryBodies).
+        in_files = [v for v in variants if v["augment"]["placement"] == bodies.PLACEMENT]
+        self.assertEqual(variants[len(variants) - len(in_files):], in_files, "after every other record")
+        self.assertEqual(len(in_files), sum(c["records"] for c in rep["train"]["in_files"].values()))
+        variants = variants[:len(variants) - len(in_files)]
         self.assertGreater(len(variants), 0)
         attacks = {r["id"]: r for r in split_train if r["label"] != "benign"}
         for v in variants:
@@ -393,7 +399,7 @@ class Augment(Base):
         # Every payload as it is at every placement, unless it collapsed into a duplicate.
         plain = {(v["augment"]["of"], v["augment"]["placement"]) for v in variants if v["augment"]["transform"] == "plain"}
         self.assertGreaterEqual(len(plain) + rep["train"]["dropped_duplicate"], len(attacks) * len(placement.PLACEMENTS))
-        self.assertEqual(set(rep["train"]["by_placement"]), set(placement.PLACEMENTS))
+        self.assertEqual(set(rep["train"]["by_placement"]) - {bodies.PLACEMENT}, set(placement.PLACEMENTS))
         self.assertLessEqual(set(rep["train"]["by_transform"]), self.TRAINING)
         self.assertFalse(any(v["label"] == "benign" for v in variants))
         self.assertEqual(augment.check(m, self.work), [])
@@ -1598,6 +1604,168 @@ class AttackLabGroups(AttackLabBase):
         self.assertTrue(any("in both train and validation" in e for e in errors), errors)
 
 
+class BinaryBodies(Base):
+    """Attack payloads inside generated binary files, and the probe set (shrike_training/bodies.py, issue #217)."""
+
+    PAYLOADS = [b"' OR '1'='1' -- ", b"<script>alert(1)</script>", b"../../../../etc/passwd", b"; cat /etc/passwd | id",
+                b"%3Csvg/onload=alert(1)%3E", b"x" * 290 + b"<img src=x onerror=alert(1)>"]
+
+    def test_windows_hold_what_is_scored(self):
+        from shrike_training import windows
+
+        for n in (0, 1, 255, 256, 257, 448, 449, 1599, 1600, 1601, 1793, 5000, 70000):
+            value = bytes(i * 7 % 251 | 128 if i % 3 else 39 for i in range(n))
+            rows = shrike_core.tokens("body_raw", value, shrike_core.PREFILTER_VERSION)
+            starts = windows.starts(n)
+            if rows:
+                self.assertEqual([bytes(t for t in r[1:] if t < 256) for r in rows], [value[s:s + 256] for s in starts], n)
+            covered = {p for s in starts for p in range(s, min(s + 256, n))}
+            self.assertEqual(len(covered) == n, n <= 1600 or n == 0, n)
+        self.assertEqual(windows.payload_windows(5000, 2000, 20), ([], []))
+        self.assertEqual(windows.payload_windows(1000, 250, 20), ([1], [0]))
+        self.assertEqual(windows.payload_windows(100, 0, 100), ([0], []))
+
+    def test_text_areas_keep_the_file_readable_and_the_text_unaltered(self):
+        import gzip
+        import io
+        import random
+        import zipfile
+
+        from shrike_training import binfiles, hardneg
+
+        text = b"<b>A 'quoted' (note)</b>; x=1"
+        for kind in binfiles.TEXT_AREAS:
+            for i in range(10):
+                data = binfiles.MAKE[kind](random.Random(i), hardneg.NAME_WORDS)
+                for end in (False, True):
+                    out = binfiles.with_text(kind, data, text, end)
+                    self.assertEqual(out.count(text), 1, kind)
+                    self.assertEqual(out[:3], data[:3])
+                    if kind in ("zip", "docx", "xlsx"):
+                        self.assertIsNone(zipfile.ZipFile(io.BytesIO(out)).testzip())
+                    elif kind == "gzip":
+                        self.assertEqual(gzip.decompress(out), gzip.decompress(data))
+                    elif kind == "pdf":
+                        xref = int(out.split(b"startxref\n")[1].split(b"\n")[0])
+                        self.assertTrue(out[xref:].startswith(b"xref\n"))
+                        for n, at in enumerate(re.findall(rb"(\d{10}) 00000 n", out[xref:]), 1):
+                            self.assertTrue(out[int(at):].startswith(b"%d 0 obj" % n))
+                    elif kind == "sqlite":
+                        self.assertEqual(len(out), len(data))
+
+    def _records(self):
+        import io
+        from unittest import mock
+
+        from shrike_training import windows
+
+        values = []
+        for i, p in enumerate(self.PAYLOADS):
+            values.append(({"id": f"s/{i}", "source": "payloadsallthethings", "licence": "MIT", "label": "xss", "group": f"g{i}"}, p))
+        with windows.TokenTable(self.work / "t.tokens.gz", shrike_core.PREFILTER_VERSION) as table, \
+                mock.patch.object(bodies, "PER_CLASS", 60), mock.patch.object(bodies, "COPIES", 10):
+            return [r for r in bodies.training_records(values, table) if r]
+
+    def test_training_payloads_are_verbatim_and_scored(self):
+        from shrike_training import windows
+
+        self.work.mkdir(parents=True, exist_ok=True)
+        got = self._records()
+        self.assertGreater(len(got), 50)
+        self.assertEqual({r["fields"][r["payload_fields"][0]]["kind"] for r in got}, {"body_raw", "multipart"})
+        wanted = {shrike_core.decode("body_raw", p) for p in self.PAYLOADS}
+        for r in got:
+            self.assertIn(augment.payload_of(r), wanted)
+            f = r["fields"][r["payload_fields"][0]]
+            value, a, w = records.get_bytes(f, "decoded"), r["augment"], r["payload_windows"]
+            self.assertTrue(w["holding"])
+            starts = windows.starts(len(value))
+            self.assertEqual(f["windows"][1], len(starts))
+            for i in w["holding"]:
+                part = min(starts[i] + 256, a["payload_offset"] + a["payload_length"]) - max(starts[i], a["payload_offset"])
+                self.assertGreaterEqual(part, min(a["payload_length"], windows.PAYLOAD_PART))
+
+    def test_only_windows_with_the_payload_get_the_class(self):
+        from shrike_training import data
+
+        self.work.mkdir(parents=True, exist_ok=True)
+        rec = next(r for r in self._records()
+                   if r["fields"][r["payload_fields"][0]]["windows"][1] > len(r["payload_windows"]["holding"]) + 2)
+        path = self.work / "t.jsonl.gz"
+        records.write_jsonl_gz(path, [rec])
+        _table, labels_, _rep = data.load(path, shrike_core.SEQUENCE_LENGTH, self.manifest())[:3]
+        start, count = rec["fields"][rec["payload_fields"][0]]["windows"]
+        w = rec["payload_windows"]
+        xss = data.CLASSES.index("xss")
+        for i in range(count):
+            self.assertEqual(int(labels_[start + i]), xss if i in w["holding"] else -1 if i in w["touching"] else 0, i)
+
+    def test_probe_payloads_are_not_in_train_and_each_has_a_clean_twin(self):
+        values = [(f"t/{i}", "nuclei", p) for i, p in enumerate(self.PAYLOADS)]
+        got = list(bodies.probe_records({"probe": {"xss": values}}))
+        cells = len(bodies.CELLS) + 2
+        self.assertEqual(len(got), 2 * cells * bodies.PROBE_PER_CELL["probe"])
+        self.assertNotIn(None, got)
+        wanted = {shrike_core.decode("body_raw", p) for p in self.PAYLOADS}
+        for r in got:
+            p = r["probe"]
+            method, target, headers, body, state = records.request_parts(r)
+            fields, _partial = shrike_core.normalise(method, target, headers, body, state)
+            text = bodies.probe_payload(r)
+            self.assertEqual(r["label"], "xss" if p["twin"] == "attack" else "benign")
+            self.assertEqual(text in wanted, p["twin"] == "attack")
+            self.assertEqual(any(text in d for _k, _n, _raw, d in fields), p["place"] != "file part")
+        pairs = list(zip(got[::2], got[1::2]))
+        for a, c in pairs:
+            self.assertEqual([a["probe"][k] for k in ("size", "place", "of")], [c["probe"][k] for k in ("size", "place", "of")])
+            self.assertEqual((a["probe"]["twin"], c["probe"]["twin"]), ("attack", "clean"))
+        s = bodies.summary([r["probe"] for r in got], [r["probe"]["twin"] == "attack" for r in got])["probe"]
+        n = (cells - len(bodies.NOT_INSPECTED)) * bodies.PROBE_PER_CELL["probe"]
+        self.assertEqual(s["all"]["all inspected"], {"attacks": n, "blocked": n, "clean": n, "clean_blocked": 0})
+
+    def test_values_ordinary_in_a_file_are_left_out(self):
+        for v in (b"'", b"../", b"https://example.org/a?b=c", b"//example.org", b"www.example.org:80/", b"example.org",
+                  b"image01.php", b"View Details'", b"'TESTING", b"user-info.php;"):
+            self.assertFalse(bodies.usable(v), v)
+        for v in self.PAYLOADS + [b"www/../../../etc/passwd", b"WEB-INF\\web.xml", b"/etc/passwd", b"c:/windows/win.ini"]:
+            self.assertTrue(bodies.usable(v), v)
+
+    def test_probe_set_comes_from_recorded_test_attacks_without_commix_or_bodies(self):
+        # The test requests with a raw binary body are never a source: only one parameter, form, JSON or text part.
+        def rec(i, kind, value, tool="ghauri"):
+            f = [(kind, b"q", value)]
+            return {"id": f"attack-lab-test/run/{tool}/{i}", "source": "attack-lab-test", "licence": "own", "label": "xss",
+                    "group": f"run/{tool}/mutillidae/x", "fields": [
+                        records.put_bytes(records.put_bytes({"kind": k}, "name", n), "decoded", d) | {"windows": [0, 1]}
+                        for k, n, d in f], "payload_fields": None, "windows": 1}
+
+        # Three of the lists' usual shapes: payload hashes fold numbers, so `alert(1)` and `alert(2)` are one payload.
+        a, b, c = b"<script>alert(1)</script>", b"<svg/onload=alert(1)>", b"<img src=x onerror=alert(1)>"
+        self.work.mkdir(parents=True, exist_ok=True)
+        path = self.work / "test.jsonl.gz"
+        records.write_jsonl_gz(path, [rec(0, "query", a), rec(1, "body_raw", b), rec(2, "form", c), rec(3, "form", a), rec(4, "form", b, "commix")])
+        got = bodies.test_payloads(path, {augment.payload_hash(c)})
+        self.assertEqual({v for vs in got.values() for _i, _t, v in vs}, {a})
+
+    def test_harmless_texts_hold_no_attack_and_files_alike(self):
+        # The family puts harmless text where the attacks go, through the same function.
+        from shrike_training import hardneg
+
+        texts, hows = 0, set()
+        for i in range(400):
+            rng = hardneg._rng("probe-test", i)
+            text = hardneg.harmless_text(rng, rng.randrange(8, 300))
+            for m in (b"<script", b"onerror", b"union", b"..", b"/etc/", b"passwd", b"sleep(", b"{{", b"<!", b"$(", b"`", b"://127"):
+                self.assertNotIn(m, text.lower())
+            made = hardneg.file_with_text(rng, text)
+            if made:
+                texts += 1
+                hows.add(made[3])
+                self.assertEqual(shrike_core.decode("body_raw", made[1])[made[2]:made[2] + len(text)], text)
+        self.assertGreater(texts, 350)
+        self.assertEqual(hows, {"text area", "between bytes"})
+
+
 class HardNegatives(Base):
     """The generated hard-negatives source (shrike_training/hardneg.py)."""
 
@@ -1787,6 +1955,131 @@ class HardNegatives(Base):
                 self.assertNotIn(m, low, u)
         self.assertGreater(len(seen), 20)
         self.assertEqual(set(hardneg.RESERVED_TLDS), {"test", "invalid"})
+
+    # The families written after the benign test set's false positives were read (issue #217).
+    GUIDED = ("uploads", "base64_tokens", "upload_text")
+
+    def test_uploads_are_readable_files(self):
+        # Issue #217: the family stands for real uploads, so the files have to be files, not a magic number and noise.
+        import gzip
+        import io
+        import random
+        import zipfile
+        import zlib
+
+        from shrike_training import binfiles, hardneg
+
+        magic = {"png": b"\x89PNG\r\n\x1a\n", "jpeg": b"\xff\xd8\xff", "gif": b"GIF89a", "pdf": b"%PDF-1.", "zip": b"PK\3\4",
+                 "docx": b"PK\3\4", "xlsx": b"PK\3\4", "gzip": b"\x1f\x8b\x08", "mp3": b"ID3\3", "sqlite": b"SQLite format 3\0"}
+        for table in (binfiles.MAKE, binfiles.MEDIA_TYPES):
+            self.assertEqual(set(table), set(binfiles.FORMATS))
+        for kind in binfiles.FORMATS:
+            for i in range(20):
+                data = binfiles.MAKE[kind](random.Random(i), hardneg.NAME_WORDS)
+                self.assertEqual(data, binfiles.MAKE[kind](random.Random(i), hardneg.NAME_WORDS), kind)
+                self.assertTrue(data.startswith(magic.get(kind, b"")), kind)
+                if kind in ("zip", "docx", "xlsx"):
+                    self.assertIsNone(zipfile.ZipFile(io.BytesIO(data)).testzip())
+                elif kind == "gzip":
+                    self.assertTrue(gzip.decompress(data))
+                elif kind == "png":
+                    pos, idat = 8, b""
+                    while pos < len(data):
+                        n = int.from_bytes(data[pos:pos + 4], "big")
+                        body = data[pos + 4:pos + 8 + n]
+                        self.assertEqual(int.from_bytes(data[pos + 8 + n:pos + 12 + n], "big"), zlib.crc32(body))
+                        idat += body[4:] if body[:4] == b"IDAT" else b""
+                        pos += 12 + n
+                    w, h, _depth, colour = data[16:20], data[20:24], data[24], data[25]
+                    w, h, ch = int.from_bytes(w, "big"), int.from_bytes(h, "big"), {0: 1, 2: 3, 3: 1, 6: 4}[colour]
+                    self.assertEqual(len(zlib.decompress(idat)), h * (1 + w * ch))
+                elif kind == "jpeg":
+                    self.assertTrue(data.endswith(b"\xff\xd9"))
+                elif kind == "pdf":
+                    self.assertTrue(data[int(data.split(b"startxref\n")[1].split(b"\n")[0]):].startswith(b"xref\n"))
+
+    def test_base64_tokens_are_random_base64_only(self):
+        # Issue #217: the family teaches opaque values with `/` and `+`, never a path or a URL.
+        import base64
+        import random
+
+        from shrike_training import hardneg
+
+        values = [hardneg.base64_token(random.Random(i)) for i in range(5000)]
+        self.assertEqual(len(set(values)), len(values))
+        for v in values:
+            self.assertGreaterEqual(len(base64.b64decode(v, validate=True)), 12)
+            self.assertRegex(v, r"[/+]")
+            self.assertNotIn("//", v)
+            self.assertNotIn("..", v)
+        self.assertGreater(sum("/" in v for v in values), 3000)
+        cookies = sum(any(k == "Cookie" and "/" in v for k, v in hardneg.base64_tokens(i)[2])
+                      for i in range(hardneg.COUNTS["base64_tokens"]))
+        self.assertGreater(cookies, 400)
+
+    def test_guided_families_reach_train_and_validation_with_other_values(self):
+        # Calibration takes the thresholds from benign validation, so it has to see these shapes too (issue #217).
+        from shrike_training import hardneg, split
+
+        for family in self.GUIDED:
+            sides = {"train": [], "validation": []}
+            for i in range(hardneg.COUNTS[family]):
+                _m, target, headers, body, _s = hardneg.FAMILIES[family](i)
+                values = [body] + [v for k, v in headers if k == "Cookie"]
+                sides[split.side(f"{family}/{i // hardneg.GROUP_SIZE}")].append((target, *values))
+            self.assertGreater(len(sides["validation"]), hardneg.COUNTS[family] // 25, family)
+            self.assertGreater(len(sides["train"]), hardneg.COUNTS[family] // 2, family)
+            self.assertFalse(set(sides["train"]) & set(sides["validation"]), family)
+            if family in ("uploads", "upload_text"):
+                self.assertFalse({v[1] for v in sides["train"]} & {v[1] for v in sides["validation"]})
+
+    def test_guided_families_copy_nothing_from_the_benign_test_set(self):
+        # These families were written because of the false positives on Nextcloud (issue #217). They may share its
+        # shapes, never its names, paths, headers or files. The strings come from the code that makes that traffic.
+        import ast
+        import random
+        import sys
+
+        from shrike_training import hardneg
+
+        personas = fixtures.TRAINING.parent / "labs" / "benign" / "personas"
+        sent = set()
+        for name, functions in (("lab_traffic.py", {"cloud_web", "cloud_dav"}), ("seed.py", {"seed_nextcloud"})):
+            for node in ast.walk(ast.parse((personas / name).read_text(encoding="utf-8"))):
+                if isinstance(node, ast.FunctionDef) and node.name in functions:
+                    functions.discard(node.name)
+                    sent |= {c.value for c in ast.walk(node) if isinstance(c, ast.Constant) and isinstance(c.value, str)}
+            self.assertFalse(functions, name)
+        # Path segments and names that belong to Nextcloud or to the lab; ordinary HTTP words are not evidence.
+        words = {w for s in sent for w in re.findall(r"[A-Za-z_][A-Za-z0-9_.-]{3,}", s)}
+        ours = {w for w in words if re.search(r"(?i)nextcloud|owncloud|remote|ocs|nc_|oc-|lab|requesttoken|files_sharing|"
+                                              r"fileid|shareType|propfind", w)}
+        self.assertTrue({"remote.php", "cloud.lab.test", "X-OC-Mtime", "files_sharing"} <= ours, ours)
+        names = {n.lower() for n in ours} | {"nc_token", "nc_session_id", "nc_username", "oc_sessionpassphrase",
+                                             "requesttoken", "nextcloud", "/ocs/", "/apps/files", "/dav/"}
+        sys.path.insert(0, str(personas))
+        try:
+            import labdata
+        finally:
+            sys.path.remove(str(personas))
+        # The lab's own file maker: no 32-byte piece of its files. What the format itself fixes is taken out first:
+        # runs of one byte, PDF's lines between objects and its cross-reference table, and PNG's signature with the
+        # IHDR chunk (the same 33 bytes for the same size and colour type) and the zeros of the next length.
+        fixed = re.compile(rb"^[0-9 nf\n]+$|(.)\1{15}|0 65535 f|0 obj\n|endobj\n|startxref\n|\nendstream", re.S)
+        lab = [labdata.a_file(random.Random(i))[1] for i in range(400)]
+        pieces = {d[p:p + 32] for d in lab for p in range(0, min(len(d), 4000) - 31)}
+        pieces = {p for p in pieces if not fixed.search(p)}
+        pieces -= {d[p:p + 32] for d in lab if d.startswith(b"\x89PNG\r\n\x1a\n") for p in range(5)}
+        self.assertGreater(len(pieces), 1000)
+        for family in self.GUIDED:
+            for i in range(hardneg.COUNTS[family]):
+                method, target, headers, body, _s = hardneg.FAMILIES[family](i)
+                head = "\n".join([method, target] + [f"{k}: {v}" for k, v in headers]).lower()
+                text = head + "\n" + body.decode("latin1").lower()
+                for n in names:
+                    self.assertNotIn(n, head if len(n) < 5 else text, (family, i))
+                windows = {body[p:p + 32] for p in range(min(len(body), 4000) - 31)}
+                self.assertFalse(windows & pieces, (family, i))
 
     def test_no_family_puts_a_url_in_a_value(self):
         # Issue #139: parameter names are not model input, so a benign absolute URL in a query, form or JSON
