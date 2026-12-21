@@ -2074,9 +2074,11 @@ class HardNegatives(Base):
         finally:
             sys.path.remove(str(personas))
         # The lab's own file maker: no 32-byte piece of its files. What the format itself fixes is taken out first:
-        # runs of one byte, PDF's lines between objects and its cross-reference table, and PNG's signature with the
-        # IHDR chunk (the same 33 bytes for the same size and colour type) and the zeros of the next length.
-        fixed = re.compile(rb"^[0-9 nf\n]+$|(.)\1{15}|0 65535 f|0 obj\n|endobj\n|startxref\n|\nendstream", re.S)
+        # runs of one byte, PDF's lines between objects, its cross-reference table and its document catalog (the
+        # two entries every catalog has, ISO 32000-1 7.7.2), and PNG's signature with the IHDR chunk (the same 33
+        # bytes for the same size and colour type) and the zeros of the next length.
+        fixed = re.compile(rb"^[0-9 nf\n]+$|(.)\1{15}|0 65535 f|0 obj\n|endobj\n|startxref\n|\nendstream"
+                           rb"|/Type /Catalog", re.S)
         lab = [labdata.a_file(random.Random(i))[1] for i in range(400)]
         pieces = {d[p:p + 32] for d in lab for p in range(0, min(len(d), 4000) - 31)}
         pieces = {p for p in pieces if not fixed.search(p)}
