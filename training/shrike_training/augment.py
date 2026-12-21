@@ -11,7 +11,8 @@ Reads the split and, for the raw payload bytes, the ingest output. Writes
   that applies to its class, once, at a placement drawn by the seeded
   generator. Benign records and attack requests are copied, never varied.
   Last come training payloads inside generated binary files (`bodies.py`,
-  issue #217).
+  issue #217), then uploads of server-side scripts by file name, from the
+  extension records (`scriptnames.py`, issue #226).
 - `body-probes.jsonl.gz`: whole requests with payloads training does not
   hold inside such files, and clean twins: reported, never a gate.
 - `test-evasion.jsonl.gz`: the evasion subset. Each attack value record of
@@ -47,7 +48,7 @@ import random
 
 import shrike_core
 
-from . import attackfield, bodies, dedup, records, split, windows
+from . import attackfield, bodies, dedup, records, scriptnames, split, windows
 from .extract import extracted
 from .ingest import refusal
 from .placement import PLACEMENTS, canonical, place
@@ -190,7 +191,7 @@ def _emit(v, rep, seen, blocked_keys, blocked_payloads):
 
 def _train_records(work, raw, listed, rep, table, blocked_keys, blocked_payloads, train_payloads):
     path = work / "split" / "train.jsonl.gz"
-    in_files = []
+    in_files, script_values = [], []
     seen = {rec["dedup_key"] for rec in records.read_jsonl_gz(path)}
     for rec in records.read_jsonl_gz(path):
         attack_value = is_attack_value(rec)
@@ -210,7 +211,10 @@ def _train_records(work, raw, listed, rep, table, blocked_keys, blocked_payloads
         payload, location = raw[rec["id"]]
         kinds = placements_for(location)
         if not kinds:
-            rep["not_placeable"] += 1
+            if scriptnames.wanted(rec):
+                script_values.append(({k: v for k, v in rec.items()}, listed[rec["id"]]))
+            else:
+                rep["not_placeable"] += 1
             continue
         plan = [(None, k) for k in kinds]
         for t in TRAINING:
@@ -241,6 +245,13 @@ def _train_records(work, raw, listed, rep, table, blocked_keys, blocked_payloads
             yield v
     for c in rep["in_files"].values():
         c["payloads"] = len(c["payloads"])
+    # Uploads of server-side scripts, by file name (issue #226).
+    c = rep["script_names"] = {"extensions": len(script_values), "records": 0}
+    for v in scriptnames.training_records(script_values, table):
+        if _emit(v, rep, seen, blocked_keys, blocked_payloads):
+            c["records"] += 1
+            train_payloads.add(payload_hash(payload_of(v)))
+            yield v
 
 
 def _body_probes(work, listed, train_payloads, rep):
@@ -399,7 +410,8 @@ def _provenance(rec, originals, allowed, list_name, where):
     if a.get("transform") not in allowed:
         errors.append(f"{where}: transform {a.get('transform')} is not in the {list_name} list")
     in_file = a.get("placement") == bodies.PLACEMENT and list_name == "training"
-    if a.get("placement") not in PLACEMENTS and not in_file:
+    script = a.get("placement") == scriptnames.PLACEMENT and list_name == "training"
+    if a.get("placement") not in PLACEMENTS and not in_file and not script:
         errors.append(f"{where}: placement {a.get('placement')} is not one of {', '.join(PLACEMENTS)}")
     orig = originals.get(a.get("of"))
     if orig is None:
@@ -407,6 +419,7 @@ def _provenance(rec, originals, allowed, list_name, where):
     elif orig != (rec["source"], rec["label"], rec["group"]):
         errors.append(f"{where}: source, label or group differ from those of {a['of']}")
     if rec["id"] != (bodies.variant_id(a.get("of"), a.get("copy")) if in_file
+                     else scriptnames.variant_id(a.get("of"), a.get("copy")) if script
                      else variant_id(a.get("of"), a.get("transform"), a.get("placement"))):
         errors.append(f"{where}: id does not match its provenance")
     return errors

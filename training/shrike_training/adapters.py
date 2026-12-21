@@ -585,8 +585,10 @@ class GitPayloadList:
     file is one group, so a list never straddles train and validation.
     """
 
-    def __init__(self, classes):
+    def __init__(self, classes, locations=None):
         self.classes = classes
+        # Top-level directory -> the C5 location of its values (none: any placement).
+        self.locations = locations or {}
 
     def read(self, source, raw, manifest, report):
         repo = raw / "sources" / source["name"]
@@ -619,6 +621,7 @@ class GitPayloadList:
                     label=label,
                     group=f"{source['name']}/{path}",
                     value=value,
+                    location=self.locations.get(top),
                 )
             report["files"][path] = {"label": label, "values": count, "sha256": hashlib.sha256(data).hexdigest()}
 
@@ -636,7 +639,109 @@ PAYLOADSALLTHETHINGS_CLASSES = {
     "Server Side Template Injection": "ssti",
     "XSS Injection": "xss",
     "XXE Injection": "xxe",
+    # Extensions of script file names (issue #226): an upload of a server-side script is scored as cmdi by
+    # decision 0016. augment builds the file names (scriptnames.py); the lines are extensions, not payloads.
+    "Upload Insecure Files": "cmdi",
 }
+PAYLOADSALLTHETHINGS_LOCATIONS = {"Upload Insecure Files": "multipart_filename"}
+
+
+# ------------------------------------------------- CRS regression tests
+
+
+# SHA-256 of the selected files at the pin: one line `<path>\0<SHA-256 of the blob>\n` per file, sorted by path.
+# A different selection or content fails ingest, so a change of the pin or the paths is made on purpose.
+CRS_DIGEST = "c916ffd895c91e5cbe5215713cc42412da3a2fc5b8ac0da33ae21746acd1838c"
+# Rule -> class of spec 9.2 (issue #226). By rule file, then by rule id where a file mixes attack families.
+# Absent: not read (934160, a Node.js denial of service, is no injection).
+CRS_FILES = {"REQUEST-932-APPLICATION-ATTACK-RCE": "cmdi", "REQUEST-933-APPLICATION-ATTACK-PHP": "cmdi"}
+CRS_RULES = {
+    934100: "cmdi", 934101: "cmdi", 934140: "cmdi", 934150: "cmdi", 934170: "cmdi",  # Node.js, Perl, Ruby, PHP data:
+    934180: "ssti", 934200: "ssti",
+    934110: "other_attack", 934120: "other_attack", 934190: "other_attack",  # server-side request forgery
+    934130: "other_attack",  # prototype pollution
+    934210: "other_attack", 934220: "other_attack",  # ORM lookup operators
+}
+
+
+def crs_digest(blobs):
+    """CRS_DIGEST of {path: blob bytes}."""
+    h = hashlib.sha256()
+    for path in sorted(blobs):
+        h.update(path.encode() + b"\0" + hashlib.sha256(blobs[path]).hexdigest().encode() + b"\n")
+    return h.hexdigest()
+
+
+def crs_class(path, rule_id):
+    """The class of a test file's attack stages, or None when the file is not read."""
+    family = path.split("/")[-2]
+    return CRS_FILES.get(family) or CRS_RULES.get(rule_id)
+
+
+def _crs_text(value):
+    return value.encode("utf-8") if isinstance(value, str) else b"" if value is None else str(value).encode("utf-8")
+
+
+class CrsRegressionTests:
+    """The go-ftw tests of the OWASP CRS: one request record per stage.
+
+    A stage whose output expects rule ids is an attack of the file's class (CRS_FILES, CRS_RULES); a stage that only
+    expects some rule ids not to match is benign. Stages with an `encoded_request` or with neither expectation are
+    not read and counted. Each file is one group.
+    """
+
+    def read(self, source, raw, manifest, report):
+        import yaml
+
+        repo = raw / "sources" / source["name"]
+        if not repo.is_dir():
+            raise SourceError(f"{repo} is missing: clone {source['origin']} there")
+        pin = source["pin"]
+        _git(repo, "cat-file", "-e", f"{pin}^{{commit}}")
+        files = [p.decode("utf-8") for p in _git(repo, "ls-tree", "-r", "-z", "--name-only", pin).split(b"\0") if p]
+        chosen = sorted(select_paths(files, source.get("paths")))
+        blobs = {path: _git(repo, "cat-file", "blob", f"{pin}:{path}") for path in chosen}
+        digest = crs_digest(blobs)
+        if digest != CRS_DIGEST:
+            raise SourceError(f"{source['name']}: the selected files have digest {digest}, not adapters.CRS_DIGEST "
+                              f"{CRS_DIGEST}; review the change before updating it")
+        report["commit"] = pin
+        report["digest"] = digest
+        report["files"] = {}
+        skipped = report["stages_not_read"] = {}
+        for path in chosen:
+            doc = yaml.safe_load(blobs[path])
+            label = crs_class(path, doc.get("rule_id"))
+            counts = {}
+            report["files"][path] = {"label": label, "stages": counts}
+            if label is None:
+                skipped["rule not read"] = skipped.get("rule not read", 0) + 1
+                continue
+            for test in doc.get("tests") or []:
+                for n, stage in enumerate(test.get("stages") or []):
+                    stage = stage.get("stage", stage)
+                    inp, log = stage.get("input") or {}, (stage.get("output") or {}).get("log") or {}
+                    why = None
+                    if "encoded_request" in inp:
+                        why = "encoded request"
+                    elif log.get("expect_ids"):
+                        rec_label = label
+                    elif log.get("no_expect_ids"):
+                        rec_label = "benign"
+                    else:
+                        why = "no expectation"
+                    if why:
+                        skipped[why] = skipped.get(why, 0) + 1
+                        continue
+                    counts[rec_label] = counts.get(rec_label, 0) + 1
+                    headers = [(_crs_text(k), _crs_text(v)) for k, v in (inp.get("headers") or {}).items()]
+                    body = _crs_text(inp.get("data"))
+                    yield records.request_record(
+                        id=f"{source['name']}/{path}:{test.get('test_id')}:{n}",
+                        source=source["name"], licence=source["licence"], label=rec_label,
+                        group=f"{source['name']}/{path}", method=_crs_text(inp.get("method") or "GET"),
+                        target=_crs_text(inp.get("uri") or "/"), headers=headers, body=body,
+                        body_state="complete" if "data" in inp else "none")
 
 # Source name -> adapter. Sources not listed here are not read yet.
 ADAPTERS = {
@@ -646,6 +751,7 @@ ADAPTERS = {
     "attack-lab-test": AttackLabExport("attack", "test"),
     "attack-lab-benign": AttackLabExport("benign", "train"),
     "attack-lab-benign-test": AttackLabExport("benign", "test"),
-    "payloadsallthethings": GitPayloadList(PAYLOADSALLTHETHINGS_CLASSES),
+    "payloadsallthethings": GitPayloadList(PAYLOADSALLTHETHINGS_CLASSES, PAYLOADSALLTHETHINGS_LOCATIONS),
+    "crs-regression-tests": CrsRegressionTests(),
     "hard-negatives": HardNegatives(),
 }

@@ -300,7 +300,8 @@ in `split/stage.json` (lead decisions on #107; #110, team 2).
 
 `expected_requests` is an estimate until W10 measures it. Measured so far:
 `benign-lab` and `benign-lab-test`, on 2026-12-10
-([first ingest](../../dev-docs/benign-lab/2026-12-10-first-ingest.md)). Spec 10.3 needs at
+([first ingest](../../dev-docs/benign-lab/2026-12-10-first-ingest.md)), and
+`crs-regression-tests` on 2026-12-21 (#226). Spec 10.3 needs at
 least one million benign test requests; calibration (spec 9.4) fits the
 `low` block threshold to 0.001%, which needs a benign validation set of a
 similar size.
@@ -335,7 +336,7 @@ validation part:
 | `benign-apps-train` | 50,000 | Both |
 | `benign-lab` | 95,615 | Both; measured |
 | `tldr-pages` | 50,000 | Both (field values) |
-| `crs-regression-tests` | 300 | Both |
+| `crs-regression-tests` | 1,828 | Both; measured (REQUEST-932 to 934, 498 benign; train only) |
 
 For the public model, all of these together come to about 0.80M, and only
 part of that can go to validation; calibrating `low` at 0.001% is not
