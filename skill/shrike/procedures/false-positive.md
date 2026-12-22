@@ -44,6 +44,13 @@ value.
    their terminal. Say: "Undo:
    `sudo shrikectl --output redacted events label ID none`." Ask for a
    yes.
+
+   If the dry run exits 1 with a `validation-failed` problem
+   whose `errors` point at `/create_exception`, the flagged field's name
+   is not stored (a withheld body) and nothing changed. You cannot write
+   this exception: it needs the field's real name. Tell the user to follow
+   [When the flagged field's name is not stored](https://github.com/michalmedvecky/shrike-waf/blob/main/docs/false-positives.md#when-the-flagged-fields-name-is-not-stored)
+   in their own terminal, then stop. Do not fall back to `skip_engine`.
 4. On the user's yes, the same command without `--dry-run`, then print
    the time:
 
