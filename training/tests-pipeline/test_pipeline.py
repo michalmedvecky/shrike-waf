@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import pathlib
+import random
 import re
 import shutil
 import sys
@@ -29,7 +30,8 @@ sys.path.insert(0, str(HERE))
 import fixtures  # noqa: E402
 import shrike_core  # noqa: E402
 from shrike_training import (  # noqa: E402
-    adapters, attackfield, augment, bodies, cli, evaluate, extract, ingest, labels, placement, records, replay, split,
+    adapters, attackfield, augment, bodies, cli, evaluate, extract, hardneg, ingest, labels, placement, records, replay,
+    split,
     stage, transforms,
     windows,
 )
@@ -1957,7 +1959,7 @@ class HardNegatives(Base):
         self.assertEqual(set(hardneg.RESERVED_TLDS), {"test", "invalid"})
 
     # The families written after the benign test set's false positives were read (issue #217).
-    GUIDED = ("uploads", "base64_tokens", "upload_text")
+    GUIDED = ("uploads", "base64_tokens", "upload_text", "upload_urls")
 
     def test_uploads_are_readable_files(self):
         # Issue #217: the family stands for real uploads, so the files have to be files, not a magic number and noise.
@@ -2280,6 +2282,28 @@ class Units(unittest.TestCase):
             records.get_bytes({"v": "a", "v_base64": "YQ=="}, "v")
         with self.assertRaises(records.RecordError):
             records.value_record(id="x", source="s", licence="l", label="attack", group="g", value=b"v")
+
+
+
+class UrlTwins(unittest.TestCase):
+    """Issue #227: benign files hold web addresses as the attack files do, in raw bodies only."""
+
+    def test_upload_urls_hold_page_urls_in_raw_bodies(self):
+        url = re.compile(rb"https?://[a-z0-9.-]+\.(?:test|invalid)\b")
+        for i in range(hardneg.COUNTS["upload_urls"]):
+            _method, _target, headers, body, _state = hardneg.upload_urls(i)
+            # Raw bodies only: a multipart text part is a form value, and no family puts a URL there (#139).
+            self.assertFalse(dict(headers).get("Content-Type", "").startswith("multipart/"), i)
+            self.assertRegex(body, url, i)
+            self.assertNotRegex(body, rb"://(?:\d+\.){3}\d+|localhost", i)
+
+    def test_text_with_url_keeps_its_size(self):
+        for i in range(200):
+            rng = random.Random(i)
+            size = rng.randrange(8, 1050)
+            t = hardneg.text_with_url(rng, size)
+            self.assertLessEqual(abs(len(t) - size), max(60, size // 4) + 120, i)
+            self.assertIn(b"://", t)
 
 
 if __name__ == "__main__":

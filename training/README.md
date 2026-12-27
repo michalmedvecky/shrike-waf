@@ -379,8 +379,8 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
 ### The hard negatives
 
 `hard-negatives` (split `auto`) is generated, not read from RAW
-(`shrike_training/hardneg.py`, generator version 8, one fixed seed): 14,500
-benign requests in nine families, `webdav` (WebDAV, CalDAV and CardDAV
+(`shrike_training/hardneg.py`, generator version 10, one fixed seed): 15,500
+benign requests in ten families, `webdav` (WebDAV, CalDAV and CardDAV
 methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
 documents), `tokens` (opaque values in cookies, bearer and CSRF
 headers, query and form fields; `text/plain` and octet-stream bodies) and
@@ -397,10 +397,13 @@ version 3),
 `shrike_training/binfiles.py`, as raw PUT and POST bodies and as multipart
 parts, version 6; issue #217),
 `base64_tokens` (random base64 with `/` or `+` in cookies, headers and
-fields, version 7; issue #217) and
+fields, version 7; issue #217),
 `upload_text` (the same files with harmless text in their comments, tags
 and stored members or between two bytes, version 8; the benign side of
-"Attacks in binary bodies"). No family puts a URL in a parameter, form or JSON value
+"Attacks in binary bodies") and `upload_urls` (raw-body files whose text
+holds an ordinary page's address on a `.test` or `.invalid` host, version
+10; 287 of the 2,539 attack file records hold a URL, so without them a URL
+in a file was a sign of an attack; issue #227). No family puts a URL in a parameter, form or JSON value
 (from version 4, issue #139): parameter names are not model input, so a
 benign URL there teaches every URL there, open-redirect and SSRF
 targets included; a test checks it. The header values keep a shape a

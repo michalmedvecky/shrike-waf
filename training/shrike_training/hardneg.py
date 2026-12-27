@@ -87,6 +87,11 @@ templates and a seeded generator, never from captured traffic:
   positives on the benign test set: `/` in the middle of random letters
   looked like a path. A cookie carries the value as it is, quoted or
   percent-encoded, as servers differ.
+- `upload_urls` (generator version 10, issue #227; 9 is taken by #226's
+  branch): the files of
+  `upload_text`, as raw bodies, with an ordinary page's web address in the
+  text (`page_url`: `.test` and `.invalid` hosts), as the attack files of
+  `bodies.py` hold URLs in 287 of 2,539 records.
 
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
@@ -128,11 +133,11 @@ import shrike_core
 
 from . import binfiles, records, windows
 
-GENERATOR_VERSION = 8
+GENERATOR_VERSION = 10
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
           "uploads": 2000, "base64_tokens": 2000,
-          "upload_text": 2500}
+          "upload_text": 2500, "upload_urls": 1000}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -798,6 +803,35 @@ def upload_text(i):
             return send_file(rng, kind, body, part, text if part else None)
 
 
+# ----------------------------------------------------------------- upload_urls
+
+# Issue #227: 287 of the 2,539 attack file records of #222 hold a URL, and benign files had URLs only inside markup,
+# so a URL in a file had become a sign of an attack, and the Referer probes' scores rose. upload_urls puts an ordinary
+# page's address into the files of upload_text, as clean twins. A family of its own, so upload_text's records, and
+# with them the validation set, stay as they were. Raw bodies only: no family puts a URL in a parameter value (#139).
+
+
+def text_with_url(rng, size):
+    """About size bytes of harmless text with an ordinary page's address (page_url) between two of its sentences."""
+    url = page_url(rng)
+    head = harmless_text(rng, rng.randrange(0, max(1, size - len(url))), markup=False)
+    tail = harmless_text(rng, max(0, size - len(url) - len(head) - 1), markup=False)
+    return head + url.encode() + rng.choice((b" ", b"\n", b"; ")) + tail
+
+
+def upload_urls(i):
+    rng = _rng("upload_urls", i)
+    size = rng.randrange(*rng.choice(TEXT_SIZES)) if rng.random() < 0.95 else rng.randrange(300, 1050)
+    while True:
+        made = file_with_text(rng, text_with_url(rng, size))
+        if made is None:
+            continue
+        kind, body = made[:2]
+        low = body.lower()
+        if not held_out(body.decode("utf-8", "replace")) and not any(m in low for m in FILE_MARKERS):
+            return send_file(rng, kind, body, False)
+
+
 # --------------------------------------------------------------- base64_tokens
 
 TOKEN_COOKIES = ("session", "sid", "auth", "token", "remember", "ticket", "csrf", "device", "login", "app_session")
@@ -837,7 +871,8 @@ def base64_tokens(i):
 
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
             "referers": referers, "uploads": uploads,
-            "base64_tokens": base64_tokens, "upload_text": upload_text}
+            "base64_tokens": base64_tokens, "upload_text": upload_text,
+            "upload_urls": upload_urls}
 
 
 class HardNegatives:
