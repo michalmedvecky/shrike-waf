@@ -135,8 +135,10 @@ pub mod fake {
     /// The requests a fake got, in order.
     pub type Log = Rc<RefCell<Vec<Request>>>;
 
+    type Answer = Box<dyn Fn(&Request) -> Result<RawResponse, String>>;
+
     struct Fake {
-        answer: Box<dyn Fn(&Request) -> RawResponse>,
+        answer: Answer,
         log: Log,
     }
 
@@ -144,7 +146,7 @@ pub mod fake {
         fn send(&self, request: Request) -> Result<RawResponse, String> {
             let r = (self.answer)(&request);
             self.log.borrow_mut().push(request);
-            Ok(r)
+            r
         }
     }
 
@@ -159,6 +161,14 @@ pub mod fake {
 
     /// An `Api` that answers with `answer`, and the log of its requests.
     pub fn api(answer: impl Fn(&Request) -> RawResponse + 'static) -> (Api, Log) {
+        fallible(move |r| Ok(answer(r)))
+    }
+
+    /// Like [`api`], but `answer` can fail as the transport does when the
+    /// daemon does not answer.
+    pub fn fallible(
+        answer: impl Fn(&Request) -> Result<RawResponse, String> + 'static,
+    ) -> (Api, Log) {
         let log = Log::default();
         let target = Target {
             endpoint: "http://127.0.0.1:7480".into(),

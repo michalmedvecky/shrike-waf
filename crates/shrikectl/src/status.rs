@@ -146,22 +146,24 @@ fn link_failure(
     if link.state == "connected" {
         return None;
     }
+    let state = crate::events::clean(&link.state);
     let mut message = if transient(&link.state) {
         format!(
-            "the control plane link is still {} after {}s",
-            link.state,
+            "the control plane link is still {state} after {}s",
             timeout.as_secs()
         )
     } else {
-        format!("the control plane link is {}", link.state)
+        format!("the control plane link is {state}")
     };
     match &link.last_error {
-        Some(e) if mode == Output::Redacted => {
-            message.push_str(&format!("; last error {} at {}", e.code, e.time.as_str()))
-        }
+        Some(e) if mode == Output::Redacted => message.push_str(&format!(
+            "; last error {} at {}",
+            crate::events::clean(&e.code),
+            e.time.as_str()
+        )),
         Some(e) => message.push_str(&format!(
             "; last error {} at {}: {}",
-            e.code,
+            crate::events::clean(&e.code),
             e.time.as_str(),
             crate::events::clean(&e.message)
         )),
@@ -283,12 +285,12 @@ fn render_link(l: &ControlPlaneLink, now: Option<i64>) -> String {
     let mut text = format!(
         "control plane {}: {}, {contact}\n",
         crate::events::clean(&l.url),
-        l.state
+        crate::events::clean(&l.state)
     );
     if let Some(e) = &l.last_error {
         text.push_str(&format!(
             "  last error {} at {}: {}\n",
-            e.code,
+            crate::events::clean(&e.code),
             e.time.as_str(),
             crate::events::clean(&e.message)
         ));
@@ -300,7 +302,7 @@ fn render_link(l: &ControlPlaneLink, now: Option<i64>) -> String {
             let sets: Vec<String> = d
                 .config_sets
                 .iter()
-                .map(|c| format!("{} v{}", c.name.as_str(), c.version))
+                .map(|c| format!("{} v{}", crate::events::clean(c.name.as_str()), c.version))
                 .collect();
             let sets = if sets.is_empty() {
                 "no config sets".to_owned()
@@ -602,6 +604,59 @@ mod tests {
         assert!(f.message.contains("last error tls at"), "{}", f.message);
         let shown = crate::redact::problem(&f.problem).to_string();
         assert!(!shown.contains("CANARY"), "{shown}");
+    }
+
+    #[test]
+    fn wait_reads_again_while_the_daemon_is_unreachable() {
+        let reads = Rc::new(Cell::new(0));
+        let n = reads.clone();
+        let (api, _) = fake::fallible(move |r| {
+            if r.path.starts_with("/healthz") {
+                return Ok(fake::json(200, None, json!({"status": "ok"})));
+            }
+            n.set(n.get() + 1);
+            if n.get() <= 2 {
+                return Err("io: Connection refused (os error 111)".into());
+            }
+            let mut v = with_link("connected");
+            v["engines"] = json!([]);
+            Ok(fake::json(200, None, v))
+        });
+        let mut out = Vec::new();
+        let r = run_polling(
+            &api,
+            Output::Json,
+            Some(Duration::from_secs(10)),
+            Duration::from_millis(1),
+            &mut out,
+        );
+        assert!(r.is_ok(), "{:?}", r.err().map(|f| f.message));
+        assert_eq!(reads.get(), 3);
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["control_plane"]["state"], "connected");
+    }
+
+    #[test]
+    fn link_text_from_the_daemon_is_cleaned() {
+        let mut v = with_link("credential\u{1b}[2J_rejected");
+        v["control_plane"]["last_error"]["code"] = json!("tls\u{7}");
+        let s: Status = serde_json::from_value(v).unwrap();
+        let text = render(&s, None);
+        assert!(
+            !text.contains('\u{1b}') && !text.contains('\u{7}'),
+            "{text:?}"
+        );
+        let f = link_failure(
+            s.control_plane.as_ref(),
+            Duration::from_secs(1),
+            Output::Redacted,
+        )
+        .unwrap();
+        assert!(
+            !f.message.contains('\u{1b}') && !f.message.contains('\u{7}'),
+            "{:?}",
+            f.message
+        );
     }
 
     #[test]

@@ -376,7 +376,7 @@ pub fn run(
 /// The ORIGIN column: `file`, `api`, or `control_plane (<config set>)`.
 fn origin(v: &Value) -> String {
     match v["control_plane"]["config_set"].as_str() {
-        Some(set) => format!("{} ({set})", s(v, "origin")),
+        Some(set) => format!("{} ({})", s(v, "origin"), crate::events::clean(set)),
         None => s(v, "origin"),
     }
 }
