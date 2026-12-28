@@ -12,7 +12,11 @@ evaluation bases are reported side by side (`evaluate`):
     `xss_set_aside` does for xss (`set_aside`);
   - a payload-free request of a scanner (RECON_TOOLS: nikto's and ZAP's probes for files and pages, with no payload
     in them) is class `recon`: detection on it is reported, it is never in a gate (`evaluation_label`);
-  - a request of an injection tool (PAYLOAD_TOOLS) is never set aside.
+  - a request of an injection tool (PAYLOAD_TOOLS) is never set aside;
+  - a request whose only payload is a server-side script's file name in an upload or a file parameter is class
+    `upload` (decision 0018, `script_upload`): reported like `recon`, never in a gate, since the engine does not read
+    the file's contents. `evaluate` applies it; `evaluation_label` does not, so the training and body-probe paths
+    that use it are unchanged.
 
 `recon` is the one rule that reaches training: split leaves a recon request out of train and validation, as it
 leaves out an attack request with no flagged field (issue #110), so a scanner's request for a random file name is
@@ -218,9 +222,10 @@ def _encoded_payload(v):
     return False
 
 
-def payload(field, name=None):
+def payload(field, name=None, scripts=True):
     """True when the field's value carries something a payload of any class needs (issue #157). `name` is the
-    preceding name field's value, for a value whose parameter name says what it holds."""
+    preceding name field's value, for a value whose parameter name says what it holds. With scripts False, a
+    server-side script's file name (an upload or a file parameter) does not count (`script_upload`)."""
     v = records.get_bytes(field, "decoded")
     kind = field["kind"]
     if kind in ("query", "query_name") and AUTOINDEX_SORT.match(v):
@@ -233,19 +238,19 @@ def payload(field, name=None):
         return bool(PAYLOAD_HOST.search(v) or HEADER_URL.search(v))
     if kind.endswith("_name") and PAYLOAD_NAME.search(v):
         return True
-    if kind == "multipart_filename" and SCRIPT_FILE.search(v):
+    if scripts and kind == "multipart_filename" and SCRIPT_FILE.search(v):
         return True  # a server-side script uploaded: its name is in the request, whatever the file holds
     if name is not None and ((COMMAND_WORD.match(v) and COMMAND_NAME.match(name))
-                             or (SCRIPT_FILE.search(v) and FILE_NAME.match(name))):
+                             or (scripts and SCRIPT_FILE.search(v) and FILE_NAME.match(name))):
         return True
     return bool(PAYLOAD_PATH.search(v) if kind == "path" else PAYLOAD_HOST.search(v))
 
 
-def carries_payload(rec):
-    """True when any field of rec carries a payload (`payload`)."""
+def carries_payload(rec, scripts=True):
+    """True when any field of rec carries a payload (`payload`; scripts as there)."""
     name = None
     for f in rec["fields"]:
-        if payload(f, name):
+        if payload(f, name, scripts):
             return True
         name = records.get_bytes(f, "decoded") if f["kind"].endswith("_name") else None
     return False
@@ -263,6 +268,23 @@ def set_aside(rec):
 
 
 SET_ASIDE = ("payload_free", "uninspected")
+
+# ------------------------------------------------------------- upload (decision 0018)
+
+UPLOAD = "upload"
+
+
+def script_upload(rec, tool):
+    """True for a recorded attack request whose only payload is a server-side script's file name, in an upload or a
+    file parameter (decision 0018 rule 1): it carries a payload, and none once script names stop counting
+    (`payload` with scripts False). Never a request of an injection tool (PAYLOAD_TOOLS), as in decision 0016.
+    The engine does not inspect a multipart file part (spec 3.2), so the attack, the file's contents, is never in
+    the bytes it reads. On the per-template basis such a request is class `upload`, reported and never gated
+    (`evaluate`); the current basis keeps it in its class."""
+    if rec["label"] == "benign" or rec.get("payload_fields") is not None or tool in PAYLOAD_TOOLS:
+        return False
+    return carries_payload(rec) and not carries_payload(rec, scripts=False)
+
 
 # ------------------------------------------------------------- recon (scanners)
 

@@ -57,7 +57,16 @@ What is measured, all at `medium` sensitivity:
     measured residual;
   - a payload-free request of a scanner (nikto's and ZAP's probes for
     files and pages, with no payload in them) is class `recon`: its
-    detection is reported (`attack.recon`), it is never in a gate.
+    detection is reported (`attack.recon`), it is never in a gate;
+  - a request whose only payload is a server-side script's file name in
+    an upload or a file parameter (`labels.script_upload`, decision 0018)
+    is class `upload`: reported like recon (`attack.upload`), never in a
+    gate. The engine does not read a multipart file part (spec 3.2), so
+    the attack, the file's contents, is never in the bytes it scores. The
+    gates are measured with these requests out; every report also gives
+    the attack set with them in (`attack.uploads_in`: all classes, each
+    class, and the classes of decision 0017 without their tools), and the
+    report states both.
   The attack set and the gates use this per-template basis; the current
   basis (recorded labels, only xss set aside) is reported beside it
   from the same scores (`attack.both_bases`), so the change of basis
@@ -164,13 +173,14 @@ class Set:
         self.current.append(current or (label, None))
 
 
-def _attack_sets(raw, path, name, report, set_aside=None, recon=None):
+def _attack_sets(raw, path, name, report, set_aside=None, recon=None, upload=None):
     """(requests set, cleared count, attack fields) of the attack records of a split file, on the per-template basis
     (labels.evaluation_label, issue #157).
 
     Recorded requests set aside (`payload_free`, `uninspected`) are counted in report per reason, class and tool,
-    and added to set_aside[reason] (a Set) when set_aside is given; recon requests likewise, to recon. Each request
-    of every Set also carries its class and set-aside reason on the current basis (issue #153), for `_both_bases`.
+    and added to set_aside[reason] (a Set) when set_aside is given; recon requests likewise, to recon, and script
+    uploads (`labels.script_upload`, decision 0018) to upload, each with its per-template class. Each request of
+    every Set also carries its class and set-aside reason on the current basis (issue #153), for `_both_bases`.
     """
     s = Set(name)
     cleared = fields = 0
@@ -180,6 +190,8 @@ def _attack_sets(raw, path, name, report, set_aside=None, recon=None):
     report["set_aside_requests"] = aside
     rc = {"requests": 0, "per_tool": {}}
     report["recon_requests"] = rc
+    up = {"requests": 0, "per_class": {}}
+    report["upload_requests"] = up
     relabelled = collections.Counter()
     known = report["attack_fields"] = {}
     for rec in records.read_jsonl_gz(path):
@@ -228,6 +240,15 @@ def _attack_sets(raw, path, name, report, set_aside=None, recon=None):
                 c["per_tool"][shown] = c["per_tool"].get(shown, 0) + 1
                 if set_aside is not None:
                     set_aside[reason].add(raw.request(rec), label, "recorded", shown, current)
+                continue
+            if labels.script_upload(rec, tool):
+                # Decision 0018: only a script's file name, whose file the engine never reads; reported, not gated.
+                c = up["per_class"].setdefault(label, {"requests": 0, "per_tool": {}})
+                up["requests"] += 1
+                c["requests"] += 1
+                c["per_tool"][shown] = c["per_tool"].get(shown, 0) + 1
+                if upload is not None:
+                    upload.add(raw.request(rec), label, "recorded", shown, current)
                 continue
             s.add(raw.request(rec), label, "recorded", tool, current)
             continue
@@ -307,8 +328,8 @@ def _unseen_header_sets(raw, path, seen, manifest):
             continue
         tool = split.tool_of(rec)
         label, reason = labels.evaluation_label(rec, tool)
-        if reason:
-            continue  # set aside or recon (issue #157): not in the attack set
+        if reason or labels.script_upload(rec, tool):
+            continue  # set aside, recon (issue #157) or upload (decision 0018): not in the attack set
         names, unseen = unseen_header_names(rec, seen)
         kept += any(n in BODY_HEADERS for n, _v in unseen)
         if not names:
@@ -504,6 +525,24 @@ def _detection(s, hit, det):
             "per_tool_and_class": per_tool}
 
 
+def _uploads_in(attacks, upload, a_block, a_detect, u_block, u_detect):
+    """The per-template attack set with the uploads in (decision 0018): all classes, each class, and the classes of
+    decision 0017 without their tools. Never a gate; reported beside the gate numbers."""
+    both = Set("attack-test-uploads-in")
+    for x in (attacks, upload):
+        both.requests += x.requests
+        both.label += x.label
+        both.group += x.group
+        both.tool += x.tool
+        both.current += x.current
+    block = np.concatenate([np.asarray(a_block, dtype=bool), np.asarray(u_block, dtype=bool)])
+    detect = np.concatenate([np.asarray(a_detect, dtype=bool), np.asarray(u_detect, dtype=bool)])
+    d = _detection(both, block, detect)
+    return {"requests": d["requests"], "detection_at_block": d["detection_at_block"],
+            "detection_at_detect": d["detection_at_detect"], "per_class": d["per_class"],
+            "per_class_without_tools": _without_tools(both, block)}
+
+
 def _without_tools(s, hit):
     """Detection per class of CLASS_GATE_WITHOUT on its requests from every other tool (decision 0017)."""
     out = {}
@@ -544,16 +583,21 @@ def run(manifest, work, workers=None, log=print):
     side = {}
     aside = {r: Set(f"attack-test-{r.replace('_', '-')}") for r in labels.SET_ASIDE}
     recon = Set("attack-test-recon")
+    upload = Set("attack-test-upload")
     attacks, cleared, attack_fields = _attack_sets(raw, work / "split" / "test.jsonl.gz", "attack-test", side, aside,
-                                                   recon)
+                                                   recon, upload)
     a_block, a_detect = _score(cand, attacks, workers, log, t)
     rep["attack"] = _detection(attacks, a_block, a_detect)
     rep["attack"].update(side)
     rep["attack"]["per_class_without_tools"] = _without_tools(attacks, a_block)
     scored = [(attacks, a_block, a_detect)] + [
-        (x, *(_score(cand, x, workers, log, t) if x.requests else ([], []))) for x in (*aside.values(), recon)]
+        (x, *(_score(cand, x, workers, log, t) if x.requests else ([], []))) for x in (*aside.values(), upload, recon)]
     rep["attack"]["set_aside"] = {r: _set_aside_per_class(x, b, d) for r, (x, b, d) in zip(aside, scored[1:])}
     rep["attack"]["recon"] = _set_aside_report(*scored[-1])
+    _u, u_block, u_detect = scored[-2]
+    rep["attack"]["upload"] = dict(_set_aside_report(upload, u_block, u_detect),
+                                   per_class=_set_aside_per_class(upload, u_block, u_detect))
+    rep["attack"]["uploads_in"] = _uploads_in(attacks, upload, a_block, a_detect, u_block, u_detect)
     rep["attack"]["both_bases"] = _both_bases(scored)
     # Shortcut report: detection that rests on header values training never saw.
     seen = _seen_headers([work / "split" / "train.jsonl.gz", work / "split" / "validation.jsonl.gz"])
@@ -914,6 +958,35 @@ def _evasion_lines(e):
     return lines + [""]
 
 
+def _upload_lines(a):
+    """Decision 0018: the gates are measured with the script uploads out; both numbers, side by side."""
+    u, both = a.get("upload"), a.get("uploads_in")
+    if not u or both is None:
+        return []
+    lines = ["### Script uploads (decision 0018)", "",
+             f"The gates above are measured with the {u['requests']:,} requests whose only payload is a server-side "
+             "script's file name out of the attack set: the engine does not read a multipart file part (spec 3.2), "
+             "so the attack, the file's contents, is never in the bytes it scores. They are the `upload` line, "
+             "reported and never gated. The current basis keeps them in their classes.", "",
+             "| Class | Uploads out (gates): requests | At block | Uploads in: requests | At block |",
+             "| --- | --- | --- | --- | --- |",
+             f"| all | {a['requests']:,} | {_fmt(a['detection_at_block'])} | {both['requests']:,} | "
+             f"{_fmt(both['detection_at_block'])} |"]
+    for c in data.CLASSES[1:]:
+        o, n = a["per_class"].get(c), both["per_class"].get(c)
+        if o or n:
+            lines.append(f"| {c} | {o['samples'] if o else 0:,} | {_fmt(o['rate']) if o else 'n/a'} | "
+                         f"{n['samples'] if n else 0:,} | {_fmt(n['rate']) if n else 'n/a'} |")
+        w, wi = a["per_class_without_tools"].get(c), both["per_class_without_tools"].get(c)
+        if w:
+            lines.append(f"| {c} without {', '.join(w['without'])} | {w['samples']:,} | {_fmt(w['rate'])} | "
+                         f"{wi['samples']:,} | {_fmt(wi['rate'])} |")
+    per = ", ".join(f"{c} {v['requests']:,}" for c, v in u["per_class"].items())
+    lines += ["", f"Upload line: {u['requests']:,} requests ({per}), {u['blocked']:,} blocked, {u['detected']:,} "
+              "detected.", ""]
+    return lines
+
+
 def _cell(text):
     """Text for a Markdown table cell: no pipe, backtick or line break can break the table."""
     return text.replace("|", "\\|").replace("`", "'").replace("\n", " ").replace("\r", " ")
@@ -925,6 +998,7 @@ def markdown(r):
              "## Gates (spec 11.3)", "", "| Gate | Threshold | Measured | Result |", "| --- | --- | --- | --- |"]
     lines += [f"| {g['gate']} | {g['threshold']} | {g['measured']} | {g['result']} |" for g in r["gates"]]
     lines += ["", f"Gates passed: **{r['evaluation']['gates_passed']}**", ""]
+    lines += _upload_lines(s["attack"])
     lines += _evasion_lines(s["evasion"])
     ties = r.get("calibration_ties")
     if ties:
@@ -989,6 +1063,13 @@ def markdown(r):
                 per = ", ".join(f"{k} {v['requests']} ({v['blocked']} blocked, {v['detected']} detected)"
                                 for k, v in f["per_tool"].items())
                 lines += ["", f"Set aside, {c}: {f['requests']:,} {why[reason]}, per tool: {per}."]
+        up = d.get("upload")
+        if up and up["requests"]:
+            per = ", ".join(f"{k} {v['requests']} ({v['blocked']} blocked, {v['detected']} detected)"
+                            for k, v in up["per_tool"].items())
+            lines += ["", f"Upload (decision 0018, reported only, never a gate): {up['requests']:,} requests whose "
+                      f"only payload is a script's file name, {up['blocked']:,} blocked, {up['detected']:,} detected; "
+                      f"per tool: {per}."]
         rc = d.get("recon")
         if rc and rc["requests"]:
             per = ", ".join(f"{k} {v['requests']} ({v['blocked']} blocked, {v['detected']} detected)"

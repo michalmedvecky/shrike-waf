@@ -990,6 +990,7 @@ class AttackLabSplit(AttackLabBase):
         self.assertEqual(attacks.tool, ["sqlmap"])
         self.assertEqual(side["set_aside_requests"], {r: {"requests": 0, "per_class": {}} for r in labels.SET_ASIDE})
         self.assertEqual(side["recon_requests"], {"requests": 0, "per_tool": {}})
+        self.assertEqual(side["upload_requests"], {"requests": 0, "per_class": {}})
         self.assertEqual(side["relabelled_requests"], {})
         # Issue #153: the same request labelled xss, with nothing an XSS payload needs in any field, is payload-free:
         # counted and set apart, not scored with the attacks. One `<` anywhere makes it an attack again. The fixture's
@@ -1200,6 +1201,27 @@ class LabelRules(unittest.TestCase):
         self.assertEqual(labels.set_aside(crawl), labels.xss_set_aside(crawl))
         self.assertIsNone(labels.set_aside(self.rec(*step, label="benign")))
         self.assertIsNone(labels.set_aside(self.rec(*step, payload_fields=[0])))
+
+    def test_script_upload(self):
+        # Decision 0018: a request whose only payload is a script's file name, in an upload or a file parameter.
+        R = self.rec
+        up = R(("path", b"/upload.php"), ("multipart_filename", b"shell.php"))
+        field = R(("path", b"/index.php"), ("form_name", b"filename"), ("form", b"x.jsp"), label="other_attack")
+        for rec in (up, field):
+            self.assertTrue(labels.script_upload(rec, "nuclei"))
+            self.assertIsNone(labels.set_aside(rec))  # still a payload under decision 0016, so not set aside
+            self.assertEqual(labels.evaluation_label(rec, "nuclei"), (rec["label"], None))  # training paths unchanged
+        # Never for an injection tool, a placed payload-list value, a benign record or a non-script upload.
+        for tool in labels.PAYLOAD_TOOLS:
+            self.assertFalse(labels.script_upload(up, tool), tool)
+        self.assertFalse(labels.script_upload(dict(up, payload_fields=[0]), "nuclei"))
+        self.assertFalse(labels.script_upload(dict(up, label="benign"), "nuclei"))
+        self.assertFalse(labels.script_upload(R(("path", b"/upload.php"), ("multipart_filename", b"x.png")), "nuclei"))
+        # Another payload beside the script name keeps the request in its class.
+        self.assertFalse(labels.script_upload(R(("path", b"/upload.php"), ("multipart_filename", b"x.php"),
+                                                ("query", b"$(whoami)")), "nuclei"))
+        self.assertFalse(labels.script_upload(R(("path", b"/upload.php"), ("multipart_filename", b"../x.php")),
+                                              "nuclei"))
 
     def test_set_aside_review_families(self):
         # The payloads the review of issue #157 found set aside: each one now keeps its request in the attack set.
@@ -2201,6 +2223,48 @@ class CmdiGate(unittest.TestCase):
         g, gaps = self.gates((1000, 1000), (499, 499))
         self.assertIn("499 requests", g[self.WITHOUT]["measured"])
         self.assertTrue(any(x.startswith(self.WITHOUT) for x in gaps), gaps)
+
+
+class UploadLine(unittest.TestCase):
+    """Decision 0018: script uploads are the ungated `upload` line; the gates are measured with them out, and the
+    report gives cmdi (with and without commix) and all classes both with them in and out."""
+
+    def test_uploads_in_and_out(self):
+        attacks, upload = evaluate.Set("attack-test"), evaluate.Set("attack-test-upload")
+        a_hit, u_hit = [], []
+        for tool, n, blocked in (("commix", 600, 540), ("nuclei-tags", 600, 480)):
+            for i in range(n):
+                attacks.add({}, "cmdi", "recorded", tool)
+                a_hit.append(i < blocked)
+        for i in range(400):
+            upload.add({}, "cmdi" if i < 380 else "traversal", "recorded", "nuclei-tags")
+            u_hit.append(False)
+        a_hit, u_hit = evaluate.np.array(a_hit), evaluate.np.array(u_hit)
+        attack = evaluate._detection(attacks, a_hit, a_hit) | {
+            "per_class_without_tools": evaluate._without_tools(attacks, a_hit), "fields": 0,
+            "fields_cleared_by_prefilter": 0,
+            "upload": dict(evaluate._set_aside_report(upload, u_hit, u_hit),
+                           per_class=evaluate._set_aside_per_class(upload, u_hit, u_hit)),
+            "uploads_in": evaluate._uploads_in(attacks, upload, a_hit, a_hit, u_hit, u_hit)}
+        both = attack["uploads_in"]
+        self.assertEqual((both["requests"], both["per_class"]["cmdi"]["samples"]), (1600, 1580))
+        self.assertAlmostEqual(both["detection_at_block"], 1020 / 1600)
+        self.assertEqual(both["per_class_without_tools"]["cmdi"]["samples"], 980)
+        self.assertAlmostEqual(both["per_class_without_tools"]["cmdi"]["rate"], 480 / 980)
+        self.assertEqual(attack["upload"]["requests"], 400)
+        self.assertEqual({c: v["requests"] for c, v in attack["upload"]["per_class"].items()},
+                         {"cmdi": 380, "traversal": 20})
+        # The gates read the attack set with the uploads out: 80% without commix passes; with them in it would not.
+        benign = {"false_positive_rate": 0.0, "false_positives_at_block": 0, "sources": ["x"]}
+        gates, _gaps = evaluate._gates({"benign": benign, "attack": attack,
+                                        "evasion": {"requests": 0, "detection_at_block": None}}, 1000)
+        g = {x["gate"]: x for x in gates}
+        self.assertEqual(g["Detection, cmdi, without commix"]["result"], "pass")
+        self.assertIn("600 requests", g["Detection, cmdi, without commix"]["measured"])
+        md = "\n".join(evaluate._upload_lines(attack))
+        self.assertIn("| cmdi without commix | 600 | 80.00% | 980 | 48.98% |", md)
+        self.assertIn("| all | 1,200 | 85.00% | 1,600 | 63.75% |", md)
+        self.assertIn("400 requests (cmdi 380, traversal 20)", md)
 
 
 class Units(unittest.TestCase):

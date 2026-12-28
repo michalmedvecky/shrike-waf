@@ -800,7 +800,15 @@ W11 (issue #29). Spec 9.2 to 9.4, 10.2, 11.3 and contract C6
   a scanner (nikto's and ZAP's probes for files and pages, with no
   payload in them) is class `recon`, whose detection is reported (`recon`)
   and never gated. split leaves recon requests out of train and
-  validation too. Decision 0016 records the basis and the measured
+  validation too. A request whose only payload is a server-side script's
+  file name in an upload or a file parameter, from a tool other than
+  sqlmap, ghauri and commix, is the `upload` line (decision 0018,
+  `labels.script_upload`): the engine does not read the file's contents,
+  so it is reported like recon (`upload`) and never gated. The gates are
+  measured with these requests out; the report gives all classes, each
+  class and cmdi without commix with them in too (`uploads_in`, and a
+  table under the gates in report.md). split and training do not use
+  this rule. Decision 0016 records the basis and the measured
   residual. The gates use this basis; the current one (recorded
   labels, only xss set aside) is reported beside it from the same scores
   (`both_bases`). The rules err wide and read the request, never a
