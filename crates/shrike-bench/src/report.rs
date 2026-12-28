@@ -23,7 +23,9 @@
 //! windows scored, log-phase drops) and the bundle's digest. P5 is gated on
 //! them: every request scored with all 32 windows, none from the cache, and
 //! a request set with at least as many distinct requests as were sent. P4
-//! reports them, so that its cache share can be read beside the latency.
+//! reports them, and its gate requires the cached share to be the set's
+//! own: each run one pass over the set (no line sent twice), or within 5
+//! points of the share of a one-pass run of the same set and bundle.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -49,7 +51,15 @@ struct Gate {
     /// Every request scored with the full window budget, nothing from the
     /// cache, no request repeated (P5).
     full_windows: bool,
+    /// The cached share must be the set's own (P4): every run one pass
+    /// over the set, or within [`CACHED_SHARE_MARGIN`] of a one-pass run.
+    own_cache_share: bool,
 }
+
+/// How far above the cached share of a one-pass run of the same set and
+/// bundle a longer P4 run may be: past it, the replay's own repeats, not
+/// the set, decide what the cache answers (dev-docs/bench.md).
+const CACHED_SHARE_MARGIN: f64 = 0.05;
 
 /// Spec 11.4: "at most 300 MB of resident memory in P4". The spec writes
 /// MiB where it means MiB, so this is 300,000,000 bytes (286.1 MiB).
@@ -68,6 +78,7 @@ const GATES: &[Gate] = &[
         replay: false,
         memory_kib: None,
         full_windows: false,
+        own_cache_share: false,
     },
     Gate {
         scenario: "P2",
@@ -77,6 +88,7 @@ const GATES: &[Gate] = &[
         replay: false,
         memory_kib: None,
         full_windows: false,
+        own_cache_share: false,
     },
     Gate {
         scenario: "P3",
@@ -86,6 +98,7 @@ const GATES: &[Gate] = &[
         replay: false,
         memory_kib: None,
         full_windows: false,
+        own_cache_share: false,
     },
     // P4 replays a sample of the benign test set; the memory gate is
     // measured in P4 with the default model.
@@ -97,6 +110,7 @@ const GATES: &[Gate] = &[
         replay: true,
         memory_kib: Some(MEMORY_LIMIT_KIB),
         full_windows: false,
+        own_cache_share: true,
     },
     // P5: every request needs the full 32 windows; the gate is no deadline
     // failure, which shows as fail-open in the access log (a valid run),
@@ -109,6 +123,7 @@ const GATES: &[Gate] = &[
         replay: true,
         memory_kib: None,
         full_windows: true,
+        own_cache_share: false,
     },
 ];
 
@@ -146,6 +161,11 @@ struct Group {
     ml_runs: usize,
     /// Runs whose ML counters break the P5 rule, one line per finding.
     windows_problems: Vec<String>,
+    /// Per run: file, requests sent, lines of its set, and its cached share
+    /// (None without ML counters). A run that sends no more requests than
+    /// its set has lines sends no line twice: one pass. Requests the set
+    /// itself repeats are its own mix.
+    cache_runs: Vec<(String, u64, u64, Option<f64>)>,
     /// What makes runs of this group invalid, one line per finding.
     problems: Vec<String>,
 }
@@ -387,7 +407,14 @@ pub fn build(
         if let Some(b) = s["bundle"].as_str() {
             g.bundles.insert(b.to_string());
         }
-        match MlCounts::read(&s["ml"]) {
+        let counts = MlCounts::read(&s["ml"]);
+        g.cache_runs.push((
+            name.clone(),
+            total_due,
+            set["count"].as_u64().unwrap_or(0),
+            counts.map(|m| m.share(m.cached)),
+        ));
+        match counts {
             Some(m) => {
                 g.ml.add(&m);
                 g.ml_runs += 1;
@@ -692,6 +719,56 @@ pub fn build(
                     recorded && peak <= limit,
                 ));
             }
+            if gate.own_cache_share {
+                // One-pass runs of this set and variant, at any rate.
+                let one_pass: Vec<f64> = groups
+                    .iter()
+                    .filter(|((s, _, _, req, var), _)| {
+                        s == gate.scenario && req == requests && var == variant
+                    })
+                    .flat_map(|(_, og)| &og.cache_runs)
+                    .filter(|(_, sent, lines, _)| sent <= lines)
+                    .filter_map(|(_, _, _, share)| *share)
+                    .collect();
+                let reference = (!one_pass.is_empty())
+                    .then(|| one_pass.iter().sum::<f64>() / one_pass.len() as f64);
+                let mut findings = Vec::new();
+                for (file, sent, lines, share) in &g.cache_runs {
+                    match (share, reference) {
+                        _ if sent <= lines => {}
+                        (None, _) => findings.push(format!("{file}: no ML engine counters")),
+                        (Some(_), None) => findings.push(format!(
+                            "{file}: {sent} requests from a set of {lines}, and no one-pass run of this set to compare its cached share with"
+                        )),
+                        (Some(sh), Some(r)) if *sh > r + CACHED_SHARE_MARGIN => findings.push(format!(
+                            "{file}: cached {:.1}%, one pass {:.1}%",
+                            100.0 * sh,
+                            100.0 * r
+                        )),
+                        _ => {}
+                    }
+                }
+                checks.push((
+                    "cached share is the set's own".into(),
+                    format!(
+                        "one pass (sent ≤ set lines), or ≤ one-pass share + {:.0} points",
+                        100.0 * CACHED_SHARE_MARGIN
+                    ),
+                    if findings.is_empty() {
+                        match reference {
+                            Some(r) => format!(
+                                "cached {:.1}%, one pass {:.1}%",
+                                100.0 * g.ml.share(g.ml.cached),
+                                100.0 * r
+                            ),
+                            None => format!("cached {:.1}%", 100.0 * g.ml.share(g.ml.cached)),
+                        }
+                    } else {
+                        findings.join("; ")
+                    },
+                    findings.is_empty(),
+                ));
+            }
             if gate.full_windows {
                 checks.push((
                     format!(
@@ -990,10 +1067,12 @@ mod tests {
         let d = dir("p4");
         let p4 = |name: &str, variant: &str, p50: f64, rss: Option<u64>| {
             replay_run(
-                &d.0, name, "P4", 5_000, SET_A, 1000, variant, p50, rss, 3, 1000,
+                &d.0, name, "P4", 5_000, SET_A, 60_000, variant, p50, rss, 3, 1000,
             )
         };
-        let p1 = replay_run(&d.0, "p1", "P1", 5_000, SET_A, 1000, "", 300.0, None, 0, 0);
+        let p1 = replay_run(
+            &d.0, "p1", "P1", 5_000, SET_A, 60_000, "", 300.0, None, 0, 0,
+        );
         let runs = vec![
             p1.clone(),
             p4("p4-a", "a", 600.0, Some(280 * 1024)),
@@ -1016,7 +1095,7 @@ mod tests {
         );
         // The ML table: cache share and set size beside the requests sent.
         assert!(
-            md.contains("| P4 (a) | benign.jsonl (aaaaaaaaaaaa) | 1000 | 60000 | sha256:aaaaaaaaaaaa | 20.0% | 0.3% | 79.7% | 3.0 |"),
+            md.contains("| P4 (a) | benign.jsonl (aaaaaaaaaaaa) | 60000 | 60000 | sha256:aaaaaaaaaaaa | 20.0% | 0.3% | 79.7% | 3.0 |"),
             "{md}"
         );
         let g = &j["groups"]
@@ -1058,14 +1137,16 @@ mod tests {
     fn p4_without_a_baseline_of_its_set_fails() {
         let d = dir("p4-nobase");
         let runs = vec![
-            replay_run(&d.0, "p1", "P1", 5_000, SET_B, 1000, "", 300.0, None, 0, 0),
+            replay_run(
+                &d.0, "p1", "P1", 5_000, SET_B, 60_000, "", 300.0, None, 0, 0,
+            ),
             replay_run(
                 &d.0,
                 "p4",
                 "P4",
                 5_000,
                 SET_A,
-                1000,
+                60_000,
                 "a",
                 400.0,
                 Some(1024),
@@ -1088,6 +1169,77 @@ mod tests {
             .map(|c| c["measured"].as_str().unwrap())
             .collect();
         assert_eq!(measured, ["no P1", "no P1"]);
+    }
+
+    /// P4's cached share must be the set's own: a run that passes over the
+    /// set more than once is compared with a one-pass run of the same set
+    /// and variant (here at a lower rate) and fails more than 5 points
+    /// above it, or without one.
+    #[test]
+    fn p4_cached_share_is_the_sets_own() {
+        let d = dir("p4-cache");
+        // 20,000 distinct requests: one pass at 1,000 rps (12,000 sent),
+        // three at 5,000 rps (60,000 sent). Shares: cached / (5 x sent).
+        let one_pass = replay_run(
+            &d.0,
+            "p4-1k",
+            "P4",
+            1_000,
+            SET_A,
+            20_000,
+            "a",
+            400.0,
+            Some(1024),
+            3,
+            6_000,
+        );
+        let p1 = replay_run(
+            &d.0, "p1", "P1", 5_000, SET_A, 20_000, "", 300.0, None, 0, 0,
+        );
+        let long = |cached: u64| {
+            let r = replay_run(
+                &d.0,
+                "p4",
+                "P4",
+                5_000,
+                SET_A,
+                20_000,
+                "a",
+                400.0,
+                Some(1024),
+                3,
+                cached,
+            );
+            let cache = |j: &Value| {
+                gate(j, P4_A)["checks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|c| c["check"] == "cached share is the set's own")
+                    .unwrap()
+                    .clone()
+            };
+            let with = build(&[p1.clone(), one_pass.clone(), r.clone()], &[], true)
+                .unwrap()
+                .0;
+            let without = build(&[p1.clone(), r], &[], true).unwrap().0;
+            (cache(&with), cache(&without))
+        };
+        // One pass: 10.0% cached. 14.0% is within 5 points, 16.0% is not.
+        let (c, alone) = long(42_000);
+        assert_eq!(c["pass"], true, "{c}");
+        assert_eq!(c["measured"], "cached 14.0%, one pass 10.0%");
+        assert_eq!(alone["pass"], false, "{alone}");
+        assert!(
+            alone["measured"]
+                .as_str()
+                .unwrap()
+                .contains("no one-pass run"),
+            "{alone}"
+        );
+        let (c, _) = long(48_000);
+        assert_eq!(c["pass"], false, "{c}");
+        assert_eq!(c["measured"], "p4.json: cached 16.0%, one pass 10.0%");
     }
 
     const P5_A: &str = "P5 at 500 rps, benign.jsonl (aaaaaaaaaaaa), a";

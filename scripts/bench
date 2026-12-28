@@ -476,6 +476,7 @@ ref() {
         # ties them to the names they were given here.
         : >"$out/inputs.sha256"
         b 'cat >~/bench/requests/p4.jsonl' <"$BENCH_REQUESTS"
+        lines_p4="$(wc -l <"$BENCH_REQUESTS" | tr -d ' ')"
         echo "$(sha256_hex <"$BENCH_REQUESTS")  p4 request set: $(basename "$BENCH_REQUESTS")" >>"$out/inputs.sha256"
         runs="P1:5000:0:p4"
         for nb in $BENCH_BUNDLES; do
@@ -487,6 +488,7 @@ ref() {
         done
         if [ -n "${BENCH_P5_REQUESTS:-}" ]; then
             b 'cat >~/bench/requests/p5.jsonl' <"$BENCH_P5_REQUESTS"
+            lines_p5="$(wc -l <"$BENCH_P5_REQUESTS" | tr -d ' ')"
             echo "$(sha256_hex <"$BENCH_P5_REQUESTS")  p5 request set: $(basename "$BENCH_P5_REQUESTS")" >>"$out/inputs.sha256"
             runs="$runs P1:500:0:p5"
             for nb in $BENCH_BUNDLES; do runs="$runs P5:500:0:p5:${nb%%=*}"; done
@@ -529,13 +531,27 @@ ref() {
             set_name="${4:-}" bundle="${5:-}"
             label="$1-$(($2 / 1000))k-$3b"
             extra="--body-bytes $3"
-            [ -n "$set_name" ] && { label="$1-$2-$set_name"; extra="--requests ~/bench/requests/$set_name.jsonl"; }
+            w="$warmup" d="$duration"
+            if [ -n "$set_name" ]; then
+                label="$1-$2-$set_name"
+                extra="--requests ~/bench/requests/$set_name.jsonl"
+                # One pass: no line of the set is sent twice, so the cache
+                # answers only what the set itself repeats (dev-docs/bench.md,
+                # "The P4 request set"). Warm-up and duration shrink in
+                # proportion when the set is smaller than the run, with 5%
+                # to spare for rounding.
+                case "$set_name" in p4) lines="$lines_p4" ;; *) lines="$lines_p5" ;; esac
+                wd="$(awk -v n="$lines" -v r="$2" -v w="$warmup" -v d="$duration" 'BEGIN {
+                    f = 0.95 * n / (r * (w + d)); if (f > 1) f = 1
+                    printf "%.2f %.2f\n", w * f, d * f }')"
+                w="${wd% *}" d="${wd#* }"
+            fi
             [ -n "$bundle" ] && { label="$label-$bundle"; extra="$extra --variant $bundle"; }
             label="$label-r$r"
             echo "== $label"
             a "BENCH_BUNDLE=~/bench/bundles/$bundle.swm ~/bench/scripts/bench server-start ~/bench/run $1 0.0.0.0:8080 $addr_b:8081"
             b "~/bench/target/release/shrike-bench load --target $addr_a:8080 --rate $2 $extra \
-                --warmup $warmup --duration $duration --scenario $1 --label $label --out ~/bench/out/$label.json"
+                --warmup $w --duration $d --scenario $1 --label $label --out ~/bench/out/$label.json"
             a "~/bench/scripts/bench server-stop ~/bench/run && ~/bench/scripts/bench server-counts ~/bench/run" \
                 >"$out/$label.server.json"
             b "cat ~/bench/out/$label.json" >"$out/$label.json"

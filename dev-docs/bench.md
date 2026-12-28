@@ -107,6 +107,10 @@ first slice; P6 and P7 come later).
   `medium`) in mode `detect`, with the default body limit, as the default
   policy does. The bundle goes through every load check of contract C6;
   `server-start` fails unless `shrike_ml_model_info` shows its digest.
+- **Admin port.** For P2 to P5 `shriked`'s admin API listens on
+  `127.0.0.1:17480` (`BENCH_API_PORT` overrides it), where `server-start`
+  and `server-stop` read `/metrics`. A port already in use shows as
+  `shriked did not start` or `no metrics from shriked`.
 - **ML counters.** `server-start` reads `/metrics` once the daemon is
   ready, `server-stop` again after nginx has quit, and `server-counts`
   writes the difference as `ml` (C8): `shrike_ml_fields_total` by outcome
@@ -132,41 +136,59 @@ first slice; P6 and P7 come later).
 | Scenario | Daemon resources | Requests | Rate (rps) | Gate |
 | --- | --- | --- | --- | --- |
 | P1 | none | the P4 (or P5) request set | 5,000 (500) | baseline |
-| P4 | ML engine, `BENCH_BUNDLE`, detect, `medium` | the benign requests of the test split | 5,000 | added ≤ 1 ms p50, ≤ 3 ms p99; peak memory ≤ 300 MB (286.1 MiB) |
+| P4 | ML engine, `BENCH_BUNDLE`, detect, `medium` | the benign requests of the test split, one pass | 5,000 | added ≤ 1 ms p50, ≤ 3 ms p99; peak memory ≤ 300 MB (286.1 MiB); cached share the set's own |
 | P5 | the same | requests that each need the full 32 windows | 500 | valid, error-free runs (no deadline failure); every request scored with 32 windows, no field from the cache, at least as many distinct requests in the set as were sent |
 
 ### The P4 request set
 
-The benign requests of the test split of the release's training run, all
-of them, not a sample:
+Spec 11.4: "replay of a sample of the benign test set". The split files
+hold extracted records (fields and windows), not requests; the requests are
+in the ingest output, by record id. `training/scripts/bench_set.py` joins
+the two, read-only, and writes every benign test request as ingest recorded
+it, in split order:
 
 ```sh
-zcat WORK/split/test.jsonl.gz |
-  jq -c 'select(.label == "benign" and .request != null) | .request' >p4-benign-test.jsonl
+python3 -I training/scripts/bench_set.py WORK p4-benign-test.jsonl
+# {"distinct_scored_values": ..., "one_pass_seconds": ..., "requests": ..., ...}
 ```
 
-The split is by source and the test sources are held out, so these are
-requests the model has not trained on; they never come from live traffic
-(they are the lab captures of the manifest, spec 10.4).
+`scripts/check pipeline` tests it on the pipeline fixtures.
 
-**Why the whole split.** A run sends `rate × (warmup + duration)`
-requests, 350,000 at the defaults, so it passes over a set of about 17,000
-requests some 20 times. Values that repeat only from one pass to the next
-are a property of the replay, not of traffic. The score cache holds 65,536
-fields and evicts the least recently used: when the set's distinct scored
-field values are well above that, a value that comes back only on the next
-pass has been evicted by then, and what the cache answers is what repeats
-within a pass (user agents, cookies of a session), as in traffic. A small
-sample would fit in the cache, and from the second pass every field would
-be a hit: P4 would then measure the cache, not the model.
+**One pass, not a sample size.** On a recent pipeline run the benign test
+split had 16,852 requests and 11,747 distinct scored values (19,865 over
+all fields). The score cache holds 65,536 fields, so the whole split fits:
+on a second pass over the set nearly every scored field is a cache hit,
+and P4 would measure the cache rather than the model. No split is large
+enough to avoid that at the default timing (5,000 rps × 70 s = 350,000
+requests; the benign train split alone has 63,848 distinct scored values,
+and train, validation and test together are only marginally above
+65,536), and a cache-off switch would be a knob the product does not
+have. So P4 sends each line of the set **at most
+once**:
 
-**Reading the cache share.** The report's cached share says whether that
-held. Measure the share of one pass once per set: a short P4 run that
-sends no more requests than the set has (for 17,000 requests at 5,000
-rps, `BENCH_WARMUP=0 BENCH_DURATION=3`). A P4 result is release evidence
-only if its cached share is at most 5 points above the one-pass share;
-otherwise the set is too small for the run. The results README quotes
-both.
+- `scripts/bench ref` shrinks warm-up and duration in proportion for a
+  replayed set smaller than the run, with 5% to spare: for 16,852 requests
+  at 5,000 rps, 0.46 s of warm-up and 2.74 s measured, 16,000 requests per
+  run, about 13,700 measured.
+- The cache then answers only what the set itself repeats within a pass
+  (user agents, cookies of a session): the realistic mix the spec asks
+  for. A daemon that has run for hours holds more of those values, so a
+  one-pass share is a lower bound and the latency a conservative one.
+- 13,700 samples give each run's p99 from about 137 slower requests. Use
+  at least `BENCH_REPEATS=5` for P4: the gate takes the median over
+  repeats of each run's percentile.
+
+**Enforced by the report.** The P4 gate has a check "cached share is the
+set's own": every run sends no more requests than its set has lines (one
+pass), or its cached share is at most 5 points above the mean share of the
+one-pass P4 runs of the same set and bundle in the same report. A longer
+run without such a reference fails the gate, so a figure that is mostly
+cache hits cannot pass.
+
+**For longer P4 runs** the benign test set itself has to be larger: at
+least `5,000 × (warm-up + duration)` requests, 350,000 at the default
+timing. That is a data request to team 2 (a larger held-out benign
+capture), not a bench change.
 
 ### The P5 request set
 
@@ -198,7 +220,7 @@ the prefilter version is the bundle's.
 A run on the reference pair, with two bundles paired in one session:
 
 ```sh
-BENCH_ML=1 BENCH_REQUESTS=p4-benign-test.jsonl \
+BENCH_ML=1 BENCH_REPEATS=5 BENCH_REQUESTS=p4-benign-test.jsonl \
   BENCH_BUNDLES="A=a.swm E=e.swm" [BENCH_P5_REQUESTS=p5.jsonl] \
   scripts/bench ref OUTDIR
 ```
