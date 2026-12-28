@@ -270,7 +270,7 @@ bundle stays until the next config set put or delete, which rewrites
 every instance's (no mark is kept: that rewrite covers it). New labels
 that put the instance in `conflict` or `too_large` cannot be refused;
 each conflicting kind and name is logged at `warn` with the instance
-and the sets (decision 0018). Labels over 64 KiB as JSON (`store.MaxLabels`, the
+and the sets (decision 0020). Labels over 64 KiB as JSON (`store.MaxLabels`, the
 enrolment body limit) keep the stored ones and log a `warn`; the link is
 accepted.
 
@@ -430,7 +430,7 @@ one bundle per instance; the daemon never merges. This section is what
 decides **what** each instance gets. Offering it (`config_offer`,
 `config_result`) and serving it (`GET /v1/link/bundles/<digest>`,
 `GET /v1/link/artifacts/<ref>`) come in the next change. The model, and
-why conflicts are refused: [decision 0018](decisions/0018-config-set-model.md).
+why conflicts are refused: [decision 0020](decisions/0020-config-set-model.md).
 
 **A config set** is one object: a name (C3 `Name`, checked by the store
 too), a selector (`all`, or label equalities) and a list of C3 resources
@@ -558,7 +558,7 @@ the display is cleaned. **Config sets are not a confidentiality
 boundary between enrolled instances:** an instance asserts its own
 labels, so any enrolled credential can claim any labels and receive the
 sets they select. Do not put secrets meant for one group into sets that
-other instances must not see (decision 0018).
+other instances must not see (decision 0020).
 
 **The bundle** of an instance (`delivery.Build`) merges every live set
 whose selector selects it:
@@ -693,7 +693,7 @@ the CLI's own until the fleet API lands in C3.
 
 ### Choices
 
-Where C10 is silent, the conservative option (decision 0018 records the
+Where C10 is silent, the conservative option (decision 0020 records the
 first five):
 
 1. **Conflicts refuse, they do not resolve.** C10 says the control plane

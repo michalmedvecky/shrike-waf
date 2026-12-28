@@ -115,7 +115,7 @@ Artifacts live in `artifacts/` beside the database (mode 0700); one
 still referenced cannot be deleted. Details and reasons:
 [dev-docs/control-plane.md, "Config sets and
 bundles"](../dev-docs/control-plane.md#config-sets-and-bundles) and
-[decision 0018](../dev-docs/decisions/0018-config-set-model.md).
+[decision 0020](../dev-docs/decisions/0020-config-set-model.md).
 
 One `serve` process per database: `serve` locks `<database_file>.lock`
 and a second one exits saying so. The other commands run beside it.

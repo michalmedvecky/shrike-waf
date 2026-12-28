@@ -1,4 +1,4 @@
-# 0018 Config sets: one object with a selector, conflicts refused
+# 0020 Config sets: one object with a selector, conflicts refused
 
 Status: **accepted** (team 3 lead, 2026-12-28). Owner: team 3. Affects
 team 4 (OpenTofu provider, web UI).

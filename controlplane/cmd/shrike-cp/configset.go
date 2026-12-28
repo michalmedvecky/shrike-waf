@@ -111,7 +111,7 @@ func configsetPut(args []string, out io.Writer) error {
 }
 
 // blockedError explains a change refused because instances would get no
-// new bundle (decision 0018).
+// new bundle (decision 0020).
 func blockedError(what string, e *store.BlockedError) error {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s: refused, nothing changed: %d instance(s) would get no new bundle:", what, len(e.Instances))

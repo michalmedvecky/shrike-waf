@@ -6,7 +6,7 @@
 -- set created again under the same name continues its version numbers
 -- and a (name, version) pair never means two contents. The version
 -- counts resource changes only (C10 ConfigSetVersion); a selector change
--- keeps it (decision 0018).
+-- keeps it (decision 0020).
 CREATE TABLE config_sets (
     name       TEXT PRIMARY KEY,
     version    INTEGER NOT NULL CHECK (version >= 1),

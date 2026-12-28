@@ -18,7 +18,7 @@ import (
 // every instance (C10 "Configuration delivery"). The desired bundles are
 // rewritten in the same transaction as every change that can alter them:
 // a config set put or delete, an enrolment, a hello with other labels.
-// See dev-docs/decisions/0018-config-set-model.md.
+// See dev-docs/decisions/0020-config-set-model.md.
 type ConfigStore interface {
 	// PutConfigSet creates or replaces a config set. Its version counts
 	// up by 1 when the resources change (C10 ConfigSetVersion); a
