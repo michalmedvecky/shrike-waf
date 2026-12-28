@@ -85,13 +85,18 @@ first slice; P6 and P7 come later).
   `n mod count`, at the same open-loop rate. The format is the `request`
   object of the training pipeline's records, the input of `ml-replay`
   (method, target, headers, body, `body_state`; `_base64` keys for bytes
-  that are not UTF-8). `Host` becomes the run's `--host`,
-  `Content-Length` is recomputed and hop-by-hop headers are dropped, so
-  every request reaches the stub upstream on the same keepalive
-  connection; the rest is sent as recorded. The run file records the
-  set's file name, size and mean request size.
+  that are not UTF-8). `Content-Length` is recomputed and hop-by-hop
+  headers are dropped, so every request reaches the stub upstream on the
+  same keepalive connection. `Host` becomes the run's `--host`, so the
+  engine scores that value, not the recorded one: harmless for latency,
+  but it is one value the cache sees for every request. The rest is sent as
+  recorded. The run file records the set's file name, SHA-256, line count,
+  distinct requests (as sent) and mean request size.
 - **Baseline.** P1 replays the **same** set at the same rate, so added
-  latency compares like with like. The report pairs them by file name.
+  latency compares like with like. The report pairs them by the set's
+  SHA-256, never by file name: two different sets both called `p4.jsonl`
+  never pair, and a P4 group without a P1 of its set fails its gate with
+  "no P1".
 - **Variants.** `--variant NAME` labels a run, such as the model bundle it
   used. Each variant is its own row and its own gate, against the one P1
   baseline: two bundles measured in one session, interleaved, compare
@@ -100,39 +105,119 @@ first slice; P6 and P7 come later).
   set places the bundle in the daemon's artifact store under its digest
   and runs EngineConfig `ml` (`model: sha256:<digest>`, sensitivity
   `medium`) in mode `detect`, with the default body limit, as the default
-  policy does. The bundle goes through every load check of contract C6.
+  policy does. The bundle goes through every load check of contract C6;
+  `server-start` fails unless `shrike_ml_model_info` shows its digest.
+- **ML counters.** `server-start` reads `/metrics` once the daemon is
+  ready, `server-stop` again after nginx has quit, and `server-counts`
+  writes the difference as `ml` (C8): `shrike_ml_fields_total` by outcome
+  (`prefiltered`, `cached`, `scored`), the count and sum of
+  `shrike_ml_windows_per_request` (requests that needed inference, windows
+  they used) and `shrike_log_phase_dropped_total` (the windows histogram
+  undercounts when the log phase drops), with the bundle's digest as
+  `bundle`. The report shows, per P4 and P5 row, the share of fields
+  prefiltered, cached and scored, windows per request, the set's distinct
+  requests, the requests sent and the bundle.
 - **Valid run.** As for P2 and P3, except that a reason may be logged: in
   detect mode a detection is still allowed. A deadline miss, an
   `overloaded` or an engine error shows as `fail_open` and makes the run
-  invalid, so P5's gate ("no deadline failures") is a valid, error-free run.
+  invalid.
 - **Memory gate.** `server-stop` reads `shriked`'s peak resident memory
   (`VmHWM`) just before stopping it; `server-counts` adds it as
   `shriked_peak_rss_kib`. The P4 gate requires it in every run and at most
-  300 MiB.
+  300 MB as spec 11.4 writes it: 300,000,000 bytes, 286.1 MiB (the spec
+  writes MiB where it means MiB). The report applies it to every variant;
+  the release gate is the run of the bundle that ships as the default
+  (spec 11.4, "with the default model").
 
 | Scenario | Daemon resources | Requests | Rate (rps) | Gate |
 | --- | --- | --- | --- | --- |
 | P1 | none | the P4 (or P5) request set | 5,000 (500) | baseline |
-| P4 | ML engine, `BENCH_BUNDLE`, detect, `medium` | a sample of the benign test set | 5,000 | added ≤ 1 ms p50, ≤ 3 ms p99; peak memory ≤ 300 MiB |
-| P5 | the same | requests that each need the full 32 windows | 500 | no deadline failure (valid, error-free runs) |
+| P4 | ML engine, `BENCH_BUNDLE`, detect, `medium` | the benign requests of the test split | 5,000 | added ≤ 1 ms p50, ≤ 3 ms p99; peak memory ≤ 300 MB (286.1 MiB) |
+| P5 | the same | requests that each need the full 32 windows | 500 | valid, error-free runs (no deadline failure); every request scored with 32 windows, no field from the cache, at least as many distinct requests in the set as were sent |
+
+### The P4 request set
+
+The benign requests of the test split of the release's training run, all
+of them, not a sample:
+
+```sh
+zcat WORK/split/test.jsonl.gz |
+  jq -c 'select(.label == "benign" and .request != null) | .request' >p4-benign-test.jsonl
+```
+
+The split is by source and the test sources are held out, so these are
+requests the model has not trained on; they never come from live traffic
+(they are the lab captures of the manifest, spec 10.4).
+
+**Why the whole split.** A run sends `rate × (warmup + duration)`
+requests, 350,000 at the defaults, so it passes over a set of about 17,000
+requests some 20 times. Values that repeat only from one pass to the next
+are a property of the replay, not of traffic. The score cache holds 65,536
+fields and evicts the least recently used: when the set's distinct scored
+field values are well above that, a value that comes back only on the next
+pass has been evicted by then, and what the cache answers is what repeats
+within a pass (user agents, cookies of a session), as in traffic. A small
+sample would fit in the cache, and from the second pass every field would
+be a hit: P4 would then measure the cache, not the model.
+
+**Reading the cache share.** The report's cached share says whether that
+held. Measure the share of one pass once per set: a short P4 run that
+sends no more requests than the set has (for 17,000 requests at 5,000
+rps, `BENCH_WARMUP=0 BENCH_DURATION=3`). A P4 result is release evidence
+only if its cached share is at most 5 points above the one-pass share;
+otherwise the set is too small for the run. The results README quotes
+both.
+
+### The P5 request set
+
+Every request must need the full 32 windows (`max_windows`, spec 9.1) and
+reach the model, so:
+
+- at least `rate × (warmup + duration)` **distinct** requests: 35,000 at
+  500 rps and the default 10 + 60 s. A replay past the set's size repeats
+  requests, and the cache answers the repeats;
+- every field the prefilter does not clear under the bundle's prefilter
+  version has a value no other request has (no cache hit), and their
+  windows add up to exactly 32: for example four query values of 1,409 to
+  1,600 bytes (8 windows each), short names and a plain path, which
+  prefilter version 2 clears (under version 1 the path is scored too, and
+  its windows count toward the 32);
+- no other scored field: `Host` is rewritten to `bench.test`, which both
+  prefilter versions clear; add no headers the prefilter does not clear.
+
+The report checks all of it from the counters (`windows_requests` equal to
+the requests sent, `windows_sum` 32 times that, `cached` 0, no log-phase
+drop, distinct requests at least the requests sent), so a set that does
+not meet it fails P5 rather than passing it. The bench smoke run
+(`scripts/check bench-smoke`) generates a small set of this shape for the
+fixture bundle; team 2 supplies the release set with the bundles, because
+the prefilter version is the bundle's.
+
+### Provenance and the reference run
 
 A run on the reference pair, with two bundles paired in one session:
 
 ```sh
-BENCH_ML=1 BENCH_REQUESTS=benign-sample.jsonl \
+BENCH_ML=1 BENCH_REQUESTS=p4-benign-test.jsonl \
   BENCH_BUNDLES="A=a.swm E=e.swm" [BENCH_P5_REQUESTS=p5.jsonl] \
   scripts/bench ref OUTDIR
 ```
 
 It fetches ONNX Runtime on the build host (`scripts/fetch-onnxruntime`),
-copies the bundles to host A and the request sets to host B, and runs,
-per repeat: P1 on the P4 set, P4 for each bundle, then the same for P5 if
-a P5 set is given. The request sets and bundles stay outside the
-repository; the results directory records their file names.
+copies the bundles to host A and the request sets to host B (as
+`p4.jsonl`, `p5.jsonl` and `<NAME>.swm`), and runs, per repeat: P1 on the
+P4 set, P4 for each bundle, then the same for P5 if a P5 set is given.
+The request sets and bundles stay outside the repository. What was
+measured is recorded by content:
 
-The P5 request set is not generated here yet: it must defeat the
-prefilter and the score cache in every field, which depends on the
-model's prefilter version, so team 2 supplies it with the bundles.
+- `OUTDIR/inputs.sha256`: the SHA-256 of each request set and bundle, with
+  the name it was given (`BENCH_BUNDLES` name, original file name);
+- each run file: its set's SHA-256 (`requests.sha256`);
+- each server file: the bundle's digest (`bundle`);
+- the report: both, per row (`requests.sha256`, `bundles`).
+
+A bundle's digest is its artifact reference (`sha256:<hex>`, spec 6.6), so
+release evidence names exactly the model that was measured.
 
 ## Machines
 

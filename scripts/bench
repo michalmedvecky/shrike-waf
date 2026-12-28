@@ -39,6 +39,11 @@ BIN="${BENCH_BIN:-$root/target/release/shrike-bench}"
 
 die() { echo "bench: $*" >&2; exit 1; }
 
+# SHA-256 of standard input, hex (sha256sum on Linux, shasum on macOS).
+sha256_hex() {
+    if command -v sha256sum >/dev/null; then sha256sum; else shasum -a 256; fi | cut -d' ' -f1
+}
+
 # Waits up to $2 tenths of a second for command $1 to succeed.
 wait_for() {
     i=0
@@ -64,6 +69,12 @@ stop_pid() {
 server_stop() {
     dir="$1"
     stop_pid "$dir/nginx.pid" QUIT
+    # P4, P5: the ML engine's counters at the end of the run, after nginx
+    # has quit, once the last log phases have run.
+    if [ -f "$dir/metrics.start" ] && [ ! -f "$dir/metrics.end" ] && [ -f "$dir/shriked.pid" ]; then
+        sleep 1
+        curl -fsS "http://127.0.0.1:$(cat "$dir/api-port")/metrics" >"$dir/metrics.end" || rm -f "$dir/metrics.end"
+    fi
     # The memory gate (spec 11.4): shriked's peak resident memory over the
     # run, read just before it stops (Linux).
     if [ -f "$dir/shriked.pid" ]; then
@@ -112,7 +123,8 @@ server_start() {
     mkdir -p "$dir"
     dir="$(cd "$dir" && pwd)"
     server_stop "$dir"
-    rm -rf "$dir/state" "$dir/resources" "$dir"/*.log "$dir/s.sock" "$dir/shriked.hwm"
+    rm -rf "$dir/state" "$dir/resources" "$dir"/*.log "$dir/s.sock" "$dir/shriked.hwm" \
+        "$dir/metrics.start" "$dir/metrics.end" "$dir/bundle.digest" "$dir/api-port"
     load_module="" shrike_conf=""
     log_format='$status - -'
     case "$scenario" in
@@ -126,10 +138,11 @@ server_start() {
                     [ -f "${BENCH_BUNDLE:-}" ] || die "$scenario needs a model bundle in BENCH_BUNDLE"
                     # Placed in the daemon's artifact store under its
                     # digest, as an upload through the admin API would be.
-                    digest="$(sha256sum "$BENCH_BUNDLE" | cut -d' ' -f1)"
+                    digest="$(sha256_hex <"$BENCH_BUNDLE")"
                     mkdir -p "$dir/state/artifacts"
                     chmod 700 "$dir/state" "$dir/state/artifacts"
                     cp "$BENCH_BUNDLE" "$dir/state/artifacts/$digest"
+                    echo "sha256:$digest" >"$dir/bundle.digest"
                     ;;
             esac
             mkdir -p "$dir/resources"
@@ -140,9 +153,10 @@ connector:
 resources_dir: $dir/resources
 state_dir: $dir/state
 api:
-  listen: 127.0.0.1:0
+  listen: 127.0.0.1:${BENCH_API_PORT:-17480}
   token_file: $dir/api-token
 EOF
+            echo "${BENCH_API_PORT:-17480}" >"$dir/api-port"
             "$SHRIKED" --config "$dir/shriked.yaml" >"$dir/shriked.log" 2>&1 </dev/null &
             echo $! >"$dir/shriked.pid"
             wait_for "[ -S '$dir/s.sock' ]" 100 || { cat "$dir/shriked.log" >&2; die "shriked did not start"; }
@@ -197,18 +211,56 @@ EOF
     wait_for "curl -fsS -o /dev/null http://127.0.0.1:$port/__ready" 100 || die "nginx is not answering on $listen"
     # Let every worker open its connection to the daemon.
     sleep 1
+    if [ -f "$dir/bundle.digest" ]; then
+        # The ML engine must run the bundle (it passed every C6 load check);
+        # its counters from here on are the run's (server-counts).
+        curl -fsS "http://127.0.0.1:$(cat "$dir/api-port")/metrics" >"$dir/metrics.start" ||
+            die "no metrics from shriked"
+        grep -q "^shrike_ml_model_info{.*digest=\"$(cat "$dir/bundle.digest")\"" "$dir/metrics.start" || {
+            cat "$dir/shriked.log" >&2
+            die "the ML engine is not running the bundle $(cat "$dir/bundle.digest")"
+        }
+    fi
+}
+
+ml_counts() {
+    # The ML engine's counters in a /metrics page (C8), config `ml`:
+    # prefiltered cached scored windows-requests windows-sum log-dropped.
+    awk '
+        /^#/ { next }
+        { name = $1; v = $NF + 0 }
+        name ~ /^shrike_ml_fields_total\{/ && name ~ /config="ml"/ {
+            if (name ~ /outcome="prefiltered"/) p += v
+            else if (name ~ /outcome="cached"/) c += v
+            else if (name ~ /outcome="scored"/) s += v
+        }
+        name ~ /^shrike_ml_windows_per_request_count/ && name ~ /config="ml"/ { wc += v }
+        name ~ /^shrike_ml_windows_per_request_sum/ && name ~ /config="ml"/ { ws += v }
+        name ~ /^shrike_log_phase_dropped_total/ { d += v }
+        END { printf "%d %d %d %d %d %d\n", p, c, s, wc, ws, d }
+    ' "$1"
 }
 
 server_counts() {
     dir="$1"
     alerts="$(grep -cE '\[(alert|emerg|crit)\]' "$dir/error.log" 2>/dev/null || true)"
     hwm="$(cat "$dir/shriked.hwm" 2>/dev/null || true)"
-    awk -v alerts="${alerts:-0}" -v hwm="$hwm" '
+    # P4, P5: the bundle and the ML counters over the run (end minus start).
+    ml=""
+    if [ -f "$dir/bundle.digest" ]; then
+        ml=", \"bundle\": \"$(cat "$dir/bundle.digest")\""
+        if [ -f "$dir/metrics.start" ] && [ -f "$dir/metrics.end" ]; then
+            # shellcheck disable=SC2046 # six numbers each
+            set -- $(ml_counts "$dir/metrics.start") $(ml_counts "$dir/metrics.end")
+            ml="$ml, \"ml\": {\"prefiltered\": $(($7 - $1)), \"cached\": $(($8 - $2)), \"scored\": $(($9 - $3)), \"windows_requests\": $((${10} - $4)), \"windows_sum\": $((${11} - $5)), \"log_phase_dropped\": $((${12} - $6))}"
+        fi
+    fi
+    awk -v alerts="${alerts:-0}" -v hwm="$hwm" -v ml="$ml" '
         function obj(a,  k, s, sep) { s = "{"; sep = ""; for (k in a) { s = s sep "\"" k "\": " a[k]; sep = ", " } return s "}" }
         { n++; st[$1]++; ac[$2]++; re[$3]++ }
         END {
             rss = (hwm ~ /^[0-9]+$/) ? ", \"shriked_peak_rss_kib\": " hwm : ""
-            printf "{\"lines\": %d, \"statuses\": %s, \"actions\": %s, \"reasons\": %s, \"error_log_alerts\": %d%s}\n", n, obj(st), obj(ac), obj(re), alerts, rss
+            printf "{\"lines\": %d, \"statuses\": %s, \"actions\": %s, \"reasons\": %s, \"error_log_alerts\": %d%s%s}\n", n, obj(st), obj(ac), obj(re), alerts, rss, ml
         }
     ' "$dir/access.log"
 }
@@ -271,7 +323,7 @@ smoke() {
     tmp="$(mktemp -d /tmp/sb.XXXXXX)" # short: the daemon socket path is limited
     "$BIN" upstream --listen 127.0.0.1:18081 2>"$tmp/upstream.log" &
     up=$!
-    trap 'kill $up 2>/dev/null || true; for s in P1 P2 P3; do server_stop "$tmp/$s"; done' EXIT
+    trap 'kill $up 2>/dev/null || true; for s in P1 P2 P3 P1-replay P4 P5; do server_stop "$tmp/$s"; done' EXIT
     for s in P1 P2 P3; do
         body=0
         [ "$s" = P3 ] && body=4096
@@ -292,10 +344,74 @@ smoke() {
             check_json "$tmp/$s.server.json" "r['actions'] == {'allow': $due} and r['reasons'] == {'-': $due}"
         fi
     done
-    "$BIN" report --out "$tmp/report.json" --markdown "$tmp/report.md" "$tmp"/P?.json
+    ml_smoke "$tmp"
+    "$BIN" report --out "$tmp/report.json" --markdown "$tmp/report.md" "$tmp"/P?.json "$tmp"/P?-replay.json
     cat "$tmp/report.md"
     rm -rf "$tmp"
     echo "bench smoke: ok"
+}
+
+ml_smoke() {
+    # P1 and P4 on a small replayed set, and P5, with the fixture bundle of
+    # prefilter version 2 (testdata/model-bundle): the resource file, the
+    # bundle in the artifact store, the ML counters and the memory figure.
+    # Correctness only, at a low rate.
+    tmp="$1"
+    rate="${BENCH_SMOKE_ML_RATE:-50}"
+    BENCH_BUNDLE="$root/testdata/model-bundle/valid/prefilter-2.swm"
+    export BENCH_BUNDLE
+    # P5: each request has four query values of 1,450 distinct bytes, 8
+    # windows each (32), and nothing else the prefilter does not clear: a
+    # plain path (version 2) and short names. Twice the requests a run sends.
+    python3 -I - "$tmp" "$((rate * 8))" <<'PY'
+import json, random, sys
+tmp, n = sys.argv[1], int(sys.argv[2])
+rng = random.Random(5)
+alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+with open(tmp + "/p5.jsonl", "w") as f:
+    for _ in range(n):
+        q = "&".join(k + "=" + "".join(rng.choice(alnum) for _ in range(1450)) for k in "abcd")
+        f.write(json.dumps({"method": "GET", "target": "/p5?" + q, "headers": []}) + "\n")
+with open(tmp + "/p4.jsonl", "w") as f:
+    for r in [
+        {"method": "GET", "target": "/search?q=red+shoes&page=2",
+         "headers": [{"name": "User-Agent", "value": "Mozilla/5.0 (X11; Linux x86_64)"}]},
+        {"method": "POST", "target": "/login",
+         "headers": [{"name": "Content-Type", "value": "application/x-www-form-urlencoded"}],
+         "body": "user=alice&note=see+you+at+5", "body_state": "complete"},
+        {"method": "GET", "target": "/a/b.css", "headers": []},
+    ]:
+        f.write(json.dumps(r) + "\n")
+PY
+    # shellcheck disable=SC2086 # $variant is empty or two words
+    for run in P1-replay:p4 P4:p4 P5:p5; do
+        name="${run%%:*}" set_name="${run#*:}"
+        s="${name%-replay}"
+        # The P1 baseline has no variant (the report pairs on that).
+        variant=""
+        [ "$s" = P1 ] || variant="--variant smoke"
+        server_start "$tmp/$name" "$s" 127.0.0.1:18080 127.0.0.1:18081
+        "$BIN" load --target 127.0.0.1:18080 --rate "$rate" --warmup 1 --duration 3 \
+            --connections 4 --threads 1 --requests "$tmp/$set_name.jsonl" $variant \
+            --scenario "$s" --label "$name-smoke" --out "$tmp/$name.json"
+        server_stop "$tmp/$name"
+        server_counts "$tmp/$name" >"$tmp/$name.server.json"
+        check_json "$tmp/$name.json" 'r["total"]["errors"] == 0 and r["total"]["ok"] == r["total"]["due"] > 0 and len(r["requests"]["sha256"]) == 64'
+        due="$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["total"]["due"])' "$tmp/$name.json")"
+        check_json "$tmp/$name.server.json" "r['lines'] == $due and r['statuses'] == {'200': $due} and r['error_log_alerts'] == 0"
+        case "$s" in
+            P1) check_json "$tmp/$name.server.json" "r['actions'] == {'-': $due}" ;;
+            P4)
+                # Allowed (detect mode; a reason may be logged), the bundle
+                # ran, the counters and the memory figure are there.
+                check_json "$tmp/$name.server.json" "r['actions'] == {'allow': $due} and r['bundle'].startswith('sha256:') and r['ml']['windows_requests'] > 0 and r['shriked_peak_rss_kib'] > 0"
+                ;;
+            P5)
+                check_json "$tmp/$name.server.json" "r['actions'] == {'allow': $due} and r['ml']['cached'] == 0 and r['ml']['log_phase_dropped'] == 0 and r['ml']['windows_requests'] == $due and r['ml']['windows_sum'] == 32 * $due"
+                ;;
+        esac
+    done
+    unset BENCH_BUNDLE
 }
 
 # --- ref: the two-host run, from a workstation -----------------------------
@@ -355,16 +471,23 @@ ref() {
         [ -f "${BENCH_REQUESTS:-}" ] || die "BENCH_ML=1 needs BENCH_REQUESTS (the P4 request set, JSON Lines)"
         a 'rm -rf ~/bench/bundles && mkdir -p ~/bench/bundles'
         b 'rm -rf ~/bench/requests && mkdir -p ~/bench/requests'
+        # Provenance: what was measured, by content. Run files carry each
+        # set's SHA-256 and server files each bundle's digest; this file
+        # ties them to the names they were given here.
+        : >"$out/inputs.sha256"
         b 'cat >~/bench/requests/p4.jsonl' <"$BENCH_REQUESTS"
+        echo "$(sha256_hex <"$BENCH_REQUESTS")  p4 request set: $(basename "$BENCH_REQUESTS")" >>"$out/inputs.sha256"
         runs="P1:5000:0:p4"
         for nb in $BENCH_BUNDLES; do
             n="${nb%%=*}" f="${nb#*=}"
             [ -f "$f" ] || die "no bundle $f"
             a "cat >~/bench/bundles/$n.swm" <"$f"
+            echo "$(sha256_hex <"$f")  bundle $n: $(basename "$f")" >>"$out/inputs.sha256"
             runs="$runs P4:5000:0:p4:$n"
         done
         if [ -n "${BENCH_P5_REQUESTS:-}" ]; then
             b 'cat >~/bench/requests/p5.jsonl' <"$BENCH_P5_REQUESTS"
+            echo "$(sha256_hex <"$BENCH_P5_REQUESTS")  p5 request set: $(basename "$BENCH_P5_REQUESTS")" >>"$out/inputs.sha256"
             runs="$runs P1:500:0:p5"
             for nb in $BENCH_BUNDLES; do runs="$runs P5:500:0:p5:${nb%%=*}"; done
         fi

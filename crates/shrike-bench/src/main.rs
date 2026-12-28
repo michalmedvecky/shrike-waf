@@ -191,7 +191,9 @@ fn cmd_load(argv: impl Iterator<Item = String>) -> Result<(), String> {
     let requests_json = match (&requests_file, &set) {
         (Some(p), Some(s)) => json!({
             "file": p.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "sha256": s.sha256,
             "count": s.requests.len(),
+            "distinct": s.distinct,
             "with_body": s.with_body,
             "mean_bytes": s.bytes as f64 / s.requests.len() as f64,
         }),

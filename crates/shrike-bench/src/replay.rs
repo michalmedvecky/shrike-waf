@@ -25,6 +25,7 @@
 use std::path::Path;
 
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 /// Headers the generator sets or drops itself (lowercase).
 const DROPPED: [&str; 10] = [
@@ -52,12 +53,28 @@ pub struct RequestSet {
     pub bytes: usize,
     /// Requests with a body.
     pub with_body: usize,
+    /// Distinct requests as sent (after the `Host` and framing rewrite):
+    /// a replay past this many requests repeats one, which the engine's
+    /// score cache may answer.
+    pub distinct: usize,
+    /// SHA-256 of the file, lowercase hex ("" for a set not read from a
+    /// file): the set's identity in run files and the report, whatever the
+    /// file is called.
+    pub sha256: String,
 }
 
 /// Reads a request set from `path` (`--requests`).
 pub fn load(path: &Path, host: &str) -> Result<RequestSet, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    parse(&text, host).map_err(|e| format!("{}: {e}", path.display()))
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text =
+        std::str::from_utf8(&bytes).map_err(|e| format!("{}: not UTF-8: {e}", path.display()))?;
+    let mut set = parse(text, host).map_err(|e| format!("{}: {e}", path.display()))?;
+    set.sha256 = hex(&Sha256::digest(&bytes));
+    Ok(set)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Parses a request set; empty lines are skipped.
@@ -66,6 +83,8 @@ pub fn parse(text: &str, host: &str) -> Result<RequestSet, String> {
         requests: Vec::new(),
         bytes: 0,
         with_body: 0,
+        distinct: 0,
+        sha256: String::new(),
     };
     for (i, line) in text.lines().enumerate() {
         if line.trim().is_empty() {
@@ -82,6 +101,11 @@ pub fn parse(text: &str, host: &str) -> Result<RequestSet, String> {
     if set.requests.is_empty() {
         return Err("no requests".into());
     }
+    set.distinct = set
+        .requests
+        .iter()
+        .collect::<std::collections::HashSet<_>>()
+        .len();
     Ok(set)
 }
 
@@ -208,6 +232,7 @@ mod tests {
             &b"PUT /b HTTP/1.1\r\nHost: bench.test\r\nContent-Length: 2\r\n\r\n\x00\xff"[..]
         );
         assert_eq!(set.bytes, set.requests.iter().map(Vec::len).sum::<usize>());
+        assert_eq!(set.distinct, 3);
         // The stub upstream's parser reads each one as exactly one request.
         for r in &set.requests {
             assert_eq!(http::parse_request(r).unwrap().unwrap().len, r.len());
@@ -250,5 +275,26 @@ mod tests {
             assert!(e.contains(want), "{line}: {e}");
         }
         assert!(parse("\n\n", "h").unwrap_err().contains("no requests"));
+    }
+
+    /// Lines that differ only in what the generator rewrites are one
+    /// request as sent; the file's digest is its identity.
+    #[test]
+    fn distinct_requests_and_the_file_digest() {
+        let a = r#"{"method":"GET","target":"/","headers":[{"name":"Host","value":"x.test"}]}"#;
+        let b = r#"{"method":"GET","target":"/","headers":[{"name":"Host","value":"y.test"}]}"#;
+        let c = r#"{"method":"GET","target":"/c","headers":[]}"#;
+        let dir = std::env::temp_dir().join(format!("shrike-bench-replay-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("set.jsonl");
+        std::fs::write(&path, format!("{a}\n{b}\n{c}\n")).unwrap();
+        let set = load(&path, "bench.test").unwrap();
+        assert_eq!((set.requests.len(), set.distinct), (3, 2));
+        assert_eq!(
+            set.sha256,
+            hex(&Sha256::digest(std::fs::read(&path).unwrap()))
+        );
+        assert_eq!(set.sha256.len(), 64);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

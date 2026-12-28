@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
-# Each dependency has a reason (AGENTS.md principle 1); both are already in
+# Each dependency has a reason (AGENTS.md principle 1); all are already in
 # the workspace through shriked:
 # - mio: one event loop per load thread, polled with a zero timeout so that
 #   requests leave at their due time (tokio's timers have 1 ms resolution).
@@ -16,11 +16,14 @@ publish.workspace = true
 # - shrike-core (no default features, so no tokio): the base64 decoder for
 #   request sets (`<key>_base64`, contracts C3 and C7), the same one
 #   ml-replay reads them with.
+# - sha2: the SHA-256 of a request set, its identity in run files and the
+#   report (provenance of a measurement, and the P1 baseline pairing).
 # The histogram, the HTTP/1.1 client and the stub upstream are written here:
 # each is small, and crates for them would add more than they save.
 [dependencies]
 mio = { version = "1.2.5", features = ["os-poll", "net"] }
 serde_json = "1.0.157"
+sha2 = { version = "0.11", default-features = false }
 shrike-core = { path = "../shrike-core", default-features = false }
 
 [lints]

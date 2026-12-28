@@ -4,7 +4,8 @@
 //! (`--variant`, such as the model bundle a P4 run used). A group's figure
 //! is the median over its runs (repeats) of each run's percentile. Added
 //! latency is the difference to the P1 group with the same rate, body size
-//! and request set (P1 has no variant).
+//! and request set (P1 has no variant). A request set is identified by its
+//! SHA-256, not its file name, so two different sets never pair.
 //!
 //! Every run file `X.json` needs `X.server.json` beside it: the counts of
 //! the nginx access log (`scripts/bench server-counts`). A run is valid
@@ -16,6 +17,13 @@
 //! failure shows as `fail_open`), or, for P1, none inspected. A gate passes
 //! only if every run of its group and of its P1 baseline is valid and
 //! error-free.
+//!
+//! For P4 and P5 the server file also carries the ML engine's counters over
+//! the run (`ml`: fields prefiltered, cached and scored, requests and
+//! windows scored, log-phase drops) and the bundle's digest. P5 is gated on
+//! them: every request scored with all 32 windows, none from the cache, and
+//! a request set with at least as many distinct requests as were sent. P4
+//! reports them, so that its cache share can be read beside the latency.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -36,9 +44,19 @@ struct Gate {
     latency_us: Option<(f64, f64)>,
     /// The gate needs a request set (`--requests`): P4 and P5.
     replay: bool,
-    /// Largest peak resident memory of `shriked` in any run, MiB.
-    memory_mib: Option<f64>,
+    /// Largest peak resident memory of `shriked` in any run, KiB.
+    memory_kib: Option<f64>,
+    /// Every request scored with the full window budget, nothing from the
+    /// cache, no request repeated (P5).
+    full_windows: bool,
 }
+
+/// Spec 11.4: "at most 300 MB of resident memory in P4". The spec writes
+/// MiB where it means MiB, so this is 300,000,000 bytes (286.1 MiB).
+const MEMORY_LIMIT_KIB: f64 = 300_000_000.0 / 1024.0;
+
+/// The default `max_windows` (spec 9.1): what P5 requests must each use.
+const FULL_WINDOWS: u64 = 32;
 
 /// The gates of spec 11.4 that the link benchmark answers.
 const GATES: &[Gate] = &[
@@ -48,7 +66,8 @@ const GATES: &[Gate] = &[
         body_bytes: 0,
         latency_us: Some((100.0, 500.0)),
         replay: false,
-        memory_mib: None,
+        memory_kib: None,
+        full_windows: false,
     },
     Gate {
         scenario: "P2",
@@ -56,7 +75,8 @@ const GATES: &[Gate] = &[
         body_bytes: 0,
         latency_us: None,
         replay: false,
-        memory_mib: None,
+        memory_kib: None,
+        full_windows: false,
     },
     Gate {
         scenario: "P3",
@@ -64,7 +84,8 @@ const GATES: &[Gate] = &[
         body_bytes: 4096,
         latency_us: Some((200.0, 1000.0)),
         replay: false,
-        memory_mib: None,
+        memory_kib: None,
+        full_windows: false,
     },
     // P4 replays a sample of the benign test set; the memory gate is
     // measured in P4 with the default model.
@@ -74,22 +95,26 @@ const GATES: &[Gate] = &[
         body_bytes: 0,
         latency_us: Some((1000.0, 3000.0)),
         replay: true,
-        memory_mib: Some(300.0),
+        memory_kib: Some(MEMORY_LIMIT_KIB),
+        full_windows: false,
     },
     // P5: every request needs the full 32 windows; the gate is no deadline
-    // failure, which shows as fail-open in the access log (a valid run).
+    // failure, which shows as fail-open in the access log (a valid run),
+    // with every request really scored at 32 windows.
     Gate {
         scenario: "P5",
         rate: 500,
         body_bytes: 0,
         latency_us: None,
         replay: true,
-        memory_mib: None,
+        memory_kib: None,
+        full_windows: true,
     },
 ];
 
-/// Group key: scenario, rate, body size, request set file ("" without
-/// one), variant ("" without one).
+/// Group key: scenario, rate, body size, request set (its SHA-256, or its
+/// file name in a run file without one; "" without a set), variant (""
+/// without one).
 type Key = (String, u64, u64, String, String);
 
 #[derive(Default)]
@@ -107,8 +132,100 @@ struct Group {
     fail_open: u64,
     /// Peak resident memory of `shriked` per run that recorded it, KiB.
     peak_rss_kib: Vec<f64>,
+    /// The request set: file name, line count, distinct requests.
+    set_file: String,
+    set_count: u64,
+    set_distinct: u64,
+    /// Requests sent by the largest run, warm-up included.
+    sent_max: u64,
+    /// Bundle digests the runs' daemons ran.
+    bundles: std::collections::BTreeSet<String>,
+    /// ML engine counters summed over the runs that recorded them, and how
+    /// many did.
+    ml: MlCounts,
+    ml_runs: usize,
+    /// Runs whose ML counters break the P5 rule, one line per finding.
+    windows_problems: Vec<String>,
     /// What makes runs of this group invalid, one line per finding.
     problems: Vec<String>,
+}
+
+/// The ML engine's counters over one run (`scripts/bench server-counts`).
+#[derive(Default, Clone, Copy)]
+struct MlCounts {
+    prefiltered: u64,
+    cached: u64,
+    scored: u64,
+    windows_requests: u64,
+    windows_sum: u64,
+    log_phase_dropped: u64,
+}
+
+impl MlCounts {
+    fn read(v: &Value) -> Option<MlCounts> {
+        let n = |k: &str| v[k].as_u64();
+        Some(MlCounts {
+            prefiltered: n("prefiltered")?,
+            cached: n("cached")?,
+            scored: n("scored")?,
+            windows_requests: n("windows_requests")?,
+            windows_sum: n("windows_sum")?,
+            log_phase_dropped: n("log_phase_dropped")?,
+        })
+    }
+
+    fn add(&mut self, o: &MlCounts) {
+        self.prefiltered += o.prefiltered;
+        self.cached += o.cached;
+        self.scored += o.scored;
+        self.windows_requests += o.windows_requests;
+        self.windows_sum += o.windows_sum;
+        self.log_phase_dropped += o.log_phase_dropped;
+    }
+
+    fn fields(&self) -> u64 {
+        self.prefiltered + self.cached + self.scored
+    }
+
+    fn share(&self, n: u64) -> f64 {
+        n as f64 / self.fields().max(1) as f64
+    }
+
+    /// What breaks P5 in a run that sent `sent` requests from a set of
+    /// `distinct` distinct requests.
+    fn full_windows_problems(&self, sent: u64, distinct: u64) -> Vec<String> {
+        let mut p = Vec::new();
+        if distinct < sent {
+            p.push(format!(
+                "{sent} requests sent from a set of {distinct} distinct requests: repeats can be answered from the cache"
+            ));
+        }
+        if self.cached > 0 {
+            p.push(format!(
+                "{} fields answered from the score cache",
+                self.cached
+            ));
+        }
+        if self.log_phase_dropped > 0 {
+            p.push(format!(
+                "{} log-phase drops: windows per request undercounted",
+                self.log_phase_dropped
+            ));
+        }
+        if self.windows_requests != sent {
+            p.push(format!(
+                "{} of {sent} requests needed inference",
+                self.windows_requests
+            ));
+        }
+        if self.windows_sum != FULL_WINDOWS * self.windows_requests {
+            p.push(format!(
+                "{} windows over {} requests, not {FULL_WINDOWS} each",
+                self.windows_sum, self.windows_requests
+            ));
+        }
+        p
+    }
 }
 
 fn median(v: &[f64]) -> f64 {
@@ -221,14 +338,24 @@ pub fn build(
         };
         let total_due = f(&["total", "due"])? as u64;
         let total_errors = f(&["total", "errors"])? as u64;
-        let requests = r["requests"]["file"]
+        let set = &r["requests"];
+        let set_file = set["file"].as_str().unwrap_or_default().to_string();
+        let set_id = set["sha256"]
             .as_str()
-            .unwrap_or_default()
-            .to_string();
+            .map(str::to_string)
+            .unwrap_or_else(|| set_file.clone());
+        let set_distinct = set["distinct"]
+            .as_u64()
+            .or(set["count"].as_u64())
+            .unwrap_or(0);
         let variant = r["variant"].as_str().unwrap_or_default().to_string();
         let g = groups
-            .entry((scenario.clone(), rate, body, requests, variant))
+            .entry((scenario.clone(), rate, body, set_id, variant))
             .or_default();
+        g.set_file = set_file;
+        g.set_count = set["count"].as_u64().unwrap_or(0);
+        g.set_distinct = set_distinct;
+        g.sent_max = g.sent_max.max(total_due);
         g.files.push(name.clone());
         g.p50.push(f(&["latency_us", "p50"])?);
         g.p99.push(f(&["latency_us", "p99"])?);
@@ -257,6 +384,21 @@ pub fn build(
         if let Some(kib) = s["shriked_peak_rss_kib"].as_f64() {
             g.peak_rss_kib.push(kib);
         }
+        if let Some(b) = s["bundle"].as_str() {
+            g.bundles.insert(b.to_string());
+        }
+        match MlCounts::read(&s["ml"]) {
+            Some(m) => {
+                g.ml.add(&m);
+                g.ml_runs += 1;
+                for problem in m.full_windows_problems(total_due, set_distinct) {
+                    g.windows_problems.push(format!("{name}: {problem}"));
+                }
+            }
+            None => g
+                .windows_problems
+                .push(format!("{name}: no ML engine counters")),
+        }
         for problem in check_server(&scenario, total_due, &s) {
             g.problems.push(format!("{name}: {problem}"));
         }
@@ -278,7 +420,8 @@ pub fn build(
          added = row minus P1 at the same rate and body size. Drain: the longest time any \
          run took after its window to answer what was due in it. Log check: every request \
          logged by nginx with status 200 and no alert, and allowed by the daemon with no \
-         reason (P2, P3), allowed by the daemon (P4, P5), or not inspected (P1).\n"
+         reason (P2, P3), allowed by the daemon (P4, P5), or not inspected (P1). \
+         A replayed request set is named by its file and the start of its SHA-256.\n"
     );
     let _ = writeln!(
         md,
@@ -310,7 +453,7 @@ pub fn build(
         });
         added_of.insert(key.clone(), (added, g, base));
         let request = if !requests.is_empty() {
-            format!("replay {requests}")
+            format!("replay {}", set_label(g, requests))
         } else if *body == 0 {
             "GET".to_string()
         } else {
@@ -348,8 +491,25 @@ pub fn build(
             "scenario": scenario,
             "rate": rate,
             "body_bytes": body,
-            "requests": requests,
+            "requests": (!requests.is_empty()).then(|| json!({
+                "file": g.set_file,
+                "sha256": requests,
+                "count": g.set_count,
+                "distinct": g.set_distinct,
+                "sent_max": g.sent_max,
+            })),
             "variant": variant,
+            "bundles": g.bundles,
+            "ml": (g.ml_runs > 0).then(|| json!({
+                "runs": g.ml_runs,
+                "prefiltered": g.ml.prefiltered,
+                "cached": g.ml.cached,
+                "scored": g.ml.scored,
+                "cached_share": g.ml.share(g.ml.cached),
+                "windows_requests": g.ml.windows_requests,
+                "windows_sum": g.ml.windows_sum,
+                "log_phase_dropped": g.ml.log_phase_dropped,
+            })),
             "runs": g.files,
             "latency_us": {
                 "p50": median(&g.p50),
@@ -371,6 +531,60 @@ pub fn build(
             "valid": g.problems.is_empty(),
             "problems": g.problems,
         }));
+    }
+    let ml_groups: Vec<_> = groups
+        .iter()
+        .filter(|((s, ..), _)| s == "P4" || s == "P5")
+        .collect();
+    if !ml_groups.is_empty() {
+        let _ = writeln!(
+            md,
+            "\nML engine over the runs of each row (`shrike_ml_fields_total`, \
+             `shrike_ml_windows_per_request`): the share of fields the prefilter cleared, the \
+             score cache answered and the model scored, and windows per request that needed \
+             inference. Sent: requests of the largest run, warm-up included; a set with fewer \
+             distinct requests than that repeats some, and repeats can come from the cache.\n"
+        );
+        let _ = writeln!(
+            md,
+            "| Scenario | Request set | Distinct | Sent | Bundle | Prefiltered | Cached | Scored | Windows per request |"
+        );
+        let _ = writeln!(
+            md,
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |"
+        );
+        for ((scenario, _, _, requests, variant), g) in ml_groups {
+            let row = if variant.is_empty() {
+                scenario.clone()
+            } else {
+                format!("{scenario} ({variant})")
+            };
+            let bundles: Vec<String> = g
+                .bundles
+                .iter()
+                .map(|b| b.chars().take(19).collect())
+                .collect();
+            let pct = |n: u64| format!("{:.1}%", 100.0 * g.ml.share(n));
+            let _ = writeln!(
+                md,
+                "| {row} | {} | {} | {} | {} | {} | {} | {} | {} |",
+                set_label(g, requests),
+                g.set_distinct,
+                g.sent_max,
+                bundles.join(", "),
+                pct(g.ml.prefiltered),
+                pct(g.ml.cached),
+                pct(g.ml.scored),
+                if g.ml.windows_requests == 0 {
+                    "".to_string()
+                } else {
+                    format!(
+                        "{:.1}",
+                        g.ml.windows_sum as f64 / g.ml.windows_requests as f64
+                    )
+                },
+            );
+        }
     }
     let problems: Vec<&String> = groups.values().flat_map(|g| &g.problems).collect();
     if !problems.is_empty() {
@@ -402,10 +616,11 @@ pub fn build(
             continue;
         }
         for ((_, _, _, requests, variant), (added, g, base)) in matching {
+            let set = set_label(g, requests);
             let name = match (requests.is_empty(), variant.is_empty()) {
                 (true, _) => base_name.clone(),
-                (false, true) => format!("{base_name}, {requests}"),
-                (false, false) => format!("{base_name}, {requests}, {variant}"),
+                (false, true) => format!("{base_name}, {set}"),
+                (false, false) => format!("{base_name}, {set}, {variant}"),
             };
             let mut checks: Vec<(String, String, String, bool)> = Vec::new();
             if let Some((l50, l99)) = gate.latency_us {
@@ -463,18 +678,35 @@ pub fn build(
                 ),
                 drain <= MAX_DRAIN_S,
             ));
-            if let Some(limit) = gate.memory_mib {
-                let peak = largest(&g.peak_rss_kib) / 1024.0;
+            if let Some(limit) = gate.memory_kib {
+                let peak = largest(&g.peak_rss_kib);
                 let recorded = g.peak_rss_kib.len() == g.files.len();
                 checks.push((
                     "shriked peak resident memory".into(),
-                    format!("≤ {limit:.0} MiB"),
+                    format!("≤ 300 MB ({:.1} MiB)", limit / 1024.0),
                     if recorded {
-                        format!("{peak:.0} MiB")
+                        format!("{:.1} MiB", peak / 1024.0)
                     } else {
                         "not recorded in every run".into()
                     },
                     recorded && peak <= limit,
+                ));
+            }
+            if gate.full_windows {
+                checks.push((
+                    format!(
+                        "every request scored with {FULL_WINDOWS} windows, none from the cache, none repeated"
+                    ),
+                    "every run".into(),
+                    if g.windows_problems.is_empty() {
+                        format!(
+                            "{} requests, {} windows, {} distinct in the set",
+                            g.ml.windows_requests, g.ml.windows_sum, g.set_distinct
+                        )
+                    } else {
+                        g.windows_problems.join("; ")
+                    },
+                    g.windows_problems.is_empty(),
                 ));
             }
             let mut jchecks = Vec::new();
@@ -512,6 +744,16 @@ pub fn build(
         "gates": gates,
     });
     Ok((report, md))
+}
+
+/// A request set as the report names it: its file and the first 12 hex
+/// digits of its SHA-256 (the key, when the run file has one).
+fn set_label(g: &Group, id: &str) -> String {
+    if id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        format!("{} ({})", g.set_file, &id[..12])
+    } else {
+        id.to_string()
+    }
 }
 
 #[cfg(test)]
@@ -672,28 +914,45 @@ mod tests {
         assert_eq!(sustained["pass"], false);
     }
 
-    /// A replay run (P1 or P4/P5) of `set` with `variant`; P4 and P5 log a
-    /// detect-mode reason for some requests, and `shriked`'s peak memory.
+    const SET_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const SET_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    /// A clean replay run of the set `sha` (file `benign.jsonl`, `distinct`
+    /// distinct requests) at `rate`, with `variant`. P4 and P5 log a
+    /// detect-mode reason for a few requests, `shriked`'s peak memory, the
+    /// bundle and the ML counters: `windows` per request, `cached` fields
+    /// from the cache.
+    #[allow(clippy::too_many_arguments)]
     fn replay_run(
         dir: &Path,
         name: &str,
         scenario: &str,
+        rate: u64,
+        sha: &str,
+        distinct: u64,
         variant: &str,
         p50: f64,
         rss_kib: Option<u64>,
+        windows: u64,
+        cached: u64,
     ) -> PathBuf {
-        let p = run(dir, name, scenario, 5_000, 0, p50);
+        let p = run(dir, name, scenario, rate, 0, p50);
         let mut v = read_json(&p).unwrap();
-        v["requests"] = json!({"file": "benign.jsonl", "count": 1000});
+        v["requests"] = json!({"file": "benign.jsonl", "sha256": sha,
+                               "count": distinct, "distinct": distinct});
         v["variant"] = json!(variant);
         std::fs::write(&p, v.to_string()).unwrap();
-        let due = 5_000 * 12;
+        let due = rate * 12;
         let mut srv = if scenario == "P1" {
             json!({"lines": due, "statuses": {"200": due}, "actions": {"-": due},
                    "reasons": {"-": due}, "error_log_alerts": 0})
         } else {
             json!({"lines": due, "statuses": {"200": due}, "actions": {"allow": due},
-                   "reasons": {"-": due - 3, "ml.xss": 3}, "error_log_alerts": 0})
+                   "reasons": {"-": due - 3, "ml.xss": 3}, "error_log_alerts": 0,
+                   "bundle": format!("sha256:{}", variant.repeat(64)),
+                   "ml": {"prefiltered": due, "cached": cached, "scored": 4 * due - cached,
+                          "windows_requests": due, "windows_sum": windows * due,
+                          "log_phase_dropped": 0}})
         };
         if let Some(k) = rss_kib {
             srv["shriked_peak_rss_kib"] = json!(k);
@@ -711,46 +970,73 @@ mod tests {
             .unwrap_or_else(|| panic!("no gate {name}: {}", j["gates"]))
     }
 
+    fn failed_checks(g: &Value) -> Vec<String> {
+        g["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["pass"] == false)
+            .map(|c| c["check"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    const P4_A: &str = "P4 at 5000 rps, benign.jsonl (aaaaaaaaaaaa), a";
+
     /// Two bundles replayed against one P1 baseline of the same request
     /// set: one P4 gate each, with the memory gate. Detect-mode reasons do
     /// not make a P4 run invalid; fail-open does.
     #[test]
     fn p4_gates_per_variant_against_the_replay_baseline() {
         let d = dir("p4");
+        let p4 = |name: &str, variant: &str, p50: f64, rss: Option<u64>| {
+            replay_run(
+                &d.0, name, "P4", 5_000, SET_A, 1000, variant, p50, rss, 3, 1000,
+            )
+        };
+        let p1 = replay_run(&d.0, "p1", "P1", 5_000, SET_A, 1000, "", 300.0, None, 0, 0);
         let runs = vec![
-            replay_run(&d.0, "p1", "P1", "", 300.0, None),
-            replay_run(&d.0, "p4-a", "P4", "A", 600.0, Some(150 * 1024)),
-            replay_run(&d.0, "p4-e", "P4", "E", 800.0, Some(310 * 1024)),
+            p1.clone(),
+            p4("p4-a", "a", 600.0, Some(280 * 1024)),
+            p4("p4-e", "e", 800.0, Some(290 * 1024)),
             // A link P1 at another rate does not serve as P4's baseline.
             run(&d.0, "p1-get", "P1", 20_000, 0, 100.0),
         ];
         let (j, md) = build(&runs, &[], true).unwrap();
-        let a = gate(&j, "P4 at 5000 rps, benign.jsonl, A");
+        let a = gate(&j, P4_A);
         assert_eq!(a["pass"], true, "{a}");
-        let e = gate(&j, "P4 at 5000 rps, benign.jsonl, E");
-        // Added p50 500 µs, p99 1500 µs: latency passes, memory does not.
+        // Added p50 500 µs, p99 1500 µs: latency passes. 290 MiB passes
+        // under a MiB reading of "300 MB" and fails under the spec's.
+        let e = gate(&j, "P4 at 5000 rps, benign.jsonl (aaaaaaaaaaaa), e");
         assert_eq!(e["pass"], false, "{e}");
-        let failed: Vec<&str> = e["checks"]
+        assert_eq!(failed_checks(e), ["shriked peak resident memory"]);
+        assert_eq!(gate(&j, "P5 at 500 rps")["result"], "not run");
+        assert!(
+            md.contains("| P4 (e) | 5000 | replay benign.jsonl (aaaaaaaaaaaa) | 1 | 800 |"),
+            "{md}"
+        );
+        // The ML table: cache share and set size beside the requests sent.
+        assert!(
+            md.contains("| P4 (a) | benign.jsonl (aaaaaaaaaaaa) | 1000 | 60000 | sha256:aaaaaaaaaaaa | 20.0% | 0.3% | 79.7% | 3.0 |"),
+            "{md}"
+        );
+        let g = &j["groups"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|c| c["pass"] == false)
-            .map(|c| c["check"].as_str().unwrap())
-            .collect();
-        assert_eq!(failed, ["shriked peak resident memory"]);
-        assert_eq!(gate(&j, "P5 at 500 rps")["result"], "not run");
-        assert!(
-            md.contains("| P4 (E) | 5000 | replay benign.jsonl | 1 | 800 |"),
-            "{md}"
-        );
+            .find(|g| g["variant"] == "a")
+            .unwrap();
+        assert_eq!(g["requests"]["sha256"], SET_A);
+        assert_eq!(g["requests"]["sent_max"], 60_000);
+        assert_eq!(g["ml"]["cached"], 1000);
+        assert_eq!(g["bundles"][0], format!("sha256:{}", "a".repeat(64)));
 
         // Without the memory figure, or with a fail-open, the gate fails.
-        let runs = vec![
-            replay_run(&d.0, "p1", "P1", "", 300.0, None),
-            replay_run(&d.0, "p4-a", "P4", "A", 600.0, None),
-        ];
+        let runs = vec![p1.clone(), p4("p4-a", "a", 600.0, None)];
         let (j, _) = build(&runs, &[], true).unwrap();
-        assert_eq!(gate(&j, "P4 at 5000 rps, benign.jsonl, A")["pass"], false);
+        assert_eq!(
+            failed_checks(gate(&j, P4_A)),
+            ["shriked peak resident memory"]
+        );
         let due = 5_000 * 12;
         server(
             &d.0,
@@ -761,8 +1047,113 @@ mod tests {
                    "shriked_peak_rss_kib": 1024}),
         );
         let (j, _) = build(&runs, &[], true).unwrap();
-        let g = gate(&j, "P4 at 5000 rps, benign.jsonl, A");
+        let g = gate(&j, P4_A);
         assert_eq!(g["pass"], false, "{g}");
         assert_eq!(group(&j, "P4", 5_000)["fail_open"], 1);
+    }
+
+    /// The baseline pairs by the set's digest: a P1 of another set with the
+    /// same file name is not P4's baseline, and P4 then has none.
+    #[test]
+    fn p4_without_a_baseline_of_its_set_fails() {
+        let d = dir("p4-nobase");
+        let runs = vec![
+            replay_run(&d.0, "p1", "P1", 5_000, SET_B, 1000, "", 300.0, None, 0, 0),
+            replay_run(
+                &d.0,
+                "p4",
+                "P4",
+                5_000,
+                SET_A,
+                1000,
+                "a",
+                400.0,
+                Some(1024),
+                3,
+                0,
+            ),
+        ];
+        let (j, _) = build(&runs, &[], true).unwrap();
+        let g = gate(&j, P4_A);
+        assert_eq!(
+            failed_checks(g),
+            ["added latency", "P1 baseline valid"],
+            "{g}"
+        );
+        let measured: Vec<&str> = g["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["pass"] == false)
+            .map(|c| c["measured"].as_str().unwrap())
+            .collect();
+        assert_eq!(measured, ["no P1", "no P1"]);
+    }
+
+    const P5_A: &str = "P5 at 500 rps, benign.jsonl (aaaaaaaaaaaa), a";
+
+    /// P5 passes with every request at 32 windows, nothing cached and a set
+    /// as large as what was sent; it fails on a fail-open, on cache hits,
+    /// on fewer windows and on a set smaller than the run.
+    #[test]
+    fn p5_gate() {
+        let d = dir("p5");
+        let due = 500 * 12;
+        let p1 = replay_run(&d.0, "p1", "P1", 500, SET_A, due, "", 300.0, None, 0, 0);
+        let p5 = |distinct: u64, windows: u64, cached: u64| {
+            let r = replay_run(
+                &d.0, "p5", "P5", 500, SET_A, distinct, "a", 2000.0, None, windows, cached,
+            );
+            build(&[p1.clone(), r], &[], true).unwrap().0
+        };
+        let j = p5(due, 32, 0);
+        let g = gate(&j, P5_A);
+        assert_eq!(g["pass"], true, "{g}");
+
+        let cases: [(u64, u64, u64, &str); 3] = [
+            (due, 32, 5, "5 fields answered from the score cache"),
+            (due, 31, 0, "not 32 each"),
+            (due - 1, 32, 0, "repeats can be answered from the cache"),
+        ];
+        for (distinct, windows, cached, finding) in cases {
+            let j = p5(distinct, windows, cached);
+            let g = gate(&j, P5_A);
+            assert_eq!(g["pass"], false, "{g}");
+            let c = g["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|c| c["pass"] == false)
+                .unwrap();
+            assert!(
+                c["check"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("every request scored"),
+                "{c}"
+            );
+            assert!(c["measured"].as_str().unwrap().contains(finding), "{c}");
+        }
+
+        // A deadline failure shows as fail-open in the access log.
+        p5(due, 32, 0);
+        server(
+            &d.0,
+            "p5",
+            json!({"lines": due, "statuses": {"200": due},
+                   "actions": {"allow": due - 1, "fail_open": 1},
+                   "reasons": {"-": due - 1, "deadline": 1}, "error_log_alerts": 0,
+                   "ml": {"prefiltered": 0, "cached": 0, "scored": 4 * due,
+                          "windows_requests": due, "windows_sum": 32 * due,
+                          "log_phase_dropped": 0}}),
+        );
+        let runs = [p1.clone(), d.0.join("p5.json")];
+        let (j, _) = build(&runs, &[], true).unwrap();
+        let g = gate(&j, P5_A);
+        assert_eq!(
+            failed_checks(g),
+            ["every request through the daemon and allowed (access log)"],
+            "{g}"
+        );
     }
 }
