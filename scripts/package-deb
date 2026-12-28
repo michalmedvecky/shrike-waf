@@ -396,6 +396,9 @@ EOF
 # resources on upgrade (C9) in the release build. An empty prior version
 # makes dpkg-maintscript-helper try it on every upgrade: a capture build of
 # a later commit than the release build must lose the file too.
+# The drop-in's digest, for postrm: purge removes the enabled copy only
+# when it is still the file the package ships.
+dropin_sha256="$(sha256sum packaging/systemd/control-plane-link.conf | cut -d' ' -f1)"
 maintscripts() {
     root="$1" pkg="$2"
     shift 2
@@ -405,7 +408,8 @@ maintscripts() {
         helper='dpkg-maintscript-helper rm_conffile /etc/shrike/resources/capture.yaml -- "$@"'
     fi
     for s in "$@"; do
-        sed "s|^#MAINTSCRIPT#\$|$helper|" "packaging/deb/$pkg.$s" >"$root/DEBIAN/$s"
+        sed -e "s|^#MAINTSCRIPT#\$|$helper|" -e "s|#DROPIN_SHA256#|$dropin_sha256|" \
+            "packaging/deb/$pkg.$s" >"$root/DEBIAN/$s"
     done
 }
 
@@ -416,6 +420,8 @@ strip --strip-unneeded "$r/usr/sbin/shriked"
 install -D -m 0755 "$shrikectl" "$r/usr/bin/shrikectl"
 strip --strip-unneeded "$r/usr/bin/shrikectl"
 install -D -m 0644 packaging/shriked.service "$r/usr/lib/systemd/system/shriked.service"
+# The inactive control plane drop-in (C9), in both builds.
+install -D -m 0644 packaging/systemd/control-plane-link.conf "$r/usr/share/shrike/systemd/control-plane-link.conf"
 install -d -m 0750 "$r/etc/shrike/resources"
 install -d "$r/DEBIAN"
 if [ "$capture" = yes ]; then

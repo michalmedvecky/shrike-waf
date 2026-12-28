@@ -534,12 +534,14 @@ Not made here; each lands with M5 through its owner's process.
   `/usr/share/shrike/systemd/control-plane-link.conf` with `[Service]` and
   `IPAddressAllow=any` (CP addresses change behind its name; the resolver
   may be off loopback); snippet line 1 enables it. Enabling the link
-  removes the daemon's outbound IP filter, nothing else. No
+  removes the daemon's IP filter, nothing else (the filter covers both
+  directions: keep `api.listen` on loopback or narrow the drop-in). No
   `network-online.target` (it delays protection at boot; backoff covers a
   late network). Base unit unchanged; the `systemd-analyze security` gate
   covers it with and without the drop-in. `EPERM` on connect gives
-  `egress_blocked`. Rows, all removed on purge: token file (`shrike:shrike`
-  0600), `/var/lib/shrike/control-plane/`, the enabled drop-in.
+  `egress_blocked`. Rows, removed on purge: token file (`shrike:shrike`
+  0600), `/var/lib/shrike/control-plane/`, and the enabled drop-in unless
+  it differs from the file the package ships (then it stays and a message says so).
 - **Docs** (team 4; team 5 tests from `docs/` only): the snippet;
   narrowing `IPAddressAllow` (CP or proxy prefixes, resolver); proxy
   (`CONNECT` to the port, no auth, `ca_file`); sizing (artifacts of 50

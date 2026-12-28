@@ -1,7 +1,10 @@
 #!/bin/sh
-# postrm of the shrike package. Purge deletes the API token, the revisions
-# and the event store; the shrike user and group stay (Debian policy).
-# scripts/package-deb replaces the MAINTSCRIPT line (see shrike.preinst).
+# postrm of the shrike package. Purge deletes the API token, the enrolment
+# token, the revisions, the event store and the control plane credential,
+# and the enabled control plane drop-in if it is still the file the package
+# ships; the shrike user and group stay (Debian policy).
+# scripts/package-deb replaces the MAINTSCRIPT line (see shrike.preinst)
+# and DROPIN_SHA256 with the digest of control-plane-link.conf.
 set -e
 
 #MAINTSCRIPT#
@@ -21,7 +24,20 @@ if [ "$1" = purge ]; then
         deb-systemd-helper purge shriked.service >/dev/null || true
         deb-systemd-helper unmask shriked.service >/dev/null || true
     fi
-    rm -f /etc/shrike/api-token /etc/shrike/.api-token.new
+    rm -f /etc/shrike/api-token /etc/shrike/.api-token.new /etc/shrike/enrolment-token
+    # The drop-in the enrolment snippet enabled (C9). One the operator
+    # edited (narrowed IPAddressAllow) or wrote is theirs: it stays.
+    dropin=/etc/systemd/system/shriked.service.d/control-plane-link.conf
+    if [ -f "$dropin" ] && [ ! -L "$dropin" ] &&
+        [ "$(sha256sum "$dropin" | cut -d' ' -f1)" = "#DROPIN_SHA256#" ]; then
+        rm -f "$dropin"
+        rmdir /etc/systemd/system/shriked.service.d 2>/dev/null || true
+        if [ -d /run/systemd/system ]; then
+            systemctl --system daemon-reload >/dev/null || true
+        fi
+    elif [ -e "$dropin" ]; then
+        echo "shrike: kept $dropin (it is not the file the package ships); delete it if no longer needed" >&2
+    fi
     rmdir /etc/shrike/resources 2>/dev/null || true
     rmdir /etc/shrike 2>/dev/null || true
     rm -rf /var/lib/shrike

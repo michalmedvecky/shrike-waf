@@ -1362,6 +1362,73 @@ impl ConfigManager {
         Ok(done)
     }
 
+    /// Detaches from the control plane (C10 "Unassigned, unreachable,
+    /// detached" rule 2): run at start when the `control_plane` block is
+    /// absent. The active delivered resources become api resources in one
+    /// revision with cause `detach`, logged at `warn`. An api resource that
+    /// a delivered one shadowed is replaced by it (earlier revisions keep
+    /// it). Without delivered resources nothing changes (`Ok(None)`).
+    ///
+    /// When the newest revision is a start repair (#170), the delivered
+    /// resources it left out are not adopted, and once the detach is the
+    /// newest revision no start tries them again: they are named in the
+    /// `warn` line with the revision that keeps them. A rollback does not
+    /// bring them back (it restores api resources only); they come back
+    /// when created again through the API, or with a delivery after
+    /// re-attaching.
+    pub fn detach(&self) -> Result<Option<WriteResult>, WriteError> {
+        let mut inner = self.lock();
+        let delivered = delivered_resources(&inner.set);
+        if delivered.is_empty() {
+            return Ok(None);
+        }
+        let adopted: BTreeSet<Key> = delivered.iter().map(|s| key_of(&s.resource)).collect();
+        let left_out =
+            left_out_delivered(&inner.revisions, &adopted).map_err(WriteError::Internal)?;
+        let replaced = inner
+            .set
+            .values()
+            .filter(|s| s.origin == Origin::ControlPlane && s.hides.is_some())
+            .count();
+        let api = api_resources(&inner.set)
+            .into_iter()
+            .filter(|s| !adopted.contains(&key_of(&s.resource)))
+            .chain(delivered.into_iter().map(|d| Stored::api(d.resource)))
+            .collect();
+        let set = self.merge(api, Vec::new(), file_resources(&inner.set));
+        let result = self.commit(&mut inner, set, Cause::Detach, None, &[], false)?;
+        tracing::warn!(
+            revision = result.revision,
+            adopted = adopted.len(),
+            replaced,
+            "no control_plane block: the delivered resources are adopted as API resources, replacing the API resources they shadowed (earlier revisions keep them); a control plane delivery shadows them again after re-attaching"
+        );
+        if let Some((source, left_out)) = left_out {
+            let left_out: Vec<String> = left_out
+                .iter()
+                .map(|(kind, name)| format!("{kind} {name}"))
+                .collect();
+            tracing::warn!(
+                revision = result.revision,
+                source_revision = source,
+                left_out = %left_out.join(", "),
+                "no control_plane block: delivered resources that the last start left out of revision {source} are not adopted, and no later start tries them again; revision {source} keeps them (GET /v1/revisions/{source}); create them again through the API, or re-attach for a delivery"
+            );
+        }
+        Ok(Some(result))
+    }
+
+    /// `shriked --check` without a `control_plane` block: the number of
+    /// delivered resources that a start adopts ([`detach`](Self::detach)),
+    /// read from the revision the start works from.
+    pub fn delivered_at_start(state_dir: &Path) -> Result<usize, String> {
+        let revisions = RevisionStore::read_only(state_dir)?;
+        match base_of(&revisions) {
+            Some(rec) => Ok(delivered_resources(&snapshot_set(rec)?).len()),
+            None => Ok(0),
+        }
+    }
+
     /// The engine instances of the active configuration that a policy
     /// uses, by config name: config, engine kind, instance (for
     /// `GET /v1/status` and `shrike_engine_health`).
@@ -1901,6 +1968,24 @@ fn base_of(revisions: &RevisionStore) -> Option<&Record> {
         return Some(rec);
     }
     Some(latest)
+}
+
+/// For [`ConfigManager::detach`]: when the newest revision is a start
+/// repair, the revision it repaired and the delivered resources of that
+/// revision not in `active` (#170). `None` when there are none.
+fn left_out_delivered(
+    revisions: &RevisionStore,
+    active: &BTreeSet<Key>,
+) -> Result<Option<(u64, Vec<Key>)>, String> {
+    let Some(base) = base_of(revisions).filter(|b| Some(*b) != revisions.latest()) else {
+        return Ok(None);
+    };
+    let left_out: Vec<Key> = delivered_resources(&snapshot_set(base)?)
+        .iter()
+        .map(|s| key_of(&s.resource))
+        .filter(|k| !active.contains(k))
+        .collect();
+    Ok((!left_out.is_empty()).then_some((base.public.revision, left_out)))
 }
 
 /// A resource that a start leaves out (#170).

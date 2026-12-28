@@ -484,7 +484,17 @@ sh test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 It tells the release build from the capture build by the package's
 contents (ONNX Runtime). It installs the pair and checks the daemon is
 active, `/healthz` answers, owners and modes, the system account, and that
-`systemd-analyze security` scores 2.0 or less. It checks that
+`systemd-analyze security` scores 2.0 or less. It runs the C10
+enrolment snippet with a url in TEST-NET-1 (`https://192.0.2.1`, where
+nothing answers): first without its drop-in line, where the link reports
+`egress_blocked` (the unit's IP filter refuses the connect; skipped with a
+note where systemd has no IP firewalling), then the whole snippet twice,
+where the link reports `network` (the connect went out), the block is not
+appended twice, `shriked --check` passes and the exposure score with the
+drop-in is 2.0 or less too (the summary line shows both scores). It then
+removes the block and the token and checks that the restart changes no
+revision; the drop-in stays for the purge, which must remove it and the
+token file. It checks that
 `/usr/bin/shrikectl` is root:root 0755 and that `shrikectl status` (as
 root, with no flags: endpoint and token from `/etc/shrike`) exits 0 and
 reports the daemon (first line `shriked <version> on <instance>, ...,

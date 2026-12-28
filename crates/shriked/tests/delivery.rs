@@ -928,6 +928,120 @@ async fn delivered_resources_shadow_api_ones_and_survive_a_restart() {
     node.stop().await;
 }
 
+/// C10 "Unassigned, unreachable, detached" rule 2: a start without the
+/// `control_plane` block adopts the delivered resources as api resources
+/// (cause `detach`), replacing the api resource a delivery shadowed, and
+/// deletes delivery.json; the credential stays. A second start changes
+/// nothing. Re-attached, the daemon links without a token, reports no
+/// delivery, and the next delivery shadows the adopted resources again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn detach_adopts_delivered_resources_and_reattach_shadows_them() {
+    let stub = Stub::start().await;
+    let config = Node::config(&stub);
+    let node = Node::start(config.clone(), timings()).await;
+    node.apply(&[
+        engine("pass", "pass"),
+        policy("local", "pass"),
+        site("default", "local"),
+    ]);
+    node.connected().await;
+    let d1 = stub.bundle(
+        &[
+            ("prod", engine("blocker", "block")),
+            ("prod", policy("strict", "blocker")),
+            ("prod", site("default", "strict")),
+        ],
+        &[],
+    );
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R20", &d1).await;
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R20").await;
+    assert_eq!(r["outcome"], "activated", "{r}");
+    let delivered = node.manager().revision();
+    let state_file = node.state_file();
+    let credential = config.state_dir.join("control-plane/credential.json");
+    assert!(state_file.is_file() && credential.is_file());
+
+    // Detach: one revision, cause detach; Site default is the adopted one
+    // (it blocks); the api one it shadowed stays in the delivery revision.
+    let mut detached = config.clone();
+    detached.control_plane = None;
+    let mut node = node;
+    node.halt().await;
+    let node = Node::start(detached.clone(), timings()).await;
+    let rev = node.manager().revision();
+    assert_eq!(rev, delivered + 1);
+    let revision = node.manager().get_revision(rev).unwrap();
+    assert_eq!(revision.cause, Cause::Detach);
+    let changes = serde_json::to_value(&revision.changes).unwrap();
+    assert_eq!(
+        changes,
+        json!([
+            {"kind": "EngineConfig", "name": "blocker", "operation": "replaced", "origin": "api"},
+            {"kind": "Policy", "name": "strict", "operation": "replaced", "origin": "api"},
+            {"kind": "Site", "name": "default", "operation": "replaced", "origin": "api"},
+        ])
+    );
+    assert_eq!(node.origin(Kind::Site, "default"), Some(json!("api")));
+    assert_eq!(
+        node.manager().get(Kind::Site, "default").unwrap().0["policy"],
+        "strict"
+    );
+    assert!(node.manager().delivered().is_empty());
+    assert_eq!(node.verdict().await, Action::Block);
+    assert!(!state_file.exists(), "delivery.json is deleted");
+    assert!(credential.is_file(), "the credential stays");
+    assert!(node.daemon().link().is_none());
+    let old = node.manager().get_revision(delivered).unwrap();
+    assert!(
+        old.resources
+            .iter()
+            .any(|r| r["kind"] == "Site" && r["origin"] == "control_plane")
+    );
+    // Adopted resources are local: a write is accepted.
+    let put = node
+        .api(
+            "PUT",
+            "/v1/policies/strict",
+            Some(&policy("strict", "blocker")),
+        )
+        .await;
+    assert_eq!(put.status, 200, "{}", put.text());
+
+    // A restart after the detach changes nothing.
+    let node = node.restart().await;
+    assert_eq!(node.manager().revision(), rev);
+    assert_eq!(node.origin(Kind::Site, "default"), Some(json!("api")));
+
+    // Re-attach: no token needed (the token file is gone), no delivery
+    // reported; the next delivery shadows the adopted Site again.
+    let mut node = node;
+    node.halt().await;
+    if let Some(cp) = &config.control_plane {
+        std::fs::remove_file(&cp.enrolment_token_file).unwrap();
+    }
+    let node = Node::start(config, timings()).await;
+    node.connected().await;
+    assert!(stub.messages("hello").pop().unwrap()["body"]["delivery"].is_null());
+    let d2 = stub.bundle(&[("prod", site("default", "local"))], &[]);
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R21", &d2).await;
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R21").await;
+    assert_eq!(r["outcome"], "activated", "{r}");
+    assert_eq!(r["replaced"], json!([{"kind": "Site", "name": "default"}]));
+    assert_eq!(
+        node.origin(Kind::Site, "default"),
+        Some(json!("control_plane"))
+    );
+    assert_eq!(node.verdict().await, Action::Allow);
+    // The empty bundle brings the adopted Site back.
+    let d3 = stub.bundle(&[], &[]);
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R22", &d3).await;
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R22").await;
+    assert_eq!(r["outcome"], "activated", "{r}");
+    assert_eq!(node.origin(Kind::Site, "default"), Some(json!("api")));
+    assert_eq!(node.verdict().await, Action::Block);
+    node.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_bundles_are_rejected_with_paths_and_change_nothing() {
     let stub = Stub::start().await;

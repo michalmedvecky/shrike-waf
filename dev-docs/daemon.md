@@ -478,13 +478,43 @@ resources stay in the revision until the next delivery replaces them. A
 corrupt file counts as none. The delivered resources themselves come
 from the revision the start works from (the newest, or the one a
 `start_repair` repaired), like the api ones; without a `control_plane`
-block they stay too (detach is part C). When a start repair (#170) left
+block the start detaches (below). When a start repair (#170) left
 out a resource `delivery.json` says the delivery owns, the delivery is
 not what runs: it is reported as `null` (in `hello` and `Status`, logged
 at `warn`) while the file stays, so the control plane offers the bundle
 again, and the `unchanged` shortcut does not apply; the offer is fetched
 (a missing artifact again) and activated, or `rejected` if it still does
 not build.
+
+**Detach** (C10 "Unassigned, unreachable, detached" rule 2, part C).
+`Daemon::open` without a `control_plane` block calls
+`ConfigManager::detach` right after `open`, on the same blocking task:
+the active delivered resources are merged back as api resources
+(`Stored::api`), dropping the api resources they shadowed, and
+committed as one revision with cause `detach` (each change `replaced`
+with origin `api`; `warn` with the counts). Then
+`state_dir/control-plane/delivery.json` is deleted; `credential.json`
+stays, so re-attaching links without a token and the next delivery
+shadows the adopted resources through the normal `merge`. Nothing
+delivered: no revision, so a restart after a detach is a no-op. A detach
+that does not validate (not expected: the same resources, other origin)
+is logged at `error` and leaves `delivery.json` for the next start.
+After a start repair (#170) the detach adopts only the delivered
+resources that are active; once the `detach` revision is the newest, no
+start works from the repaired revision again, so the delivered resources
+it left out are no longer retried. A second `warn` line names them
+(`left_out`) with `source_revision`, the revision that keeps them
+(`left_out_delivered`). A rollback does not bring them back (it restores
+api resources only): the operator creates them again through the API, or
+re-attaches for a delivery. Skipping the detach until a full build was
+rejected: a lasting failure (a rule tightened by an upgrade) would keep
+the delivered resources read-only with no control plane to change them.
+`shriked --check` without the block prints a warning with the number of
+delivered resources in the revision a start works from
+(`ConfigManager::delivered_at_start`). Tests: `manager/tests.rs`
+(`detach_adopts_delivered_resources`,
+`detach_after_a_start_repair_names_the_delivered_resources_left_out`) and `tests/delivery.rs`
+(`detach_adopts_delivered_resources_and_reattach_shadows_them`).
 
 **Origins and clashes** (`manager.rs`, C10 rules 1 to 6). `Stored`
 carries `cp` for a delivered resource, `hides` for the api resource a

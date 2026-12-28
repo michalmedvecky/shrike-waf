@@ -47,7 +47,7 @@ const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// The largest problem body read from a refused fetch.
 const MAX_PROBLEM: usize = 64 << 10;
 /// The state file.
-const FILE: &str = "delivery.json";
+pub(super) const FILE: &str = "delivery.json";
 
 /// A config set and its version (C10 `ConfigSetVersion`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

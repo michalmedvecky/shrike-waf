@@ -29,7 +29,9 @@ Read in this order:
    check, switch back.
 6. [Troubleshoot](troubleshoot.md): daemon down, rejected changes, API
    errors, logs and metrics.
-7. Upgrade: [the packages](install.md#upgrade),
+7. [Attach to a control plane](control-plane.md): the enrolment
+   snippet, the link's status, proxy and CA, detaching, decommissioning.
+8. Upgrade: [the packages](install.md#upgrade),
    [the internal capture package](install-internal-deb.md#upgrade).
 
 ## Reference

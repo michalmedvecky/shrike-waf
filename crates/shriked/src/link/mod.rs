@@ -24,6 +24,11 @@ use tokio::sync::watch;
 
 pub use status::{Code, Shared, State};
 
+/// `state_dir/control-plane/delivery.json`, the active delivery.
+pub fn delivery_file(state_dir: &std::path::Path) -> std::path::PathBuf {
+    state_dir.join("control-plane").join(delivery::FILE)
+}
+
 use backoff::{Backoff, Wait};
 use credential::{Active, Plan, Store};
 use session::{End, close, sleep_or_stop};

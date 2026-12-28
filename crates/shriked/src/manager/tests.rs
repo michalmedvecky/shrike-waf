@@ -1654,3 +1654,174 @@ fn a_start_that_cannot_repair_fails_open() {
     assert_eq!(m.active().load().revision(), 0);
     assert_eq!(m.revisions().len(), n as usize);
 }
+
+/// Delivers `resources` (all from config set `prod`).
+fn deliver(m: &ConfigManager, resources: &[Value]) -> Delivered {
+    let cp = CpSource {
+        url: "https://cp.example".into(),
+        config_set: "prod".into(),
+    };
+    let list = resources
+        .iter()
+        .map(|v| (res(v.clone()), cp.clone()))
+        .collect();
+    m.deliver(list, |_| Ok(())).unwrap()
+}
+
+fn origin_and_policy(m: &ConfigManager, name: &str) -> (Value, Value) {
+    let (v, _) = m.get(Kind::Site, name).unwrap();
+    (v["origin"].clone(), v["policy"].clone())
+}
+
+/// C10 "Unassigned, unreachable, detached" rule 2: detach adopts the
+/// delivered resources as api resources in one revision with cause
+/// `detach`, replacing the api resource a delivery shadowed (an earlier
+/// revision keeps it); a second detach and a restart change nothing; the
+/// next delivery shadows the adopted resources again, and they come back
+/// when it no longer defines their names.
+#[test]
+fn detach_adopts_delivered_resources() {
+    let env = Env::new();
+    let m = env.open();
+    assert!(m.detach().unwrap().is_none(), "nothing delivered");
+    m.apply(
+        vec![
+            res(json!({"kind": "EngineConfig", "name": "pass", "engine": "noop", "spec": {"verdict": "pass"}})),
+            res(json!({"kind": "Policy", "name": "local", "engines": [{"config": "pass", "mode": "block"}]})),
+            res(json!({"kind": "Site", "name": "shop", "policy": "local"})),
+        ],
+        Cause::Apply,
+        false,
+    )
+    .unwrap();
+    let d = deliver(
+        &m,
+        &[
+            json!({"kind": "EngineConfig", "name": "blocker", "engine": "noop", "spec": {"verdict": "block"}}),
+            json!({"kind": "Policy", "name": "strict", "engines": [{"config": "blocker", "mode": "block"}]}),
+            json!({"kind": "Site", "name": "shop", "policy": "strict"}),
+        ],
+    );
+    assert_eq!(d.replaced, [(Kind::Site, "shop".to_owned())]);
+    let delivered = m.revision();
+    assert_eq!(
+        rev_file(&env, delivered)["internal"]["shadowed"][0]["policy"],
+        "local"
+    );
+
+    let r = m.detach().unwrap().expect("a detach revision");
+    assert_eq!(r.revision, delivered + 1);
+    let rev = m.get_revision(r.revision).unwrap();
+    assert_eq!(rev.cause, Cause::Detach);
+    assert_eq!(
+        names(&rev.changes),
+        [
+            "Replaced EngineConfig blocker",
+            "Replaced Policy strict",
+            "Replaced Site shop"
+        ]
+    );
+    assert!(rev.changes.iter().all(|c| c.origin == Some(Origin::Api)));
+    // The adopted Site replaced the api one it shadowed; the revision of
+    // the delivery still holds that one, for rollback.
+    assert_eq!(
+        origin_and_policy(&m, "shop"),
+        (json!("api"), json!("strict"))
+    );
+    assert!(rev_file(&env, r.revision)["internal"]["shadowed"].is_null());
+    assert_eq!(
+        rev_file(&env, delivered)["internal"]["shadowed"][0]["policy"],
+        "local"
+    );
+    assert!(m.delivered().is_empty());
+    // Adopted resources are writable like any api resource.
+    m.put(res(json!({"kind": "Policy", "name": "strict", "engines": [{"config": "blocker", "mode": "detect"}]})), false)
+        .unwrap();
+    let n = m.revision();
+
+    // Again, and after a restart: nothing to adopt, no new revision.
+    assert!(m.detach().unwrap().is_none());
+    drop(m);
+    let m = env.open();
+    assert_eq!(m.revision(), n);
+    assert!(m.detach().unwrap().is_none());
+    assert_eq!(m.revision(), n);
+    assert_eq!(ConfigManager::delivered_at_start(&env.state).unwrap(), 0);
+
+    // Re-attached: the next delivery shadows the adopted Site again; an
+    // empty one brings it back.
+    let d = deliver(
+        &m,
+        &[json!({"kind": "Site", "name": "shop", "policy": "default"})],
+    );
+    assert_eq!(d.replaced, [(Kind::Site, "shop".to_owned())]);
+    assert_eq!(
+        origin_and_policy(&m, "shop"),
+        (json!("control_plane"), json!("default"))
+    );
+    assert_eq!(ConfigManager::delivered_at_start(&env.state).unwrap(), 1);
+    deliver(&m, &[]);
+    assert_eq!(
+        origin_and_policy(&m, "shop"),
+        (json!("api"), json!("strict"))
+    );
+}
+
+/// #170 then detach: the delivered resources a start repair left out are
+/// not adopted; the detach names them with the revision that keeps them,
+/// since no later start works from that revision again.
+#[test]
+fn detach_after_a_start_repair_names_the_delivered_resources_left_out() {
+    let env = Env::new();
+    let (down, reg) = flaky_setup(&env);
+    down.store(false, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    deliver(
+        &m,
+        &[
+            json!({"kind": "EngineConfig", "name": "g", "engine": "flaky", "spec": {}}),
+            json!({"kind": "Policy", "name": "q", "engines": [{"config": "g", "mode": "block"}]}),
+            json!({"kind": "Site", "name": "cp-shop", "policy": "q"}),
+            json!({"kind": "Site", "name": "cp-news", "policy": "default"}),
+        ],
+    );
+    let delivered = m.revision();
+    drop(m);
+    down.store(true, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    let repair = m.get_revision(m.revision()).unwrap();
+    assert_eq!(
+        (repair.cause, repair.source_revision),
+        (Cause::StartRepair, Some(delivered))
+    );
+    assert_eq!(m.delivered(), [(Kind::Site, "cp-news".to_owned())]);
+    let active: BTreeSet<Key> = m.delivered().into_iter().collect();
+    assert_eq!(
+        left_out_delivered(&m.lock().revisions, &active).unwrap(),
+        Some((
+            delivered,
+            vec![
+                (Kind::EngineConfig, "g".to_owned()),
+                (Kind::Policy, "q".to_owned()),
+                (Kind::Site, "cp-shop".to_owned()),
+            ]
+        ))
+    );
+
+    let r = m.detach().unwrap().expect("a detach revision");
+    assert_eq!(m.get_revision(r.revision).unwrap().cause, Cause::Detach);
+    assert_eq!(
+        origin_and_policy(&m, "cp-news"),
+        (json!("api"), json!("default"))
+    );
+    // The detach is the newest revision now: nothing is reported again,
+    // and a start (engine back) no longer brings the left-out ones back.
+    assert_eq!(
+        left_out_delivered(&m.lock().revisions, &BTreeSet::new()).unwrap(),
+        None
+    );
+    drop(m);
+    down.store(false, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    assert!(m.get(Kind::Site, "cp-shop").is_none());
+}

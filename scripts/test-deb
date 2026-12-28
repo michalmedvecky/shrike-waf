@@ -7,7 +7,9 @@
 #
 # Usage: sudo scripts/test-deb SHRIKE_DEB MODULE_DEB [NEWER_SHRIKE_DEB NEWER_MODULE_DEB]
 #
-# Install, health, shrikectl status, hardening score, the module's
+# Install, health, shrikectl status, hardening score, the control plane
+# enrolment snippet (drop-in off: egress blocked; on: the connect goes out,
+# hardening score again; run twice; shriked --check), the module's
 # signature against the installed nginx, the release build's engines and
 # seeded defaults (ml only, site default in detect mode, a clean request not
 # recorded) and its packaged files (owners, modes, digests), an attack
@@ -20,8 +22,9 @@
 # admin API and accepted again once restored, fail open with the daemon stopped, a reload
 # refused by the check, reinstall over itself, upgrade (with the newer pair;
 # from a capture pair to a release pair the capture resources must go),
-# remove and install again, a new token through dpkg-reconfigure, purge,
-# install again, purge. The host
+# remove and install again, a new token through dpkg-reconfigure, purge
+# (with the enrolment token and the enabled drop-in),
+# install again, purge with an edited drop-in (kept). The host
 # must have no login account named shrike: the package refuses to use one.
 # Leaves the host as it found it, except the shrike user and group, which
 # purge keeps (Debian policy).
@@ -44,7 +47,7 @@ step() { echo "== $*"; }
 fail() { echo "FAIL: $*" >&2; exit 1; }
 tmp="$(mktemp)"
 cleanup() {
-    rm -f "$conf" "$tmp"
+    rm -f "$conf" "$tmp" "$tmp.yaml"
     apt-get purge -y -q shrike "$pkg" >/dev/null 2>&1 || true
     if nginx -t >/dev/null 2>&1; then systemctl reload nginx || true; fi
 }
@@ -407,6 +410,116 @@ exported() {
     echo "event for $1 exported"
 }
 
+# The exposure score of shriked.service as installed now.
+exposure() {
+    systemd-analyze security shriked.service 2>/dev/null |
+        sed -n 's/.*Overall exposure level for shriked.service: \([0-9.]*\).*/\1/p'
+}
+
+# `last_error.code` of `Status.control_plane`, or nothing.
+cp_code() {
+    shrikectl --output json status 2>/dev/null | tr -d ' \n' |
+        sed -n 's/.*"control_plane":{.*"last_error":{[^}]*"code":"\([a-z_]*\)".*/\1/p'
+}
+
+# Waits up to $2 tenths of a second for code $1; returns 1 at the timeout.
+wait_cp_code() {
+    i=0
+    until [ "$(cp_code)" = "$1" ]; do
+        i=$((i + 1))
+        [ "$i" -lt "$2" ] || return 1
+        sleep 0.1
+    done
+}
+
+# The C10 enrolment snippet (contract C10, Enrolment rule 2), its lines as
+# the control plane prints them, with a token the control plane never saw
+# and a url in TEST-NET-1 (192.0.2.0/24, RFC 5737), where nothing answers.
+# Its last line, `shrikectl status --wait`, is checked by the caller.
+cp_token=shrk_enrol_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
+cp_url=https://192.0.2.1
+# The test runs as root; a minimal image has no sudo.
+command -v sudo >/dev/null || sudo() { "$@"; }
+snippet() {
+    sudo install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf \
+        /etc/systemd/system/shriked.service.d/control-plane-link.conf
+    snippet_rest
+}
+snippet_rest() {
+    printf '%s\n' "$cp_token" | sudo install -m 0600 -o shrike -g shrike /dev/stdin /etc/shrike/enrolment-token
+    sudo grep -q '^control_plane:' /etc/shrike/shriked.yaml || printf '\ncontrol_plane:\n  url: %s\n' "$cp_url" | sudo tee -a /etc/shrike/shriked.yaml >/dev/null
+    sudo systemctl daemon-reload && sudo systemctl restart shriked
+}
+
+# C9 and C10: the shipped drop-in is inactive and holds IPAddressAllow=any
+# only. Without it, the link's connect() to a non-loopback address is
+# refused by the unit's IP filter (egress_blocked); with it, the connect
+# goes out (network: nothing answers). `shriked --check` accepts the
+# block; the exposure gate holds with the drop-in. Then the block and the
+# token go, and the daemon detaches with nothing delivered: no new
+# revision. Last, the drop-in goes too, so the later steps run the default
+# unit (the purge step enables it again).
+check_control_plane() {
+    dropin=/usr/share/shrike/systemd/control-plane-link.conf
+    enabled=/etc/systemd/system/shriked.service.d/control-plane-link.conf
+    [ "$(stat -c '%U:%G %a' "$dropin")" = "root:root 644" ] || fail "$dropin owner or mode"
+    [ "$(grep -v '^#' "$dropin" | grep -v '^$' | tr '\n' ' ')" = "[Service] IPAddressAllow=any " ] ||
+        fail "$dropin holds more than [Service] IPAddressAllow=any"
+    [ ! -e "$enabled" ] || fail "$enabled exists before the snippet ran"
+    cp -p /etc/shrike/shriked.yaml "$tmp.yaml"
+    rev="$(revision)"
+
+    snippet_rest
+    wait_healthy
+    # In a container whose systemd cannot attach the BPF IP filter (or
+    # does so without effect), the connect goes out: say so rather than
+    # fail (the VM tests check it). The probe is a unit with the same
+    # filter as shriked's: where the filter works, its connect fails at
+    # once with EPERM ("Operation not permitted").
+    if ! wait_cp_code egress_blocked 150; then
+        probe="$(systemd-run --quiet --wait --pipe -p IPAddressDeny=any -p IPAddressAllow=localhost \
+            timeout 5 bash -c 'exec 3<>/dev/tcp/192.0.2.1/443' 2>&1)" || true
+        case "$probe" in
+            *"not permitted"*)
+                fail "without the drop-in, control_plane.last_error.code is '$(cp_code)', not egress_blocked" ;;
+            *)
+                echo "note: this host's systemd IP filter has no effect (a unit with IPAddressDeny=any got no EPERM); egress_blocked not checked" ;;
+        esac
+    fi
+    runuser -u shrike -- shriked --check >/dev/null || fail "shriked --check refuses the control_plane block"
+    echo "without the drop-in: $(cp_code), exposure $score"
+
+    # The whole snippet, run twice: every line is safe to run again.
+    snippet
+    snippet
+    [ "$(grep -c '^control_plane:' /etc/shrike/shriked.yaml)" = 1 ] || fail "the snippet appended a second control_plane block"
+    [ "$(stat -c '%U:%G %a' /etc/shrike/enrolment-token)" = "shrike:shrike 600" ] || fail "enrolment-token owner or mode"
+    cmp -s "$dropin" "$enabled" || fail "$enabled differs from $dropin"
+    wait_healthy
+    # The connect goes out: unroutable (network), or answered by a
+    # TLS-intercepting egress proxy of the test host (tls).
+    wait_cp_code network 250 || [ "$(cp_code)" = tls ] ||
+        fail "with the drop-in, control_plane.last_error.code is '$(cp_code)', not network or tls within 25 s"
+    score_cp="$(exposure)"
+    awk -v s="$score_cp" 'BEGIN { exit !(s != "" && s <= 2.0) }' || fail "exposure with the drop-in $score_cp is above 2.0"
+    echo "with the drop-in: $(cp_code) (the connect went out), exposure $score_cp"
+
+    cp -p "$tmp.yaml" /etc/shrike/shriked.yaml
+    rm -f /etc/shrike/enrolment-token
+    systemctl restart shriked
+    check_installed
+    ! shrikectl --output json status | grep -q '"control_plane"' || fail "Status.control_plane without the block"
+    now="$(revision)"
+    [ "$now" = "$rev" ] || fail "revision $rev became $now after detaching with nothing delivered"
+    [ -f /var/lib/shrike/control-plane/credential.json ] || fail "the pending credential is gone after detaching"
+    rm -f "$enabled"
+    rmdir /etc/systemd/system/shriked.service.d
+    systemctl daemon-reload
+    systemctl restart shriked
+    wait_healthy
+    [ "$(exposure)" = "$score" ] || fail "exposure after removing the drop-in is not $score again"
+}
+
 release=no
 is_release "$deb" && release=yes
 step "install $(dpkg-deb -f "$deb" Version) (release build: $release)"
@@ -417,9 +530,12 @@ token="$(cat /etc/shrike/api-token)"
 check_shrikectl
 
 step "hardening score"
-score="$(systemd-analyze security shriked.service 2>/dev/null | sed -n 's/.*Overall exposure level for shriked.service: \([0-9.]*\).*/\1/p')"
+score="$(exposure)"
 echo "exposure $score"
 awk -v s="$score" 'BEGIN { exit !(s != "" && s <= 2.0) }' || fail "exposure $score is above 2.0"
+
+step "control plane link: the snippet, without and with the drop-in"
+check_control_plane
 
 step "nginx with the module, request to an upstream"
 check_signature
@@ -515,7 +631,14 @@ token="$(cat /etc/shrike/api-token)"
 
 step "purge"
 rm -f "$conf"
+# What the C10 snippet leaves: the token file and the enabled drop-in
+# (as snippet line 1 copies it, identical to the shipped file).
+printf '%s\n' "$cp_token" | install -m 0600 -o shrike -g shrike /dev/stdin /etc/shrike/enrolment-token
+install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf \
+    /etc/systemd/system/shriked.service.d/control-plane-link.conf
+systemctl daemon-reload
 apt-get purge -y -q shrike "$pkg" >/dev/null
+[ ! -e /etc/systemd/system/shriked.service.d ] || fail "the enabled control plane drop-in left after purge"
 [ ! -e /etc/shrike ] || fail "/etc/shrike left after purge"
 [ ! -e /var/lib/shrike ] || fail "/var/lib/shrike left after purge"
 [ ! -e /usr/lib/shrike ] || fail "/usr/lib/shrike left after purge"
@@ -533,14 +656,29 @@ check_installed
 [ "$release" = no ] || check_release
 check_shrikectl
 
+# The installed model's digest, to compare with packaging/model.lock.
+model=""
+[ "$release" = no ] || model=", model sha256:$(sha256sum /usr/share/shrike/artifacts/general | cut -d' ' -f1)"
+
+step "purge keeps an edited drop-in"
+dropin=/etc/systemd/system/shriked.service.d/control-plane-link.conf
+install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf "$dropin"
+printf 'IPAddressAllow=192.0.2.0/24\n' >>"$dropin"
+edited="$(sha256sum "$dropin")"
+systemctl daemon-reload
+# apt passes the maintainer scripts' stderr on to its own stdout.
+out="$(apt-get purge -y -q shrike "$pkg" 2>&1)" || fail "purge with an edited drop-in failed: $out"
+[ "$(sha256sum "$dropin" 2>/dev/null)" = "$edited" ] || fail "purge deleted or changed the edited drop-in"
+printf '%s\n' "$out" | grep -q "kept $dropin" || fail "purge did not say it kept the edited drop-in"
+rm -rf /etc/systemd/system/shriked.service.d
+systemctl daemon-reload
+[ ! -e /etc/shrike ] || fail "/etc/shrike left after purge"
+
 step "all passed"
 # One line to copy into a results table (dev-docs/packaging.md); CI puts it
 # in the job summary.
 versions="$(dpkg-deb -f "$deb" Version)"
 [ -z "$new_deb" ] || versions="$versions -> $(dpkg-deb -f "$new_deb" Version)"
-# The installed model's digest, to compare with packaging/model.lock.
-model=""
-[ "$release" = no ] || model=", model sha256:$(sha256sum /usr/share/shrike/artifacts/general | cut -d' ' -f1)"
 echo "summary: $(sed -n "s/^VERSION_CODENAME=//p" /etc/os-release) $(dpkg --print-architecture)," \
     "shrike $versions (release build: $release$model), nginx $(dpkg-query -W -f '${Version}' nginx)," \
-    "exposure $score, module signature $got (as nginx's)"
+    "exposure $score ($score_cp with the control plane drop-in), module signature $got (as nginx's)"
