@@ -402,7 +402,7 @@ fn source_note(cause: Option<&str>, src: u64) -> String {
     match cause {
         Some("start_repair") => {
             format!(
-                " (repaired revision {src}: resources that no longer validate were left out; see shrikectl revisions show {src})"
+                " (repaired revision {src}: resources that no longer validate were left out, listed as deleted in changes below)"
             )
         }
         _ => format!(" (to revision {src})"),

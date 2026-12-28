@@ -11,18 +11,19 @@
    Its `journalctl`, log and `curl` commands are for the user: give them
    to the user for their own terminal and ask what they show.
 
-   Then check the newest revision:
+   Then check recent revisions:
 
    ```sh
-   sudo shrikectl --output redacted revisions list --limit 1
+   sudo shrikectl --output redacted revisions list --limit 10
    ```
 
-   If its `cause` is `start_repair`, the daemon left out resources that
-   no longer validated when it started, so protection may be partial.
-   Tell the user, and ask them to run
-   `sudo shrikectl revisions show SOURCE` (SOURCE is its
-   `source_revision`) in their own terminal to see what was left out, then
-   fix those resources. Do not change modes until they have.
+   If any has `cause` `start_repair`, the daemon left out resources that
+   no longer validated when it started, so protection may still be
+   partial, even if later revisions exist. Tell the user its revision
+   number (REPAIR) and ask them to run `sudo shrikectl revisions show
+   REPAIR` in their own terminal: the `deleted` entries under `changes`
+   name what was left out. Ask whether those resources have been fixed
+   since. Do not change modes until they have.
 2. Ask the user for one URL that nginx serves on this host, such as
    `https://www.example.com/` (default `http://localhost/`); call it URL.
    Print the time and keep it as a literal (T); shell variables do not
