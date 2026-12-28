@@ -115,11 +115,12 @@ which is usually a false positive.
 
 An event counts under one reason. If an engine in block mode blocked or
 allowed the request, it is that engine's reason. Otherwise it is the
-reason of the highest-scoring detecting decision; on a tie, the decision
-that came first in the policy keeps it. So in detect mode, when both the
+reason of the highest-scoring detecting decision; on a tie, the earlier
+decision keeps it: by phase, then in policy order. So in detect mode, when both the
 ML engine and the [rules engine](rules-engine.md) flag a request, the
 summary and `shrikectl events list` show the `rules.*` reason, because a
-rule match scores 1.0, unless the model also scored exactly 1.0. Once
+rule match scores 1.0, unless the model also scored exactly 1.0 in the
+same phase or an earlier one. Once
 `ml-default` is in block mode, a request it blocked shows its `ml.*`
 reason. List the model's detections of one class with `reason=` instead,
 such as `reason=ml.cmdi`.
