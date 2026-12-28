@@ -232,6 +232,10 @@ def ensemble(args, manifest):
     local = export.verify(quant_bytes, vectors_bytes, prefilter)
     if not local["passed"]:
         raise SystemExit(f"the golden check fails on this machine: {local['error']}")
+    # The ensemble's own quantisation loss, measured as export measures it (spec 10.2): evaluate reads it.
+    quant = export.quantisation_check(float_bytes, quant_bytes, args.out, data.sequence_length(sp), manifest)
+    if not quant["passed"]:
+        raise SystemExit(f"quantisation costs {quant['loss']:.4f} detection, at most {quant['max_loss']} is allowed")
     with np.load(bases[0] / "train" / "check.npz") as z:
         tokens = z["tokens"].astype(np.int64)
     single = (bases[0] / "export" / "model.onnx").read_bytes()
@@ -247,7 +251,7 @@ def ensemble(args, manifest):
                             "member_parameters": params, "latency": lat},
               "parameters": sum(params), "model_bytes": len(quant_bytes),
               "single_model_bytes": len(single), "golden_check": local, "line": sp["report"]["line"],
-              "vectors": {"records": len(vectors)}}
+              "vectors": {"records": len(vectors)}, "quantisation": quant}
     if sum(params) > M.MAX_PARAMETERS:
         raise SystemExit(f"the ensemble has {sum(params)} parameters, spec 9.2 allows {M.MAX_PARAMETERS}")
     inputs = {"train/stage.json": sha256_file(args.out / "train" / "stage.json"),

@@ -438,9 +438,13 @@ class Tiny(unittest.TestCase):
         np.testing.assert_allclose(export.window_scores(both, x),
                                    export.window_scores((self.work / "export" / "model.onnx").read_bytes(), x),
                                    atol=1e-6)
+        # Its quantisation loss is measured as export measures it; a model with itself loses what the model loses.
+        self.assertAlmostEqual(rep["quantisation"]["loss"], self.stage("export")["report"]["quantisation"]["loss"],
+                               places=6)
         with contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(cli.main(["calibrate", "--manifest", str(self.manifest_path), "--work",
-                                       str(self.tmp / "ens"), "--workers", "2"]), 0)
+            for st in ("calibrate", "evaluate"):
+                self.assertEqual(cli.main([st, "--manifest", str(self.manifest_path), "--work",
+                                           str(self.tmp / "ens"), "--workers", "2"]), 0, st)
 
     def test_export_passes_the_engine_checks(self):
         model = (self.work / "export" / "model.onnx").read_bytes()
