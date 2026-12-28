@@ -1144,9 +1144,10 @@ fn a_summary_over_its_time_budget_is_an_error_and_list_still_reads() {
             },
         )
         .unwrap();
-    // A summary's budget is SUMMARY_SCALE times this, a few milliseconds;
-    // the rows take 5 s.
-    let s = s.with_read_budget(std::time::Duration::from_millis(1));
+    // A summary's budget is SUMMARY_SCALE times this, half a second: long
+    // enough that the statement has surely started when the interrupt
+    // arrives, and a tenth of the 5 s the rows take.
+    let s = s.with_read_budget(std::time::Duration::from_millis(100));
     let f = Filter {
         flag: Some("sampled".into()),
         ..Filter::default()
