@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Store holds enrolment tokens and instances. Methods that take a time take
+// Store holds enrolment tokens, instances, their links and config sets. Methods that take a time take
 // it from the caller, so that tests control the clock.
 type Store interface {
 	// CreateToken stores a token by its hash. A token for an existing
@@ -38,6 +38,7 @@ type Store interface {
 	// instance. Re-enrolment clears it too.
 	ClearConflict(ctx context.Context, instanceID string) (bool, error)
 	LinkStore
+	ConfigStore
 	Close() error
 }
 
@@ -80,14 +81,22 @@ type LinkCheck struct {
 }
 
 // LinkOpen is a link that completed hello. Version and commit are stored
-// cut to 64 bytes, control characters replaced.
+// cut to 64 bytes, control characters replaced. Labels, when not nil,
+// replace the instance's (hello is authoritative: the daemon's
+// shriked.yaml owns them); a change rewrites its desired bundle.
 type LinkOpen struct {
 	InstanceID, LinkID string
 	SecretHash         []byte // the credential the link authenticated with
 	Source             string
 	Version, Commit    string
+	Labels             map[string]string
 	At                 time.Time
 }
+
+// MaxLabels bounds an instance's labels as JSON. Enrolment bodies are
+// limited to 64 KiB; a hello whose labels are larger keeps the stored
+// ones (internal/link logs it).
+const MaxLabels = 64 << 10
 
 // LinkStatus is a link's last status message.
 type LinkStatus struct {
@@ -170,6 +179,8 @@ type Instance struct {
 	// last status.
 	ClockOffset *time.Duration
 	Conflict    *Conflict
+	// Desired is the bundle the control plane would deliver.
+	Desired Desired
 }
 
 // Online reports whether the instance has an open link at now.

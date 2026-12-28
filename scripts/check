@@ -222,6 +222,7 @@ clients() {
     stale=0
     diff -u crates/shrike-admin-client/src/generated.rs "$tmp/generated.rs" >&2 || stale=1
     diff -u controlplane/adminapi/client.gen.go "$tmp/client.gen.go" >&2 || stale=1
+    diff -u controlplane/internal/delivery/admin-api.openapi.yaml "$tmp/admin-api.openapi.yaml" >&2 || stale=1
     if [ "$stale" -ne 0 ]; then
         echo "the generated admin API clients are stale: run scripts/generate-clients and commit the result" >&2
         exit 1

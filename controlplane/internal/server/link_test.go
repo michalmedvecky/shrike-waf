@@ -337,6 +337,28 @@ func TestLinkHelloSanitised(t *testing.T) {
 	}
 }
 
+// Hello's labels replace the enrolment's (the daemon's shriked.yaml owns
+// them); labels over store.MaxLabels keep the stored ones.
+func TestLinkHelloLabels(t *testing.T) {
+	f := newLinkFixture(t, link.Options{})
+	id, cred := f.enrol("web-01") // enrolled with {}
+	d := f.link(id, cred)
+	if got := f.instance(id).Labels; len(got) != 1 || got["env"] != "prod" {
+		t.Fatalf("labels after hello: %v", got)
+	}
+	d.conn.Close(websocket.StatusNormalClosure, "")
+	d = f.connect(id, cred)
+	b := d.helloBody()
+	b["labels"] = map[string]string{"big": strings.Repeat("x", store.MaxLabels)}
+	d.send("hello", b)
+	if ack := d.recv(); ack["type"] != "hello_ack" {
+		t.Fatalf("oversized labels refused the link: %v", ack)
+	}
+	if got := f.instance(id).Labels; len(got) != 1 || got["env"] != "prod" {
+		t.Fatalf("oversized labels stored: %d labels", len(got))
+	}
+}
+
 func TestLinkStatusLimits(t *testing.T) {
 	f := newLinkFixture(t, link.Options{Recheck: 50 * time.Millisecond})
 	id, cred := f.enrol("web-01")

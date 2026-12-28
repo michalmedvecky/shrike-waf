@@ -216,6 +216,12 @@ func (s *session) hello(env envelope) bool {
 		return false
 	}
 	s.name = clip(*h.Name)
+	labels := *h.Labels
+	if b, _ := json.Marshal(labels); len(b) > store.MaxLabels {
+		s.h.log.Warn("link: hello labels over the limit, keeping the stored ones", "instance", s.peer.InstanceID,
+			"bytes", len(b), "limit", store.MaxLabels)
+		labels = nil
+	}
 	s.id = s.h.nextID()
 	now := time.Now()
 	// One storeWait for the write and the read that may follow it, so
@@ -223,7 +229,7 @@ func (s *session) hello(env envelope) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
 	defer cancel()
 	err = s.h.st.LinkOpened(ctx, store.LinkOpen{InstanceID: s.peer.InstanceID, LinkID: s.id,
-		SecretHash: s.peer.SecretHash, Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, At: now})
+		SecretHash: s.peer.SecretHash, Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, Labels: labels, At: now})
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		// Not recorded: the instance was revoked or re-enrolled (4001) or

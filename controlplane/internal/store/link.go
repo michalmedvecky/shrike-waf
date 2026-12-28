@@ -44,12 +44,40 @@ func (s *SQLite) LinkChecks(ctx context.Context, instanceIDs []string) (map[stri
 // LinkOpened implements LinkStore. Link ids compare as strings; the hub
 // makes them fixed-width so that this is their order. A nil SecretHash
 // matches no instance, as a revoked instance's NULL hash matches nothing.
+// Labels that differ from the stored ones replace them and rewrite the
+// instance's desired bundle in the same transaction.
 func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) error {
-	return s.exec(ctx, `UPDATE instances SET link_id = ?, link_source = ?, link_opened_at = ?, last_contact_at = ?,
-		version = ?, build_commit = ? WHERE id = ? AND (link_id IS NULL OR link_id < ?)
-		AND secret_sha256 = ? AND conflict_at IS NULL`,
-		o.LinkID, o.Source, ms(o.At), ms(o.At), peertext.Clip(o.Version, maxHelloText),
-		peertext.Clip(o.Commit, maxHelloText), o.InstanceID, o.LinkID, o.SecretHash)
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE instances SET link_id = ?, link_source = ?, link_opened_at = ?, last_contact_at = ?,
+			version = ?, build_commit = ? WHERE id = ? AND (link_id IS NULL OR link_id < ?)
+			AND secret_sha256 = ? AND conflict_at IS NULL`,
+			o.LinkID, o.Source, ms(o.At), ms(o.At), peertext.Clip(o.Version, maxHelloText),
+			peertext.Clip(o.Commit, maxHelloText), o.InstanceID, o.LinkID, o.SecretHash)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return ErrNotFound
+		}
+		if o.Labels == nil {
+			return nil
+		}
+		labels, err := json.Marshal(o.Labels) // keys sorted, as Enrol writes them
+		if err != nil {
+			return err
+		}
+		res, err = tx.ExecContext(ctx, "UPDATE instances SET labels = ? WHERE id = ? AND labels <> ?",
+			string(labels), o.InstanceID, string(labels))
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil || n == 0 {
+			return err
+		}
+		return s.recompute(ctx, tx, []string{o.InstanceID})
+	})
 }
 
 // LinkFlush implements LinkStore. Statuses first, so that a link's last

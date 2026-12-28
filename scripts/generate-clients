@@ -3,13 +3,16 @@
 # dev-docs/contracts/admin-api/openapi.yaml):
 #   crates/shrike-admin-client/src/generated.rs   Rust, tools/clientgen-rust
 #   controlplane/adminapi/client.gen.go           Go, oapi-codegen
+#   controlplane/internal/delivery/admin-api.openapi.yaml
+#                                                 a copy, embedded in shrike-cp
+#                                                 to check config set resources
 #
 # Usage: scripts/generate-clients [OUTDIR]
 #
 # Without OUTDIR the committed files are rewritten; commit them with the
-# contract change. With OUTDIR they are written to OUTDIR/generated.rs and
-# OUTDIR/client.gen.go instead (`scripts/check clients` uses this to find
-# stale output). Needs the Rust toolchain of rust-toolchain.toml and Go
+# contract change. With OUTDIR they are written to OUTDIR/generated.rs,
+# OUTDIR/client.gen.go and OUTDIR/admin-api.openapi.yaml instead
+# (`scripts/check clients` uses this to find stale output). Needs the Rust toolchain of rust-toolchain.toml and Go
 # (controlplane/go.mod names the version; Go downloads it if needed).
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -21,12 +24,15 @@ OAPI_CODEGEN=github.com/oapi-codegen/oapi-codegen/v2/cmd/oapi-codegen@v2.9.0
 spec="$root/dev-docs/contracts/admin-api/openapi.yaml"
 rust_out="$root/crates/shrike-admin-client/src/generated.rs"
 go_out="$root/controlplane/adminapi/client.gen.go"
+copy_out="$root/controlplane/internal/delivery/admin-api.openapi.yaml"
 if [ $# -gt 0 ]; then
     mkdir -p "$1"
     out="$(cd "$1" && pwd)"
     rust_out="$out/generated.rs"
     go_out="$out/client.gen.go"
+    copy_out="$out/admin-api.openapi.yaml"
 fi
+cp "$spec" "$copy_out"
 
 cargo run --quiet --release --locked --manifest-path tools/clientgen-rust/Cargo.toml \
     --target-dir "$root/target/clientgen-rust" -- "$spec" "$rust_out"

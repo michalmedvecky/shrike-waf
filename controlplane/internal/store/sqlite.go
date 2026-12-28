@@ -296,8 +296,9 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 			ORDER BY u.used_at DESC LIMIT 1), ''),
 		i.link_opened_at, COALESCE(i.link_source, ''), i.last_contact_at, i.last_status_at, i.clock_offset_ms,
 		i.conflict_at, COALESCE(i.conflict_source_a, ''), COALESCE(i.conflict_source_b, ''),
-		COALESCE(i.conflict_name_a, ''), COALESCE(i.conflict_name_b, '')
-		FROM instances i ORDER BY i.created_at, i.id`)
+		COALESCE(i.conflict_name_a, ''), COALESCE(i.conflict_name_b, ''),
+		d.state, d.digest, d.size_bytes, d.config_sets, d.conflicts
+		FROM instances i LEFT JOIN instance_bundles d ON d.instance_id = i.id ORDER BY i.created_at, i.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -309,12 +310,19 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 		var created, enrolled int64
 		var revoked, opened, contact, status, offset, conflict sql.NullInt64
 		var sources, names [2]string
+		var dState, dDigest, dSets, dConflicts sql.NullString
+		var dSize sql.NullInt64
 		if err := rows.Scan(&in.ID, &in.Name, &labels, &in.Version, &in.Commit,
 			&created, &enrolled, &revoked, &in.LastSource,
 			&opened, &in.LinkSource, &contact, &status, &offset, &conflict, &sources[0], &sources[1],
-			&names[0], &names[1]); err != nil {
+			&names[0], &names[1], &dState, &dDigest, &dSize, &dSets, &dConflicts); err != nil {
 			return nil, err
 		}
+		d, err := scanDesired(dState, dDigest, dSize, dSets, dConflicts)
+		if err != nil {
+			return nil, fmt.Errorf("instance %s: desired bundle: %w", in.ID, err)
+		}
+		in.Desired = d
 		in.LinkOpenedAt, in.LastContactAt, in.LastStatusAt = fromNullMS(opened), fromNullMS(contact), fromNullMS(status)
 		if offset.Valid {
 			d := time.Duration(offset.Int64) * time.Millisecond
@@ -408,7 +416,11 @@ func (s *SQLite) Enrol(ctx context.Context, e Enrolment) (Enrolled, error) {
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO token_uses (token_id, instance_id, secret_sha256, used_at, source)
 			VALUES (?, ?, ?, ?, ?)`, tokenID, out.InstanceID, e.SecretHash, ms(e.Now), e.Source)
-		return err
+		if err != nil {
+			return err
+		}
+		// New labels, or a new instance: its desired bundle.
+		return s.recompute(ctx, tx, []string{out.InstanceID})
 	})
 	return out, err
 }
