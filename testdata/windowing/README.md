@@ -47,12 +47,15 @@ These vectors are not the model bundle's golden vectors (`vectors.jsonl` in a
 | `description` | What the case shows. |
 | `prefilter_version` | The prefilter version (C6) the case's `cleared`, `windows` and `tokens` are for; the tests apply that version. Cases of version 1 whose kind is not `path` must give the same result under every version, and the tests check that too. |
 | `kind` | The field's location kind name (C5). It picks the class token; the windows do not depend on it, and the prefilter only from version 2, which splits a `path` into segments. |
+| `format` | Only in format-2 cases: `2`. Absent means bundle format 1. |
+| `field_name` | Format 2: the field's C5 name, before cutting and lowercasing. |
+| `name_slot` | Format 2: the name slot's bytes, written by hand from the name rule (`NameSlot` in Rust). |
 | `value` | The field's decoded bytes. |
 | `length` | The value's length in bytes. |
 | `cleared` | Whether the prefilter clears the value. |
 | `window_count` | The number of windows the value is cut into before the head and tail selection (`Windows::total` in Rust), whether or not it is cleared. |
 | `windows` | The windows the model scores, in order, as half-open byte ranges `[start, end]` of the value: at most 8. Empty when `cleared`. |
-| `tokens` | The token sequence of each window in `windows`: 257 token ids, the class token `256 + kind id`, the window's bytes, then padding (272). Empty when `cleared`. |
+| `tokens` | The token sequence of each window in `windows`: 257 token ids, the class token `256 + kind id`, the window's bytes, then padding (272). In format 2, 290 ids: the class token, 32 name-slot positions (padding 272 on the left, the `name_slot` bytes right-aligned), the separator 273, the window's bytes, then padding. Empty when `cleared`. |
 
 A test of a case checks the prefilter result and the window count; when the
 value is not cleared, that the windows of the value are exactly `windows`
@@ -61,6 +64,16 @@ value is not cleared, that the windows of the value are exactly `windows`
 `tokens(kind, value, prefilter_version)`
 (prefilter, windows and tokens in one call) returns `tokens`, and that it
 equals the sequences built from the `windows` ranges.
+
+**Format 2** is the field-aware input of
+[field-aware-input.md](../../dev-docs/ml/field-aware-input.md): it lands
+in C6 only if arm N1 passes. Its cases (`format2-*`) cover every name
+rule: each kind, a header name in mixed case and with non-ASCII bytes, a
+JSON path with an index and a dotted key, names of 0, 32, 33 and over 32
+bytes, non-UTF-8 name bytes, and the kinds whose slot is empty. Every
+format-1 file is unchanged by them. The Rust test checks
+`NameSlot::new(kind, field_name)` against `name_slot` and
+`Window::tokens_v2` against `tokens`.
 
 ## Bytes
 
