@@ -139,6 +139,16 @@ func TestParseResources(t *testing.T) {
 	if strings.Contains(string(ResourcesJSON(rs)), "origin") {
 		t.Error("origin kept")
 	}
+	// A resource pasted from a GET of a delivered resource: origin and
+	// control_plane are dropped, so it is the same resource as without them.
+	pasted, err := ParseResources([]byte("kind: Site\nname: shop\npolicy: shop\ndeadline_ms: 30\norigin: control_plane\n" +
+		"control_plane: {url: 'https://cp.example', config_set: web}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(pasted[0].JSON) != string(rs[3].JSON) {
+		t.Errorf("pasted GET output: %s", pasted[0].JSON)
+	}
 	if string(rs[3].JSON) != `{"deadline_ms":30,"kind":"Site","name":"shop","policy":"shop"}` {
 		t.Errorf("canonical: %s", rs[3].JSON)
 	}

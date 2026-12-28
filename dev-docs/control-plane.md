@@ -490,7 +490,7 @@ resources; see "Unassigned" below). Together the files are at most
   Exception's configs), are the daemon's to check at delivery (C10
   rule 3);
 - a kind and name appear once among all the files;
-- `origin` is dropped (C3 ignores a sent value; C10 bundles carry none).
+- `origin` and `control_plane` are dropped (read-only keys a `GET` returns, which C3 lets a client send back unchanged; C10 bundles carry neither, so a set pasted from `GET` output has the same digest).
 
 Every problem is reported, at most 20 and `and N more`, each as
 `file:line: Kind "name": /json/pointer: message` with the line of the
