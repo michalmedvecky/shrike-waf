@@ -95,21 +95,21 @@ write_resources() {
         *) die "no resources for scenario $1" ;;
     esac
     case "$1" in
-        P4|P5) name=ml engine="engine: ml
+        P4|P5) config=ml engine="engine: ml
 spec: {model: \"sha256:$3\", sensitivity: medium}" ;;
-        *) name=noop engine="engine: noop
+        *) config=noop engine="engine: noop
 spec: {verdict: allow, phases: $phases}" ;;
     esac
     cat >"$2" <<EOF
 kind: EngineConfig
-name: $name
+name: $config
 $engine
 ---
 kind: Policy
 name: default
 $policy_body
 engines:
-  - {config: $name, mode: detect}
+  - {config: $config, mode: detect}
 ---
 kind: Site
 name: default
