@@ -79,10 +79,14 @@ in one release's files.
 | `/etc/shrike/resources/` | root:shrike, 0750 | empty in the release build |
 | `/etc/shrike/resources/capture.yaml` | root:shrike, 0640 | conffile, capture build only |
 | `/etc/shrike/api-token` | shrike:shrike, 0600 | created by postinst, kept on upgrade, removed on purge |
+| `/etc/shrike/enrolment-token` | shrike:shrike, 0600 | not in the package: written by the C10 enrolment snippet; removed on purge |
+| `/var/lib/shrike/control-plane/` | shrike:shrike, 0700 | not in the package: the C10 credential and delivery state, created by `shriked`; removed on purge |
+| `/usr/share/shrike/systemd/control-plane-link.conf` | root, 0644 | both builds; inactive drop-in, `[Service]` `IPAddressAllow=any` (C10) |
+| `/etc/systemd/system/shriked.service.d/control-plane-link.conf` | root, 0644 | not in the package: the drop-in as the snippet enables it; removed on purge only while identical to the shipped file (an edited copy stays, with a message) |
 | `/var/lib/shrike/` | shrike:shrike, 0700 | state: revisions, event store; removed on purge |
 | `/run/shrike/` | shrike:shrike, 0750 | systemd `RuntimeDirectory`; socket `shriked.sock` 0660 |
 | `/usr/lib/shrike/libonnxruntime.so.1.31.0` | root, 0644 | release build; Microsoft's file, unmodified |
-| `/usr/share/shrike/` | root, 0755 | release build |
+| `/usr/share/shrike/` | root, 0755 | |
 | `/usr/share/shrike/artifacts/` | root, 0755 | release build |
 | `/usr/share/shrike/artifacts/general` | root, 0644 | release build; the model `builtin:general` |
 | `/usr/share/shrike/builtin-artifacts.sha256` | root, 0644 | release build; the list of built-in digests |
@@ -209,8 +213,16 @@ the path above.
 - **`shrike` removal** stops the daemon and masks the unit (as debhelper
   does), keeping the configuration, the token and the state; a reinstall
   unmasks it and keeps whether it was enabled. **Purge** also deletes the
-  token, `/var/lib/shrike` (events and revisions), the empty `/etc/shrike`
-  and the unit's enablement state.
+  token, the enrolment token, `/var/lib/shrike` (events, revisions and
+  the control plane credential), the enabled control plane drop-in while
+  it is identical to the shipped file (an edited one is kept, with a
+  message), the empty `/etc/shrike` and the unit's enablement state.
+- **Control plane drop-in** (C10): the package ships it inactive; the
+  enrolment snippet copies it to `/etc/systemd/system/shriked.service.d/`.
+  It adds `IPAddressAllow=any` to the unit, which otherwise allows only
+  `localhost`; nothing else. The base unit is the same with or without
+  the link, and the `systemd-analyze security` gate holds with the
+  drop-in enabled too.
 - **`dpkg-reconfigure shrike`** creates a token if the file is missing and
   restarts the daemon.
 - **Module package install** adds `www-data` to the group `shrike` so that
