@@ -3696,7 +3696,7 @@ An error of the control plane link.
 | Field | Type | Required | Description |
 | --- | --- | --- | --- |
 | `time` | [Timestamp](#schema-timestamp) | yes | A point in time, RFC 3339 in UTC with milliseconds. |
-| `code` | string | yes | What failed (C10, "`last_error.code`"): `token_file_missing`, `token_file_permissions`, `token_invalid`, `token_expired`, `token_used`, `secret_mismatch`, `rate_limited`, `control_plane_error`, `egress_blocked`, `network`, `tls`, `proxy`, `credential_rejected`, `unsupported_link_version`, `conflict`, `protocol`. An open enum: clients accept values not listed here. |
+| `code` | string | yes | What failed (C10, "`last_error.code`"): `token_file_missing`, `token_file_permissions`, `state_dir_permissions`, `token_invalid`, `token_expired`, `token_used`, `secret_mismatch`, `rate_limited`, `control_plane_error`, `egress_blocked`, `network`, `tls`, `proxy`, `credential_rejected`, `unsupported_link_version`, `conflict`, `protocol`. An open enum: clients accept values not listed here. |
 | `message` | string | yes | What failed, where and what to do. Text from the control plane in it is cut to 512 bytes, control characters replaced. |
 
 <a id="schema-controlplanedelivery"></a>

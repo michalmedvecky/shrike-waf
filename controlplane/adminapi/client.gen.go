@@ -925,7 +925,8 @@ type ControlPlaneDelivery struct {
 // ControlPlaneError An error of the control plane link.
 type ControlPlaneError struct {
 	// Code What failed (C10, "`last_error.code`"): `token_file_missing`,
-	// `token_file_permissions`, `token_invalid`, `token_expired`,
+	// `token_file_permissions`, `state_dir_permissions`,
+	// `token_invalid`, `token_expired`,
 	// `token_used`, `secret_mismatch`, `rate_limited`,
 	// `control_plane_error`, `egress_blocked`, `network`, `tls`,
 	// `proxy`, `credential_rejected`, `unsupported_link_version`,

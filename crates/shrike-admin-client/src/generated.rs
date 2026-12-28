@@ -361,7 +361,7 @@ pub mod types {
     #[doc = "An error of the control plane link."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct ControlPlaneError {
-        #[doc = "What failed (C10, \"`last_error.code`\"): `token_file_missing`,\n`token_file_permissions`, `token_invalid`, `token_expired`,\n`token_used`, `secret_mismatch`, `rate_limited`,\n`control_plane_error`, `egress_blocked`, `network`, `tls`,\n`proxy`, `credential_rejected`, `unsupported_link_version`,\n`conflict`, `protocol`. An open enum: clients accept values not\nlisted here.\n"]
+        #[doc = "What failed (C10, \"`last_error.code`\"): `token_file_missing`,\n`token_file_permissions`, `state_dir_permissions`,\n`token_invalid`, `token_expired`,\n`token_used`, `secret_mismatch`, `rate_limited`,\n`control_plane_error`, `egress_blocked`, `network`, `tls`,\n`proxy`, `credential_rejected`, `unsupported_link_version`,\n`conflict`, `protocol`. An open enum: clients accept values not\nlisted here.\n"]
         pub code: ::std::string::String,
         #[doc = "What failed, where and what to do. Text from the control plane in it is cut to 512 bytes, control characters replaced."]
         pub message: ::std::string::String,

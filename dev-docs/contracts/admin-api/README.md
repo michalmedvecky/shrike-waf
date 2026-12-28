@@ -333,7 +333,9 @@ the product owner and the architect.
     the same object in the link's `status` message. Until configuration
     delivery and event upload land, `delivery` is `null` and
     `events_pending` is `0`. The rest of C10's planned C3 changes come
-    with delivery.
+    with delivery. `last_error.code` also lists `state_dir_permissions`
+    (`state_dir/control-plane` unusable; the link stays off and the
+    daemon serves), added with part A and pending team 3's approval.
 
 ### For the product owner and the architect
 
