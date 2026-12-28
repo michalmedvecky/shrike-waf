@@ -82,6 +82,6 @@ Agreed with team 4 on PR #235:
 - **The API returns the delivery state and the bundle digest as
   separate fields** (`state`, `digest`; `digest` only for `ready`), never
   one field that holds either, and resources **in the stored canonical
-  form** (sorted keys, numbers as written, `origin` dropped). A provider
+  form** (sorted keys, numbers as written, `origin` and `control_plane` dropped). A provider
   compares canonical forms, so a plan does not show a diff for key order
   or formatting.

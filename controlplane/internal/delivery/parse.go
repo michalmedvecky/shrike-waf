@@ -215,9 +215,9 @@ func resource(root *yaml.Node, at string, sch map[string]*jsonschema.Schema, err
 		return Resource{}, false
 	}
 	obj := v.(map[string]any)
-	// Read-only keys a GET returns and C3 lets a client send back
-	// unchanged; bundles carry neither (C10), and keeping them would give
-	// two equivalent sets different digests.
+	// Read-only keys a GET returns; C3 ignores a value a client sends.
+	// Bundles carry neither (C10), and keeping them would give two
+	// equivalent sets different digests.
 	delete(obj, "origin")
 	delete(obj, "control_plane")
 	k, _ := obj["kind"].(string)
