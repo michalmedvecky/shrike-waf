@@ -132,6 +132,9 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     aug = read_stage(work, "augment", manifest)
     sp = read_stage(work, "split", manifest)
     width = data.sequence_length(aug)
+    lay = M.layout(aug["report"]["shrike_core"]["tokens"])
+    if M.layout(sp["report"]["shrike_core"]["tokens"]) != lay:
+        raise ValueError("augment and split ran with different token layouts; rerun from extract")
     hp = dict(DEFAULTS)
     hp.update({k: v for k, v in {"epochs": epochs, "batch_size": batch_size, "lr": lr}.items() if v is not None})
 
@@ -162,7 +165,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.backends.cudnn.benchmark = False
 
-    net = M.torch_model().to(dev)
+    net = M.torch_model(lay).to(dev)
     n_params = M.parameters(net)
     if n_params > M.MAX_PARAMETERS:
         raise ValueError(f"the model has {n_params} parameters, spec 9.2 allows {M.MAX_PARAMETERS}")
@@ -230,7 +233,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
             entry["val_attack_requests_at_0.5"] = _validate_bags(net, vbag, torch)
         log_lines.append(entry)
         if keep_epochs is not None:
-            torch.save({"epoch": epoch + 1, "config": M.config(),
+            torch.save({"epoch": epoch + 1, "config": M.config(lay),
                         "state_dict": {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}},
                        keep_epochs / f"epoch-{epoch + 1:02d}.pt")
         log(f"train: epoch {entry['epoch']}/{hp['epochs']} loss {entry['loss']:.4f} "
@@ -241,7 +244,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     picks = {"train": _bag_picks(net, bags, bx_all, b_idx, b_mask, torch) if bags else {},
              "validation": _bag_picks(net, vbags, *vbag[:3], torch) if vbag is not None else {}}
     check_tokens = (vtable[vrows[:32]] if len(vrows) else table[rows[:32]]).astype(np.int64)
-    write_model(out, net, check_tokens, torch)
+    write_model(out, net, check_tokens, torch, lay)
     with open(out / "log.jsonl", "w", encoding="utf-8") as f:
         for e in log_lines:
             f.write(json.dumps(e, sort_keys=True) + "\n")
@@ -249,7 +252,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     report = {
         "seed": seed,
         "hyperparameters": hp,
-        "architecture": M.config(),
+        "architecture": M.config(lay),
         "parameters": n_params,
         "class_shares": shares,
         "bag_class_shares": bag_shares,
@@ -270,17 +273,18 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     return report
 
 
-def write_model(out, net, check_tokens, torch):
-    """model.pt, weights.npz, config.json and check.npz of a trained network (net ends up on the CPU)."""
+def write_model(out, net, check_tokens, torch, lay=None):
+    """model.pt, weights.npz, config.json and check.npz of a trained network (net ends up on the CPU); `lay` the
+    token layout (format 1 by default)."""
     state = {k: v.detach().cpu() for k, v in net.state_dict().items()}
-    torch.save({"config": M.config(), "state_dict": state}, out / "model.pt")
+    torch.save({"config": M.config(lay), "state_dict": state}, out / "model.pt")
     # Batch normalisation folded in, as NumPy arrays: what export reads, so
     # the later stages need no PyTorch.
     np.savez(out / "weights.npz", **M.folded_weights(state))
     with torch.no_grad():
         check_probs = net.cpu()(torch.from_numpy(check_tokens)).numpy()
     np.savez(out / "check.npz", tokens=check_tokens, probabilities=check_probs)
-    (out / "config.json").write_text(data.dumps(M.config()), encoding="utf-8")
+    (out / "config.json").write_text(data.dumps(M.config(lay)), encoding="utf-8")
 
 
 def _validate(net, vx, vy, loss_fn, torch):
@@ -328,10 +332,10 @@ def _validate_bags(net, vbag, torch):
     return float((best >= 0.5).float().mean())
 
 
-def load_weights(work):
-    """The folded float weights of the trained model (export), without PyTorch."""
+def load_weights(work, lay=None):
+    """The folded float weights of the trained model (export), without PyTorch; `lay` the run's token layout."""
     config = json.loads((work / "train" / "config.json").read_text(encoding="utf-8"))
-    if config != M.config():
+    if config != M.config(lay):
         raise ValueError("the train stage ran with another architecture; rerun train")
     with np.load(work / "train" / "weights.npz") as z:
         return {k: z[k] for k in z.files}

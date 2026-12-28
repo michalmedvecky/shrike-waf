@@ -3,12 +3,14 @@
 Usage (from training/, or with training/ on PYTHONPATH):
 
     python3 -m shrike_training ingest  --raw RAW --work WORK [--source NAME ...]
-    python3 -m shrike_training extract --work WORK [--prefilter-version 1|2]
+    python3 -m shrike_training extract --work WORK [--prefilter-version 1|2] [--bundle-format 2 --name-pool FILE]
     python3 -m shrike_training split   --work WORK [--line public|private]
     python3 -m shrike_training check-split --work WORK
     python3 -m shrike_training augment --work WORK
     python3 -m shrike_training check-augment --work WORK
-    python3 -m shrike_training run     --raw RAW --work WORK [--prefilter-version 1|2]   (the four in order)
+    python3 -m shrike_training run     --raw RAW --work WORK [--prefilter-version 1|2] [--bundle-format 2 --name-pool FILE]
+                                       (the four in order)
+    python3 -m shrike_training name-pool --work WORK --out FILE   (the name pool of a finished split, for format 2)
     python3 -m shrike_training train   --work WORK [--epochs N] [--batch-size N] [--lr X] [--device auto|cpu|cuda]
                                        [--seed N] [--keep-epochs DIR]
     python3 -m shrike_training export  --work WORK
@@ -29,7 +31,7 @@ import sys
 
 from . import adapters, augment, bundlecheck, extract, ingest, split
 from .manifest import DEFAULT_MANIFEST, Manifest, ManifestError
-from .stage import StageError
+from .stage import StageError, read_stage
 
 
 def _prefilter_option(c):
@@ -39,6 +41,11 @@ def _prefilter_option(c):
                    default=shrike_core.PREFILTER_VERSION,
                    help="prefilter version of the run (contract C6; default the newest, "
                         f"{shrike_core.PREFILTER_VERSION}); later stages inherit it from extract's report")
+    c.add_argument("--bundle-format", type=int, choices=(1, 2), default=None,
+                   help="bundle format of the run (default 1; 2 is the field-aware input of "
+                        "dev-docs/ml/field-aware-input.md and needs --name-pool)")
+    c.add_argument("--name-pool", type=pathlib.Path, default=None,
+                   help="name pool file of a format 2 run (the name-pool command writes it)")
 
 
 def _parser():
@@ -66,6 +73,8 @@ def _parser():
     cmd("check-split", "verify a finished split again, for example after copying WORK (spec 10.4)")
     cmd("augment", "variants of training attacks, and the test evasion subset")
     cmd("check-augment", "verify a finished augment stage again (spec 10.4, transform lists)")
+    c = cmd("name-pool", "write the name pool of a finished split's train file, for a bundle format 2 run")
+    c.add_argument("--out", type=pathlib.Path, required=True)
     _prefilter_option(cmd("run", "ingest, extract, split and augment", raw=True, split=True))
     c = cmd("train", "train the model with fixed seeds")
     c.add_argument("--epochs", type=int)
@@ -103,7 +112,7 @@ def main(argv=None):
             doc = ingest.run(manifest, args.raw, work, args.sources)
             _summary("ingest", {n: r["records"] for n, r in doc["report"]["sources"].items()})
         if args.command in ("extract", "run"):
-            doc = extract.run(manifest, work, args.prefilter_version)
+            doc = extract.run(manifest, work, args.prefilter_version, args.bundle_format, args.name_pool)
             _summary("extract", {n: r["written"] for n, r in doc["report"]["sources"].items()})
             _summary("extract windows", {n: r["windows"] for n, r in doc["report"]["sources"].items()})
         if args.command in ("split", "run"):
@@ -152,6 +161,13 @@ def main(argv=None):
 
             rep = bundle.run(manifest, work, args.name, args.version)
             _summary("bundle", rep)
+        if args.command == "name-pool":
+            from . import names
+
+            read_stage(work, "split", manifest)
+            pool = names.build(work / "split" / "train.jsonl.gz")
+            names.write(args.out, pool)
+            _summary("name-pool", {k: len(v) for k, v in pool.items()})
         if args.command in ("check-split", "check-augment"):
             name = args.command.split("-")[1]
             errors = (split if name == "split" else augment).check(manifest, work)

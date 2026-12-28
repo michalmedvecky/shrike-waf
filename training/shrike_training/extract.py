@@ -14,16 +14,20 @@ implementation is exactly the drift spec 10.1 forbids. The stage report
 records the shrike_core versions, so later stages refuse a rebuilt module
 that would normalise or window differently.
 
+`--bundle-format 2` writes format-2 rows (windows.py) and needs the run's
+name pool (`--name-pool FILE`, names.py), which is copied to
+`extract/name-pool.json` for the later stages.
+
 Duplicates within a source are dropped, keeping the first record
 (dedup.key); duplicates across sources are resolved by split.
 """
 
 import shrike_core
 
-from . import dedup, records
+from . import dedup, names, records
 from .ingest import refusal
-from .stage import fresh_dir, read_stage, sha256_file, write_stage
-from .windows import TokenTable, prefilter_version, table_path, versions
+from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
+from .windows import TokenTable, bundle_format, prefilter_version, table_path, versions
 
 DEFAULT_LOCATION = "query"
 
@@ -45,7 +49,7 @@ def fields_of(rec):
 
 def extracted(rec, fields, partial, payload, table, key=None):
     """The extracted record of a common record's fields, its windows written to table."""
-    entries, total = table.fields(fields)
+    entries, total = table.fields(fields, rec | {"payload_fields": payload})
     return {
         "id": rec["id"],
         "source": rec["source"],
@@ -77,19 +81,28 @@ def _extract(path, rep, table):
         yield extracted(rec, fields, partial, payload, table, k)
 
 
-def run(manifest, work, prefilter=None):
-    """`prefilter`: the prefilter version of this run (default shrike_core's newest); later stages inherit it."""
+def run(manifest, work, prefilter=None, fmt=None, name_pool=None):
+    """`prefilter`: the prefilter version of this run (default shrike_core's newest); later stages inherit it.
+
+    `fmt`: the bundle format (default 1); format 2 needs `name_pool`, the path of a name pool file."""
     prefilter = prefilter_version(prefilter)
+    fmt = bundle_format(fmt)
+    if (fmt == 1) != (name_pool is None):
+        raise StageError("a name pool is needed with bundle format 2, and only then")
+    pool = names.read(name_pool) if name_pool is not None else None
     ing = read_stage(work, "ingest", manifest)
     out = fresh_dir(work, "extract")
-    report = {"shrike_core": versions(prefilter), "sources": {}}
+    report = {"shrike_core": versions(prefilter, fmt), "sources": {}}
+    if pool is not None:
+        names.write(out / names.FILE_NAME, pool)
+        report["name_pool_sha256"] = sha256_file(out / names.FILE_NAME)
     for name in sorted(ing["report"]["sources"]):
         why = refusal(manifest.source(name))
         if why:
             raise records.RecordError(f"ingest output holds source {name}, which is not read: {why}")
         rep = dict.fromkeys(("records", "written", "duplicates", "label_conflicts", "partial_parse"), 0)
         path = out / f"{name}.jsonl.gz"
-        with TokenTable(table_path(path), prefilter) as table:
+        with TokenTable(table_path(path), prefilter, fmt, pool) as table:
             records.write_jsonl_gz(path, _extract(work / "ingest" / f"{name}.jsonl.gz", rep, table))
         report["sources"][name] = rep | table.stats
     inputs = {"ingest/stage.json": sha256_file(work / "ingest" / "stage.json")}

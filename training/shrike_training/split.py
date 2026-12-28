@@ -99,7 +99,7 @@ copied to another machine.
 
 import hashlib
 
-from . import adapters, labels, records, windows
+from . import adapters, labels, names, records, windows
 from .ingest import refusal
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 
@@ -279,6 +279,8 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
     ext = read_stage(work, "extract", manifest)
     windows.check_versions(ext, "extract")
     prefilter = windows.recorded_prefilter_version(ext)
+    fmt = windows.recorded_bundle_format(ext)
+    pool = names.read(work / "extract" / names.FILE_NAME) if fmt != 1 else None
     inputs = _sources(work, ext)
     give_way = later_run_overlap(manifest, inputs, line)
     left_out_for_test = {}
@@ -357,7 +359,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                    "group_buckets": group_buckets},
         "moved_to_validation": moved["to_validation"],
         "moved_to_train": moved["to_train"],
-        "shrike_core": windows.versions(prefilter),
+        "shrike_core": windows.versions(prefilter, fmt),
         "tool_class_cap": {"cap": tool_class_cap, "pairs": pairs,
                            "validation_cap": val_cap, "validation_pairs": val_pairs,
                            "uncapped": "records of sources without a tool in their id (every source but the "
@@ -411,11 +413,12 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
                     counts = rep["sources"].setdefault(name, {})
                     counts[rec["label"]] = counts.get(rec["label"], 0) + 1
                     # The windows again, into this split's own table (same module, checked above).
-                    rec["fields"], rec["windows"] = table.fields(windows.fields_of_record(rec))
+                    rec["fields"], rec["windows"] = table.fields(windows.fields_of_record(rec), rec)
                     yield rec
 
         path = out / f"{split}.jsonl.gz"
-        with windows.TokenTable(windows.table_path(path), prefilter) as table:
+        # Format 2: bare payload-list records get a drawn name in train and validation only, never in test.
+        with windows.TokenTable(windows.table_path(path), prefilter, fmt, pool if split != "test" else None) as table:
             rep["records"] = records.write_jsonl_gz(path, records_for(table))
         rep["windows"] = table.stats
         report["splits"][split] = rep
@@ -424,7 +427,13 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
     report["classes_without_validation"] = sorted(wanted["class"] - written["validation"]["class"])
     report["tool_classes_without_validation"] = sorted(wanted["tool_class"] - written["validation"]["tool_class"])
     report["tool_classes_without_train"] = sorted(wanted["tool_class"] - written["train"]["tool_class"])
-    errors = check_files(manifest, out, line, tool_class_cap, group_buckets, val_cap)
+    errors = check_files(manifest, out, line, tool_class_cap, group_buckets, val_cap,
+                         width=windows.layout(fmt)["sequence_length"])
+    if pool is not None:
+        if names.build(out / "train.jsonl.gz") != pool:
+            errors.append("the name pool of extract is not the pool of this train split: build it with "
+                          "`name-pool` from a split of the same data")
+        report["name_pool_sha256"] = ext["report"]["name_pool_sha256"]
     if errors:
         # No stage.json: later stages refuse this split.
         raise StageError("split check failed, split/stage.json not written:\n" + "\n".join(errors))
@@ -438,11 +447,12 @@ def check(manifest, work):
     rep = doc["report"]
     cap = rep.get("tool_class_cap", {})
     return check_files(manifest, work / "split", rep["line"], cap.get("cap"),
-                       rep.get("groups", {}).get("group_buckets", GROUP_BUCKETS), cap.get("validation_cap"))
+                       rep.get("groups", {}).get("group_buckets", GROUP_BUCKETS), cap.get("validation_cap"),
+                       width=windows.layout(windows.recorded_bundle_format(doc))["sequence_length"])
 
 
 def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GROUP_BUCKETS,
-                validation_cap_=None):
+                validation_cap_=None, width=None):
     """Errors in the split files of directory for model line `line`.
 
     With tool_class_cap, also that train holds at most that many records of
@@ -491,7 +501,7 @@ def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GR
                 errors.append(f"{where}: duplicate of another {split} record")
             keys[split].add(rec["dedup_key"])
             groups[split].add(group)
-        errors.extend(windows.check_file(directory / f"{split}.jsonl.gz"))
+        errors.extend(windows.check_file(directory / f"{split}.jsonl.gz", width=width))
     for k in sorted(keys["test"] & (keys["train"] | keys["validation"]))[:20]:
         errors.append(f"test: dedup key {k} also occurs in train or validation")
     for k in sorted(keys["validation"] & keys["train"])[:20]:
