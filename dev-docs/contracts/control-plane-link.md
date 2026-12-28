@@ -538,8 +538,9 @@ Not made here; each lands with M5 through its owner's process.
   `network-online.target` (it delays protection at boot; backoff covers a
   late network). Base unit unchanged; the `systemd-analyze security` gate
   covers it with and without the drop-in. `EPERM` on connect gives
-  `egress_blocked`. Rows, all removed on purge: token file (`shrike:shrike`
-  0600), `/var/lib/shrike/control-plane/`, the enabled drop-in.
+  `egress_blocked`. Rows, removed on purge: token file (`shrike:shrike`
+  0600), `/var/lib/shrike/control-plane/`, and the enabled drop-in unless
+  it was changed (then it stays and a message says so).
 - **Docs** (team 4; team 5 tests from `docs/` only): the snippet;
   narrowing `IPAddressAllow` (CP or proxy prefixes, resolver); proxy
   (`CONNECT` to the port, no auth, `ca_file`); sizing (artifacts of 50

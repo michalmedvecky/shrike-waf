@@ -456,8 +456,9 @@ snippet_rest() {
 # refused by the unit's IP filter (egress_blocked); with it, the connect
 # goes out (network: nothing answers). `shriked --check` accepts the
 # block; the exposure gate holds with the drop-in. Then the block and the
-# token go (the drop-in stays for the purge step), and the daemon detaches
-# with nothing delivered: no new revision.
+# token go, and the daemon detaches with nothing delivered: no new
+# revision. Last, the drop-in goes too, so the later steps run the default
+# unit (the purge step enables it again).
 check_control_plane() {
     dropin=/usr/share/shrike/systemd/control-plane-link.conf
     enabled=/etc/systemd/system/shriked.service.d/control-plane-link.conf
@@ -511,6 +512,12 @@ check_control_plane() {
     now="$(revision)"
     [ "$now" = "$rev" ] || fail "revision $rev became $now after detaching with nothing delivered"
     [ -f /var/lib/shrike/control-plane/credential.json ] || fail "the pending credential is gone after detaching"
+    rm -f "$enabled"
+    rmdir /etc/systemd/system/shriked.service.d
+    systemctl daemon-reload
+    systemctl restart shriked
+    wait_healthy
+    [ "$(exposure)" = "$score" ] || fail "exposure after removing the drop-in is not $score again"
 }
 
 release=no
@@ -625,9 +632,11 @@ token="$(cat /etc/shrike/api-token)"
 step "purge"
 rm -f "$conf"
 # What the C10 snippet leaves: the token file and the enabled drop-in
-# (still there from check_control_plane, identical to the shipped file).
+# (as snippet line 1 copies it, identical to the shipped file).
 printf '%s\n' "$cp_token" | install -m 0600 -o shrike -g shrike /dev/stdin /etc/shrike/enrolment-token
-[ -f /etc/systemd/system/shriked.service.d/control-plane-link.conf ] || fail "the enabled drop-in is gone before the purge"
+install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf \
+    /etc/systemd/system/shriked.service.d/control-plane-link.conf
+systemctl daemon-reload
 apt-get purge -y -q shrike "$pkg" >/dev/null
 [ ! -e /etc/systemd/system/shriked.service.d ] || fail "the enabled control plane drop-in left after purge"
 [ ! -e /etc/shrike ] || fail "/etc/shrike left after purge"

@@ -36,7 +36,7 @@ if [ "$1" = purge ]; then
             systemctl --system daemon-reload >/dev/null || true
         fi
     elif [ -e "$dropin" ]; then
-        echo "shrike: kept $dropin (changed since the package installed it); delete it if no longer needed" >&2
+        echo "shrike: kept $dropin (it is not the file the package ships); delete it if no longer needed" >&2
     fi
     rmdir /etc/shrike/resources 2>/dev/null || true
     rmdir /etc/shrike 2>/dev/null || true
