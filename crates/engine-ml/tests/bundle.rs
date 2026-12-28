@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::time::Instant;
 
-use engine_ml::bundle::{self, Code, GOLDEN_TOLERANCE, MAX_BUNDLE_BYTES};
+use engine_ml::bundle::{self, Code, Format, GOLDEN_TOLERANCE, MAX_BUNDLE_BYTES};
 use serde_json::Value;
 use shrike_core::prefilter::Prefilter;
 
@@ -48,6 +48,109 @@ fn bundles_of_every_prefilter_version_load() {
     let v2 = bundle::load(&read("valid/prefilter-2.swm"), 1).unwrap();
     assert_eq!(v2.manifest.prefilter, Prefilter::V2);
     assert_eq!(v2.golden_windows, tiny.golden_windows);
+}
+
+/// A bundle of format 2 (the field-aware input) loads, and its golden check
+/// runs every record with its name (`invalid/golden-format-2-*` are the same
+/// vectors with a name swapped or changed). Format 1 bundles load as before.
+#[test]
+fn bundles_of_both_formats_load() {
+    let tiny = bundle::load(&read("valid/tiny.swm"), 1).unwrap();
+    assert_eq!(tiny.manifest.format, Format::V1);
+    let v2 = bundle::load(&read("valid/format-2.swm"), 2).unwrap();
+    assert_eq!(v2.manifest.format, Format::V2);
+    assert_eq!(v2.sessions.len(), 2);
+    assert!(
+        v2.golden_windows > tiny.golden_windows,
+        "{}",
+        v2.golden_windows
+    );
+    bundle::precheck(&read("valid/format-2.swm")).unwrap();
+}
+
+/// Format-2 vectors carry the records field-aware-input.md requires, so
+/// that check 16 covers the name code.
+#[test]
+fn format_2_vectors_cover_the_name_rules() {
+    use shrike_core::LocationKind;
+    use shrike_core::window::NameSlot;
+    let vectors = bundle::vectors::parse(&read("vectors-format-2.jsonl"), Format::V2).unwrap();
+    let with = |f: &dyn Fn(&bundle::vectors::Vector) -> bool| {
+        vectors.iter().any(|v| !v.windows.is_empty() && f(v))
+    };
+    assert!(with(&|v| v.name.len() > 32));
+    assert!(with(&|v| v.kind == LocationKind::QueryName
+        && !v.name.is_empty()
+        && NameSlot::new(v.kind, &v.name).as_bytes().is_empty()));
+    assert!(with(&|v| v.kind == LocationKind::Path));
+    assert!(with(&|v| v.kind == LocationKind::BodyRaw));
+    assert!(with(
+        &|v| v.kind == LocationKind::Header && v.name.iter().any(u8::is_ascii_uppercase)
+    ));
+    assert!(with(
+        &|v| v.kind == LocationKind::Json && v.name == b"a.b[0].c.d"
+    ));
+    assert!(with(&|v| std::str::from_utf8(&v.name).is_err()));
+    // One value under two names whose scores differ.
+    let pair: Vec<_> = vectors
+        .iter()
+        .filter(|v| v.id.starts_with("name-pair-"))
+        .collect();
+    assert_eq!(pair.len(), 2);
+    assert_eq!(pair[0].value, pair[1].value);
+    assert_ne!(pair[0].name, pair[1].name);
+    let gap = pair[0].windows[0]
+        .iter()
+        .zip(&pair[1].windows[0])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0, f64::max);
+    assert!(gap > 10.0 * GOLDEN_TOLERANCE, "{gap}");
+    // Format 1 refuses format-2 records, format 2 refuses format-1 ones.
+    assert_eq!(
+        bundle::vectors::parse(&read("vectors-format-2.jsonl"), Format::V1)
+            .unwrap_err()
+            .code,
+        Code::Vectors
+    );
+    assert_eq!(
+        bundle::vectors::parse(&read("vectors.jsonl"), Format::V2)
+            .unwrap_err()
+            .code,
+        Code::Vectors
+    );
+}
+
+/// As `runtime_agrees_with_the_generator_far_within_tolerance`, for the
+/// format-2 bundle: the engine's NameSlot and tokens_v2 against the
+/// bindings' `tokens(..., name=, format=2)` run by the Python runtime.
+#[test]
+fn format_2_runtime_agrees_with_the_generator_far_within_tolerance() {
+    use shrike_core::window::NameSlot;
+    let loaded = bundle::load(&read("valid/format-2.swm"), 1).unwrap();
+    let mut session = loaded.sessions.into_iter().next().unwrap();
+    let vectors = bundle::vectors::parse(&read("vectors-format-2.jsonl"), Format::V2).unwrap();
+    let mut worst = 0.0f64;
+    for v in &vectors {
+        if loaded.manifest.prefilter.clears(v.kind, &v.value) {
+            continue;
+        }
+        let slot = NameSlot::new(v.kind, &v.name);
+        for (w, window) in shrike_core::window::windows(&v.value).enumerate() {
+            let toks: Vec<i64> = window
+                .tokens_v2(v.kind, &slot)
+                .iter()
+                .map(|&t| i64::from(t))
+                .collect();
+            let probs = engine_ml::session::run(&mut session, &toks, 1).unwrap();
+            for (got, want) in probs.iter().zip(&v.windows[w]) {
+                worst = worst.max((f64::from(*got) - want).abs());
+            }
+        }
+    }
+    assert!(
+        worst < 1e-4,
+        "largest difference {worst} (tolerance {GOLDEN_TOLERANCE})"
+    );
 }
 
 #[test]
@@ -110,7 +213,7 @@ fn runtime_agrees_with_the_generator_far_within_tolerance() {
     let bytes = read("valid/tiny.swm");
     let loaded = bundle::load(&bytes, 1).unwrap();
     let mut session = loaded.sessions.into_iter().next().unwrap();
-    let vectors = bundle::vectors::parse(&read("vectors.jsonl")).unwrap();
+    let vectors = bundle::vectors::parse(&read("vectors.jsonl"), Format::V1).unwrap();
     let mut worst = 0.0f64;
     for v in &vectors {
         if loaded.manifest.prefilter.clears(v.kind, &v.value) {
@@ -182,7 +285,7 @@ fn ort_format_sniffing_is_off() {
     let weights = engine_ml::session::PrepackedWeights::new();
     let s = engine_ml::session::build(&polyglot, &weights)
         .expect("loaded as an ONNX protobuf, not sniffed as an ORT-format model");
-    engine_ml::session::check_io(&s).unwrap();
+    engine_ml::session::check_io(&s, Format::V1).unwrap();
 }
 
 #[test]

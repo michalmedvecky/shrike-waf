@@ -50,6 +50,21 @@ class Fixtures(unittest.TestCase):
         m = bundlecheck.check_bundle(data, golden=HAVE_ORT)
         self.assertEqual(m["prefilter_version"], 2)
 
+    def test_format_2_bundle_passes(self):
+        # Bundle format 2 (field-aware input): its golden check runs every
+        # record with its name (invalid/golden-format-2-* change a name).
+        data = (FIXTURES / "valid" / "format-2.swm").read_bytes()
+        m = bundlecheck.check_bundle(data, golden=HAVE_ORT)
+        self.assertEqual(m["format"], 2)
+        files = bundlecheck.read_tar(data)
+        vectors = bundlecheck.parse_vectors(files["vectors.jsonl"], fmt=2)
+        self.assertTrue(any(len(v["name"]) > 32 for v in vectors))
+        with self.assertRaises(bundlecheck.BundleError) as ctx:
+            bundlecheck.parse_vectors(files["vectors.jsonl"])
+        self.assertEqual(ctx.exception.code, "bundle.vectors")
+        if HAVE_ORT:
+            self.assertLess(bundlecheck.golden(files["model.onnx"], vectors, prefilter_version=1, fmt=2), 1e-4)
+
     @unittest.skipUnless(HAVE_ORT, "onnxruntime is not installed")
     def test_valid_bundle_golden_difference_is_small(self):
         files = bundlecheck.read_tar((FIXTURES / "valid" / "tiny.swm").read_bytes())

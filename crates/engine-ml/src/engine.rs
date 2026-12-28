@@ -7,14 +7,14 @@ use std::time::Instant;
 
 use serde_json::Value;
 use shrike_core::prefilter::Prefilter;
-use shrike_core::window::{SEQUENCE_LENGTH, windows};
+use shrike_core::window::{NameSlot, windows};
 use shrike_core::{
     ConfigError, Counter, Decision, Engine, EngineCx, EngineDeps, EngineError, EngineErrorKind,
     EngineFactory, Field, Finding, Health, Histogram, Outcome, Phase, PhaseSet, Reason, Score,
     Transaction, Verdict, async_trait,
 };
 
-use crate::bundle::{self, BundleError, CLASSES, Code, ThresholdPair};
+use crate::bundle::{self, BundleError, CLASSES, Code, Format, ThresholdPair};
 use crate::cache::{CAPACITY, FieldScore, Key, ScoreCache};
 use crate::config::{MlConfig, ThresholdChoice};
 use crate::pool::{Full, JobError, Pool};
@@ -80,6 +80,8 @@ pub struct MlEngine {
     config: MlConfig,
     /// The bundle's prefilter version (C6).
     prefilter: Prefilter,
+    /// The bundle's format: the model's input and the cache key.
+    format: Format,
     thresholds: ThresholdPair,
     cache: ScoreCache,
     /// False only for replays (`without_cache`).
@@ -92,6 +94,7 @@ impl std::fmt::Debug for MlEngine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MlEngine")
             .field("prefilter", &self.prefilter)
+            .field("format", &self.format)
             .field("thresholds", &self.thresholds)
             .field("max_windows", &self.config.max_windows)
             .field("pool", &self.pool)
@@ -211,6 +214,7 @@ impl MlEngine {
             line = %manifest.line,
             gates_passed = manifest.gates_passed,
             prefilter_version = manifest.prefilter.version(),
+            format = manifest.format.number(),
             digest = %digest_label,
             workers,
             golden_windows = loaded.golden_windows,
@@ -220,6 +224,7 @@ impl MlEngine {
         Ok(MlEngine {
             config,
             prefilter: manifest.prefilter,
+            format: manifest.format,
             thresholds,
             cache: ScoreCache::new(CAPACITY),
             use_cache: true,
@@ -425,7 +430,16 @@ impl Engine for MlEngine {
                 prefiltered += 1;
                 continue;
             }
-            let key = self.cache.key(f.kind, &f.decoded);
+            // Format 2: the field's name slot is part of the model input,
+            // so of the key (field-aware-input.md); format 1 keeps its key.
+            let slot = match self.format {
+                Format::V1 => None,
+                Format::V2 => Some(NameSlot::new(f.kind, &f.name)),
+            };
+            let key = match &slot {
+                None => self.cache.key(f.kind, &f.decoded),
+                Some(slot) => self.cache.key_v2(f.kind, slot, &f.decoded),
+            };
             if let Some(hit) = self.use_cache.then(|| self.cache.get(key)).flatten() {
                 cached += 1;
                 outcomes.push((i, FieldOutcome::Scored(hit)));
@@ -450,7 +464,12 @@ impl Engine for MlEngine {
             let start = rows;
             let mut ranges = Vec::with_capacity(take);
             for w in ws.take(take) {
-                tokens.extend(w.tokens(f.kind).iter().map(|&t| i64::from(t)));
+                match &slot {
+                    None => tokens.extend(w.tokens(f.kind).iter().map(|&t| i64::from(t))),
+                    Some(slot) => {
+                        tokens.extend(w.tokens_v2(f.kind, slot).iter().map(|&t| i64::from(t)))
+                    }
+                }
                 ranges.push((w.start() as u32, (w.start() + w.bytes().len()) as u32));
             }
             rows += take;
@@ -480,7 +499,7 @@ impl Engine for MlEngine {
                     "the deadline passed before inference",
                 ));
             }
-            debug_assert_eq!(tokens.len(), rows * SEQUENCE_LENGTH);
+            debug_assert_eq!(tokens.len(), rows * self.format.sequence_length());
             let rx = self
                 .pool
                 .submit(tokens, rows, cx.deadline())
