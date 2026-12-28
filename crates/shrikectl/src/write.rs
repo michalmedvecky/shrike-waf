@@ -30,17 +30,18 @@ pub struct WriteFlags {
     pub yes: bool,
 }
 
-/// What `--output redacted` shows of `WriteResult`: all of it (revision
-/// numbers, resource kinds and names, operations).
+/// What `--output redacted` shows of `WriteResult` and `RollbackResult`:
+/// all of it (revision numbers, resource kinds and names, operations, the
+/// origin of a `replaced` change, the kind and name of each `skipped`).
 pub static WRITE_RESULT: Rule = Rule::Object(&[
     ("revision", Rule::Scalar),
     ("dry_run", Rule::Scalar),
+    ("changes", Rule::Array(&crate::config::CHANGE)),
     (
-        "changes",
+        "skipped",
         Rule::Array(&Rule::Object(&[
             ("kind", Rule::Scalar),
             ("name", Rule::Name),
-            ("operation", Rule::Scalar),
         ])),
     ),
 ]);
@@ -122,7 +123,7 @@ pub fn run(
     if plan.flags.dry_run || preview.value.changes.is_empty() {
         print_intro(out);
         crate::emit(out, mode, &preview.raw, &WRITE_RESULT, || {
-            render_preview(&preview.value)
+            render_preview(&preview.value) + &skipped_text(&preview.raw)
         })?;
         return Ok(());
     }
@@ -131,7 +132,7 @@ pub fn run(
     {
         print_intro(out);
         crate::emit(out, mode, &preview.raw, &WRITE_RESULT, || {
-            render_preview(&preview.value)
+            render_preview(&preview.value) + &skipped_text(&preview.raw)
         })?;
         match prompt.ask(question) {
             Some(true) => {}
@@ -155,7 +156,7 @@ pub fn run(
     }
     let done = (plan.send)(false)?;
     crate::emit(out, mode, &done.raw, &WRITE_RESULT, || {
-        render_done(&done.value, before, plan.undo)
+        render_done(&done.value, before, plan.undo) + &skipped_text(&done.raw)
     })?;
     Ok(())
 }
@@ -164,10 +165,43 @@ fn change_lines(r: &WriteResult) -> Vec<String> {
     let mut lines: Vec<String> = r
         .changes
         .iter()
-        .map(|c| format!("{} {} {}", c.kind, c.name.as_str(), c.operation))
+        .map(|c| match &c.origin {
+            Some(o) => format!(
+                "{} {} {} (by {})",
+                c.kind,
+                c.name.as_str(),
+                c.operation,
+                o.0
+            ),
+            None => format!("{} {} {}", c.kind, c.name.as_str(), c.operation),
+        })
         .collect();
     lines.sort();
     lines
+}
+
+/// A rollback's `skipped` (C10): api-origin resources of the target
+/// revision that stay shadowed by a file or the control plane. Empty for
+/// other writes, which have no `skipped`.
+pub fn skipped_text(raw: &[u8]) -> String {
+    let v: serde_json::Value = serde_json::from_slice(raw).unwrap_or_default();
+    let mut names: Vec<String> = v["skipped"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|r| {
+            let f = |k| r[k].as_str().unwrap_or("-");
+            format!("  {} {}\n", f("kind"), f("name"))
+        })
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    names.sort();
+    format!(
+        "skipped, defined by a file or the control plane now:\n{}",
+        names.concat()
+    )
 }
 
 /// A dry run or a write that changes nothing.
@@ -266,6 +300,37 @@ mod tests {
         assert_eq!(
             render_preview(&result(7, json!([]))),
             "no change; revision 7 stays active\n"
+        );
+    }
+
+    #[test]
+    fn rollback_lists_skipped_and_redacted_keeps_origin_and_skipped() {
+        let raw = json!({"revision": 9, "dry_run": false,
+            "changes": [{"kind": "Policy", "name": "edge", "operation": "replaced",
+                         "origin": "control_plane", "future": "CANARY-1"}],
+            "skipped": [{"kind": "Site", "name": "shop", "future": "CANARY-2"},
+                        {"kind": "Exception", "name": "event-01JDZ3K7Q4R8S6T2V9W5X1Y0AB-query-1a2b3c4d"}]});
+        let bytes = raw.to_string().into_bytes();
+        let r: WriteResult = serde_json::from_value(raw.clone()).unwrap();
+        let before = std::num::NonZeroU64::new(7).unwrap();
+        assert_eq!(
+            render_done(&r, before, Undo::Rollback) + &skipped_text(&bytes),
+            "revision 9: Policy edge replaced (by control_plane)\n\
+             undo: shrikectl revisions rollback 7\n\
+             skipped, defined by a file or the control plane now:\n\
+             \x20 Exception event-01JDZ3K7Q4R8S6T2V9W5X1Y0AB-query-1a2b3c4d\n\
+             \x20 Site shop\n"
+        );
+        assert_eq!(skipped_text(b"{\"skipped\": []}"), "");
+        assert_eq!(skipped_text(b"{}"), "");
+
+        let red = crate::redact::document(&raw, &WRITE_RESULT);
+        assert!(!red.to_string().contains("CANARY"), "{red}");
+        assert_eq!(red["changes"][0]["origin"], "control_plane");
+        assert_eq!(
+            red["skipped"],
+            json!([{"kind": "Site", "name": "shop"},
+                   {"kind": "Exception", "name": "event-01JDZ3K7Q4R8S6T2V9W5X1Y0AB-query-{h}"}])
         );
     }
 

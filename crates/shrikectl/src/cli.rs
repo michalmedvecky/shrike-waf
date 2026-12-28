@@ -52,7 +52,12 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Show whether shriked is running and ready (GET /v1/status, /healthz).
-    Status,
+    Status {
+        /// Wait up to this long (`60s`, `2m`, `1h`) while the control plane
+        /// link is enrolling or connecting; exit 1 unless it is connected.
+        #[arg(long, value_name = "DURATION", value_parser = crate::status::parse_wait)]
+        wait: Option<std::time::Duration>,
+    },
     /// Engine kinds compiled into shriked.
     #[command(subcommand)]
     Engines(EnginesCommand),

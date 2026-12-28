@@ -468,7 +468,7 @@ fn terminal_width() -> Option<usize> {
 
 /// Request data made safe for a terminal: control characters and
 /// invisible format characters escaped.
-fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String {
     s.chars()
         .flat_map(|c| {
             let v: Vec<char> = if c.is_control() || is_invisible_format(c) {

@@ -41,10 +41,13 @@ pub enum RevisionsCommand {
     },
 }
 
-const CHANGE: Rule = Rule::Object(&[
+/// One `Change`: kind, name, operation and, for `replaced`, the origin
+/// now active.
+pub const CHANGE: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
     ("name", Rule::Name),
     ("operation", Rule::Scalar),
+    ("origin", Rule::Scalar),
 ]);
 
 /// `RevisionSummary`: what the daemon recorded about its own changes.
@@ -295,7 +298,10 @@ fn changes_text(changes: &[Value]) -> String {
         .iter()
         .map(|c| {
             let f = |k| c.get(k).and_then(Value::as_str).unwrap_or("-");
-            format!("{} {} {}", f("kind"), f("name"), f("operation"))
+            match c.get("origin").and_then(Value::as_str) {
+                Some(o) => format!("{} {} {} (by {o})", f("kind"), f("name"), f("operation")),
+                None => format!("{} {} {}", f("kind"), f("name"), f("operation")),
+            }
         })
         .collect();
     lines.sort();
@@ -451,6 +457,24 @@ mod tests {
         assert!(!r.to_string().contains("CANARY"), "{r}");
         assert_eq!(r["resources"][0]["policy"], "default");
         assert_eq!(r["changes"][0]["operation"], "created");
+    }
+
+    #[test]
+    fn revision_changes_keep_the_origin_of_a_replacement() {
+        let v = json!({
+            "items": [{"revision": 4, "time": "2026-12-03T09:00:00.000Z", "cause": "delivery",
+                       "source_revision": null,
+                       "changes": [{"kind": "Policy", "name": "edge", "operation": "replaced",
+                                    "origin": "control_plane", "future": "CANARY"}]}],
+            "next_cursor": null
+        });
+        let r = document(&v, &REVISION_LIST);
+        assert!(!r.to_string().contains("CANARY"), "{r}");
+        assert_eq!(r["items"][0]["changes"][0]["origin"], "control_plane");
+        assert_eq!(
+            changes_text(v["items"][0]["changes"].as_array().unwrap()),
+            "Policy edge replaced (by control_plane)"
+        );
     }
 
     use crate::api::fake;

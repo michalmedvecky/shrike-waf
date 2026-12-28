@@ -34,6 +34,9 @@ pub enum ClientProblem {
     UsageError,
     /// `status`: the daemon answers, but an engine is not `ready`.
     NotReady,
+    /// `status --wait`: the control plane link is not `connected` (a state
+    /// that needs the operator, the wait ran out, or no link configured).
+    NotConnected,
     /// A success response the contract does not describe.
     UnexpectedResponse,
     /// The request could not be built.
@@ -54,6 +57,7 @@ impl ClientProblem {
             Self::ConfigUnreadable => "config-unreadable",
             Self::UsageError => "usage-error",
             Self::NotReady => "not-ready",
+            Self::NotConnected => "not-connected",
             Self::UnexpectedResponse => "unexpected-response",
             Self::ClientError => "client-error",
             Self::ConfirmationRequired => "confirmation-required",
@@ -68,6 +72,7 @@ impl ClientProblem {
             Self::ConfigUnreadable => "The daemon configuration cannot be read",
             Self::UsageError => "The command line is invalid",
             Self::NotReady => "An engine is not ready",
+            Self::NotConnected => "The control plane link is not connected",
             Self::UnexpectedResponse => "The response does not match the contract",
             Self::ClientError => "The request cannot be built",
             Self::ConfirmationRequired => "The change was not confirmed",
@@ -213,7 +218,12 @@ fn api_message(status: u16, problem: &Value, target: &Target) -> String {
         "forbidden-origin" => "the API refused the request's Host or Origin; use the address in \
                                api.listen, not a host name"
             .into(),
-        "read-only" => format!("{d}; edit the file, then: shrikectl reload"),
+        "read-only" if str_field(problem, "file").is_some() => {
+            format!("{d}; edit the file, then: shrikectl reload")
+        }
+        // Delivered by the control plane (the detail says where to change
+        // it) or a packaged artifact: there is no file to edit.
+        "read-only" => d.to_owned(),
         "precondition-failed" => format!("{d}; run the command again"),
         "validation-failed" => validation_lines(problem).unwrap_or_else(|| d.to_owned()),
         "payload-too-large" => "the artifact is larger than the API accepts (256 MiB)".into(),
@@ -347,7 +357,7 @@ mod tests {
             ),
             ("not-found", 404, "D"),
             ("in-use", 409, "D"),
-            ("read-only", 409, "D; edit the file, then: shrikectl reload"),
+            ("read-only", 409, "D"),
             ("precondition-failed", 412, "D; run the command again"),
             (
                 "payload-too-large",
@@ -373,6 +383,28 @@ mod tests {
             assert_eq!(f.problem["type"], format!("{PREFIX}{kind}"));
             assert_eq!(f.problem["detail"], "D");
         }
+    }
+
+    #[test]
+    fn read_only_suggests_reload_only_for_a_file() {
+        let t = target();
+        let msg = |extra: Value| {
+            let mut body = json!({"type": format!("{PREFIX}read-only"), "title": "T",
+                                  "status": 409, "detail": "D"});
+            body.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            Failure::from_problem_body(409, body.to_string().as_bytes(), &t).message
+        };
+        assert_eq!(
+            msg(json!({"file": "/etc/shrike/resources/edge.yaml"})),
+            "D; edit the file, then: shrikectl reload"
+        );
+        assert_eq!(
+            msg(json!({"control_plane": {"url": "https://cp.example", "config_set": "edge"}})),
+            "D"
+        );
+        assert_eq!(msg(json!({})), "D", "a packaged artifact");
     }
 
     #[test]

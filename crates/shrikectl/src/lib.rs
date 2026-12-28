@@ -116,7 +116,7 @@ fn execute(
     let token = discovery::load_token(&target.token, &*host.env)?;
     let api = api::Api::connect(target, token.as_deref());
     match &cli.command {
-        cli::Command::Status => status::run(&api, mode, out),
+        cli::Command::Status { wait } => status::run(&api, mode, *wait, out),
         cli::Command::Engines(cli::EnginesCommand::List { limit, cursor }) => {
             engines::list(&api, mode, *limit, cursor.clone(), out)
         }

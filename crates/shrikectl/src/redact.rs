@@ -29,6 +29,10 @@ pub enum Rule {
     Array(&'static Rule),
     /// An object; only the named fields are shown, each by its rule.
     Object(&'static [(&'static str, Rule)]),
+    /// `null` shown as is, anything else by the inner rule (for an object
+    /// that may be `null`, such as `last_error`, so that "none" is not
+    /// read as "hidden").
+    OrNull(&'static Rule),
     /// Shown as a fixed placeholder, whatever the value (for a field that
     /// must stay but whose content may not, such as a path: `{path}`).
     Placeholder(&'static str),
@@ -50,6 +54,8 @@ pub fn apply(value: &Value, rule: &Rule) -> Option<Value> {
         (Rule::Name, Value::String(n)) => Some(Value::String(resource_name(n))),
         (Rule::Name, Value::Array(_) | Value::Object(_)) => None,
         (Rule::Name, v) => Some(v.clone()),
+        (Rule::OrNull(_), Value::Null) => Some(Value::Null),
+        (Rule::OrNull(r), v) => apply(v, r),
         (Rule::Array(item), Value::Array(items)) => Some(Value::Array(
             items.iter().filter_map(|v| apply(v, item)).collect(),
         )),
@@ -118,6 +124,7 @@ pub static PROBLEM: Rule = Rule::Object(&[
         ])),
     ),
     ("file", Rule::Placeholder("{path}")),
+    ("control_plane", crate::resources::CONTROL_PLANE_SOURCE),
     (
         "referrers",
         Rule::Array(&Rule::Object(&[
