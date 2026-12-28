@@ -13,6 +13,7 @@ The training pipeline and its data (spec section 10). Owned by team 2 (ML).
 | `scripts/bench_set.py` | Writes the P4 request set of spec 11.4 (every benign test request, from ingest by id) and its counts; read-only, not a stage ([dev-docs/bench.md](../dev-docs/bench.md), "The P4 request set"). `tests-pipeline/test_pipeline.py` checks it. |
 | `scripts/diagnose.py` | Read-only diagnostics of finished runs for model reports: like-for-like comparison of models on one test split, threshold ties, false positives per field. Not a stage; its output must not choose anything. `tests-pipeline/test_model.py` checks it against evaluate and calibrate. |
 | `scripts/stability.py` | Seed-stability candidates of issue #226 (kept epochs, SWA, epoch selection, the seed ensemble of #249). Experiments only. |
+| `scripts/n1_probes.py` | Probe sets 1 and 2 of arm N1 (issue #253) and the byte-identity check of a format 2 run. Not a stage. |
 | `tests/` | Tests of the checker, with one broken manifest per rule, and `make_fixtures.py`, which regenerates them. |
 | `shrike_training/` | The pipeline: stages `ingest`, `extract`, `split` and `augment` (W10), `train`, `export`, `calibrate`, `evaluate` and `bundle` (W11) of spec 10.2. |
 | `tests-pipeline/` | Tests of the pipeline, end to end on a synthetic dataset that `fixtures.py` builds in a temporary directory. |
@@ -579,6 +580,34 @@ as `shrike_core.tokens` returned them.
   about 120 bytes each (cleared values included), so a file with 7
   million distinct (kind, value) pairs needs about 0.9 GB. The checks
   stream the table and keep 2 bytes per row (each row's class token).
+
+**Bundle format 2** (the field-aware input of arm N1,
+[dev-docs/ml/field-aware-input.md](../dev-docs/ml/field-aware-input.md),
+issue #253). `extract --bundle-format 2 --name-pool FILE` starts a run
+whose rows are 290 ids: the class token, the 32-byte name slot, the
+separator 273 and the value window (vocabulary 274), from
+`shrike_core.tokens(..., name=, format=2)`. Every later stage reads the
+format from the report before it; format 1 runs and their files do not
+change. In format 2:
+
+- rows are shared per (kind, name slot, value), the engine's cache key;
+- a bare payload-list record (one field, an empty name) gets a name only in
+  the train and validation tables, drawn by sha256 of its id from the run's
+  name pool: the 200 most frequent names of benign values per kind in train
+  (`shrike_training/names.py`). `python3 -m shrike_training name-pool
+  --work WORK --out FILE` writes the pool from a finished split, and the
+  format 2 split refuses a pool that is not its own train's;
+- the records are the same as in format 1 apart from their row references
+  (`windows`), which point into each run's own table;
+  `scripts/n1_probes.py identity` checks it;
+- `export` writes `name_base64` in every golden vector and the fixed name
+  records of the note, and `bundlecheck` checks format 2 when `shrike_core`
+  supports it (`BUNDLE_FORMATS`).
+
+Calibrate and evaluate replay requests through the engine, so a format 2
+run needs an engine that loads format 2 bundles.
+`scripts/n1_probes.py build` and `score` make and score the note's probe
+sets 1 and 2 with its renaming rule (`shrike_training/renaming.py`).
 
 Why this format: the pipeline needs no package beyond PyYAML (nothing new
 in `requirements.lock`), the tables load straight into a tensor, and the
