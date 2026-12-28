@@ -1110,7 +1110,22 @@ fn a_summary_over_its_time_budget_is_an_error_and_list_still_reads() {
     let dir = TempDir::new("sumbudget");
     let (mut w, s) = open(&dir, 1 << 30);
     w.insert(&rare_rows(4000, 3)).unwrap();
-    let s = s.with_read_budget(std::time::Duration::from_millis(1));
+    // Time the summary without a budget, then give it a tenth of that, so
+    // the test does not depend on how fast the machine is (a fixed 1 ms
+    // budget, 5 ms for summaries, was not always exceeded on fast CI
+    // runners).
+    let started = std::time::Instant::now();
+    s.summary(
+        GroupBy::PathField,
+        &Filter {
+            flag: Some("sampled".into()),
+            ..Filter::default()
+        },
+        10,
+    )
+    .unwrap();
+    let took = started.elapsed();
+    let s = s.with_read_budget(took / 10 / SUMMARY_SCALE);
     let f = Filter {
         flag: Some("sampled".into()),
         ..Filter::default()
