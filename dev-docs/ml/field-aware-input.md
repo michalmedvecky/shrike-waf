@@ -1,9 +1,13 @@
 # Design note: field-aware model input
 
-Status: **draft, revision 4.** It addresses the reviews on PR #250
-(issuecomment-8155739646 and issuecomment-8156077884) and the lead's
-direction on each. Revision 4 changes only criterion 1b, before any run
-(see "Criterion 1b" below). For review by team 1
+Status: **draft, revision 5.** It addresses the reviews on PR #250
+(issuecomment-8155739646, issuecomment-8156077884 and
+issuecomment-8156427115) and the lead's direction on each. Revision 4
+changed criterion 1b, before any run (see "Criterion 1b" below). Revision 5
+makes the renaming rule exact ("Renaming rule"), sets probe set 2 to the 688
+requests that rule can rename, uses one per-run floor (6.6 pp) for 1b and
+criterion 9, states criterion 4's false-fail rate, and adds criterion 9b.
+All before any run. For review by team 1
 (`shrike-core`, the ML engine) and team 2. Owner: team 2. Source: step 2 of
 the lead's proposal on #226 (issuecomment-8144792333). Base model: the seed
 ensemble E (#249).
@@ -306,14 +310,21 @@ here, before any run:
 | --- | ---: | ---: | ---: | ---: | ---: |
 | scored group (1,008) | 2.21 | 3.1 | 1.40 | gain +2.0 | gain +2.0 (kept; about 1.4 se, stated) |
 | unseen names (587) | 2.36 | 3.3 | 1.49 | (new) | mean difference ≥ 0, and every run ≥ −6.6 (2 × 3.3; see below) |
-| probe set 2 (701) | 2.35 | 3.3 | 1.49 | −1.0 per run | mean ≥ −3.0, and every run ≥ −6.5 |
+| probe set 2 (688) | 2.27 | 3.2 | 1.44 | −1.0 per run | mean ≥ −3.0, and every run ≥ −6.6 (the same floor as 1b, 2 × 3.3) |
+| renaming drop, N1 against E, on probe set 2 (688) | E's own drop: 0.00 / 0.00 / 0.00 / 0.00 / 0.15 | 1.13 (estimate, see criterion 9b) | 0.51 | (new) | mean ≤ +1.0, and every run ≤ +2.3 |
 | control, `path`/`body_raw` (159) | 3.98 | 5.6 | 2.52 | −2.0 | −5.0 |
 | all classes, uploads out | 1.65 | 2.3 | 1.04 | −1.0 | −2.0 |
-| FPR at medium block (%) | 0.30 | 0.42 | 0.19 | ≤ E (0.25) | ≤ 0.39, the bar of #226 and #227 |
+| FPR at medium block (%) | 0.30 | 0.42 | 0.19 | ≤ E (0.25) | ≤ 0.39, the bar of #226 and #227 (false-fail about 15%, see below) |
 | other_attack | 4.26 | 6.0 | 2.69 | −2.0 | −5.0 |
 | traversal | 1.13 | 1.6 | 0.71 | −2.0 | −2.0 (kept, above 2 se) |
 | evasion, with fullwidth | 1.15 | 1.6 | 0.73 | −1.0 | −1.5 |
 | probe set 1 (2,000 benign) | E blocks 0 in every run | | | +0.5 pp per run | +0.5 pp per run (kept) |
+
+**Criterion 4 is tight.** 0.39% is 0.14 above E's 0.25%, which is about
+1 se of N1's own 5-run mean (0.30 / √5 = 0.134). A model whose FPR does not
+change at all fails criterion 4 about 15% of the time. The bar stays, since
+it is the one #226 and #227 used, and this false-fail rate is accepted with
+it.
 
 Sources of the E spreads:
 - `rev250.json` and `anStab.txt` on the training host;
@@ -354,7 +365,8 @@ unless the row says otherwise.
 | 6 | other_attack at 0.02%, mean | 74.19% | #226 issuecomment-8152999401 | ≥ 69.19% |
 | 7 | traversal at 0.02%, mean | 90.57% | #226 issuecomment-8152999401 | ≥ 88.57% |
 | 8 | Evasion gate, **with** fullwidth (spec 11.3), medium block, mean | 70.44% | per run in #249 | ≥ 68.94% |
-| 9 | **Probe set 2, renaming (hard criterion against name learning),** paired, on the same renamed requests | (measured with both) | | mean difference ≥ −3.0 pp, and every run ≥ −6.5 pp |
+| 9 | **Probe set 2, renaming (hard criterion against name learning),** paired, on the same renamed requests (688) | (measured with both) | | mean of N1_k − E_k ≥ −3.0 pp, and every run ≥ −6.6 pp |
+| 9b | **Renaming drop, within each model,** on probe set 2 (688): (N1_k original − N1_k renamed) − (E_k original − E_k renamed) | E's own drop 0.00 / 0.00 / 0.00 / 0.00 / 0.15 | `rn250.json` | mean ≤ +1.0 pp, and every run ≤ +2.3 pp |
 | 10 | **Probe set 1, benign values under attack names,** blocked at the 0.02% point, in every run | E blocks 0 of 2,000 in every run | `rev250.json` | renamed ≤ unchanged + 0.5 pp (10 requests) |
 
 **Note on criterion 8 (`id` and `page`).**
@@ -366,32 +378,140 @@ unless the row says otherwise.
   is recorded as a shortcut, and the guard is not used as evidence.
 - Probe set 1 includes both names.
 
-**Probe set 2** (criterion 9) tests whether N1's detection depends on
-recorded attack names, which a real attacker does not have to use.
+**Probe set 2** (criteria 9 and 9b) tests whether N1's detection depends
+on recorded attack names, which a real attacker does not have to use.
 - **Source:** the scored group's requests whose payload is in a named
-  `query`, `form`, `json` or `multipart` value. That is **701 requests**
-  (`cnt250.py`, `rev250.py`).
+  `query`, `form`, `json` or `multipart` value, and whose name field does
+  not itself carry the payload. That is **688 requests** (`rn250.py`).
+  - `rev250.py` counted 701. The other 13 have the payload in the name
+    field itself: an XML, JSON or ZIP body sent as a form, so the body is
+    parsed as one form name. Renaming would delete the payload, so they
+    are left out. They stay in criterion 1.
 - **Not covered:** the 65 named requests whose payload is only in a header
   or cookie value (`soapaction` 29, `content-type` 12, ...). A header name
   carries meaning for the server, so it cannot be swapped for a neutral
   one without changing the request.
-- **Change, at request level:** in the raw request, each parameter whose
-  value carries the payload is renamed:
-  - a query or form key, a JSON key (the last key of the path) or a
-    multipart part `name`;
-  - to a neutral name drawn by sha256 of the request id out of the 20 most
-    frequent benign value names of that kind in train (`title`,
-    `description`, `search`, `comment`, ...).
+- **Change:** every target field of the request is renamed by the renaming
+  rule below, with the neutral pools as candidates.
+- **Measure:** E_k and N1_k are both scored on the same renamed requests,
+  and each also on the original requests. All four use the run's
+  threshold from the benign test set, which renaming does not touch.
+- **E on renamed requests, measured now** (`rn250.py`, `rn250.json`):
+  - every neutral name is cleared by the prefilter as a name field, so for
+    E the renamed request scores its value windows as before and loses only
+    the original name's window;
+  - E's own renaming drop is 0.00 / 0.00 / 0.00 / 0.00 / 0.15 pp (one
+    request in one run): E is name-blind here.
 
-  The request is then normalised again, so the name field and the value's
-  name change together.
-- **Measure:** E_k and N1_k are both scored on the same renamed requests.
-  E is not name-blind at request level, because name fields such as
-  `params.script.code` pass the prefilter and are scored, so E is measured
-  on the renamed set too, not taken from the original.
-- **Reported beside it:** each arm's detection on the original against the
-  renamed requests. N1's loss under renaming, compared with E's, is the
-  name dependence.
+**Renaming rule** (probe sets 1 and 2). It is applied to the raw request
+as recorded (target, headers and body), using the C5 raw spans of the
+original normalisation. No search and no second parse.
+1. **Targets.** Each target is one value field, identified by its field
+   index i in the original normalisation:
+   - probe set 2: every field of kind `query`, `form`, `json` or
+     `multipart` that is scored (at least one window) and carries payload
+     (`labels.payload`), and whose name field does not carry payload;
+   - probe set 1: its one sampled field.
+
+   Only the target occurrence is renamed. Another occurrence of the same
+   name stays as it is: a repeated key (`cmd=;id&cmd=x`), or the same JSON
+   key at another path.
+2. **Name field of a target.**
+   - `query`, `form`, `multipart`: the field just before the value, of
+     kind `query_name`, `form_name` or `multipart_name` (C5 order: a name,
+     then its value).
+   - `json`: the `json_name` field whose path equals the value's path with
+     any trailing `[n]` removed. That is the key whose value holds the
+     string. For `a.b[2]` it is the key `b`, at path `a.b`.
+3. **Bytes replaced:** exactly the `raw` span of that name field (C5
+   "Raw spans"), and nothing else:
+   - query: in the target, the raw parameter name between `?` or `&` and
+     `=` (or the end of the pair), percent-encoding included;
+   - form: the same, in the body;
+   - JSON: the key as written, escapes included, without its quotes. If
+     C5 quoted the key in the path (it holds `.`, `[`, `]`, `"` or `\`),
+     the new path has the plain form;
+   - multipart: the raw `name` parameter of the part's
+     `Content-Disposition`. Quotes around it, if any, stay.
+
+   Several targets in one request are replaced from the end of each source
+   backwards, so earlier spans stay valid.
+4. **New names are plain:** they match `^[a-z][a-z0-9_]{0,31}$` in pools
+   for probe set 2, and are ASCII letters, digits and `_` in probe set 1.
+   So they are written as they are: no percent-encoding, no JSON escape and
+   no quoting is needed.
+5. **Content-Length:** if the body changed, `Content-Length` is set to the
+   new body length in decimal. A request with `Transfer-Encoding` is left
+   out of the probe set and counted in the report.
+6. **Which name.** For target i in request r:
+   - order the candidates by the hex digest of
+     sha256(r + "/" + i + "/" + candidate), smallest first;
+   - take the first candidate that is not taken. Taken names are the
+     decoded names of every `query_name`, `form_name`, `json_name` and
+     `multipart_name` field of the original request, plus names already
+     given to earlier targets of the same request (targets go in field
+     order).
+
+   Each field gets its own name, and no rename creates a duplicate key.
+7. The renamed request is normalised again with the same normaliser and
+   prefilter version, and scored as any request.
+
+**Neutral pools** (probe set 2), by kind:
+- **Rule:** the 20 most frequent names of benign values of that kind in
+  train. For `json` the name is the **last key**: the decoded `json_name`,
+  not the full path, since only the last key is replaced.
+- **Left out:**
+  - names that do not match `^[a-z][a-z0-9_]{0,31}$`;
+  - every name that occurs on a scored attack value in train, recorded or
+    placed;
+  - the eight `PARAM_NAMES`;
+  - the 12 probe set 1 names.
+
+  So `search`, `comment` and the like are not "neutral": train shows them
+  with placed attacks.
+- **Pools, fixed now** (`rn250.py`; `multipart` has only 8 that qualify):
+  - `query`: `action`, `limit`, `format`, `formatversion`, `namespace`,
+    `s`, `select`, `filter_include_nulls`, `sort`, `state`, `go`,
+    `fulltext`, `per_page`, `modules`, `only`, `skin`, `price`, `ver`,
+    `country`, `order`;
+  - `form`: `author`, `submit`, `comment_parent`, `csrf_token`, `force`,
+    `wploginattempt`, `interval`, `action`, `screen_id`, `has_focus`,
+    `label_ids`, `milestone_id`, `project_id`, `assignee_ids`, `log`,
+    `pwd`, `rememberme`, `redirect_to`, `testcookie`, `user_name`;
+  - `json`: `description`, `due_date`, `created`, `updated`, `done_at`,
+    `start_date`, `end_date`, `hex_color`, `identifier`, `body`,
+    `status`, `excerpt`, `state`, `message`, `author`, `a`, `b`, `note`,
+    `sha`, `token`;
+  - `multipart`: `model`, `format`, `caption`, `album`, `description`,
+    `csrf_token`, `alt_text`, `summary`.
+- **Prefilter:** all of them are cleared by the prefilter as name fields
+  (`prefilter_clears`, version in use).
+- **Renamed fields in probe set 2:** `query` 341, `form` 254, `json` 231,
+  `multipart` 61.
+
+**Criterion 9b** measures each model against itself on the same requests,
+so it carries much less noise than criterion 9.
+- Δ_k = (N1_k original − N1_k renamed) − (E_k original − E_k renamed), in
+  pp on the 688 requests.
+- **E's term is measured now** (above): at most 0.15, sd 0.07.
+- **Noise of N1's own drop, estimated before any run.** A model that does
+  not depend on names still moves a little when the name slot changes:
+  - as a deliberately large stand-in, take the change from one E seed to
+    another. On the 688 requests at each run's own threshold, two E runs
+    disagree on 44 to 72 requests (`rn250.npz`);
+  - if renaming moved N1 that much in random directions, its drop would
+    have an sd of 100 × √d / 688, which is 0.96 to 1.23 (mean 1.13);
+  - a real renaming moves the input much less than a new seed, so 1.13 is
+    an upper estimate.
+- **Margin, from that noise:**
+  - the 5-run mean of Δ_k is at most +1.0 pp, about 2 se (1.13 / √5 =
+    0.51);
+  - no single Δ_k is above +2.3 pp, which is 2 × 1.13.
+- **Pass probability**, from 400,000 simulated sets of 5 runs with sd 1.13
+  (normal, independent runs):
+  - with no name dependence: about 0.89;
+  - with a true drop of +1.0 pp: about 0.37;
+  - with +2.0 pp: about 0.02.
 
 **Probe set 1** (criterion 10) tests whether a benign value becomes
 suspicious under a name that attacks use in training.
@@ -400,9 +520,10 @@ suspicious under a name that attacks use in training.
   value scores nothing under either name. There are 7,849 such fields.
 - **Size:** 2,000 fields, those with the lowest sha256 of (record id,
   field index). Each becomes one request: its own raw request with that one
-  parameter renamed, normalised again.
-- **Names:** 12, fixed now. Each field gets one, drawn by sha256 of its
-  record id:
+  field renamed by the renaming rule above.
+- **Names:** the 12 below, fixed now, are the candidates for the rule's
+  step 6. So each field's name is drawn per field, by sha256 of (record
+  id, field index, name), and a name the request already has is skipped:
   - the 10 most frequent names over **all scored attack values** in train's
     **recorded** requests (placed payload-list variants excluded, so
     `PARAM_NAMES` do not dominate), leaving out the 25 most frequent benign
@@ -410,6 +531,8 @@ suspicious under a name that attacks use in training.
     `page` 33, `path_prefix` 33, `mosConfig_absolute_path` 32, `url` 28,
     `n` 26;
   - plus `exec` and `entrypoint` from `labels.COMMAND_NAME`.
+
+  For a `json` field the new name replaces the last key, as in probe set 2.
 - **Measure:** the share of the 2,000 blocked at the 0.02% point, renamed
   against unchanged. In every run, renamed may be at most 0.5 pp above
   unchanged (10 requests). E blocks none of the 2,000 unchanged requests in
@@ -438,7 +561,7 @@ suspicious under a name that attacks use in training.
 
 ## Risks
 
-- **Name shortcuts.** Criteria 1, 1b, 9 and 10 are there to make such a
+- **Name shortcuts.** Criteria 1, 1b, 9, 9b and 10 are there to make such a
   model fail.
   - Train's attack names are concentrated: `cmd` alone is on 706 attack
     values.
