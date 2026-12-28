@@ -137,9 +137,12 @@ fn result(r: manager::WriteResult) -> WriteResult {
                     Operation::Created => shrike_api::Operation::Created,
                     Operation::Updated => shrike_api::Operation::Updated,
                     Operation::Deleted => shrike_api::Operation::Deleted,
+                    Operation::Replaced => shrike_api::Operation::Replaced,
                 },
+                origin: c.origin.map(Origin::as_str),
             })
             .collect(),
+        skipped: None,
     }
 }
 
@@ -159,10 +162,16 @@ fn error(e: manager::WriteError) -> WriteError {
                 })
                 .collect(),
         ),
-        E::ReadOnly { kind, name, file } => WriteError::ReadOnly {
+        E::ReadOnly {
+            kind,
+            name,
+            file,
+            control_plane,
+        } => WriteError::ReadOnly {
             kind: api_kind(kind),
             name,
             file: file.map(|f| f.display().to_string()),
+            control_plane: control_plane.map(|cp| (cp.url, cp.config_set)),
         },
         E::NotFound { kind, name } => {
             WriteError::NotFound(format!("{kind} {name:?} does not exist"))
@@ -424,10 +433,18 @@ impl Backend for DaemonBackend {
     }
 
     fn rollback(&self, revision: u64, dry_run: bool) -> Result<WriteResult, WriteError> {
-        self.manager
-            .rollback(revision, dry_run)
-            .map(result)
-            .map_err(error)
+        let r = self.manager.rollback(revision, dry_run).map_err(error)?;
+        let skipped = r
+            .skipped
+            .iter()
+            .map(|(k, n)| shrike_api::Referrer {
+                kind: api_kind(*k),
+                name: n.clone(),
+            })
+            .collect();
+        let mut out = result(r);
+        out.skipped = Some(skipped);
+        Ok(out)
     }
 
     fn revisions(&self) -> Vec<Value> {

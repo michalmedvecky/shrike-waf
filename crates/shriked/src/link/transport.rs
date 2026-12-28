@@ -370,6 +370,92 @@ pub async fn post_enrol(
     }
 }
 
+/// A bulk response (C10 "Configuration delivery"): the head and the body
+/// to stream. Dropping it closes the connection.
+pub struct Bulk {
+    /// The status code.
+    pub status: u16,
+    /// `Retry-After`, if given in seconds.
+    pub retry_after: Option<Duration>,
+    /// `Content-Range`, if any.
+    pub content_range: Option<String>,
+    /// `Content-Length`, if any.
+    pub content_length: Option<u64>,
+    /// The body.
+    pub body: hyper::body::Incoming,
+    driver: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Bulk {
+    fn drop(&mut self) {
+        self.driver.abort();
+    }
+}
+
+/// `GET <path>` on `stream` with the instance credential (Transport rule
+/// 4), optionally from byte `range` on; the head must come within
+/// `limit`. The error is a message for `config_result`; every error here
+/// is one of the network.
+pub async fn get(
+    stream: Tls,
+    url: &CpUrl,
+    path: &str,
+    bearer: &str,
+    range: Option<u64>,
+    limit: Duration,
+) -> Result<Bulk, String> {
+    let run = async {
+        let (mut sender, conn) =
+            hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                .await
+                .map_err(|e| format!("GET {url}{path} failed: {e}"))?;
+        let driver = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let mut request = hyper::Request::get(path)
+            .header(header::HOST, url.authority(url.explicit_port))
+            .header(header::AUTHORIZATION, bearer)
+            .header(
+                header::ACCEPT,
+                "application/json, application/octet-stream, application/problem+json",
+            );
+        if let Some(first) = range {
+            request = request.header(header::RANGE, format!("bytes={first}-"));
+        }
+        let request = request
+            .body(http_body_util::Empty::<Bytes>::new())
+            .map_err(|e| format!("GET {url}{path} cannot be built: {e}"))?;
+        let response = match sender.send_request(request).await {
+            Ok(r) => r,
+            Err(e) => {
+                driver.abort();
+                return Err(format!("GET {url}{path} failed: {e}"));
+            }
+        };
+        let h = response.headers();
+        let text = |name| h.get(name).and_then(|v: &HeaderValue| v.to_str().ok());
+        let status = response.status().as_u16();
+        let retry_after = retry_after(text(header::RETRY_AFTER));
+        let content_range = text(header::CONTENT_RANGE).map(str::to_owned);
+        let content_length = text(header::CONTENT_LENGTH).and_then(|v| v.parse().ok());
+        Ok(Bulk {
+            status,
+            retry_after,
+            content_range,
+            content_length,
+            body: response.into_body(),
+            driver,
+        })
+    };
+    match timeout(limit, run).await {
+        Ok(r) => r,
+        Err(_) => Err(format!(
+            "GET {url}{path} got no answer within {}",
+            seconds(limit)
+        )),
+    }
+}
+
 /// The `detail` of a problem body, cut and cleaned, or `""`.
 pub fn problem_detail(body: &[u8]) -> String {
     serde_json::from_slice::<serde_json::Value>(body)

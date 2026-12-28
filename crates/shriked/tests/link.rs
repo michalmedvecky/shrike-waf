@@ -416,6 +416,8 @@ fn timings() -> Timings {
         base: Duration::from_millis(20),
         hourly: Duration::from_secs(60),
         close_wait: Duration::from_millis(300),
+        no_progress: Duration::from_secs(2),
+        free_space_min: 0,
     }
 }
 
@@ -603,24 +605,26 @@ async fn enrols_links_reports_and_relinks_after_restart() {
     assert_eq!(link.header("origin"), None);
     assert_eq!(link.header("sec-websocket-extensions"), None);
 
-    // hello first, with no capabilities yet.
+    // hello first, with the capabilities implemented.
     let first = stub.seen.lock().unwrap().messages[0].clone();
     assert_eq!(first["type"], "hello");
     let hello = &first["body"];
     assert_eq!(hello["instance_id"], ID);
     assert_eq!(hello["name"], "web-01");
-    assert_eq!(hello["capabilities"], json!([]));
+    assert_eq!(hello["capabilities"], json!(["config"]));
     assert_eq!(hello["revision"], 1);
     assert!(hello["delivery"].is_null());
     assert!(first["reply_to"].is_null());
 
-    // An offer is answered with error unsupported.
-    let error = until("error answer", Duration::from_secs(3), || {
-        stub.messages("error").into_iter().next()
+    // An offer of a bundle the stub does not serve fails (404); the
+    // delivery tests (tests/delivery.rs) cover the rest.
+    let result = until("config_result", Duration::from_secs(3), || {
+        stub.messages("config_result").into_iter().next()
     })
     .await;
-    assert_eq!(error["reply_to"], "01JF8Z3W5V9Q4H2N6M7K8P0R1V");
-    assert_eq!(error["body"]["code"], "unsupported");
+    assert_eq!(result["reply_to"], "01JF8Z3W5V9Q4H2N6M7K8P0R1V");
+    assert_eq!(result["body"]["outcome"], "failed");
+    assert_eq!(result["body"]["revision"], 1);
 
     // status, with control_plane, and periodically (at least every
     // status_max), not more often than status_min.

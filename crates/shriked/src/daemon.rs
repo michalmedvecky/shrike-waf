@@ -149,11 +149,19 @@ impl Daemon {
                 let (m, m2) = (Arc::clone(&manager), Arc::clone(&manager));
                 let connections = Arc::clone(&shared.connections);
                 let instance = config.instance.clone();
+                let artifacts_dir = config.state_dir.join("artifacts");
+                let artifacts = Arc::new(shrike_api::artifacts::Artifacts::open(
+                    &artifacts_dir,
+                    Path::new(crate::api::BUILTIN_ARTIFACTS_DIR),
+                )?);
                 let sources = Sources {
                     revision: Box::new(move || m.revision()),
                     status: Box::new(move || {
                         crate::api::status_json(&m2, &connections, &instance, started_at)
                     }),
+                    manager: Arc::clone(&manager),
+                    artifacts,
+                    artifacts_dir,
                 };
                 Some(Link::start(
                     cp,

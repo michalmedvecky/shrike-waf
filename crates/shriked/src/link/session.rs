@@ -3,6 +3,10 @@
 //! periodically, `error` `unsupported` for every request this daemon does
 //! not serve, and the close handshake.
 
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::{SinkExt, StreamExt};
@@ -14,15 +18,16 @@ use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, error::CapacityError};
 
+use super::delivery::{self, Offer, Outcome};
 use super::ids as ulid;
 use super::status::{CLOSE_REASON, Code, PEER_TEXT, State, peer_text};
 use super::transport::{MAX_MESSAGE, Ws, seconds};
 use super::{Context, Timings};
 
 /// The capabilities this daemon announces: only what it implements (C10
-/// "Messages", issue #241). Delivery, events, labels and the gateway come
-/// later, each with its capability.
-pub const CAPABILITIES: [&str; 0] = [];
+/// "Messages", issue #241). Events, labels and the gateway come later,
+/// each with its capability.
+pub const CAPABILITIES: [&str; 1] = ["config"];
 
 /// Close codes (C10 "Messages").
 pub mod close {
@@ -97,6 +102,8 @@ enum Action {
     Ignore,
     /// Answer with `error` `unsupported`.
     Unsupported,
+    /// A `config_offer`.
+    Offer,
     /// Log the control plane's `error`.
     LogError { code: String, message: String },
 }
@@ -121,6 +128,7 @@ fn action(env: &InEnvelope) -> Action {
                 PEER_TEXT,
             ),
         },
+        "config_offer" => Action::Offer,
         // Requests this daemon does not serve (no capability announced),
         // and unknown types.
         _ => Action::Unsupported,
@@ -159,15 +167,24 @@ fn close_frame(code: u16, reason: &str) -> CloseFrame {
     }
 }
 
+/// The offer being handled: its id, the work, and whether the activation
+/// runs.
+type Running<'a> = (
+    String,
+    Pin<Box<dyn Future<Output = Outcome> + 'a>>,
+    Arc<AtomicBool>,
+);
+
 struct Session<'a> {
     ws: Ws,
     ctx: &'a Context,
+    bearer: &'a str,
     shutdown: watch::Receiver<bool>,
     last_frame: Instant,
     up_at: Option<Instant>,
 }
 
-impl Session<'_> {
+impl<'a> Session<'a> {
     fn t(&self) -> &Timings {
         &self.ctx.timings
     }
@@ -361,8 +378,71 @@ impl Session<'_> {
         end
     }
 
+    /// Starts handling `offer`.
+    fn start(&self, offer: Offer) -> Running<'a> {
+        let committing = Arc::new(AtomicBool::new(false));
+        let id = offer.id.clone();
+        tracing::info!(
+            digest = offer.digest.as_str(),
+            config_sets = ?offer.config_sets,
+            "configuration offered by the control plane"
+        );
+        let work = Box::pin(delivery::handle(
+            self.ctx,
+            self.bearer,
+            offer,
+            Arc::clone(&committing),
+        ));
+        (id, work, committing)
+    }
+
+    /// Answers offer `id` with `outcome` (`config_result`), counts and
+    /// logs it (C10 "Logs").
+    async fn answer(&mut self, id: &str, digest: &str, outcome: Outcome) -> Result<(), End> {
+        self.ctx.shared.count_delivery(outcome.outcome);
+        let first = outcome
+            .errors
+            .first()
+            .and_then(|e| e["message"].as_str())
+            .unwrap_or("")
+            .to_owned();
+        match outcome.outcome {
+            "activated" => tracing::info!(
+                digest,
+                revision = outcome.revision,
+                replaced = outcome.replaced.len(),
+                "delivery activated"
+            ),
+            "rejected" => tracing::error!(
+                digest,
+                revision = outcome.revision,
+                errors = outcome.errors.len() + outcome.errors_omitted,
+                first_error = first.as_str(),
+                "delivery rejected; the running configuration stays"
+            ),
+            "failed" => tracing::warn!(
+                digest,
+                error = first.as_str(),
+                "delivery failed; the running configuration stays, and the control plane offers it again"
+            ),
+            o => tracing::info!(
+                digest,
+                outcome = o,
+                revision = outcome.revision,
+                "delivery answered"
+            ),
+        }
+        self.send(message("config_result", Some(id), outcome.body()))
+            .await
+    }
+
     async fn up(mut self) -> End {
         let t = self.t().clone();
+        // C10 rule 5: one offer at a time. A newer one supersedes the
+        // running one, unless that is activating: then it waits (only the
+        // newest waiting one is kept).
+        let mut running: Option<(Running<'a>, String)> = None;
+        let mut queued: Option<Offer> = None;
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + t.ping, t.ping);
         let mut status_tick = tokio::time::interval(t.status_min);
         // A late tick (a slow write) shifts the next ones rather than
@@ -372,8 +452,24 @@ impl Session<'_> {
         let mut sent: Option<(Value, Instant)> = None;
         loop {
             let silence_at = tokio::time::Instant::from_std(self.last_frame + t.silence);
+            let work = async {
+                match running.as_mut() {
+                    Some(((_, w, _), _)) => w.as_mut().await,
+                    None => std::future::pending().await,
+                }
+            };
             tokio::select! {
                 _ = self.shutdown.changed() => return self.stop().await,
+                outcome = work => {
+                    let Some(((id, _, _), digest)) = running.take() else { continue };
+                    if let Err(end) = self.answer(&id, &digest, outcome).await {
+                        return end;
+                    }
+                    if let Some(next) = queued.take() {
+                        let digest = next.digest.clone();
+                        running = Some((self.start(next), digest));
+                    }
+                }
                 _ = sleep_until(silence_at) => {
                     return self.dropped(format!("no frame from the control plane for {}", seconds(t.silence)));
                 }
@@ -414,6 +510,31 @@ impl Session<'_> {
                     };
                     match action(&env) {
                         Action::Ignore => {}
+                        Action::Offer => match delivery::parse_offer(&env.id, &env.body) {
+                            Err(why) => {
+                                let body = json!({"code": "bad_request", "message": why});
+                                if let Err(end) = self.send(message("error", Some(&env.id), body)).await {
+                                    return end;
+                                }
+                            }
+                            Ok(offer) => {
+                                let revision = (self.ctx.sources.revision)();
+                                let busy = running.as_ref().is_some_and(|((_, _, c), _)| c.load(Ordering::SeqCst));
+                                let superseded = if busy {
+                                    queued.replace(offer).map(|q| (q.id, q.digest))
+                                } else {
+                                    let old = running.take().map(|((id, _, _), d)| (id, d));
+                                    let digest = offer.digest.clone();
+                                    running = Some((self.start(offer), digest));
+                                    old
+                                };
+                                if let Some((id, digest)) = superseded
+                                    && let Err(end) = self.answer(&id, &digest, Outcome::plain("superseded", revision)).await
+                                {
+                                    return end;
+                                }
+                            }
+                        },
                         Action::LogError { code, message } => tracing::warn!(
                             code = code.as_str(),
                             message = message.as_str(),
@@ -424,7 +545,7 @@ impl Session<'_> {
                             let body = json!({
                                 "code": "unsupported",
                                 "message": format!(
-                                    "message type {} is not supported by this daemon (capabilities: none)",
+                                    "message type {} is not supported by this daemon (capabilities: config)",
                                     peer_text(&env.typ, 64)
                                 ),
                             });
@@ -440,10 +561,11 @@ impl Session<'_> {
 }
 
 /// Runs one upgraded link until it ends.
-pub async fn run(ws: Ws, ctx: &Context, shutdown: watch::Receiver<bool>) -> End {
+pub async fn run(ws: Ws, ctx: &Context, bearer: &str, shutdown: watch::Receiver<bool>) -> End {
     let session = Session {
         ws,
         ctx,
+        bearer,
         shutdown,
         last_frame: Instant::now(),
         up_at: None,
@@ -474,7 +596,7 @@ mod tests {
         let ok = format!(r#"{{"type":"config_offer","id":"{ID}","body":{{}},"extra":1}}"#);
         let env = parse(&ok).unwrap();
         assert_eq!(env.typ, "config_offer");
-        assert_eq!(action(&env), Action::Unsupported);
+        assert_eq!(action(&env), Action::Offer);
         for bad in [
             "not json".to_string(),
             r#"{"type":"x","id":"nope","body":{}}"#.to_string(),
@@ -499,14 +621,7 @@ mod tests {
             let env = parse(&format!(r#"{{"type":"{typ}","id":"{ID}","body":{{}}}}"#)).unwrap();
             assert_eq!(action(&env), Action::Ignore, "{typ}");
         }
-        for typ in [
-            "config_offer",
-            "event_label",
-            "api_request",
-            "hello",
-            "status",
-            "later",
-        ] {
+        for typ in ["event_label", "api_request", "hello", "status", "later"] {
             let env = parse(&format!(r#"{{"type":"{typ}","id":"{ID}","body":{{}}}}"#)).unwrap();
             assert_eq!(action(&env), Action::Unsupported, "{typ}");
         }

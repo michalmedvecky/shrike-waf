@@ -93,6 +93,8 @@ pub enum Operation {
     Updated,
     /// Deleted.
     Deleted,
+    /// A resource of another origin took its place.
+    Replaced,
 }
 
 /// One changed resource (C3 `Change`).
@@ -104,6 +106,20 @@ pub struct Change {
     pub name: String,
     /// What happened.
     pub operation: Operation,
+    /// For `replaced`, the origin of the resource now active (`file`,
+    /// `api`, `control_plane`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin: Option<&'static str>,
+}
+
+/// A resource that references another, or one a result names (C3
+/// `Referrer`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Referrer {
+    /// The kind.
+    pub kind: Kind,
+    /// The name.
+    pub name: String,
 }
 
 /// The result of every write (C3 `WriteResult`).
@@ -115,6 +131,10 @@ pub struct WriteResult {
     pub dry_run: bool,
     /// What changed, or would change.
     pub changes: Vec<Change>,
+    /// Rollback only (C3 `RollbackResult`): the api resources of the
+    /// target revision that stay shadowed by a file or delivered resource.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped: Option<Vec<Referrer>>,
 }
 
 /// One validation failure (C3 `ValidationError`).
@@ -158,7 +178,8 @@ impl ValidationError {
 pub enum WriteError {
     /// `422 validation-failed`.
     Invalid(Vec<ValidationError>),
-    /// `409 read-only`: the resource is defined in a file.
+    /// `409 read-only`: the resource is defined in a file, or delivered
+    /// by the control plane.
     ReadOnly {
         /// Its kind.
         kind: Kind,
@@ -166,6 +187,9 @@ pub enum WriteError {
         name: String,
         /// The file, when known.
         file: Option<String>,
+        /// For a delivered resource: the control plane's url and the config
+        /// set (C10 "Origins and clashes" rule 1).
+        control_plane: Option<(String, String)>,
     },
     /// `404 not-found`, with the detail.
     NotFound(String),
