@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use shrike_core::prefilter::{Prefilter, prefilter_clears};
-use shrike_core::window::{self, WINDOW_STRIDE};
+use shrike_core::window::{self, NAME_SLOT, NameSlot, WINDOW_STRIDE};
 use shrike_core::{LocationKind, PREFILTER_VERSION};
 
 fn dir() -> PathBuf {
@@ -110,6 +110,17 @@ fn golden_vectors() {
             continue;
         }
 
+        // Format 2 (field-aware input): the name slot, then format 1's
+        // value part.
+        let slot = (case["format"] == 2).then(|| {
+            let slot = NameSlot::new(kind, &bytes(&case["field_name"]));
+            assert_eq!(
+                slot.as_bytes(),
+                bytes(&case["name_slot"]),
+                "{name}: name slot"
+            );
+            slot
+        });
         let got = window::windows(&value);
         assert_eq!(got.len(), want_windows.len(), "{name}: windows used");
         for (k, ((w, range), tokens)) in got.zip(want_windows).zip(want_tokens).enumerate() {
@@ -122,7 +133,14 @@ fn golden_vectors() {
                 .iter()
                 .map(|t| u16::try_from(t.as_u64().unwrap()).unwrap())
                 .collect();
-            assert_eq!(w.tokens(kind).as_slice(), want, "{name}: window {k} tokens");
+            match &slot {
+                None => assert_eq!(w.tokens(kind).as_slice(), want, "{name}: window {k} tokens"),
+                Some(slot) => assert_eq!(
+                    w.tokens_v2(kind, slot).as_slice(),
+                    want,
+                    "{name}: window {k} tokens"
+                ),
+            }
         }
     }
 }
@@ -180,4 +198,52 @@ fn very_long_value() {
     assert_eq!(total, 1 + (value.len() - 256).div_ceil(192));
     assert_eq!(ws[3].start(), 3 * WINDOW_STRIDE);
     assert_eq!(ws[4].start(), (total - 4) * WINDOW_STRIDE);
+}
+
+/// Format-2 vectors cover every kind, the name cut and lowercasing, an
+/// empty name and non-UTF-8 name bytes; the other vectors are format 1.
+#[test]
+fn format_2_vectors_cover_the_name_slot() {
+    let cases = cases();
+    let f2: Vec<_> = cases.iter().filter(|(_, c)| c["format"] == 2).collect();
+    for (name, c) in &cases {
+        assert!(
+            c["format"].is_null() || c["format"] == 2,
+            "{name}: format is absent (1) or 2"
+        );
+        assert_eq!(
+            c["format"] == 2,
+            c["field_name"].is_string()
+                || c["field_name"].is_object()
+                || c["field_name"].is_array(),
+            "{name}: field_name only in format 2"
+        );
+    }
+    for k in LocationKind::ALL {
+        assert!(
+            f2.iter()
+                .any(|(_, c)| c["kind"] == k.as_str() && !c["cleared"].as_bool().unwrap()),
+            "no format-2 vector of kind {}",
+            k.as_str()
+        );
+    }
+    let names: Vec<Vec<u8>> = f2.iter().map(|(_, c)| bytes(&c["field_name"])).collect();
+    assert!(
+        names.iter().any(|n| n.len() > NAME_SLOT),
+        "a name over 32 bytes"
+    );
+    assert!(
+        names.iter().any(|n| n.len() == NAME_SLOT),
+        "a name of 32 bytes"
+    );
+    assert!(names.iter().any(Vec::is_empty), "an empty name");
+    assert!(
+        names.iter().any(|n| std::str::from_utf8(n).is_err()),
+        "non-UTF-8 name bytes"
+    );
+    assert!(
+        f2.iter().any(|(_, c)| c["kind"] == "header"
+            && bytes(&c["field_name"]).iter().any(u8::is_ascii_uppercase)),
+        "a header name with upper-case letters"
+    );
 }

@@ -241,8 +241,8 @@ class Vectors(unittest.TestCase):
             bundlecheck.parse_vectors(self._file(name_base64=base64.b64encode(b"n" * 1025).decode()), fmt=2)
 
     def test_engine_formats_and_layout(self):
-        self.assertIn(2, bundlecheck.engine_formats())
-        t = bundlecheck.tokens_for(2, bundlecheck.engine_constants()[3])
+        self.assertIn(2, bundlecheck.SUPPORTED_FORMATS)
+        t = bundlecheck.token_layout(2, bundlecheck.engine_constants()[3])
         self.assertEqual((t["sequence"], t["vocabulary"], t["separator"], t["name_slot"]), (290, 274, 273, 32))
 
 

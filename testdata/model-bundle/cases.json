@@ -3,13 +3,21 @@
   "code": "bundle.classes",
   "description": "xss and sqli swapped"
  },
- "format-2": {
+ "format-3": {
   "code": "bundle.format",
-  "description": "format 2"
+  "description": "format 3"
  },
  "golden-cleared": {
   "code": "bundle.golden",
   "description": "a value the prefilter clears with expected windows"
+ },
+ "golden-format-2-name-changed": {
+  "code": "bundle.golden",
+  "description": "format 2, a header record whose name gained a byte the fixture model reacts to"
+ },
+ "golden-format-2-names-swapped": {
+  "code": "bundle.golden",
+  "description": "format 2, one value under two names whose scores differ, the names swapped"
  },
  "golden-kind": {
   "code": "bundle.golden",
@@ -66,6 +74,14 @@
  "manifest-duplicate-top": {
   "code": "bundle.manifest",
   "description": "key name twice at the top level"
+ },
+ "manifest-format-1-separator": {
+  "code": "bundle.manifest",
+  "description": "format 1 with format 2's tokens.separator and tokens.name_slot"
+ },
+ "manifest-format-2-no-name-slot": {
+  "code": "bundle.manifest",
+  "description": "format 2 without tokens.name_slot"
  },
  "manifest-format-string": {
   "code": "bundle.manifest",
@@ -174,6 +190,14 @@
  "model-external-data": {
   "code": "bundle.model",
   "description": "an initializer with external data"
+ },
+ "model-format-1-input-290": {
+  "code": "bundle.model",
+  "description": "format 1 with format 2's model (input [batch, 290])"
+ },
+ "model-format-2-input-257": {
+  "code": "bundle.model",
+  "description": "format 2 with format 1's model (input [batch, 257])"
  },
  "model-function": {
   "code": "bundle.model",
@@ -363,6 +387,14 @@
   "code": "bundle.thresholds",
   "description": "high block above medium block"
  },
+ "tokens-format-2-layout-1": {
+  "code": "bundle.tokens",
+  "description": "format 2 with format 1's vocabulary and sequence"
+ },
+ "tokens-format-2-separator": {
+  "code": "bundle.tokens",
+  "description": "format 2 with separator 272"
+ },
  "tokens-missing-kind": {
   "code": "bundle.tokens",
   "description": "location_classes lacks multipart_filename"
@@ -410,6 +442,22 @@
  "vectors-empty-line": {
   "code": "bundle.vectors",
   "description": "an empty line"
+ },
+ "vectors-format-1-name": {
+  "code": "bundle.vectors",
+  "description": "format 1 with format-2 records (name_base64)"
+ },
+ "vectors-format-2-bad-name": {
+  "code": "bundle.vectors",
+  "description": "format 2, name_base64 is not base64"
+ },
+ "vectors-format-2-name-too-long": {
+  "code": "bundle.vectors",
+  "description": "format 2, a name of 1,025 bytes"
+ },
+ "vectors-format-2-no-name": {
+  "code": "bundle.vectors",
+  "description": "format 2, a record without name_base64"
  },
  "vectors-line-too-long": {
   "code": "bundle.vectors",

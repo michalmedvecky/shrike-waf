@@ -34,7 +34,7 @@ metric labels are C8 ([metrics.md](metrics.md)).
 Files next to this page:
 
 - [`model-bundle/manifest.schema.json`](model-bundle/manifest.schema.json):
-  JSON Schema (2020-12) of `manifest.json`, format 1.
+  JSON Schema (2020-12) of `manifest.json`, formats 1 and 2.
 - [`model-bundle/manifest.example.json`](model-bundle/manifest.example.json):
   a valid example. Its numbers are made up.
 
@@ -690,6 +690,55 @@ The codes are stable: tests, the admin API's 422 response and operators
 may rely on them; the detail text is not stable. `bundle.artifact` keeps
 the artifact store's message after the code. The message is bounded to 512
 bytes; it never contains model or vector bytes beyond ids and numbers.
+
+## Format 2 (field-aware input)
+
+Added with [field-aware-input.md](../ml/field-aware-input.md), only if its
+arm N1 passes. The engine supports formats 1 and 2. A format 1 bundle (every
+released bundle) loads and scores exactly as described above; there is no
+configuration knob. Format 2 changes only what this table lists:
+
+| Item | Format 1 | Format 2 |
+| --- | --- | --- |
+| B4 sequence | 257 tokens: class token, value bytes, right padding | 290 tokens: class token, name slot (32, left-padded), separator 273, value bytes, right padding |
+| B7 model input | `tokens` int64 `[batch, 257]`, ids 0 to 272 | `tokens` int64 `[batch, 290]`, ids 0 to 273. Output, opset and domain rules are unchanged. |
+| Tokens | vocabulary 273; padding 272 | vocabulary 274; padding 272; separator 273; the name slot uses byte tokens 0 to 255 and padding |
+| B8 golden vector | `id`, `kind`, `label`, `value_base64`, `windows` | adds `name_base64`, the field's C5 name before truncation and lowercasing, at most 1,024 bytes decoded. It is required for every record; an empty string means an empty name. |
+| Manifest `format` | `1` | `2` |
+| Manifest `tokens` | as in [Manifest](#manifest-manifestjson) | adds `"separator": 273` and `"name_slot": 32`; `"vocabulary": 274`, `"sequence": 290` |
+| `manifest.schema.json` | `format` 1; `tokens` without `separator` and `name_slot` | `format` enum [1, 2]; if format = 2, `tokens` requires `separator` (273) and `name_slot` (32); format 1 forbids both |
+| Load check 6 (`bundle.format`) | format is one the engine supports | the engine supports 1 and 2 |
+| Load check 10 (`bundle.tokens`) | `tokens` equals the token layout | `tokens` equals the token layout of the bundle's format |
+| Load check 15 (`bundle.vectors`) | record schema | per format: format 2 records need `name_base64`, format 1 records must not have it |
+| Load check 16 (`bundle.golden`) | windows and probabilities per record | the same, each record's windows built with its name |
+
+**Name slot.** `NameSlot::new(kind, name)` in `shrike-core` (C5), the one
+implementation that the engine, check 16 and the Python binding all use:
+- `query`, `form`, `cookie`, `multipart`, `multipart_filename` and `json`
+  (the full C5 path) use the name's bytes as they are;
+- `header` names are ASCII-lowercased;
+- `path`, `body_raw` and the name kinds get an empty slot;
+- a name over 32 bytes keeps its last 32 bytes, after lowercasing, cut on
+  bytes.
+
+**Golden vectors.** Beyond the 200 records with windows, a format 2 file
+holds records with:
+- a name longer than 32 bytes;
+- a name kind (empty slot);
+- `path` and `body_raw` (empty slot);
+- a header name with upper-case letters;
+- a JSON path with an array index and a key containing `.`;
+- a name with bytes that are not UTF-8;
+- the same value under two names whose scores differ.
+
+B9 also covers names: like values, the names of golden vectors never come
+from live traffic.
+
+**Score cache.** A format 2 instance keys the spec 9.1 cache by the location
+class, the 32-byte name slot (after the cut and lowercasing) and the hash of
+the decoded value. That is exactly its model input, so two names that share
+their last 32 bytes share an entry, correctly. A format 1 instance keeps
+today's cache key.
 
 ## Versioning and compatibility
 

@@ -12,6 +12,9 @@ and checks the error code; the Python checker of the training pipeline's
 | `model.onnx` | The fixture model (5 KiB), built byte by byte by `generate.py`. |
 | `vectors.jsonl` | Its golden vectors: 248 records, 242 with windows, 390 windows. Computed by `vectors.py`. |
 | `valid/tiny.swm` | The complete bundle (140 KiB), written canonically as the `bundle` stage writes one (C6 "Tar layout", "Manifest"). |
+| `model-format-2.onnx` | The fixture model for bundle format 2 (C6 "Format 2", the field-aware input): input `[batch, 290]`, one more embedding row (the separator). |
+| `vectors-format-2.jsonl` | Its golden vectors: the values of `vectors.jsonl`, each with a name (`name_base64`), plus the 7 records C6 requires for format 2. 255 records, 249 with windows. Computed by `vectors.py`. |
+| `valid/format-2.swm` | The complete format-2 bundle. |
 | `invalid/<case>.swm` | One bundle per case of `cases.json`. |
 | `cases.json` | Each invalid case: the C6 error code the engine must report, and what is wrong. |
 | `generate.py` | Writes everything above except `vectors.jsonl`. Standard library only. |
@@ -39,6 +42,19 @@ non-UTF-8 bytes. `vectors.py` cuts them into windows with the `shrike_core`
 bindings (the engine's own prefilter and windowing) and runs each window
 through ONNX Runtime 1.31.0 (the build the engine loads), one window per
 call, as the `export` stage does.
+
+## Format 2
+
+The format-2 model is the fixture model with a 274th embedding row, the
+separator, added after the others, so it reacts to name bytes as it does to
+value bytes. Names are drawn round-robin from a short list per kind; the name
+kinds, `path` and `body_raw` get an empty name, as `export` writes them. The
+required records cover a 40-byte name, a `query_name` field with its name (the
+slot stays empty), `X-Forwarded-For`, the JSON path `a.b[0].c.d`, the name
+bytes `n\xff\xfe`, and one value under `title` and `run;cmd`: `;` is the
+model's cmdi marker, so the two differ far beyond the tolerance, and
+`invalid/golden-format-2-names-swapped.swm` fails check 16. `vectors.py`
+computes the windows with the bindings' `tokens(..., name=, format=2)`.
 
 ## Regenerating
 
@@ -77,5 +93,5 @@ bundle over 64 MiB (`bundle.size`, check 2) is built by the Rust test at run
 time, and `bundle.artifact` (check 1) is the artifact store's failure,
 tested with the engine.
 
-The size of the directory is 3.8 MB on disk, about 0.9 MB compressed in git:
+The size of the directory is 5.0 MB on disk, about 1.3 MB compressed in git:
 the invalid bundles of checks 15 and 16 need 200 valid records each.

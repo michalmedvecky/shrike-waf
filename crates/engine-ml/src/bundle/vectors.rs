@@ -1,8 +1,12 @@
 //! `vectors.jsonl` (contract C6, "Golden vectors"): load check 15.
+//!
+//! The record schema depends on the bundle format: format 2 (the
+//! field-aware input, `dev-docs/ml/field-aware-input.md`) requires
+//! `name_base64` in every record, format 1 refuses it.
 
 use shrike_core::LocationKind;
 
-use super::manifest::CLASSES;
+use super::manifest::{CLASSES, Format};
 use super::{BundleError, Code, json};
 
 /// The most records a vectors file may hold.
@@ -11,6 +15,8 @@ pub const MAX_RECORDS: usize = 10_000;
 pub const MIN_WITH_WINDOWS: usize = 200;
 /// The longest decoded value of a record.
 pub const MAX_VALUE_BYTES: usize = 65_536;
+/// The longest decoded name of a format-2 record.
+pub const MAX_NAME_BYTES: usize = 1_024;
 /// The most windows of one record (C6: at most 8 windows per field).
 pub const MAX_WINDOWS: usize = 8;
 /// The longest line. A record of the largest value (87,384 base64
@@ -28,6 +34,9 @@ pub struct Vector {
     pub kind: LocationKind,
     /// The field's decoded bytes.
     pub value: Vec<u8>,
+    /// The field's C5 name, before the name slot cuts and lowercases it.
+    /// Always empty in format 1.
+    pub name: Vec<u8>,
     /// Expected probabilities, 8 per window, in window order.
     pub windows: Vec<[f64; 8]>,
 }
@@ -43,8 +52,8 @@ fn valid_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'))
 }
 
-/// Check 15: parses every record.
-pub fn parse(bytes: &[u8]) -> Result<Vec<Vector>, BundleError> {
+/// Check 15: parses every record of a bundle of `format`.
+pub fn parse(bytes: &[u8], format: Format) -> Result<Vec<Vector>, BundleError> {
     let text = std::str::from_utf8(bytes).map_err(|_| err("vectors.jsonl is not valid UTF-8"))?;
     if text.is_empty() {
         return Err(err("vectors.jsonl is empty"));
@@ -78,10 +87,12 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Vector>, BundleError> {
             .as_object()
             .ok_or_else(|| err(format!("line {n}: not a JSON object")))?;
         for k in m.keys() {
-            if !matches!(
-                k.as_str(),
-                "id" | "kind" | "label" | "value_base64" | "windows"
-            ) {
+            let known = match k.as_str() {
+                "id" | "kind" | "label" | "value_base64" | "windows" => true,
+                "name_base64" => format == Format::V2,
+                _ => false,
+            };
+            if !known {
                 return Err(err(format!(
                     "line {n}: unknown key {:?}",
                     k.chars().take(64).collect::<String>()
@@ -133,6 +144,23 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Vector>, BundleError> {
                 value.len()
             )));
         }
+        let name = match format {
+            Format::V1 => Vec::new(),
+            Format::V2 => field("name_base64")?
+                .as_str()
+                .and_then(shrike_core::base64::decode)
+                .ok_or_else(|| {
+                    err(format!(
+                        "vector {id:?}: name_base64 is not canonical padded base64"
+                    ))
+                })?,
+        };
+        if name.len() > MAX_NAME_BYTES {
+            return Err(err(format!(
+                "vector {id:?}: the name is {} bytes, at most {MAX_NAME_BYTES} are allowed",
+                name.len()
+            )));
+        }
         let windows = field("windows")?
             .as_array()
             .ok_or_else(|| err(format!("vector {id:?}: windows must be an array")))?;
@@ -166,6 +194,7 @@ pub fn parse(bytes: &[u8]) -> Result<Vec<Vector>, BundleError> {
             id,
             kind,
             value,
+            name,
             windows: parsed,
         });
     }

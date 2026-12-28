@@ -8,11 +8,10 @@ tests-pipeline/test_bundlecheck.py runs them on every fixture of
 testdata/model-bundle/, where the Rust loader runs the same cases, so the
 two cannot drift apart (C6 CI check b).
 
-Bundle format 2 (dev-docs/ml/field-aware-input.md) is checked as the
-design note gives it, and only when the shrike_core module supports it
-(`BUNDLE_FORMATS`): the token layout of the bundle's format (check 10),
-the input width (14b), `name_base64` in every vector (15) and each vector's
-name in the golden check (16). Format 1 is checked exactly as before.
+Bundle format 2 (the field-aware input, dev-docs/ml/field-aware-input.md;
+in C6 only if arm N1 passes) is checked as the engine checks it: its token
+layout, the model input [?, 290], `name_base64` in every vector, and the
+golden check with each record's name.
 
 Checks 2 to 15 need the standard library only. Check 14b (the ONNX Runtime
 session and its inputs and outputs) and check 16 (the golden vectors) need
@@ -33,17 +32,16 @@ GOLDEN_BATCH = 32
 MAX_MESSAGE_BYTES = 512
 
 CLASSES = ("benign", "sqli", "xss", "cmdi", "traversal", "ssti", "xxe", "other_attack")
-SUPPORTED_FORMATS = (1,)  # without shrike_core; engine_formats() asks the module
+SUPPORTED_FORMATS = (1, 2)
 # The C6 window and token layout (format 1). check_manifest compares the
 # manifest with shrike_core's constants when the module is importable, and
 # with these otherwise.
 WINDOW = {"bytes": 256, "stride": 192, "max_per_field": 8, "head": 4, "tail": 4}
 TOKENS = {"vocabulary": 273, "sequence": 257, "location_class_base": 256,
           "location_class_count": 16, "padding": 272}
-# Format 2: the keys added to `tokens`, and their values.
-TOKENS_2 = {"vocabulary": 274, "sequence": 290, "location_class_base": 256, "location_class_count": 16,
-            "padding": 272, "separator": 273, "name_slot": 32}
-MAX_NAME_BYTES = 1024
+# Format 2: the name slot and the separator (C6 "Format 2").
+TOKENS_2 = dict(TOKENS, vocabulary=274, sequence=290, separator=273, name_slot=32)
+TOKENS_2_KEYS = ("separator", "name_slot")
 C6_KINDS = ("path", "query", "query_name", "header", "cookie", "form", "form_name", "json",
             "json_name", "multipart", "body_raw", "cookie_name", "multipart_name", "multipart_filename")
 
@@ -54,6 +52,7 @@ ORT_CONFIG_KEY = b"ort_config"
 MAX_RECORDS = 10_000
 MIN_WITH_WINDOWS = 200
 MAX_VALUE_BYTES = 65_536
+MAX_NAME_BYTES = 1_024
 MAX_WINDOWS = 8
 MAX_LINE_BYTES = 128 << 10
 
@@ -79,23 +78,6 @@ def _core():
     return shrike_core
 
 
-def engine_formats():
-    """The bundle formats the engine's code supports: shrike_core's BUNDLE_FORMATS, else format 1."""
-    core = _core()
-    return tuple(getattr(core, "BUNDLE_FORMATS", SUPPORTED_FORMATS)) if core is not None else SUPPORTED_FORMATS
-
-
-def tokens_for(fmt, tokens):
-    """The token layout a bundle of format `fmt` must hold; `tokens` the format 1 layout of engine_constants."""
-    if fmt == 1:
-        return tokens
-    core = _core()
-    if core is None:
-        return TOKENS_2
-    return dict(tokens, vocabulary=core.VOCABULARY_SIZE_V2, sequence=core.SEQUENCE_LENGTH_V2,
-                separator=core.SEPARATOR_TOKEN, name_slot=core.NAME_SLOT)
-
-
 def engine_constants():
     """(normaliser version, prefilter versions, window, tokens, kinds) of the engine's code.
 
@@ -113,6 +95,18 @@ def engine_constants():
               "location_class_base": core.LOCATION_CLASS_BASE,
               "location_class_count": core.LOCATION_CLASS_COUNT, "padding": core.PADDING_TOKEN}
     return core.NORMALISER_VERSION, tuple(core.PREFILTER_VERSIONS), window, tokens, tuple(core.LOCATION_KINDS)
+
+
+def token_layout(fmt, tokens):
+    """The token layout of bundle format `fmt`, from format 1's `tokens`
+    (engine_constants) and shrike_core's format-2 constants when present."""
+    if fmt != 2:
+        return tokens
+    core = _core()
+    if core is None or not hasattr(core, "SEQUENCE_LENGTH_V2"):
+        return dict(tokens, **{k: TOKENS_2[k] for k in ("vocabulary", "sequence") + TOKENS_2_KEYS})
+    return dict(tokens, vocabulary=core.VOCABULARY_SIZE_V2, sequence=core.SEQUENCE_LENGTH_V2,
+                separator=core.SEPARATOR_TOKEN, name_slot=core.NAME_SLOT)
 
 
 # --- Check 3: the tar archive -------------------------------------------------
@@ -350,12 +344,10 @@ def _shape(m):
     _integer(m["prefilter_version"], "/prefilter_version", 1)
     _keys(_object(m["window"], "/window"), "/window", tuple(WINDOW), True)
     t = _object(m["tokens"], "/tokens")
-    # Format 2 adds two token keys. An engine without format 2 leaves the format to check 6 (bundle.format),
-    # as the format 1 schema leaves it today, so it does not judge those keys.
-    two = _equals(m["format"], 2)
-    supported = two and 2 in engine_formats()
-    extra = ("separator", "name_slot") if supported else ()
-    _keys(t, "/tokens", tuple(TOKENS) + extra + ("location_classes",), not two or supported)
+    # The schema's `if format = 2`: format 2 requires the separator and the
+    # name slot, every other format refuses them.
+    extra = TOKENS_2_KEYS if _equals(m["format"], 2) else ()
+    _keys(t, "/tokens", tuple(TOKENS) + ("location_classes",) + extra, True)
     for name, cls in _object(t["location_classes"], "/tokens/location_classes").items():
         path = f"/tokens/location_classes/{name[:64]}"
         if not name.isascii() or _KIND.fullmatch(name) is None:
@@ -412,12 +404,11 @@ def check_manifest(data):
     except _Shape as e:
         raise BundleError("bundle.manifest", str(e)) from None
     normaliser, prefilter, window, tokens, kinds = engine_constants()
-    formats = engine_formats()
-    if not any(_equals(m["format"], f) for f in formats):
+    if not any(_equals(m["format"], f) for f in SUPPORTED_FORMATS):
         raise BundleError("bundle.format",
-                          f"bundle format {m['format']} is not supported, this engine supports "
-                          f"format{'s' if len(formats) > 1 else ''} {', '.join(map(str, formats))}")
-    tokens = tokens_for(int(m["format"]), tokens)
+                          f"bundle format {m['format']} is not supported, "
+                          f"this engine supports formats {list(SUPPORTED_FORMATS)}")
+    tokens = token_layout(int(m["format"]), tokens)
     if normaliser is not None and not _equals(m["normaliser_version"], normaliser):
         raise BundleError("bundle.normaliser_version",
                           f"bundle was trained with normaliser version {m['normaliser_version']}, "
@@ -706,7 +697,7 @@ def _io_ok(arg, elem, cols):
 def check_session_io(model, fmt=1):
     """Check 14b: a session builds, with one input tokens int64 [?, 257] ([?, 290] in format 2) and one output
     probabilities float32 [?, 8]."""
-    sequence = TOKENS_2["sequence"] if fmt == 2 else TOKENS["sequence"]
+    cols = TOKENS_2["sequence"] if fmt == 2 else TOKENS["sequence"]
     s = session(model)
     inputs, outputs = s.get_inputs(), s.get_outputs()
     if len(inputs) != 1:
@@ -715,9 +706,9 @@ def check_session_io(model, fmt=1):
         raise BundleError("bundle.model",
                           f"the model has {len(outputs)} outputs, exactly one (probabilities) is required")
     i, o = inputs[0], outputs[0]
-    if i.name != "tokens" or not _io_ok(i, "int64", sequence):
-        raise BundleError("bundle.model",
-                          f"the input is {i.name[:64]!r}: {i.type} {i.shape}, expected tokens int64 [?, {sequence}] (bundle format {fmt})")
+    if i.name != "tokens" or not _io_ok(i, "int64", cols):
+        raise BundleError("bundle.model", f"the input is {i.name[:64]!r}: {i.type} {i.shape}, "
+                                          f"expected tokens int64 [?, {cols}] (bundle format {fmt})")
     if o.name != "probabilities" or not _io_ok(o, "float", 8):
         raise BundleError("bundle.model",
                           f"the output is {o.name[:64]!r}: {o.type} {o.shape}, expected probabilities float32 [?, 8]")
@@ -742,10 +733,11 @@ def decode_base64(s):
 
 
 def parse_vectors(data, kinds=None, fmt=1):
-    """Check 15: every record of vectors.jsonl; a list of {id, kind, label, value, windows} (and name in
-    format 2, where `name_base64` is required)."""
+    """Check 15: every record of vectors.jsonl; a list of {id, kind, label, value, name, windows}.
+
+    Format 2 records also carry `name_base64` (required); format 1 records
+    must not, and their name is empty."""
     kinds = kinds or engine_constants()[4]
-    keys = ("id", "kind", "label", "value_base64", "windows") + (("name_base64",) if fmt != 1 else ())
 
     def err(detail):
         return BundleError("bundle.vectors", detail)
@@ -774,6 +766,7 @@ def parse_vectors(data, kinds=None, fmt=1):
             raise err(f"line {n}: {e}") from None
         if not isinstance(r, dict):
             raise err(f"line {n}: not a JSON object")
+        keys = ("id", "kind", "label", "value_base64", "windows") + (("name_base64",) if fmt == 2 else ())
         for k in r:
             if k not in keys:
                 raise err(f"line {n}: unknown key {k[:64]!r}")
@@ -795,6 +788,13 @@ def parse_vectors(data, kinds=None, fmt=1):
             raise err(f"vector {rid!r}: value_base64 is not canonical padded base64")
         if len(value) > MAX_VALUE_BYTES:
             raise err(f"vector {rid!r}: the value is {len(value)} bytes, at most {MAX_VALUE_BYTES} are allowed")
+        name = b""
+        if fmt == 2:
+            name = decode_base64(r["name_base64"])
+            if name is None:
+                raise err(f"vector {rid!r}: name_base64 is not canonical padded base64")
+            if len(name) > MAX_NAME_BYTES:
+                raise err(f"vector {rid!r}: the name is {len(name)} bytes, at most {MAX_NAME_BYTES} are allowed")
         windows = r["windows"]
         if not isinstance(windows, list):
             raise err(f"vector {rid!r}: windows must be an array")
@@ -805,16 +805,8 @@ def parse_vectors(data, kinds=None, fmt=1):
                 raise err(f"vector {rid!r} window {w}: must be an array of 8 probabilities")
             if not all(_is_number(x) and 0.0 <= x <= 1.0 for x in probs):
                 raise err(f"vector {rid!r} window {w}: probabilities must be numbers from 0 to 1")
-        v = {"id": rid, "kind": r["kind"], "label": r["label"], "value": value,
-             "windows": [[float(x) for x in p] for p in windows]}
-        if fmt != 1:
-            name = decode_base64(r["name_base64"])
-            if name is None:
-                raise err(f"vector {rid!r}: name_base64 is not canonical padded base64")
-            if len(name) > MAX_NAME_BYTES:
-                raise err(f"vector {rid!r}: the name is {len(name)} bytes, at most {MAX_NAME_BYTES} are allowed")
-            v["name"] = name
-        out.append(v)
+        out.append({"id": rid, "kind": r["kind"], "label": r["label"], "value": value, "name": name,
+                    "windows": [[float(x) for x in p] for p in windows]})
     with_windows = sum(1 for v in out if v["windows"])
     if with_windows < MIN_WITH_WINDOWS:
         raise err(f"{with_windows} vectors have windows, at least {MIN_WITH_WINDOWS} are needed")
@@ -829,7 +821,8 @@ def golden(model, vectors, sessions=1, prefilter_version=None, fmt=1):
     Every record's prefilter result (of the bundle's `prefilter_version`,
     by default shrike_core's newest) and window count, then every window of
     every record in batches of up to 32, records mixed, each probability
-    finite and within 0.02 of the expected one.
+    finite and within 0.02 of the expected one. In format 2 each window's
+    tokens hold the record's name slot (shrike_core's tokens with name=).
     """
     np, _ort, core = _runtime()
     if prefilter_version is None:
@@ -844,10 +837,10 @@ def golden(model, vectors, sessions=1, prefilter_version=None, fmt=1):
             if v["windows"]:
                 raise err(f"vector {v['id']!r}: the prefilter clears the value, but {len(v['windows'])} windows are expected")
             continue
-        if fmt == 1:
-            seqs = core.tokens(v["kind"], v["value"], prefilter_version)
+        if fmt == 2:
+            seqs = core.tokens(v["kind"], v["value"], prefilter_version, name=v.get("name", b""), format=2)
         else:
-            seqs = core.tokens(v["kind"], v["value"], prefilter_version, name=v["name"], format=fmt)
+            seqs = core.tokens(v["kind"], v["value"], prefilter_version)
         if len(seqs) != len(v["windows"]):
             raise err(f"vector {v['id']!r}: the value has {len(seqs)} windows, {len(v['windows'])} are expected")
         for w, seq in enumerate(seqs):
@@ -907,7 +900,7 @@ def check_bundle(data, golden=True):
     fmt = int(manifest["format"])
     check_model_proto(files["model.onnx"])
     if golden:
-        check_session_io(files["model.onnx"], int(manifest["format"]))
+        check_session_io(files["model.onnx"], fmt)
     vectors = parse_vectors(files["vectors.jsonl"], fmt=fmt)
     if golden:
         _golden_check(files["model.onnx"], vectors, prefilter_version=int(manifest["prefilter_version"]), fmt=fmt)
