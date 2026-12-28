@@ -15,8 +15,9 @@ use pyo3::types::{PyBytes, PyTuple};
 use shrike_core::normaliser::{self, MAX_FIELDS, MAX_JSON_DEPTH};
 use shrike_core::prefilter::Prefilter;
 use shrike_core::window::{
-    self, LOCATION_CLASS_BASE, LOCATION_CLASS_COUNT, MAX_WINDOWS_PER_FIELD, PADDING_TOKEN,
-    SEQUENCE_LENGTH, VOCABULARY_SIZE, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
+    self, BUNDLE_FORMATS, LOCATION_CLASS_BASE, LOCATION_CLASS_COUNT, MAX_WINDOWS_PER_FIELD,
+    NAME_SLOT, NameSlot, PADDING_TOKEN, SEPARATOR_TOKEN, SEQUENCE_LENGTH, SEQUENCE_LENGTH_V2,
+    VOCABULARY_SIZE, VOCABULARY_SIZE_V2, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
 };
 use shrike_core::{
     BodyState, Bytes, Header, HttpVersion, LocationKind, NORMALISER_VERSION, PREFILTER_VERSION,
@@ -138,27 +139,72 @@ fn prefilter_clears(kind: &str, value: &[u8], prefilter_version: u32) -> PyResul
     Ok(prefilter_by_version(prefilter_version)?.clears(kind, value))
 }
 
-/// tokens(kind, value, prefilter_version=PREFILTER_VERSION)
+/// tokens(kind, value, prefilter_version=PREFILTER_VERSION, *, name=b"", format=1)
 /// --
 ///
 /// The model inputs of one field of `kind` (a name from `LOCATION_KINDS`)
 /// with the decoded value `value` (bytes), exactly as the ML engine builds
-/// them with a bundle of `prefilter_version` (one of `PREFILTER_VERSIONS`):
-/// an empty list when the prefilter clears the value, else one list
-/// of `SEQUENCE_LENGTH` token ids per window the model scores (at most
-/// `MAX_WINDOWS_PER_FIELD`: the first `WINDOW_HEAD` and the last
-/// `WINDOW_TAIL` of a longer value, spec 9.1 step 4, contract C6): the
-/// location class token, the window's bytes, then `PADDING_TOKEN`.
+/// them with a bundle of `prefilter_version` (one of `PREFILTER_VERSIONS`)
+/// and bundle `format` (one of `BUNDLE_FORMATS`): an empty list when the
+/// prefilter clears the value, else one list of token ids per window the
+/// model scores (at most `MAX_WINDOWS_PER_FIELD`: the first `WINDOW_HEAD`
+/// and the last `WINDOW_TAIL` of a longer value, spec 9.1 step 4, contract
+/// C6).
+///
+/// Format 1: `SEQUENCE_LENGTH` ids, the location class token, the window's
+/// bytes, then `PADDING_TOKEN`; `name` must be empty (format 1 has no name).
+/// Format 2 (field-aware input, dev-docs/ml/field-aware-input.md; only if
+/// arm N1 passes): `SEQUENCE_LENGTH_V2` ids, the class token, the name slot
+/// of the field's C5 `name` (see `name_slot`, left-padded to `NAME_SLOT`),
+/// `SEPARATOR_TOKEN`, then the window's bytes and padding.
 #[pyfunction]
-#[pyo3(signature = (kind, value, prefilter_version = PREFILTER_VERSION))]
-fn tokens(kind: &str, value: &[u8], prefilter_version: u32) -> PyResult<Vec<Vec<u16>>> {
+#[pyo3(signature = (kind, value, prefilter_version = PREFILTER_VERSION, *, name = b"".as_slice(), format = 1))]
+fn tokens(
+    kind: &str,
+    value: &[u8],
+    prefilter_version: u32,
+    name: &[u8],
+    format: u32,
+) -> PyResult<Vec<Vec<u16>>> {
     let kind = kind_by_name(kind)?;
-    if prefilter_by_version(prefilter_version)?.clears(kind, value) {
+    let prefilter = prefilter_by_version(prefilter_version)?;
+    let slot = match format {
+        1 if name.is_empty() => None,
+        1 => {
+            return Err(PyValueError::new_err(
+                "format 1 has no name: pass name only with format=2",
+            ));
+        }
+        2 => Some(NameSlot::new(kind, name)),
+        _ => {
+            return Err(PyValueError::new_err(format!(
+                "bundle format {format} is not supported: expected one of BUNDLE_FORMATS"
+            )));
+        }
+    };
+    if prefilter.clears(kind, value) {
         return Ok(Vec::new());
     }
     Ok(window::windows(value)
-        .map(|w| w.tokens(kind).to_vec())
+        .map(|w| match &slot {
+            None => w.tokens(kind).to_vec(),
+            Some(slot) => w.tokens_v2(kind, slot).to_vec(),
+        })
         .collect())
+}
+
+/// name_slot(kind, name)
+/// --
+///
+/// The bytes of the format-2 name slot of a field of `kind` (a name from
+/// `LOCATION_KINDS`) whose C5 name is `name` (bytes): at most `NAME_SLOT`
+/// bytes, the name's last ones; ASCII-lowercased for `header`; empty for
+/// `path`, `body_raw` and the name kinds. The same function the engine
+/// runs (`NameSlot` in `shrike-core`); for tests and diagnostics.
+#[pyfunction]
+fn name_slot<'py>(py: Python<'py>, kind: &str, name: &[u8]) -> PyResult<Bound<'py, PyBytes>> {
+    let kind = kind_by_name(kind)?;
+    Ok(PyBytes::new(py, NameSlot::new(kind, name).as_bytes()))
 }
 
 /// The Python module `shrike_core`.
@@ -168,6 +214,7 @@ fn shrike_core_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode, m)?)?;
     m.add_function(wrap_pyfunction!(prefilter_clears, m)?)?;
     m.add_function(wrap_pyfunction!(tokens, m)?)?;
+    m.add_function(wrap_pyfunction!(name_slot, m)?)?;
     m.add("NORMALISER_VERSION", NORMALISER_VERSION)?;
     m.add("PREFILTER_VERSION", PREFILTER_VERSION)?;
     let versions: Vec<u32> = Prefilter::ALL.iter().map(|p| p.version()).collect();
@@ -182,6 +229,11 @@ fn shrike_core_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("LOCATION_CLASS_BASE", LOCATION_CLASS_BASE)?;
     m.add("LOCATION_CLASS_COUNT", LOCATION_CLASS_COUNT)?;
     m.add("PADDING_TOKEN", PADDING_TOKEN)?;
+    m.add("BUNDLE_FORMATS", PyTuple::new(m.py(), BUNDLE_FORMATS)?)?;
+    m.add("NAME_SLOT", NAME_SLOT)?;
+    m.add("SEPARATOR_TOKEN", SEPARATOR_TOKEN)?;
+    m.add("SEQUENCE_LENGTH_V2", SEQUENCE_LENGTH_V2)?;
+    m.add("VOCABULARY_SIZE_V2", VOCABULARY_SIZE_V2)?;
     m.add("MAX_FIELDS", MAX_FIELDS)?;
     m.add("MAX_JSON_DEPTH", MAX_JSON_DEPTH)?;
     let kinds: Vec<&str> = LocationKind::ALL.iter().map(|k| k.as_str()).collect();

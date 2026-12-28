@@ -21,6 +21,15 @@ for kind, name, raw, decoded in fields:
     sequences = shrike_core.tokens(kind, decoded)
 ```
 
+**Bundle format 2** (field-aware input,
+[field-aware-input.md](../../dev-docs/ml/field-aware-input.md); in C5 and
+C6 only if arm N1 passes): `tokens(kind, decoded, prefilter_version,
+name=name, format=2)` gives 290-token sequences with the field's name slot
+(`name` is the C5 name from `normalise`), and `name_slot(kind, name)` the
+slot's bytes. `BUNDLE_FORMATS`, `NAME_SLOT`, `SEPARATOR_TOKEN`,
+`SEQUENCE_LENGTH_V2` and `VOCABULARY_SIZE_V2` are the format-2 constants.
+The default stays format 1, and a `name` with format 1 is an error.
+
 ## Build and install
 
 Needs the Rust toolchain of `rust-toolchain.toml` and CPython 3.10 or later.

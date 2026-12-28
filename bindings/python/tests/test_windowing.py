@@ -42,8 +42,8 @@ def cases():
 class GoldenVectors(unittest.TestCase):
     def test_vectors(self):
         for case in cases():
-            if case.get("format", 1) != 1:
-                continue  # format 2: until the bindings take a name (field-aware-input.md)
+            if case.get("format", 1) == 2:
+                continue  # test_format_2_vectors
             with self.subTest(case["name"]):
                 version = case["prefilter_version"]
                 self.assertIn(version, shrike_core.PREFILTER_VERSIONS)
@@ -65,6 +65,43 @@ class GoldenVectors(unittest.TestCase):
                     self.assertEqual(shrike_core.tokens(kind, v, version), want)
 
 
+    def test_format_2_vectors(self):
+        """Format 2 (field-aware input): the name slot, then format 1's value part."""
+        seen = 0
+        for case in cases():
+            if case.get("format", 1) != 2:
+                continue
+            seen += 1
+            with self.subTest(case["name"]):
+                kind, v = case["kind"], value(case["value"])
+                name = value(case["field_name"])
+                self.assertEqual(shrike_core.name_slot(kind, name), value(case["name_slot"]))
+                got = shrike_core.tokens(kind, v, case["prefilter_version"], name=name, format=2)
+                self.assertEqual(got, case["tokens"])
+                plain = shrike_core.tokens(kind, v, case["prefilter_version"])
+                self.assertEqual(len(got), len(plain))
+                for t2, t1 in zip(got, plain):
+                    self.assertEqual(len(t2), shrike_core.SEQUENCE_LENGTH_V2)
+                    self.assertEqual(t2[0], t1[0])
+                    self.assertEqual(t2[shrike_core.NAME_SLOT + 1], shrike_core.SEPARATOR_TOKEN)
+                    self.assertEqual(t2[shrike_core.NAME_SLOT + 2:], t1[1:])
+        self.assertGreaterEqual(seen, 20)
+
+    def test_format_arguments(self):
+        # format=1 is the default and takes no name; an unknown format is refused.
+        self.assertEqual(shrike_core.tokens("query", b"<x>", 1, format=1), shrike_core.tokens("query", b"<x>", 1))
+        self.assertEqual(shrike_core.tokens("query", b"<x>", 1, name=b"", format=1), shrike_core.tokens("query", b"<x>", 1))
+        with self.assertRaisesRegex(ValueError, "format 1 has no name"):
+            shrike_core.tokens("query", b"<x>", 1, name=b"id")
+        with self.assertRaisesRegex(ValueError, "bundle format 3 is not supported"):
+            shrike_core.tokens("query", b"<x>", 1, name=b"id", format=3)
+        with self.assertRaises(TypeError):
+            shrike_core.tokens("query", b"<x>", 1, b"id")  # name is keyword-only
+        self.assertEqual(shrike_core.name_slot("header", b"X-A"), b"x-a")
+        with self.assertRaisesRegex(ValueError, "unknown location kind"):
+            shrike_core.name_slot("nope", b"a")
+
+
 class Interface(unittest.TestCase):
     def test_constants(self):
         # C6 "Tokens", "Windowing" and "Prefilter version"; the manifest's
@@ -80,6 +117,11 @@ class Interface(unittest.TestCase):
         self.assertEqual(shrike_core.VOCABULARY_SIZE, 273)
         self.assertEqual(shrike_core.LOCATION_CLASS_BASE, 256)
         self.assertEqual(shrike_core.LOCATION_CLASS_COUNT, 16)
+        self.assertEqual(shrike_core.BUNDLE_FORMATS, (1, 2))
+        self.assertEqual(shrike_core.NAME_SLOT, 32)
+        self.assertEqual(shrike_core.SEPARATOR_TOKEN, 273)
+        self.assertEqual(shrike_core.SEQUENCE_LENGTH_V2, 290)
+        self.assertEqual(shrike_core.VOCABULARY_SIZE_V2, 274)
         self.assertEqual(shrike_core.PADDING_TOKEN, 272)
 
     def test_class_token_is_kind_id(self):
