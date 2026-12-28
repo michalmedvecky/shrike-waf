@@ -499,10 +499,21 @@ shadows the adopted resources through the normal `merge`. Nothing
 delivered: no revision, so a restart after a detach is a no-op. A detach
 that does not validate (not expected: the same resources, other origin)
 is logged at `error` and leaves `delivery.json` for the next start.
+After a start repair (#170) the detach adopts only the delivered
+resources that are active; once the `detach` revision is the newest, no
+start works from the repaired revision again, so the delivered resources
+it left out are no longer retried. A second `warn` line names them
+(`left_out`) with `source_revision`, the revision that keeps them
+(`left_out_delivered`). A rollback does not bring them back (it restores
+api resources only): the operator creates them again through the API, or
+re-attaches for a delivery. Skipping the detach until a full build was
+rejected: a lasting failure (a rule tightened by an upgrade) would keep
+the delivered resources read-only with no control plane to change them.
 `shriked --check` without the block prints a warning with the number of
 delivered resources in the revision a start works from
 (`ConfigManager::delivered_at_start`). Tests: `manager/tests.rs`
-(`detach_adopts_delivered_resources`) and `tests/delivery.rs`
+(`detach_adopts_delivered_resources`,
+`detach_after_a_start_repair_names_the_delivered_resources_left_out`) and `tests/delivery.rs`
 (`detach_adopts_delivered_resources_and_reattach_shadows_them`).
 
 **Origins and clashes** (`manager.rs`, C10 rules 1 to 6). `Stored`

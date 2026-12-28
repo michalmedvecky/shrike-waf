@@ -1766,3 +1766,62 @@ fn detach_adopts_delivered_resources() {
         (json!("api"), json!("strict"))
     );
 }
+
+/// #170 then detach: the delivered resources a start repair left out are
+/// not adopted; the detach names them with the revision that keeps them,
+/// since no later start works from that revision again.
+#[test]
+fn detach_after_a_start_repair_names_the_delivered_resources_left_out() {
+    let env = Env::new();
+    let (down, reg) = flaky_setup(&env);
+    down.store(false, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    deliver(
+        &m,
+        &[
+            json!({"kind": "EngineConfig", "name": "g", "engine": "flaky", "spec": {}}),
+            json!({"kind": "Policy", "name": "q", "engines": [{"config": "g", "mode": "block"}]}),
+            json!({"kind": "Site", "name": "cp-shop", "policy": "q"}),
+            json!({"kind": "Site", "name": "cp-news", "policy": "default"}),
+        ],
+    );
+    let delivered = m.revision();
+    drop(m);
+    down.store(true, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    let repair = m.get_revision(m.revision()).unwrap();
+    assert_eq!(
+        (repair.cause, repair.source_revision),
+        (Cause::StartRepair, Some(delivered))
+    );
+    assert_eq!(m.delivered(), [(Kind::Site, "cp-news".to_owned())]);
+    let active: BTreeSet<Key> = m.delivered().into_iter().collect();
+    assert_eq!(
+        left_out_delivered(&m.lock().revisions, &active).unwrap(),
+        Some((
+            delivered,
+            vec![
+                (Kind::EngineConfig, "g".to_owned()),
+                (Kind::Policy, "q".to_owned()),
+                (Kind::Site, "cp-shop".to_owned()),
+            ]
+        ))
+    );
+
+    let r = m.detach().unwrap().expect("a detach revision");
+    assert_eq!(m.get_revision(r.revision).unwrap().cause, Cause::Detach);
+    assert_eq!(
+        origin_and_policy(&m, "cp-news"),
+        (json!("api"), json!("default"))
+    );
+    // The detach is the newest revision now: nothing is reported again,
+    // and a start (engine back) no longer brings the left-out ones back.
+    assert_eq!(
+        left_out_delivered(&m.lock().revisions, &BTreeSet::new()).unwrap(),
+        None
+    );
+    drop(m);
+    down.store(false, Ordering::Relaxed);
+    let m = open_with(&env, reg());
+    assert!(m.get(Kind::Site, "cp-shop").is_none());
+}

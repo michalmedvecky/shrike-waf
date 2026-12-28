@@ -462,6 +462,70 @@ fn check_validates_without_starting() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `shriked --check` without a `control_plane` block over a revision with
+/// delivered resources (C10 "Detach"): still ok, with a warning on stderr
+/// that names how many a start adopts. Without delivered resources, none.
+#[test]
+fn check_warns_that_a_start_detaches() {
+    use shriked::resource::CpSource;
+    use shriked::{ConfigManager, Registry, Resource};
+
+    let dir = testdir();
+    let resources = dir.join("resources");
+    std::fs::create_dir_all(&resources).unwrap();
+    let state = dir.join("state");
+    let config = dir.join("shriked.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "connector:\n  socket: {}\nresources_dir: {}\nstate_dir: {}\napi:\n  auth: none\n",
+            dir.join("s.sock").display(),
+            resources.display(),
+            state.display(),
+        ),
+    )
+    .unwrap();
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_shriked"))
+            .arg("--check")
+            .arg("--config")
+            .arg(&config)
+            .output()
+            .unwrap()
+    };
+    let warning = "no control_plane block: a start adopts the";
+    let m = ConfigManager::open(&state, &resources, Registry::builtin(), Vec::new()).unwrap();
+    let out = check();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains(warning));
+
+    let cp = CpSource {
+        url: "https://cp.example".into(),
+        config_set: "prod".into(),
+    };
+    let bundle = [
+        serde_json::json!({"kind": "EngineConfig", "name": "e", "engine": "noop", "spec": {"verdict": "block"}}),
+        serde_json::json!({"kind": "Policy", "name": "p", "engines": [{"config": "e", "mode": "block"}]}),
+        serde_json::json!({"kind": "Site", "name": "shop", "policy": "p"}),
+    ]
+    .into_iter()
+    .map(|v| (Resource::from_json(v).unwrap(), cp.clone()))
+    .collect();
+    m.deliver(bundle, |_| Ok(())).unwrap();
+    drop(m);
+    let out = check();
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.lines().any(|l| l.starts_with("shriked: warning: ")
+            && l.contains(
+                "a start adopts the 3 delivered resources as API resources (revision cause detach)"
+            )),
+        "{err}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// After a rejected reload the systemd status names the first error, and
 /// a successful reload clears it (#60 T5-1), whether `SIGHUP` or
 /// `POST /v1/reload` asked for it (#172). The test plays systemd's
