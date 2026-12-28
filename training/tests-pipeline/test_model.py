@@ -386,6 +386,66 @@ class Tiny(unittest.TestCase):
         for k in a:
             self.assertTrue((a[k] == b[k]).all(), k)
 
+    def test_seed_stability_candidates(self):
+        # Issue #226: --keep-epochs changes nothing in training, and each candidate of scripts/stability.py is a
+        # WORK the later stages accept.
+        sys.path.insert(0, str(HERE.parent / "scripts"))
+        import stability
+        import torch
+
+        other, ep = self.tmp / "kept", self.tmp / "kept-epochs"
+        shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify", "calibrate",
+                                                                          "evaluate", "bundle"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs",
+                             EPOCHS, "--device", "cpu", "--keep-epochs", str(ep)])
+        self.assertEqual(code, 0)
+        files = sorted(ep.glob("epoch-*.pt"))
+        self.assertEqual([f.name for f in files], [f"epoch-{i + 1:02d}.pt" for i in range(int(EPOCHS))])
+        a = dict(np.load(self.work / "train" / "weights.npz"))
+        last = M.folded_weights(torch.load(files[-1], map_location="cpu", weights_only=False)["state_dict"])
+        for k in a:
+            self.assertTrue((a[k] == last[k]).all(), k)  # the same weights as a run without --keep-epochs
+
+        common = ["--manifest", str(self.manifest_path), "--device", "cpu"]
+        with contextlib.redirect_stdout(io.StringIO()):
+            stability.main([*common, "select", str(other), str(ep), str(self.tmp / "sel")])
+            stability.main([*common, "swa", str(other), str(ep), str(self.tmp / "swa"), "--last", EPOCHS])
+        sel = json.loads((self.tmp / "sel" / "train" / "stage.json").read_text())["report"]["candidate"]
+        self.assertEqual(sel["kind"], "select")
+        self.assertEqual(len(sel["epochs"]), int(EPOCHS))
+        self.assertEqual(sel["epoch"], max(e["epoch"] for e in sel["epochs"]
+                                           if e["cmdi"] == max(x["cmdi"] for x in sel["epochs"])))
+        chosen = M.folded_weights(torch.load(files[sel["epoch"] - 1], map_location="cpu",
+                                             weights_only=False)["state_dict"])
+        got = dict(np.load(self.tmp / "sel" / "train" / "weights.npz"))
+        for k in got:
+            self.assertTrue((got[k] == chosen[k]).all(), k)
+        swa = json.loads((self.tmp / "swa" / "train" / "stage.json").read_text())["report"]["candidate"]
+        self.assertEqual(swa["epochs"], list(range(1, int(EPOCHS) + 1)))
+        for name in ("sel", "swa"):
+            export.run(self.manifest, self.tmp / name, log=lambda *_: None)  # reproduces check.npz
+
+        # An ensemble of a model with itself scores as the model, in one graph the engine accepts.
+        with contextlib.redirect_stdout(io.StringIO()):
+            stability.main([*common, "ensemble", str(self.tmp / "ens"), str(self.work), str(self.work)])
+        rep = json.loads((self.tmp / "ens" / "export" / "stage.json").read_text())["report"]
+        self.assertEqual(rep["parameters"], 2 * self.stage("export")["report"]["parameters"])
+        both = (self.tmp / "ens" / "export" / "model.onnx").read_bytes()
+        bundlecheck.check_model_proto(both)
+        bundlecheck.check_session_io(both)
+        x = np.load(self.work / "train" / "check.npz")["tokens"]
+        np.testing.assert_allclose(export.window_scores(both, x),
+                                   export.window_scores((self.work / "export" / "model.onnx").read_bytes(), x),
+                                   atol=1e-6)
+        # Its quantisation loss is measured as export measures it; a model with itself loses what the model loses.
+        self.assertAlmostEqual(rep["quantisation"]["loss"], self.stage("export")["report"]["quantisation"]["loss"],
+                               places=6)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for st in ("calibrate", "evaluate"):
+                self.assertEqual(cli.main([st, "--manifest", str(self.manifest_path), "--work",
+                                           str(self.tmp / "ens"), "--workers", "2"]), 0, st)
+
     def test_export_passes_the_engine_checks(self):
         model = (self.work / "export" / "model.onnx").read_bytes()
         bundlecheck.check_model_proto(model)

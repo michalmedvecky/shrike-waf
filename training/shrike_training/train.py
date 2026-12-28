@@ -56,6 +56,7 @@ independent of the training targets (#117).
 
 import json
 import os
+import pathlib
 import platform
 import time
 
@@ -118,8 +119,14 @@ def _class_probabilities(labels, benign_share):
     return p / p.sum(), {c: float(share[i]) for i, c in enumerate(data.CLASSES)}
 
 
-def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print, seed=None):
-    """seed: None for SEED, the default every release uses; another value only for experiments (noise floor)."""
+def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print, seed=None,
+        keep_epochs=None):
+    """seed: None for SEED, the default every release uses; another value only for experiments (noise floor).
+
+    keep_epochs: a directory outside WORK's stage directories, for experiments only (issue #226, seed
+    stability): the weights at the end of every epoch go there as `epoch-NN.pt`. Saving them changes nothing
+    in training: the exported model is still the last epoch's.
+    """
     import torch
 
     aug = read_stage(work, "augment", manifest)
@@ -178,6 +185,9 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     loss_fn = torch.nn.CrossEntropyLoss()
 
     out = fresh_dir(work, "train")
+    if keep_epochs is not None:
+        keep_epochs = pathlib.Path(keep_epochs)
+        keep_epochs.mkdir(parents=True, exist_ok=True)
     log_lines = []
     t1 = time.monotonic()
     for epoch in range(hp["epochs"]):
@@ -219,6 +229,10 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         if vbag is not None:
             entry["val_attack_requests_at_0.5"] = _validate_bags(net, vbag, torch)
         log_lines.append(entry)
+        if keep_epochs is not None:
+            torch.save({"epoch": epoch + 1, "config": M.config(),
+                        "state_dict": {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}},
+                       keep_epochs / f"epoch-{epoch + 1:02d}.pt")
         log(f"train: epoch {entry['epoch']}/{hp['epochs']} loss {entry['loss']:.4f} "
             f"val_loss {entry.get('val_loss', float('nan')):.4f}")
     train_seconds = time.monotonic() - t1
@@ -226,16 +240,8 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     net.eval()
     picks = {"train": _bag_picks(net, bags, bx_all, b_idx, b_mask, torch) if bags else {},
              "validation": _bag_picks(net, vbags, *vbag[:3], torch) if vbag is not None else {}}
-    state = {k: v.detach().cpu() for k, v in net.state_dict().items()}
-    torch.save({"config": M.config(), "state_dict": state}, out / "model.pt")
-    # Batch normalisation folded in, as NumPy arrays: what export reads, so
-    # the later stages need no PyTorch.
-    np.savez(out / "weights.npz", **M.folded_weights(state))
     check_tokens = (vtable[vrows[:32]] if len(vrows) else table[rows[:32]]).astype(np.int64)
-    with torch.no_grad():
-        check_probs = net.cpu()(torch.from_numpy(check_tokens)).numpy()
-    np.savez(out / "check.npz", tokens=check_tokens, probabilities=check_probs)
-    (out / "config.json").write_text(data.dumps(M.config()), encoding="utf-8")
+    write_model(out, net, check_tokens, torch)
     with open(out / "log.jsonl", "w", encoding="utf-8") as f:
         for e in log_lines:
             f.write(json.dumps(e, sort_keys=True) + "\n")
@@ -262,6 +268,19 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
               "split/stage.json": sha256_file(work / "split" / "stage.json")}
     write_stage(work, "train", manifest, inputs, report)
     return report
+
+
+def write_model(out, net, check_tokens, torch):
+    """model.pt, weights.npz, config.json and check.npz of a trained network (net ends up on the CPU)."""
+    state = {k: v.detach().cpu() for k, v in net.state_dict().items()}
+    torch.save({"config": M.config(), "state_dict": state}, out / "model.pt")
+    # Batch normalisation folded in, as NumPy arrays: what export reads, so
+    # the later stages need no PyTorch.
+    np.savez(out / "weights.npz", **M.folded_weights(state))
+    with torch.no_grad():
+        check_probs = net.cpu()(torch.from_numpy(check_tokens)).numpy()
+    np.savez(out / "check.npz", tokens=check_tokens, probabilities=check_probs)
+    (out / "config.json").write_text(data.dumps(M.config()), encoding="utf-8")
 
 
 def _validate(net, vx, vy, loss_fn, torch):
