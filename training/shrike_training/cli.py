@@ -10,6 +10,7 @@ Usage (from training/, or with training/ on PYTHONPATH):
     python3 -m shrike_training check-augment --work WORK
     python3 -m shrike_training run     --raw RAW --work WORK [--prefilter-version 1|2]   (the four in order)
     python3 -m shrike_training train   --work WORK [--epochs N] [--batch-size N] [--lr X] [--device auto|cpu|cuda]
+                                       [--seed N] [--keep-epochs DIR]
     python3 -m shrike_training export  --work WORK
     python3 -m shrike_training verify-vectors --work WORK  (golden check on this machine's architecture)
     python3 -m shrike_training calibrate --work WORK [--workers N]
@@ -73,6 +74,8 @@ def _parser():
     c.add_argument("--device", default="auto", help="auto (CUDA if available, else CPU), cpu or cuda")
     c.add_argument("--seed", type=int, help="training seed, for experiments only (default train.SEED, recorded "
                                             "in stage.json)")
+    c.add_argument("--keep-epochs", type=pathlib.Path, metavar="DIR",
+                   help="also save the weights after every epoch to DIR, for experiments only (issue #226)")
     cmd("export", "ONNX export, int8 quantisation and its check, golden vectors")
     cmd("verify-vectors", "run the golden check of the exported model on this machine (C6, both architectures)")
     for name, help in (("calibrate", "fit the six thresholds on benign validation requests through the engine"),
@@ -114,7 +117,8 @@ def main(argv=None):
             from . import train
 
             rep = train.run(manifest, work, args.epochs, getattr(args, "batch_size", None), getattr(args, "lr", None),
-                            args.device, seed=getattr(args, "seed", None))
+                            args.device, seed=getattr(args, "seed", None),
+                            keep_epochs=getattr(args, "keep_epochs", None))
             _summary("train", {"parameters": rep["parameters"], "device": rep["device"],
                                "seconds": rep["seconds"]["train"], "final": rep["final"]})
         if args.command in ("export", "model"):

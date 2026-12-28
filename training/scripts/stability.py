@@ -1,0 +1,291 @@
+"""Seed-stability candidates of issue #226: a new WORK whose model replaces a trained run's last epoch.
+
+For experiments only; nothing here runs in the release pipeline. Each command makes a new WORK, OUT, that
+shares the data stages (ingest to augment) of a finished WORK by hard links, and writes the stage that
+changes, so `export` (or, for an ensemble, `calibrate`) and the later stages run on it as usual:
+
+    swa      BASE EPOCHS OUT [--last K]   the mean of the weights after the last K epochs (default 5), with the
+                                          batch-normalisation statistics measured again on training windows;
+                                          writes OUT/train/
+    select   BASE EPOCHS OUT              the epoch with the highest validation cmdi detection at 0.1% FPR on
+                                          validation benign requests (request score as the engine computes it,
+                                          a tie goes to the later epoch); writes OUT/train/
+    ensemble OUT BASE [BASE ...]          one graph whose probabilities are the mean of the exported models of
+                                          the BASEs (each after `export`); writes OUT/train/ (the first BASE's)
+                                          and OUT/export/, with its golden vectors
+
+EPOCHS is the directory `train --keep-epochs` wrote for BASE. Every command takes --manifest (default
+training/data/manifest.yaml) and --device (default auto).
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import shutil
+import sys
+import time
+
+import numpy as np
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+from shrike_training import data  # noqa: E402
+from shrike_training import model as M  # noqa: E402
+from shrike_training import train  # noqa: E402
+from shrike_training.manifest import Manifest  # noqa: E402
+from shrike_training.stage import read_stage, sha256_file, write_stage  # noqa: E402
+
+DATA_STAGES = ("ingest", "extract", "split", "augment")
+SELECT_FPR = 0.001
+BN_BATCHES = 200
+
+
+def new_work(base, out, copy=()):
+    """OUT with BASE's data stages as hard links, and copies of the stages in copy."""
+    if out.exists():
+        raise SystemExit(f"{out} exists")
+    out.mkdir(parents=True)
+    for stage in DATA_STAGES:
+        (out / stage).mkdir()
+        for p in (base / stage).iterdir():
+            os.link(p, out / stage / p.name)
+    for stage in copy:
+        shutil.copytree(base / stage, out / stage)
+
+
+def epochs_of(path):
+    files = sorted(path.glob("epoch-*.pt"))
+    if not files:
+        raise SystemExit(f"{path}: no epoch-NN.pt files")
+    return files
+
+
+def write_train(manifest, base, out, net, torch, candidate):
+    """OUT/train/ for net, with BASE's train report and what the candidate is."""
+    doc = read_stage(base, "train", manifest)
+    d = out / "train"
+    d.mkdir()
+    net.eval()
+    with np.load(base / "train" / "check.npz") as z:
+        check_tokens = z["tokens"]
+    train.write_model(d, net, check_tokens, torch)
+    shutil.copy2(base / "train" / "log.jsonl", d / "log.jsonl")
+    report = dict(doc["report"])
+    report["candidate"] = candidate
+    write_stage(out, "train", manifest, doc["inputs"], report)
+
+
+def network(state, torch, dev):
+    net = M.torch_model()
+    net.load_state_dict(state)
+    return net.to(dev)
+
+
+def device(name, torch):
+    return torch.device(("cuda" if torch.cuda.is_available() else "cpu") if name == "auto" else name)
+
+
+def swa(args, manifest, torch):
+    files = epochs_of(args.epochs)[-args.last:]
+    states = [torch.load(f, map_location="cpu", weights_only=False)["state_dict"] for f in files]
+    avg = {}
+    for k in states[0]:
+        if states[0][k].dtype.is_floating_point:
+            avg[k] = sum(s[k] for s in states) / len(states)
+        else:
+            avg[k] = states[-1][k].clone()
+    dev = device(args.device, torch)
+    net = network(avg, torch, dev)
+    # Batch normalisation: the averaged weights need their own statistics. One pass over training windows drawn
+    # as train draws them, in train mode without gradients, with a cumulative mean (momentum None).
+    width = data.sequence_length(read_stage(args.base, "augment", manifest))
+    table, labels, _rep = data.load(args.base / "augment" / "train.jsonl.gz", width, manifest)
+    rows = np.flatnonzero(labels >= 0)
+    probs, _shares = train._class_probabilities(labels[rows].astype(np.int64), train.DEFAULTS["benign_share"])
+    rng = np.random.default_rng([args.seed, 2])
+    bns = [m for m in net.modules() if isinstance(m, torch.nn.BatchNorm1d)]
+    for m in bns:
+        m.reset_running_stats()
+        m.momentum = None
+    net.train()
+    with torch.no_grad():
+        for _ in range(BN_BATCHES):
+            idx = rng.choice(len(rows), size=train.DEFAULTS["batch_size"], replace=True, p=probs)
+            net.logits(torch.from_numpy(table[rows[idx]].astype(np.int64)).to(dev))
+    for m in bns:
+        m.momentum = 0.1
+    write_train(manifest, args.base, args.out, net, torch,
+                {"kind": "swa", "epochs": [int(f.stem.split("-")[1]) for f in files], "bn_batches": BN_BATCHES,
+                 "bn_seed": [args.seed, 2]})
+    print(f"swa: epochs {[f.name for f in files]} -> {args.out}")
+
+
+def validation_metric(net, vtable, reqs, torch, dev):
+    """(cmdi detection, threshold, per-class detection) at SELECT_FPR on validation benign requests."""
+    net.eval()
+    with torch.no_grad():
+        s = torch.cat([1.0 - torch.softmax(net.logits(torch.from_numpy(vtable[i:i + 8192].astype(np.int64)).to(dev)),
+                                           dim=1)[:, data.BENIGN] for i in range(0, len(vtable), 8192)])
+    scores, _partial = data.request_scores(s.double().cpu().numpy(), reqs)
+    label = np.array(reqs.label)
+    t, _allowed, _ok = data.threshold_at_fpr(scores[label == data.BENIGN], SELECT_FPR)
+    per = {c: float((scores[label == i] >= t).mean()) for i, c in enumerate(data.CLASSES)
+           if i != data.BENIGN and (label == i).any()}
+    return per.get("cmdi", float("nan")), t, per
+
+
+def select(args, manifest, torch):
+    files = epochs_of(args.epochs)
+    dev = device(args.device, torch)
+    width = data.sequence_length(read_stage(args.base, "augment", manifest))
+    vtable, _vl, _rep, reqs = data.load(args.base / "split" / "validation.jsonl.gz", width, manifest, requests=True)
+    rows, best = [], None
+    for f in files:
+        state = torch.load(f, map_location="cpu", weights_only=False)["state_dict"]
+        net = network(state, torch, dev)
+        cmdi, t, per = validation_metric(net, vtable, reqs, torch, dev)
+        epoch = int(f.stem.split("-")[1])
+        rows.append({"epoch": epoch, "cmdi": cmdi, "threshold": t, "per_class": per})
+        print(f"select: epoch {epoch} validation cmdi {cmdi:.4f} at {t:.4f}")
+        if best is None or cmdi >= best[0]:
+            best = (cmdi, epoch, state)
+    net = network(best[2], torch, dev)
+    write_train(manifest, args.base, args.out, net, torch,
+                {"kind": "select", "metric": f"validation cmdi request detection at {SELECT_FPR:.1%} FPR",
+                 "epoch": best[1], "epochs": rows})
+    print(f"select: epoch {best[1]} -> {args.out}")
+
+
+def merge(models, onnx):
+    """One graph: input `tokens`, output `probabilities`, the mean of the models' probabilities."""
+    from onnx import helper
+
+    nodes, inits, means = [], [], []
+    for i, m in enumerate(models):
+        g = onnx.compose.add_prefix(m, f"m{i}_").graph
+        for n in g.node:
+            n.input[:] = ["tokens" if x == f"m{i}_tokens" else x for x in n.input]
+            nodes.append(n)
+        inits.extend(g.initializer)
+        means.append(f"m{i}_probabilities")
+    nodes.append(helper.make_node("Mean", means, ["probabilities"], name="ensemble_mean"))
+    g0 = models[0].graph
+    graph = helper.make_graph(nodes, "ensemble", list(g0.input), list(g0.output), inits)
+    out = helper.make_model(graph, opset_imports=list(models[0].opset_import),
+                            producer_name=models[0].producer_name)
+    out.ir_version = models[0].ir_version
+    onnx.checker.check_model(out)
+    return out
+
+
+def latency(model_bytes, tokens, repeats=200):
+    """Median seconds per call of 32 windows, one thread, the engine's session config."""
+    import onnxruntime as ort
+
+    from shrike_training import bundlecheck
+
+    opts = ort.SessionOptions()
+    opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+    for k, v in bundlecheck.SESSION_CONFIG:
+        opts.add_session_config_entry(k, v)
+    sess = ort.InferenceSession(model_bytes, opts)
+    x = {sess.get_inputs()[0].name: tokens}
+    for _ in range(20):
+        sess.run(None, x)
+    times = []
+    for _ in range(repeats):
+        t0 = time.perf_counter()
+        sess.run(None, x)
+        times.append(time.perf_counter() - t0)
+    return float(np.median(times))
+
+
+def ensemble(args, manifest):
+    import onnx
+    import shrike_core
+
+    from shrike_training import bundlecheck, export, windows
+
+    bases = args.bases
+    for b in bases:
+        read_stage(b, "export", manifest)
+    new_work(bases[0], args.out, copy=("train",))
+    q = [onnx.load(str(b / "export" / "model.onnx")) for b in bases]
+    f = [onnx.load(str(b / "export" / "model-float.onnx")) for b in bases]
+    quant_bytes = merge(q, onnx).SerializeToString()
+    float_bytes = merge(f, onnx).SerializeToString()
+    bundlecheck.check_model_proto(quant_bytes)
+    bundlecheck.check_session_io(quant_bytes)
+    if len(quant_bytes) > bundlecheck.MAX_FILE_BYTES[1]:
+        raise SystemExit(f"model.onnx is {len(quant_bytes)} bytes, C6 allows {bundlecheck.MAX_FILE_BYTES[1]}")
+    params = [M.count_parameters(train.load_weights(b)) for b in bases]
+    sp = read_stage(args.out, "split", manifest)
+    kinds = list(shrike_core.LOCATION_KINDS)
+    values = export._synthetic_values(kinds) + export._real_values(args.out, manifest, sp["report"]["line"])
+    prefilter = windows.recorded_prefilter_version(sp)
+    vectors = export.golden_vectors(quant_bytes, values, kinds, prefilter)
+    errors = export.coverage_errors(vectors, kinds, prefilter)
+    if errors:
+        raise SystemExit("the golden vectors do not cover what C6 requires:\n" + "\n".join(errors))
+    vectors_bytes = export.dump_vectors(vectors)
+    local = export.verify(quant_bytes, vectors_bytes, prefilter)
+    if not local["passed"]:
+        raise SystemExit(f"the golden check fails on this machine: {local['error']}")
+    with np.load(bases[0] / "train" / "check.npz") as z:
+        tokens = z["tokens"].astype(np.int64)
+    single = (bases[0] / "export" / "model.onnx").read_bytes()
+    lat = {"ensemble_seconds": latency(quant_bytes, tokens), "single_seconds": latency(single, tokens),
+           "windows_per_call": int(len(tokens)), "threads": 1}
+    lat["ratio"] = lat["ensemble_seconds"] / lat["single_seconds"]
+    d = args.out / "export"
+    d.mkdir()
+    (d / "model.onnx").write_bytes(quant_bytes)
+    (d / "model-float.onnx").write_bytes(float_bytes)
+    (d / "vectors.jsonl").write_bytes(vectors_bytes)
+    report = {"candidate": {"kind": "ensemble", "members": [str(b) for b in bases],
+                            "member_parameters": params, "latency": lat},
+              "parameters": sum(params), "model_bytes": len(quant_bytes),
+              "single_model_bytes": len(single), "golden_check": local, "line": sp["report"]["line"],
+              "vectors": {"records": len(vectors)}}
+    if sum(params) > M.MAX_PARAMETERS:
+        raise SystemExit(f"the ensemble has {sum(params)} parameters, spec 9.2 allows {M.MAX_PARAMETERS}")
+    inputs = {"train/stage.json": sha256_file(args.out / "train" / "stage.json"),
+              "split/stage.json": sha256_file(args.out / "split" / "stage.json")}
+    write_stage(args.out, "export", manifest, inputs, report)
+    print(f"ensemble: {len(bases)} models, {sum(params)} parameters, {len(quant_bytes)} bytes, "
+          f"latency x{lat['ratio']:.2f} -> {args.out}")
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    p.add_argument("--manifest", type=pathlib.Path,
+                   default=pathlib.Path(__file__).resolve().parents[1] / "data" / "manifest.yaml")
+    p.add_argument("--device", default="auto")
+    sub = p.add_subparsers(dest="command", required=True)
+    for name in ("swa", "select"):
+        c = sub.add_parser(name)
+        c.add_argument("base", type=pathlib.Path)
+        c.add_argument("epochs", type=pathlib.Path)
+        c.add_argument("out", type=pathlib.Path)
+        if name == "swa":
+            c.add_argument("--last", type=int, default=5)
+            c.add_argument("--seed", type=int, default=train.SEED, help="seed of the batch-normalisation pass")
+    c = sub.add_parser("ensemble")
+    c.add_argument("out", type=pathlib.Path)
+    c.add_argument("bases", type=pathlib.Path, nargs="+")
+    args = p.parse_args(argv)
+    manifest = Manifest(args.manifest)
+    if args.command == "ensemble":
+        return ensemble(args, manifest)
+    import torch
+
+    if args.command == "swa":
+        new_work(args.base, args.out)
+        return swa(args, manifest, torch)
+    new_work(args.base, args.out)
+    return select(args, manifest, torch)
+
+
+if __name__ == "__main__":
+    main()
