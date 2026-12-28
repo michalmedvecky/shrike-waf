@@ -179,10 +179,13 @@ func (s *SQLite) LinkFlush(ctx context.Context, f LinkFlush) error {
 				revs = append(revs, st)
 			}
 		}
-		err = run(`UPDATE instance_delivery SET revision = ? WHERE instance_id = ?
+		// A result recorded after the status holds a newer revision; the
+		// link's in-memory guard misses a result that lands between the
+		// status's take and this write.
+		err = run(`UPDATE instance_delivery SET revision = ? WHERE instance_id = ? AND COALESCE(result_at, 0) <= ?
 			AND EXISTS (SELECT 1 FROM instances WHERE id = ? AND link_id = ?)`, len(revs), func(i int) []any {
 			st := revs[i]
-			return []any{st.Revision, st.InstanceID, st.InstanceID, st.LinkID}
+			return []any{st.Revision, st.InstanceID, ms(st.At), st.InstanceID, st.LinkID}
 		})
 		if err != nil {
 			return err

@@ -29,7 +29,7 @@ type Server struct {
 	fails *limiter
 	links *link.Hub
 	arts  *delivery.Artifacts
-	// bundleReads is the semaphore of bundle fetches (maxBundleReads).
+	// bundleReads is the semaphore of bundle body reads (maxBundleReads).
 	bundleReads chan struct{}
 	// authLog limits the error lines of failed credential reads.
 	authLog authLog
@@ -42,6 +42,7 @@ type Store interface {
 	enrolStore
 	CredentialHash(ctx context.Context, instanceID string) ([]byte, error)
 	link.Store
+	BundleInScope(ctx context.Context, instanceID, digest string) (bool, error)
 	ScopedBundle(ctx context.Context, instanceID, digest string) ([]byte, error)
 	ScopedArtifact(ctx context.Context, instanceID, ref string) (store.Artifact, error)
 }

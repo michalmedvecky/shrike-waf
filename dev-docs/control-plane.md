@@ -820,8 +820,10 @@ session's id, then sends outside any lock.
 
 **Revision.** The known revision is written by `hello`, by each result
 (when it carries one) and by the newest `status` of each link, in the
-10 s `LinkFlush`. A result clears the pending status's revision, so an
-older status never overwrites the newer revision a result brought.
+10 s `LinkFlush`. A result clears the pending status's revision, and
+`LinkFlush` writes a status's revision only when no result was recorded
+after the status (`result_at` not newer than its time), so an older
+status never overwrites the newer revision a result brought.
 
 **The tick.** Offers are made only by the re-check tick (10 s, the same
 tick that re-reads credentials), never by `hello` directly: one place
@@ -842,8 +844,13 @@ Each tick, for the linked instances whose daemon announced `config`:
    link, its bundle is still stored and the outstanding offer is still
    the one read (a result that came in since makes the next tick decide
    again), then drops unused bundles once;
-6. sends the recorded offers concurrently (a slow peer's write holds up
-   only its own), in goroutines Shutdown waits for;
+6. makes each recorded offer the session's outstanding one,
+   unconditionally (the store's compare-and-set proved the state; only
+   the tick makes offers), and sends them concurrently (a slow peer's
+   write holds up only its own), in goroutines Shutdown waits for. A
+   result or timeout clears the session's id only if it is still its
+   own offer's, so an answer to offer A that races a superseding offer B
+   never leaves B recorded but unsent;
 7. logs one `info` line when it offered, timed out or held back
    anything: `delivery tick offered=N superseding=N timed_out=N
    waiting_for_cap=N outstanding_before=N paused=false`.
@@ -948,7 +955,8 @@ paused.
 ### Brake, canary and rollback
 
 **Pause** (`shrike-cp delivery pause`, `resume`): a stored flag
-(`delivery_control.paused_at`) the tick reads; while it is set the tick
+(`delivery_control.paused_at`) the tick reads, so a pause takes effect
+within one tick (10 s); while it is set the tick
 makes no new offers and supersedes none, while outstanding offers
 finish (their results are recorded, timeouts still apply). Due
 instances show `paused`; `instance list`'s footer and `instance show`
@@ -991,8 +999,10 @@ from deletion) but never grants a fetch, so a digest a daemon claims in
 malformed one, an artifact the offer does not list, or an artifact file
 deleted since the scope read is `404` `not-found` (never `403`). A
 bundle is its exact stored bytes (`application/json`,
-`Content-Length`); at most 16 bundle reads run at once (each holds its
-body, at most 4 MiB, so 64 MiB), more wait. An artifact streams from its
+`Content-Length`), written with a 60 s write deadline (C10 "Limits").
+The scope is checked first with a query that reads no body; only then
+does a fetch take one of 16 places for reading the body (each holds it,
+at most 4 MiB, so 64 MiB), so out-of-scope requests never wait. An artifact streams from its
 file in 1 MiB writes, each with a 60 s write deadline (C10 "HTTPS bulk
 request without progress"), never read whole into memory: `200` whole,
 `206` with `Content-Range: bytes N-last/size` for `Range: bytes=N-`,
@@ -1274,8 +1284,9 @@ failure backoff and stores the request, which the next tick picks up
 holds the bundle; it answers `unchanged`). Offers still respect the
 pause and the cap of 64 outstanding.
 
-`delivery pause` stores a pause: from the next tick no new offers go
-out; outstanding ones finish. `delivery resume` ends it. `instance list`
+`delivery pause` stores a pause, which takes effect within one tick
+(10 s): from the next tick no new offers go out; outstanding ones
+finish. `delivery resume` ends it. `instance list`
 and `instance show` say so ("Delivery over the link", "Brake, canary
 and rollback").
 

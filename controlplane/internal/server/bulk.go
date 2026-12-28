@@ -31,10 +31,11 @@ const noProgress = 60 * time.Second
 // chunk is how much an artifact fetch writes between deadline resets.
 const chunk = 1 << 20
 
-// maxBundleReads bounds the bundle fetches served at once: each holds
-// its body (at most 4 MiB) in memory, so 16 hold at most 64 MiB. More
-// wait for a place (the outstanding offer cap, 64, bounds how many can
-// wait).
+// maxBundleReads bounds the bundle bodies read at once: each is held in
+// memory (at most 4 MiB) while it is read, so 16 hold at most 64 MiB.
+// The scope is checked before a place is taken, so only fetches of an
+// outstanding offer wait for one (the outstanding offer cap, 64, bounds
+// how many can wait).
 const maxBundleReads = 16
 
 // bulkPrelude runs the refusals every fetch shares and returns the
@@ -63,22 +64,12 @@ func (s *Server) bundle(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	select {
-	case s.bundleReads <- struct{}{}:
-		defer func() { <-s.bundleReads }()
-	case <-r.Context().Done():
-		return
-	}
-	var body []byte
-	err := store.ErrNotFound
-	if delivery.ValidDigest(digest) {
-		ctx, cancel := context.WithTimeout(r.Context(), authWait)
-		body, err = s.store.ScopedBundle(ctx, id, digest)
-		cancel()
-	}
+	body, err := s.readBundle(r.Context(), id, digest)
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		s.problem(w, http.StatusNotFound, "not-found", "No bundle "+clip(digest)+" for this instance.", "")
+		return
+	case r.Context().Err() != nil: // the client is gone
 		return
 	case err != nil:
 		s.log.Error("reading a bundle failed", "instance", id, "error", err)
@@ -88,8 +79,36 @@ func (s *Server) bundle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 	w.Header().Set("Cache-Control", "no-store")
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(noProgress)) // not every writer supports it
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(body)
+}
+
+// readBundle reads the bundle of the instance's outstanding offer when
+// it is digest, or fails with store.ErrNotFound. The cheap scope query
+// runs first; a place in bundleReads is taken only for the body read.
+func (s *Server) readBundle(ctx context.Context, id, digest string) ([]byte, error) {
+	if !delivery.ValidDigest(digest) {
+		return nil, store.ErrNotFound
+	}
+	sctx, cancel := context.WithTimeout(ctx, authWait)
+	in, err := s.store.BundleInScope(sctx, id, digest)
+	cancel()
+	if err != nil {
+		return nil, err
+	}
+	if !in {
+		return nil, store.ErrNotFound
+	}
+	select {
+	case s.bundleReads <- struct{}{}:
+		defer func() { <-s.bundleReads }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	rctx, cancel := context.WithTimeout(ctx, authWait)
+	defer cancel()
+	return s.store.ScopedBundle(rctx, id, digest)
 }
 
 // rangeFrom is the one Range form C10 allows: bytes=<first>-.

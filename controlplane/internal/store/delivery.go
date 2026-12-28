@@ -44,6 +44,9 @@ type DeliveryStore interface {
 	// SetDeliveryPaused pauses (at now) or resumes delivery and reports
 	// whether that changed anything.
 	SetDeliveryPaused(ctx context.Context, paused bool, now time.Time) (bool, error)
+	// BundleInScope reports whether digest is the bundle of the
+	// instance's outstanding offer (C10 rule 2), without reading it.
+	BundleInScope(ctx context.Context, instanceID, digest string) (bool, error)
 	// ScopedBundle is the body of the instance's outstanding offer when
 	// it is digest (C10 rule 2), or ErrNotFound.
 	ScopedBundle(ctx context.Context, instanceID, digest string) ([]byte, error)
@@ -494,6 +497,17 @@ func (s *SQLite) SetDeliveryPaused(ctx context.Context, paused bool, now time.Ti
 		return err
 	})
 	return changed, err
+}
+
+// BundleInScope implements DeliveryStore.
+func (s *SQLite) BundleInScope(ctx context.Context, instanceID, digest string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM instance_delivery WHERE instance_id = ? AND offer_digest = ?`,
+		instanceID, digest).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 // ScopedBundle implements DeliveryStore. The delivered digest keeps a

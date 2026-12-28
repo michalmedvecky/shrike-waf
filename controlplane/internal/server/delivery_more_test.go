@@ -394,3 +394,94 @@ func fleetDaemon(f *linkFixture, client *http.Client, d *daemon, cred, digest st
 	}
 	return d.conn.Write(ctx, websocket.MessageText, res)
 }
+
+// raceStore holds a config_result for offer A until the tick recorded
+// an offer superseding A, and holds that tick until the result was
+// recorded and the session had time to act on it.
+type raceStore struct {
+	*store.SQLite
+	prev       atomic.Value  // the id of offer A, once armed
+	superseded chan struct{} // closed once the superseding offer is recorded
+	answered   chan struct{} // closed once A's result returned
+}
+
+func (s *raceStore) RecordOffers(ctx context.Context, offers []store.Offer) ([]bool, error) {
+	r, err := s.SQLite.RecordOffers(ctx, offers)
+	prev, _ := s.prev.Load().(string)
+	for i, o := range offers {
+		if prev != "" && o.PrevOfferID == prev && err == nil && r[i] {
+			close(s.superseded)
+			<-s.answered
+			time.Sleep(100 * time.Millisecond) // the session clears what it holds after RecordResult
+			break
+		}
+	}
+	return r, err
+}
+
+func (s *raceStore) RecordResult(ctx context.Context, r store.OfferResult) (bool, error) {
+	if prev, _ := s.prev.Load().(string); prev != "" && r.OfferID == prev {
+		<-s.superseded
+		defer close(s.answered)
+	}
+	return s.SQLite.RecordResult(ctx, r)
+}
+
+// A result for offer A recorded after a superseding offer B (so the
+// store ignores it) must not keep B from being sent: B would hold a cap
+// place until its deadline.
+func TestDeliveryResultRacesSupersede(t *testing.T) {
+	rs := &raceStore{superseded: make(chan struct{}), answered: make(chan struct{})}
+	f := newLinkFixtureOver(t, link.Options{Recheck: 50 * time.Millisecond},
+		func(st *store.SQLite) Store { rs.SQLite = st; return rs })
+	id, cred := f.enrol("web-01")
+	f.putSet("prod", siteYAML("a"), "env=prod", id)
+	d := f.link(id, cred)
+	a := d.offer(f.instance(id).Desired.Digest)
+	rs.prev.Store(a["id"].(string))
+	d.result(a, "activated", 3, nil) // held until B is recorded
+	bDigest := f.putSet("prod", siteYAML("b"), "", id).Digest
+	b := d.offer(bDigest)
+	if o := f.instance(id).Delivery.Offer; o == nil || o.ID != b["id"] {
+		t.Fatalf("outstanding %+v, sent %v", o, b["id"])
+	}
+	d.result(b, "activated", 4, nil)
+	eventually(t, "b delivered", func() bool {
+		del := f.instance(id).Delivery.Delivered
+		return del != nil && del.Digest == bDigest
+	})
+}
+
+// A bundle fetch out of scope is refused without waiting for a place
+// among the bundle reads.
+func TestDeliveryBundleScopeBeforeSemaphore(t *testing.T) {
+	f := newLinkFixture(t, link.Options{Recheck: 50 * time.Millisecond})
+	id, cred := f.enrol("web-01")
+	digest := f.putSet("prod", siteYAML("s"), "env=prod", id).Digest
+	for range maxBundleReads {
+		f.srv.bundleReads <- struct{}{}
+	}
+	done := make(chan int, 1)
+	go func() { // desired, never offered (not linked): out of scope
+		req, _ := http.NewRequest(http.MethodGet, f.http.URL+"/v1/link/bundles/"+digest, nil)
+		req.Header.Set("Authorization", "Bearer "+cred)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			done <- 0
+			return
+		}
+		resp.Body.Close()
+		done <- resp.StatusCode
+	}()
+	select {
+	case code := <-done:
+		if code != 404 {
+			t.Fatalf("out of scope: %d", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("an out-of-scope fetch waited for a bundle read place")
+	}
+	for range maxBundleReads {
+		<-f.srv.bundleReads
+	}
+}

@@ -58,16 +58,24 @@ func (s *session) outstanding() string {
 	return s.offerID
 }
 
-// setOutstanding sets the outstanding offer's id to id if it is still
-// was, and reports whether it did.
-func (s *session) setOutstanding(was, id string) bool {
+// setOutstanding makes id the outstanding offer's. Only the tick calls
+// it, once the store recorded the offer: the store's compare-and-set
+// proved the state, so whatever the session held is replaced.
+func (s *session) setOutstanding(id string) {
 	s.omu.Lock()
 	defer s.omu.Unlock()
-	if s.offerID != was {
-		return false
-	}
 	s.offerID = id
-	return true
+}
+
+// clearOutstanding forgets the outstanding offer if it is still id. An
+// answer to offer A must not clear an offer B that the tick recorded
+// meanwhile.
+func (s *session) clearOutstanding(id string) {
+	s.omu.Lock()
+	defer s.omu.Unlock()
+	if s.offerID == id {
+		s.offerID = ""
+	}
 }
 
 // tickOffer is one offer the tick decided on.
@@ -153,9 +161,10 @@ func (h *Hub) deliver(links []*session) {
 	for i, o := range todo {
 		// Not recorded: the link, the bundle or the outstanding offer
 		// changed since the read; the next tick decides again.
-		if !recorded[i] || !o.s.setOutstanding(o.offer.PrevOfferID, o.offer.OfferID) {
+		if !recorded[i] {
 			continue
 		}
+		o.s.setOutstanding(o.offer.OfferID)
 		sent++
 		h.goTracked(func() { o.s.sendOffer(o.offer, o.size) })
 	}
@@ -193,7 +202,7 @@ func (h *Hub) timeout(ctx context.Context, s *session, o store.OfferRef, now tim
 		return false
 	}
 	if ok {
-		s.setOutstanding(o.ID, "")
+		s.clearOutstanding(o.ID)
 		h.log.Warn("config not delivered", "instance", s.peer.InstanceID, "digest", o.Digest, "outcome", store.OutcomeFailed,
 			"error", "no config_result within "+wait.String())
 	}
@@ -331,9 +340,11 @@ func (s *session) offerError(env envelope) {
 }
 
 // finish records r as the result of offer id. The store decides whether
-// it still answers the instance's outstanding offer over this link;
-// only then is the session's id cleared. A result whose store write
-// fails leaves the offer outstanding until its deadline.
+// it still answers the instance's outstanding offer over this link.
+// Either way the store no longer holds offer id, so the session forgets
+// it, but only if it is still id: a superseding offer recorded since
+// stays. A result whose store write fails leaves the offer outstanding
+// until its deadline.
 func (s *session) finish(id string, r parsedResult, revisionKnown bool) {
 	errs := r.errors
 	if errs == nil {
@@ -355,7 +366,7 @@ func (s *session) finish(id string, r parsedResult, revisionKnown bool) {
 			"error", err)
 		return
 	}
-	s.setOutstanding(id, "")
+	s.clearOutstanding(id)
 	if !ok {
 		s.h.log.Debug("link: config_result for an offer no longer outstanding ignored", "instance", s.peer.InstanceID)
 		return

@@ -127,6 +127,9 @@ func TestDeliveryKeepsOfferedAndDeliveredBundles(t *testing.T) {
 	if _, err := s.ScopedBundle(ctx, id, d1); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("desired but not offered is in scope: %v", err)
 	}
+	if in, err := s.BundleInScope(ctx, id, d1); err != nil || in {
+		t.Fatalf("desired but not offered: in scope %v, %v", in, err)
+	}
 	if !offer(t, s, Offer{InstanceID: id, LinkID: "0001", OfferID: "o1", Digest: d1, At: now}) {
 		t.Fatal("offer not recorded")
 	}
@@ -139,6 +142,9 @@ func TestDeliveryKeepsOfferedAndDeliveredBundles(t *testing.T) {
 	}
 	if b, err := s.ScopedBundle(ctx, id, d1); err != nil || len(b) == 0 {
 		t.Fatalf("offered bundle: %v", err)
+	}
+	if in, err := s.BundleInScope(ctx, id, d1); err != nil || !in {
+		t.Fatalf("offered bundle: in scope %v, %v", in, err)
 	}
 	if a, err := s.ScopedArtifact(ctx, id, refA); err != nil || a.SizeBytes != 10 {
 		t.Fatalf("offered artifact: %+v %v", a, err)
@@ -336,21 +342,23 @@ func TestDeliveryResults(t *testing.T) {
 	}
 }
 
-// The status revision is written by LinkFlush, for the open link only.
+// The status revision is written by LinkFlush, for the open link only,
+// and never over the revision of a result recorded after the status.
 func TestDeliveryStatusRevision(t *testing.T) {
-	s, id, _ := deliveryDB(t, t.TempDir()+"/cp.db")
+	s, id, digest := deliveryDB(t, t.TempDir()+"/cp.db")
 	ctx := context.Background()
 	in, _ := s.Instance(ctx, id)
 	if strings.Join(in.Capabilities, ",") != "config,events" {
 		t.Fatalf("capabilities %v", in.Capabilities)
 	}
-	flush := func(link string, r *int64, has bool) {
+	flushAt := func(at time.Time, link string, r *int64, has bool) {
 		t.Helper()
 		if err := s.LinkFlush(ctx, LinkFlush{Statuses: []LinkStatus{{InstanceID: id, LinkID: link, Status: []byte(`{}`),
-			At: time.Now(), Revision: r, HasRevision: has}}}); err != nil {
+			At: at, Revision: r, HasRevision: has}}}); err != nil {
 			t.Fatal(err)
 		}
 	}
+	flush := func(link string, r *int64, has bool) { t.Helper(); flushAt(time.Now(), link, r, has) }
 	flush("0001", rev(7), true)
 	if r := state(t, s, id).Delivery.Revision; r == nil || *r != 7 {
 		t.Fatalf("revision %v", r)
@@ -363,6 +371,24 @@ func TestDeliveryStatusRevision(t *testing.T) {
 	flush("0001", nil, true)
 	if r := state(t, s, id).Delivery.Revision; r != nil {
 		t.Fatalf("revision %d, want none", *r)
+	}
+	// A status taken before a result, flushed after it: the result's
+	// revision stays. A status after the result is written.
+	resultAt := time.Now().Add(time.Second)
+	if !offer(t, s, Offer{InstanceID: id, LinkID: "0001", OfferID: "o1", Digest: digest}) {
+		t.Fatal("offer not recorded")
+	}
+	if !result(t, s, OfferResult{InstanceID: id, LinkID: "0001", OfferID: "o1", Outcome: OutcomeActivated,
+		Revision: rev(10), RevisionKnown: true, At: resultAt}) {
+		t.Fatal("result not recorded")
+	}
+	flushAt(resultAt.Add(-time.Millisecond), "0001", rev(9), true)
+	if r := state(t, s, id).Delivery.Revision; r == nil || *r != 10 {
+		t.Fatalf("status older than the result wrote its revision: %v", r)
+	}
+	flushAt(resultAt.Add(time.Millisecond), "0001", rev(11), true)
+	if r := state(t, s, id).Delivery.Revision; r == nil || *r != 11 {
+		t.Fatalf("status newer than the result: revision %v", r)
 	}
 }
 
