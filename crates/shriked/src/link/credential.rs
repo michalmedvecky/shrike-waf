@@ -7,7 +7,7 @@
 
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -170,8 +170,9 @@ pub fn read_token(path: &Path) -> TokenFile {
     })
 }
 
-/// `pending` in `credential.json`: an enrolment under way.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// `pending` in `credential.json`: an enrolment under way. Its `Debug`
+/// leaves the secret out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pending {
     /// The url enrolled with.
     pub url: String,
@@ -182,8 +183,9 @@ pub struct Pending {
 }
 
 /// `credential.json` (C10 "`shriked.yaml`: the control_plane block").
-/// Unknown keys are ignored, so a newer daemon's file still reads.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Unknown keys are ignored, so a newer daemon's file still reads. Its
+/// `Debug` leaves the secrets out.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CredentialFile {
     /// The url the active credential was issued for.
     #[serde(default)]
@@ -203,6 +205,27 @@ pub struct CredentialFile {
     /// An enrolment under way.
     #[serde(default)]
     pub pending: Option<Pending>,
+}
+
+impl std::fmt::Debug for Pending {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Pending")
+            .field("url", &self.url)
+            .field("token_sha256", &self.token_sha256)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for CredentialFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredentialFile")
+            .field("url", &self.url)
+            .field("instance_id", &self.instance_id)
+            .field("token_sha256", &self.token_sha256)
+            .field("enrolled_at", &self.enrolled_at)
+            .field("pending", &self.pending)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The active credential.
@@ -271,8 +294,9 @@ impl CredentialFile {
     }
 }
 
-/// What the daemon does at start (rules 5 and 6).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the daemon does at start (rules 5 and 6). Its `Debug` leaves the
+/// secret out.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Plan {
     /// Link with the active credential.
     Connect(Active),
@@ -290,6 +314,26 @@ pub enum Plan {
     },
     /// Nothing to link with: `enrol_failed`.
     Fail(Code, String),
+}
+
+impl std::fmt::Debug for Plan {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Plan::Connect(a) => f.debug_tuple("Connect").field(a).finish(),
+            Plan::Enrol {
+                token,
+                new_secret,
+                keep,
+                ..
+            } => f
+                .debug_struct("Enrol")
+                .field("token", token)
+                .field("new_secret", new_secret)
+                .field("keep", keep)
+                .finish_non_exhaustive(),
+            Plan::Fail(code, message) => f.debug_tuple("Fail").field(code).field(message).finish(),
+        }
+    }
 }
 
 /// Decides from the configured url, `credential.json` and the token file.
@@ -349,13 +393,27 @@ pub struct Store {
 }
 
 impl Store {
-    /// Creates the directory if needed.
+    /// Creates the directory if needed and sets its mode. The error names
+    /// the directory and the commands that fix it; the caller keeps the
+    /// daemon serving (C10 principle 1).
     pub fn open(state_dir: &Path) -> Result<Store, String> {
         let dir = state_dir.join("control-plane");
-        state_fs::create_dir(&dir)?;
+        let fix = format!(
+            "it must be a directory owned by the user shriked runs as (mode 0700): run `sudo chown shrike:shrike {d} && sudo chmod 0700 {d}` (remove it first if it is not a directory), then restart shriked",
+            d = dir.display()
+        );
+        state_fs::create_dir(&dir).map_err(|e| format!("{e}; {fix}"))?;
         state_fs::set_mode(&dir, 0o700)
-            .map_err(|e| format!("cannot set the mode of {}: {e}", dir.display()))?;
+            .map_err(|e| format!("cannot set the mode of {}: {e}; {fix}", dir.display()))?;
         Ok(Store { dir })
+    }
+
+    /// A store that could not be opened: never read or written, it only
+    /// fills the link's context while the link stays off.
+    pub fn unopened(state_dir: &Path) -> Store {
+        Store {
+            dir: state_dir.join("control-plane"),
+        }
     }
 
     /// The directory.
@@ -397,12 +455,21 @@ impl Store {
         }
     }
 
-    /// Writes `credential.json` atomically.
+    /// Writes `credential.json` atomically. A leftover temporary file is
+    /// removed first, so the new one is always created with mode 0600.
     pub fn save(&self, file: &CredentialFile) -> Result<(), String> {
         let path = self.path();
         let tmp = self.dir.join("credential.json.tmp");
         let write = || -> std::io::Result<()> {
-            let mut f = state_fs::create_file(&tmp)?;
+            match fs::remove_file(&tmp) {
+                Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp)?;
             let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
             f.write_all(&json)?;
             f.sync_all()?;
@@ -434,7 +501,6 @@ pub fn enrolled(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::OpenOptionsExt;
 
     fn dir() -> PathBuf {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -601,6 +667,31 @@ mod tests {
             active.active().unwrap().bearer(),
             format!("Bearer {ID}.{secret}")
         );
+        // Debug never prints a secret.
+        let (p, _) = decide(&url, tf, &pending, token("shrk_enrol_a"));
+        let mut both = pending.clone();
+        both.secret = active.secret.clone();
+        for text in [
+            format!("{p:?}"),
+            format!("{both:?}"),
+            format!("{pending:?}"),
+        ] {
+            assert!(!text.contains(&secret), "{text}");
+        }
+    }
+
+    #[test]
+    fn open_names_the_fix() {
+        let d = dir();
+        // A regular file where the directory belongs fails even for root.
+        fs::write(d.join("control-plane"), "").unwrap();
+        let e = Store::open(&d).unwrap_err();
+        assert!(
+            e.contains("control-plane")
+                && e.contains("chown shrike:shrike")
+                && e.contains("chmod 0700"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -616,6 +707,11 @@ mod tests {
         assert_eq!(mode(&store.path()), 0o600);
         assert_eq!(store.load(), f);
         assert!(!store.dir().join("credential.json.tmp").exists());
+        // A leftover temporary file with a wider mode does not pass it on.
+        write(&store.dir().join("credential.json.tmp"), "old", 0o644);
+        store.save(&f).unwrap();
+        assert_eq!(mode(&store.path()), 0o600);
+        assert_eq!(store.load(), f);
         // Unknown keys from a newer daemon are ignored.
         let mut v: serde_json::Value =
             serde_json::from_slice(&fs::read(store.path()).unwrap()).unwrap();

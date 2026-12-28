@@ -8,7 +8,7 @@
 #
 # Usage: tests/e2e/control-plane.sh   (or scripts/check control-plane)
 # Needs: cargo, Go (controlplane/go.mod names the toolchain; Go downloads
-# it), openssl, curl, jq. Linux or macOS; no root.
+# it), openssl, curl, jq, python3 (a free port). Linux or macOS; no root.
 set -eu
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 d="$(mktemp -d /tmp/shrike-cpe.XXXXXX)"

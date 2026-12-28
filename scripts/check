@@ -30,7 +30,7 @@
 #        scripts/check nginx-release           (release build of the module, for benchmarks)
 #        scripts/check bench-smoke             (link benchmark smoke run; after `nginx`)
 #        scripts/check control-plane           (shriked against the real shrike-cp; needs Go,
-#                                  openssl, curl, jq)
+#                                  openssl, curl, jq, python3)
 #
 # CI calls the same steps, so a green run here means a green run there
 # (except the second architecture, which only CI covers). `fuzz` is not part

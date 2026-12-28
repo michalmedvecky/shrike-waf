@@ -37,6 +37,12 @@ struct Pki {
 }
 
 fn pki() -> Pki {
+    pki_with(&["localhost", "127.0.0.1"], &rustls::version::TLS13)
+}
+
+/// A test CA and a server certificate for `names`, served with `version`
+/// only.
+fn pki_with(names: &[&str], version: &'static rustls::SupportedProtocolVersion) -> Pki {
     use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
     let ca_key = KeyPair::generate().unwrap();
     let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -47,12 +53,13 @@ fn pki() -> Pki {
     let ca_cert = ca_params.self_signed(&ca_key).unwrap();
     let issuer = Issuer::new(ca_params, ca_key);
     let key = KeyPair::generate().unwrap();
-    let params = CertificateParams::new(vec!["localhost".into(), "127.0.0.1".into()]).unwrap();
+    let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+    let params = CertificateParams::new(names).unwrap();
     let cert = params.signed_by(&key, &issuer).unwrap();
     #[allow(deprecated)]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let server = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13])
+        .with_protocol_versions(&[version])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(
@@ -80,6 +87,10 @@ enum LinkReply {
     Up(Script),
     /// Refuse with a status, `Retry-After` and a body.
     Refuse(u16, Option<u64>, &'static str),
+    /// Read the request, then send nothing.
+    Silent,
+    /// Send the `101` head one byte every 50 ms.
+    Drip,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +105,9 @@ enum Script {
     NoAck,
     /// `hello_ack`, then stop reading (pings unanswered).
     Deaf,
+    /// `hello_ack`, then one message of each size, back to back, then
+    /// read.
+    Big(&'static [usize]),
 }
 
 #[derive(Debug, Clone)]
@@ -232,6 +246,17 @@ impl Stub {
                     LinkReply::Refuse(status, retry, body) => {
                         respond(&mut tls, status, retry, body).await;
                     }
+                    LinkReply::Silent => {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                    LinkReply::Drip => {
+                        for b in b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n" {
+                            if tls.write_all(&[*b]).await.is_err() || tls.flush().await.is_err() {
+                                return;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
                     LinkReply::Up(script) => {
                         let key = req.header("sec-websocket-key").unwrap_or("");
                         let accept = tokio_tungstenite::tungstenite::handshake::derive_accept_key(
@@ -283,6 +308,11 @@ impl Stub {
                 tokio::time::sleep(Duration::from_secs(5)).await;
                 return;
             }
+            Script::Big(sizes) => {
+                for &size in sizes {
+                    let _ = ws.send(Message::text(padded(size))).await;
+                }
+            }
             Script::Normal | Script::NoAck => {}
         }
         while self.next(&mut ws).await.is_some() {}
@@ -309,6 +339,17 @@ impl Stub {
             }
         }
     }
+}
+
+/// An envelope of an unknown type, exactly `size` bytes long.
+fn padded(size: usize) -> String {
+    let head =
+        r#"{"type":"x_pad","id":"01JF8Z3W5V9Q4H2N6M7K8P0R1W","reply_to":null,"body":{"pad":""#;
+    let tail = r#""}}"#;
+    let pad = "a".repeat(size - head.len() - tail.len());
+    let text = format!("{head}{pad}{tail}");
+    assert_eq!(text.len(), size);
+    text
 }
 
 async fn read_request<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Option<Req> {
@@ -437,11 +478,15 @@ impl Node {
     }
 
     async fn start(config: DaemonConfig) -> Node {
+        Node::start_with(config, timings()).await
+    }
+
+    async fn start_with(config: DaemonConfig, link: Timings) -> Node {
         let options = Options {
             registry: Registry::builtin(),
             defaults: Vec::new(),
             limits: test_limits(),
-            link: timings(),
+            link,
             ..Options::default()
         };
         let daemon = Daemon::start(&config, options).await.unwrap();
@@ -757,7 +802,17 @@ async fn corrupt_credential_is_set_aside() {
 /// Links with a credential already stored, so that only `/v1/link` is
 /// exercised.
 async fn linked_node(stub: &Stub, pki: &Pki, tweak: impl FnOnce(&mut ControlPlane, &Path)) -> Node {
-    let config = Node::config(&stub.url(), &pki.ca_pem, tweak);
+    Node::start(linked_config(&stub.url(), &pki.ca_pem, tweak)).await
+}
+
+/// A configuration with a credential for `url` already stored, enrolled
+/// with `TOKEN`.
+fn linked_config(
+    url: &str,
+    ca_pem: &str,
+    tweak: impl FnOnce(&mut ControlPlane, &Path),
+) -> DaemonConfig {
+    let config = Node::config(url, ca_pem, tweak);
     let dir = config.state_dir.join("control-plane");
     std::fs::create_dir_all(&dir).unwrap();
     let token_sha256 = {
@@ -767,10 +822,10 @@ async fn linked_node(stub: &Stub, pki: &Pki, tweak: impl FnOnce(&mut ControlPlan
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
-    let cred = json!({"url": stub.url(), "instance_id": ID, "secret": "s".repeat(43),
+    let cred = json!({"url": url, "instance_id": ID, "secret": "s".repeat(43),
         "token_sha256": token_sha256, "enrolled_at": "2026-12-28T10:00:00.000Z", "pending": null});
     write_private(&dir.join("credential.json"), &cred.to_string(), 0o600);
-    Node::start(config).await
+    config
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1082,5 +1137,286 @@ async fn superseded_and_going_away_reconnect() {
     );
     // Neither is an error.
     assert!(node.status()["last_error"].is_null(), "{}", node.status());
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unusable_state_directory_keeps_the_link_off_and_serves() {
+    let pki = pki();
+    let stub = Stub::start(&pki).await;
+    let config = Node::config(&stub.url(), &pki.ca_pem, |_, _| {});
+    // A regular file where the directory belongs: unusable even for root.
+    std::fs::create_dir_all(&config.state_dir).unwrap();
+    std::fs::write(config.state_dir.join("control-plane"), "").unwrap();
+    let node = Node::start(config).await;
+    let s = node.until_state("enrol_failed").await;
+    assert_eq!(s["last_error"]["code"], "state_dir_permissions");
+    let m = s["last_error"]["message"].as_str().unwrap();
+    assert!(
+        m.contains("control-plane")
+            && m.contains("chown shrike:shrike")
+            && m.contains("chmod 0700"),
+        "{m}"
+    );
+    check_status(
+        &json!({"version": "0", "commit": "x", "instance": {"name": "web-01", "labels": {}},
+        "started_at": "2026-12-28T10:00:00.000Z", "revision": 1, "connectors": [], "engines": [],
+        "control_plane": s}),
+    );
+    for _ in 0..3 {
+        node.serves().await;
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(stub.requests("/v1/enrol").is_empty());
+    assert!(stub.requests("/v1/link").is_empty());
+    node.stop().await;
+}
+
+/// The test timings with a short connect limit.
+fn short_connect() -> Timings {
+    Timings {
+        connect: Duration::from_millis(500),
+        ..timings()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn black_holed_control_plane_hits_the_connect_limit() {
+    let pki = pki();
+    // TCP accepts, then nothing is ever sent.
+    let hole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://127.0.0.1:{}", hole.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((s, _)) = hole.accept().await {
+            held.push(s);
+        }
+    });
+    let started = Instant::now();
+    let node = Node::start_with(linked_config(&url, &pki.ca_pem, |_, _| {}), short_connect()).await;
+    let s = node
+        .until("connect limit", Duration::from_secs(3), |s| {
+            s["last_error"]["code"] == "network"
+        })
+        .await;
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    let m = s["last_error"]["message"].as_str().unwrap();
+    assert!(m.contains("took over 0.5 s"), "{m}");
+    assert_eq!(s["state"], "connecting");
+    node.serves().await;
+    node.stop().await;
+
+    // TLS completes, then the upgrade gets no answer.
+    let stub = Stub::start(&pki).await;
+    stub.link(LinkReply::Silent);
+    let node = Node::start_with(
+        linked_config(&stub.url(), &pki.ca_pem, |_, _| {}),
+        short_connect(),
+    )
+    .await;
+    let s = node
+        .until("upgrade limit", Duration::from_secs(3), |s| {
+            s["last_error"]["code"] == "network"
+        })
+        .await;
+    let m = s["last_error"]["message"].as_str().unwrap();
+    assert!(m.contains("no complete answer within 0.5 s"), "{m}");
+    node.serves().await;
+    node.until_state("connected").await;
+    node.stop().await;
+}
+
+/// A TCP proxy to `to` that passes the client's bytes at once and the
+/// server's one byte every 20 ms.
+async fn dripping_proxy(to: SocketAddr) -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((client, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let Ok(server) = TcpStream::connect(to).await else {
+                    return;
+                };
+                let (mut cr, mut cw) = client.into_split();
+                let (mut sr, mut sw) = server.into_split();
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut cr, &mut sw).await;
+                });
+                let mut b = [0u8; 1];
+                while let Ok(1) = sr.read(&mut b).await {
+                    if cw.write_all(&b).await.is_err() {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            });
+        }
+    });
+    addr
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn slow_drip_is_bounded_by_the_step_limit() {
+    let pki = pki();
+    let stub = Stub::start(&pki).await;
+    // During the TLS handshake: the server's flight (about 1 KiB) would
+    // take over 20 s.
+    let drip = dripping_proxy(stub.addr).await;
+    let url = format!("https://127.0.0.1:{}", drip.port());
+    let started = Instant::now();
+    let node = Node::start_with(linked_config(&url, &pki.ca_pem, |_, _| {}), short_connect()).await;
+    let s = node
+        .until("TLS limit", Duration::from_secs(3), |s| {
+            s["last_error"]["code"] == "network"
+        })
+        .await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+    let m = s["last_error"]["message"].as_str().unwrap();
+    assert!(m.contains("took over 0.5 s"), "{m}");
+    assert!(stub.requests("/v1/link").is_empty());
+    node.serves().await;
+    node.stop().await;
+
+    // During the HTTP head of the upgrade answer.
+    let stub = Stub::start(&pki).await;
+    stub.link(LinkReply::Drip);
+    let node = Node::start_with(
+        linked_config(&stub.url(), &pki.ca_pem, |_, _| {}),
+        short_connect(),
+    )
+    .await;
+    let s = node
+        .until("upgrade limit", Duration::from_secs(3), |s| {
+            s["last_error"]["code"] == "network"
+        })
+        .await;
+    let m = s["last_error"]["message"].as_str().unwrap();
+    assert!(m.contains("no complete answer within 0.5 s"), "{m}");
+    node.serves().await;
+    node.until_state("connected").await;
+    node.stop().await;
+}
+
+/// The message limit (C10 "Limits").
+const MAX_MESSAGE: usize = 2 << 20;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_limit_is_2_mib() {
+    let pki = pki();
+    // Messages of exactly the limit, back to back, are read: each gets
+    // error unsupported, and the link stays up.
+    let stub = Stub::start(&pki).await;
+    stub.link(LinkReply::Up(Script::Big(&[MAX_MESSAGE, MAX_MESSAGE])));
+    let node = linked_node(&stub, &pki, |_, _| {}).await;
+    until("two answers", Duration::from_secs(5), || {
+        (stub.messages("error").len() >= 2).then_some(())
+    })
+    .await;
+    assert!(stub.closes().is_empty(), "{:?}", stub.closes());
+    assert_eq!(stub.requests("/v1/link").len(), 1);
+    let s = node.status();
+    assert_eq!(s["state"], "connected");
+    assert!(s["last_error"].is_null(), "{s}");
+    node.serves().await;
+    node.stop().await;
+
+    // One byte over: close 1009, protocol.
+    let stub = Stub::start(&pki).await;
+    stub.link(LinkReply::Up(Script::Big(&[MAX_MESSAGE + 1])));
+    let node = linked_node(&stub, &pki, |_, _| {}).await;
+    let s = node
+        .until("1009", Duration::from_secs(5), |s| {
+            s["last_error"]["code"] == "protocol"
+        })
+        .await;
+    let m = s["last_error"]["message"].as_str().unwrap();
+    assert!(m.contains("over the 2097152-byte limit"), "{m}");
+    until("close 1009", Duration::from_secs(2), || {
+        stub.closes().contains(&1009).then_some(())
+    })
+    .await;
+    node.serves().await;
+    node.until_state("connected").await;
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rejected_re_enrolment_keeps_the_active_credential() {
+    const NEW: &str = "shrk_enrol_BBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    let pki = pki();
+    let stub = Stub::start(&pki).await;
+    stub.enrol(EnrolReply::Status(
+        401,
+        r#"{"type":"urn:shrike:problem:enrolment-rejected","status":401,"detail":"unknown token","reason":"invalid"}"#,
+        None,
+    ));
+    // A new token next to an active credential enrolled with TOKEN.
+    let node = linked_node(&stub, &pki, |cp, _| {
+        write_private(&cp.enrolment_token_file, &format!("{NEW}\n"), 0o600);
+    })
+    .await;
+    let s = node.until_state("connected").await;
+    assert_eq!(s["instance_id"], ID);
+    assert_eq!(s["last_error"]["code"], "token_invalid");
+    assert!(
+        s["last_error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unknown token"),
+        "{s}"
+    );
+    let enrol = stub.requests("/v1/enrol");
+    assert_eq!(enrol.len(), 1);
+    assert_eq!(
+        enrol[0].1.header("authorization"),
+        Some(format!("Bearer {NEW}").as_str())
+    );
+    // The link uses the old credential.
+    let link = &stub.requests("/v1/link")[0].1;
+    assert_eq!(
+        link.header("authorization"),
+        Some(format!("Bearer {ID}.{}", "s".repeat(43)).as_str())
+    );
+    // The file keeps the active credential; pending holds the rejected
+    // attempt, so a restart with the same token sends the same secret.
+    let cred = node.credential();
+    assert_eq!(cred["instance_id"], ID);
+    assert_eq!(cred["secret"], "s".repeat(43));
+    let sent = serde_json::from_slice::<Value>(&enrol[0].1.body).unwrap();
+    assert_eq!(cred["pending"]["secret"], sent["secret"]);
+    node.serves().await;
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn certificate_for_another_host_is_a_tls_error() {
+    let pki = pki_with(&["other.example"], &rustls::version::TLS13);
+    let stub = Stub::start(&pki).await;
+    let node = linked_node(&stub, &pki, |_, _| {}).await;
+    let s = node
+        .until("tls", Duration::from_secs(3), |s| {
+            s["last_error"]["code"] == "tls"
+        })
+        .await;
+    let m = s["last_error"]["message"].as_str().unwrap();
+    assert!(m.contains("not valid for the host 127.0.0.1"), "{m}");
+    assert!(stub.requests("/v1/link").is_empty());
+    node.serves().await;
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tls_1_2_only_server_is_a_tls_error() {
+    let pki = pki_with(&["localhost", "127.0.0.1"], &rustls::version::TLS12);
+    let stub = Stub::start(&pki).await;
+    let node = linked_node(&stub, &pki, |_, _| {}).await;
+    let s = node
+        .until("tls", Duration::from_secs(3), |s| {
+            s["last_error"]["code"] == "tls"
+        })
+        .await;
+    assert!(stub.requests("/v1/link").is_empty());
+    assert_eq!(s["state"], "connecting");
+    node.serves().await;
     node.stop().await;
 }

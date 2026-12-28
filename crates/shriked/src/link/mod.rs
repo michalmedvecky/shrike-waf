@@ -171,8 +171,10 @@ pub struct Link {
 
 impl Link {
     /// Decides what to do (enrol or link, C10 enrolment rule 5) and starts
-    /// the link thread. Fails only when `state_dir/control-plane` cannot be
-    /// created or the thread cannot start.
+    /// the link thread. Fails only when the thread cannot start: a
+    /// `state_dir/control-plane` that cannot be created or set to 0700
+    /// leaves the link off (`enrol_failed`, `state_dir_permissions`) and
+    /// the daemon serving (C10 principle 1).
     pub fn start(
         config: &ControlPlane,
         state_dir: &Path,
@@ -180,11 +182,26 @@ impl Link {
         sources: Sources,
         timings: Timings,
     ) -> Result<Link, String> {
-        let store = Store::open(state_dir)?;
-        let file = store.load();
-        let token = credential::read_token(&config.enrolment_token_file);
-        let (plan, warning) =
-            credential::decide(&config.url, &config.enrolment_token_file, &file, token);
+        let (store, file, (plan, warning)) = match Store::open(state_dir) {
+            Ok(store) => {
+                let file = store.load();
+                let token = credential::read_token(&config.enrolment_token_file);
+                let decision =
+                    credential::decide(&config.url, &config.enrolment_token_file, &file, token);
+                (store, file, decision)
+            }
+            Err(e) => (
+                Store::unopened(state_dir),
+                credential::CredentialFile::default(),
+                (
+                    Plan::Fail(
+                        Code::StateDirPermissions,
+                        format!("the control plane link is off: {e}"),
+                    ),
+                    None,
+                ),
+            ),
+        };
         let (state, id) = match &plan {
             Plan::Connect(a) => (State::Connecting, Some(a.instance_id.clone())),
             Plan::Enrol { keep, .. } => (
@@ -259,31 +276,58 @@ impl Drop for Link {
     }
 }
 
-/// Logs "link down" at `warn` the first time, then at most once a minute
-/// (C10 "Logs").
+/// At most one log line a minute for one kind of failure, counting the
+/// ones left out.
 #[derive(Default)]
-struct DownLog {
+struct Throttle {
     last: Option<Instant>,
     quiet: u64,
 }
 
-impl DownLog {
-    fn log(&mut self, code: &str, message: &str) {
+impl Throttle {
+    /// The number of lines left out since the last one, when one is due.
+    fn due(&mut self) -> Option<u64> {
         if self
             .last
             .is_some_and(|t| t.elapsed() < Duration::from_secs(60))
         {
             self.quiet += 1;
-            return;
+            return None;
         }
-        tracing::warn!(
-            code,
-            message,
-            not_logged_since = self.quiet,
-            "control plane link down; retrying"
-        );
         self.last = Some(Instant::now());
-        self.quiet = 0;
+        Some(std::mem::take(&mut self.quiet))
+    }
+}
+
+/// Logs "link down" at `warn` and TLS failures at `error`, each the first
+/// time, then at most once a minute (C10 "Logs").
+#[derive(Default)]
+struct DownLog {
+    down: Throttle,
+    tls: Throttle,
+}
+
+impl DownLog {
+    fn log(&mut self, code: &str, message: &str) {
+        if let Some(quiet) = self.down.due() {
+            tracing::warn!(
+                code,
+                message,
+                not_logged_since = quiet,
+                "control plane link down; retrying"
+            );
+        }
+    }
+
+    fn tls(&mut self, message: &str) {
+        if let Some(quiet) = self.tls.due() {
+            tracing::error!(
+                code = "tls",
+                message,
+                not_logged_since = quiet,
+                "control plane link"
+            );
+        }
     }
 }
 
@@ -315,11 +359,7 @@ fn report(ctx: &Context, f: &Failure, transient: State, down: &mut DownLog) {
                 ctx.shared.set_state(transient);
             }
             if f.code == Code::Tls {
-                tracing::error!(
-                    code = "tls",
-                    message = f.message.as_str(),
-                    "control plane link"
-                );
+                down.tls(&f.message);
             } else {
                 down.log(f.code.as_str(), &f.message);
             }
@@ -830,6 +870,17 @@ mod tests {
         assert_eq!(f.wait, Wait::RetryAfter(Duration::from_secs(20)));
         let f = enrol_answer(&url, tf, answer(302, "", None)).unwrap_err();
         assert_eq!((f.code, f.state), (Code::Protocol, None));
+    }
+
+    #[test]
+    fn throttle_logs_once_a_minute() {
+        let mut t = Throttle::default();
+        assert_eq!(t.due(), Some(0));
+        assert_eq!(t.due(), None);
+        assert_eq!(t.due(), None);
+        t.last = Some(Instant::now() - Duration::from_secs(61));
+        assert_eq!(t.due(), Some(2));
+        assert_eq!(t.due(), None);
     }
 
     #[test]

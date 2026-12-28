@@ -307,14 +307,19 @@ impl Daemon {
     /// the streams in flight, then closes every connection.
     pub async fn stop(mut self) {
         tracing::info!("stopping");
-        // The link first: it closes with 1001, bounded by the close wait.
-        if let Some(link) = self.link.take() {
-            let _ = tokio::task::spawn_blocking(move || link.stop()).await;
-        }
+        // The link closes with 1001 (bounded by the close wait) while the
+        // connectors drain, so neither waits for the other.
+        let link = self
+            .link
+            .take()
+            .map(|link| tokio::task::spawn_blocking(move || link.stop()));
         let _ = self.shutdown.send(true);
         let listened = !self.accept.is_empty();
         for task in self.accept {
             let _ = task.await;
+        }
+        if let Some(link) = link {
+            let _ = link.await;
         }
         if listened {
             let _ = std::fs::remove_file(&self.socket);

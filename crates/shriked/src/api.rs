@@ -206,8 +206,6 @@ fn parse(body: Value, prefix: &str) -> Result<Resource, ValidationError> {
     })
 }
 
-/// An engine's health without letting a panicking engine take the API
-/// down (contract C1: engine code runs guarded).
 /// The C3 `Status` without `control_plane` (the admin API and the
 /// control plane link add it).
 pub(crate) fn status_json(
@@ -267,6 +265,8 @@ pub(crate) fn status_json(
     })
 }
 
+/// An engine's health without letting a panicking engine take the API
+/// down (contract C1: engine code runs guarded).
 fn health(engine: &Arc<dyn Engine>) -> Health {
     std::panic::catch_unwind(AssertUnwindSafe(|| engine.health())).unwrap_or_else(|_| {
         Health::Failed {

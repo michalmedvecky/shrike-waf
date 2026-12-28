@@ -41,6 +41,15 @@ pub type Tls = TlsStream<TcpStream>;
 /// The WebSocket of an upgraded link.
 pub type Ws = WebSocketStream<Tls>;
 
+/// A limit for a message: whole seconds as `10 s`, test limits as `0.5 s`.
+pub fn seconds(d: Duration) -> String {
+    if d.subsec_nanos() == 0 {
+        format!("{} s", d.as_secs())
+    } else {
+        format!("{:.1} s", d.as_secs_f64())
+    }
+}
+
 /// A failed step: what to report and how long to wait.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Failure {
@@ -262,7 +271,8 @@ fn tls_error(e: io::Error, url: &CpUrl, ca_file: Option<&Path>) -> Failure {
 }
 
 /// Opens TCP (through the proxy if set) and TLS to the control plane,
-/// within `limit`.
+/// within `limit` for the whole step, so a peer that sends nothing, or one
+/// byte at a time, cannot stretch it.
 pub async fn open(ep: &Endpoint, limit: Duration) -> Result<Tls, Failure> {
     let config = tls_config(ep.ca_file.as_deref())?;
     let steps = async {
@@ -285,7 +295,7 @@ pub async fn open(ep: &Endpoint, limit: Duration) -> Result<Tls, Failure> {
         Ok(r) => r,
         Err(_) => Err(Failure::transient(
             Code::Network,
-            format!("connecting to {} took over {} s", ep.url, limit.as_secs()),
+            format!("connecting to {} took over {}", ep.url, seconds(limit)),
         )),
     }
 }
@@ -354,8 +364,8 @@ pub async fn post_enrol(
     match timeout(limit, run).await {
         Ok(r) => r,
         Err(_) => Err(net(format!(
-            "POST {url}/v1/enrol got no answer within {} s",
-            limit.as_secs()
+            "POST {url}/v1/enrol got no complete answer within {}",
+            seconds(limit)
         ))),
     }
 }
@@ -404,13 +414,16 @@ pub async fn upgrade(
     let config = WebSocketConfig::default()
         .max_message_size(Some(MAX_MESSAGE))
         .max_frame_size(Some(MAX_MESSAGE));
+    // tungstenite logs this request, the credential included, at trace
+    // through the `log` crate; shriked has no `log` backend, so it goes
+    // nowhere (dev-docs/daemon.md, "States and errors").
     let handshake = tokio_tungstenite::client_async_with_config(request, stream, Some(config));
     match timeout(limit, handshake).await {
         Err(_) => Err(Failure::transient(
             Code::Network,
             format!(
-                "the upgrade at {url}/v1/link got no answer within {} s",
-                limit.as_secs()
+                "the upgrade at {url}/v1/link got no complete answer within {}",
+                seconds(limit)
             ),
         )),
         Ok(Ok((ws, _))) => Ok(ws),

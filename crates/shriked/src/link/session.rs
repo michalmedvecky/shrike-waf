@@ -9,14 +9,14 @@ use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::watch;
-use tokio::time::{sleep, sleep_until, timeout};
+use tokio::time::{MissedTickBehavior, sleep, sleep_until, timeout};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::{Error as WsError, Message, error::CapacityError};
 
 use super::ids as ulid;
 use super::status::{CLOSE_REASON, Code, PEER_TEXT, State, peer_text};
-use super::transport::{MAX_MESSAGE, Ws};
+use super::transport::{MAX_MESSAGE, Ws, seconds};
 use super::{Context, Timings};
 
 /// The capabilities this daemon announces: only what it implements (C10
@@ -192,8 +192,8 @@ impl Session<'_> {
             Ok(Ok(())) => Ok(()),
             Ok(Err(e)) => Err(self.dropped(format!("writing to the control plane failed: {e}"))),
             Err(_) => Err(self.dropped(format!(
-                "writing to the control plane made no progress for {} s",
-                limit.as_secs()
+                "writing to the control plane made no progress for {}",
+                seconds(limit)
             ))),
         }
     }
@@ -294,7 +294,7 @@ impl Session<'_> {
             let item = tokio::select! {
                 item = self.ws.next() => item,
                 _ = sleep_until(deadline) => {
-                    let e = self.protocol(&format!("no hello_ack within {} s", hello_ack_wait.as_secs()));
+                    let e = self.protocol(&format!("no hello_ack within {}", seconds(hello_ack_wait)));
                     return self.close(close::PROTOCOL, "no hello_ack in time", Some(e)).await;
                 }
                 _ = self.shutdown.changed() => return self.stop().await,
@@ -312,8 +312,11 @@ impl Session<'_> {
             };
             match parse(&text) {
                 Ok(env) if env.typ == "hello_ack" => {
-                    if env.reply_to.is_some() && env.reply_to != hello_id {
-                        let e = self.protocol("hello_ack answers another message");
+                    // Required by HelloAckMessage, and always sent by
+                    // the control plane.
+                    if env.reply_to.is_none() || env.reply_to != hello_id {
+                        let e = self
+                            .protocol("hello_ack does not answer this daemon's hello (reply_to)");
                         return self
                             .close(close::PROTOCOL, "hello_ack reply_to", Some(e))
                             .await;
@@ -362,13 +365,17 @@ impl Session<'_> {
         let t = self.t().clone();
         let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + t.ping, t.ping);
         let mut status_tick = tokio::time::interval(t.status_min);
+        // A late tick (a slow write) shifts the next ones rather than
+        // firing a burst.
+        ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        status_tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut sent: Option<(Value, Instant)> = None;
         loop {
             let silence_at = tokio::time::Instant::from_std(self.last_frame + t.silence);
             tokio::select! {
                 _ = self.shutdown.changed() => return self.stop().await,
                 _ = sleep_until(silence_at) => {
-                    return self.dropped(format!("no frame from the control plane for {} s", t.silence.as_secs()));
+                    return self.dropped(format!("no frame from the control plane for {}", seconds(t.silence)));
                 }
                 _ = ping.tick() => {
                     if let Err(end) = self.send(Message::Ping(Default::default())).await {
@@ -380,7 +387,9 @@ impl Session<'_> {
                     let fp = fingerprint(&status);
                     let due = match &sent {
                         None => true,
-                        Some((last, at)) => *last != fp || at.elapsed() >= t.status_max,
+                        // Ticks come every status_min: send at the last
+                        // tick that keeps the gap within status_max.
+                        Some((last, at)) => *last != fp || at.elapsed() + t.status_min > t.status_max,
                     };
                     if due {
                         let body = json!({"time": crate::log::format_time(SystemTime::now()), "status": status});

@@ -2,8 +2,8 @@
 
 `control-plane.sh` is the end-to-end test of the control plane link (C10):
 `shriked` against the real `shrike-cp`, both built from this tree. Run it
-with `scripts/check control-plane` (needs cargo, Go, openssl, curl, jq; no
-root); CI runs it in the `control-plane` job. It enrols, links, checks
+with `scripts/check control-plane` (needs cargo, Go, openssl, curl, jq, python3;
+no root); CI runs it in the `control-plane` job. It enrols, links, checks
 `shrike-cp instance list` (online, a stored status) and the C8 gauge,
 restarts `shriked` (no second enrolment) and revokes the instance
 (`credential_rejected`). On failure it keeps its directory and prints both

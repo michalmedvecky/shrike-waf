@@ -58,6 +58,8 @@ pub enum Code {
     TokenFileMissing,
     /// Token file readable by others, or unreadable.
     TokenFilePermissions,
+    /// `state_dir/control-plane` cannot be created or set to 0700.
+    StateDirPermissions,
     /// `enrolment-rejected` `invalid` (also a token the daemon cannot send).
     TokenInvalid,
     /// `enrolment-rejected` `expired`.
@@ -94,6 +96,7 @@ impl Code {
         match self {
             Code::TokenFileMissing => "token_file_missing",
             Code::TokenFilePermissions => "token_file_permissions",
+            Code::StateDirPermissions => "state_dir_permissions",
             Code::TokenInvalid => "token_invalid",
             Code::TokenExpired => "token_expired",
             Code::TokenUsed => "token_used",
@@ -125,6 +128,7 @@ impl Code {
             Code::Protocol => "protocol",
             Code::TokenFileMissing
             | Code::TokenFilePermissions
+            | Code::StateDirPermissions
             | Code::TokenInvalid
             | Code::TokenExpired
             | Code::TokenUsed

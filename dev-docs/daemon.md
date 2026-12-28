@@ -307,11 +307,18 @@ credential and no token, or a token file refused (`token_file_missing`,
 `token_file_permissions`, `token_invalid` for an empty or over-512-byte
 file), is `enrol_failed` at once, which waits for a restart. A refused
 token file next to a usable credential is reported in `last_error` and
-the link goes on. The first attempt waits 0 to 1 s.
+the link goes on. The first attempt waits 0 to 1 s. A link failure never
+stops the daemon from starting (C10 principle 1): a
+`state_dir/control-plane` that cannot be created or set to 0700 (owned by
+another user, or not a directory) is logged at `error` and leaves the
+link off with `enrol_failed` and `last_error` `state_dir_permissions`,
+naming the directory and the `chown`/`chmod` that fix it; the daemon
+serves. Only a failure to start the link thread is fatal.
 
 **State files.** `state_dir/control-plane/` is set to 0700 at every
-start; `credential.json` is written 0600 through `credential.json.tmp`,
-`fsync`, rename and a directory `fsync`. Before `POST /v1/enrol` the new
+start; `credential.json` is written 0600 through `credential.json.tmp` (a
+leftover one is removed first and the new one created with `O_EXCL`, so
+it never keeps a wider mode), `fsync`, rename and a directory `fsync`. Before `POST /v1/enrol` the new
 secret is written as `pending` `{url, secret, token_sha256}`; a retry
 (lost answer, `5xx`, `429`, restart) with the same token and origin sends
 the same secret. Only a `201` makes it the active credential (`url`,
@@ -332,14 +339,19 @@ host:port` with the control plane's name unresolved. The upgrade uses
 `tokio-tungstenite` over that TLS stream: bearer credential,
 `Sec-WebSocket-Protocol: shrike-link.1`, no `Origin`, no extensions, 2
 MiB per frame and message (over it: close `1009`). Redirects are never
-followed. Each step (connect, proxy, TLS, upgrade, each HTTPS request)
-has the 10 s limit.
+followed. Each step (TCP, proxy and TLS together; the upgrade; each
+HTTPS request) has the 10 s limit, which covers the whole step: a peer
+that sends nothing, or drips one byte at a time, cannot stretch it.
 
-**Session.** `hello` first, `hello_ack` within 10 s or close `4003`.
+**Session.** `hello` first, `hello_ack` within 10 s or close `4003`;
+`hello_ack` must carry `reply_to` with the `hello`'s id (required by the
+schema, always sent by `shrike-cp`), else `4003`.
 Then a ping every 15 s; any frame (pongs included) counts as contact,
 and 45 s without one drops the socket (`1006`, `last_error` `network`).
 `status` carries the C3 `Status` with `control_plane`; it is built every
-5 s on the link thread and sent when it changed, or after 60 s. "Changed"
+5 s on the link thread and sent when it changed, or at the last tick
+that keeps the gap within 60 s (so at about 55 s). Late ticks are
+delayed, never burst. "Changed"
 ignores `connectors[].streams_in_flight` and
 `control_plane.last_contact_at`, which change all the time. Messages are
 written one at a time from the session loop, so the outbound queue is one
@@ -347,8 +359,8 @@ message (far below C10's 8 MiB) and a `status` is always the newest; a
 write that makes no progress for the silence limit drops the link. A
 close frame from the control plane is answered (the library queues the
 answer; the session reads on, at most 5 s, to flush it). On stop the
-daemon closes with `1001`, bounded by the same 5 s, before the
-connectors stop.
+daemon closes with `1001`, bounded by the same 5 s, while the
+connectors drain.
 
 **States and errors** are C10's tables. `last_error` keeps the newest
 error until another replaces it, also while `connected`. Closes that are
@@ -359,8 +371,14 @@ them; a transient failure in between does not clear them, and `429` never
 changes the state. Peer text (`detail`, close reasons, `error.message`)
 is cut to 512 bytes (close reasons 123) with control and format
 characters replaced by `?`, as the control plane's `peertext.Clip` does.
-The token and the secret are never logged; `Token` and `Active` print
-without them.
+The token and the secret are never logged; `Token`, `Active`, `Pending`,
+`CredentialFile` and `Plan` print without them. TLS failures are logged
+at `error`, link-down at `warn`, each the first time and then at most
+once a minute with a count of the lines left out. `tokio-tungstenite`
+logs the upgrade request (with `Authorization`) at trace through the
+`log` crate; shriked has no `log` backend or bridge (`tracing` without
+its `log` feature, no `tracing-log`), so those records go nowhere. Keep
+it that way: `cargo tree -i log -e features` must show no logger.
 
 **Backoff.** Before attempt `n` a random wait up to `min(60 s, 2^n s)`;
 after a control plane `1001` or a `503` on the upgrade, `Retry-After`
@@ -378,7 +396,15 @@ block.
 
 Tests: unit tests in each file; `tests/link.rs` runs a stub control
 plane (rcgen test CA as `ca_file`) through enrolment, link, status and
-every failure case of C10 principle 1 that part A can hit;
+every failure case of C10 principle 1 that part A can hit, each also
+serving a verdict: control plane down, black-holed (TCP, and after TLS),
+a slow drip in the TLS handshake and in the upgrade head (a dripping TCP
+proxy), messages of exactly 2 MiB back to back and one byte over
+(`1009`), a wrong CA, a certificate for another host, a TLS 1.2-only
+server, a refusing proxy, the enrolment and upgrade refusals, a rejected
+re-enrolment next to an active credential, a corrupt credential and an
+unusable `state_dir/control-plane`. Timings are injected
+(`Options::link`), so the 10 s limits run as 0.5 s;
 `tests/e2e/control-plane.sh` runs the real `shrike-cp`.
 
 ## Seams for later work packages
@@ -474,7 +500,7 @@ store (`Events::start`), then `Daemon::open` (resources and engines, no
 listener yet), then the admin API, then `Daemon::listen` (the connector
 listeners), then `READY=1`; the control plane link, if configured, starts
 at the end of `Daemon::open`. The stop order is the reverse: the link
-(close `1001`), the connectors with their drain (`Daemon::stop`), the admin API, and the event store last,
+(close `1001`) and the connectors with their drain, at the same time (`Daemon::stop`), the admin API, and the event store last,
 through `spawn_blocking` because `Events::shutdown` waits for the writer
 thread (at most 5 s). A start failure stops what already started, in the
 same order. Library users and tests call `Daemon::start`, which is `open`
