@@ -4,6 +4,7 @@
 mod hist;
 mod http;
 mod load;
+mod replay;
 mod report;
 mod upstream;
 
@@ -20,7 +21,7 @@ usage:
   shrike-bench load --target HOST:PORT --rate RPS [--duration S] [--warmup S]
                     [--connections N] [--threads N] [--body-bytes N] [--path P]
                     [--host H] [--timeout-ms N] [--scenario NAME] [--label L]
-                    [--out FILE]
+                    [--requests FILE.jsonl] [--variant NAME] [--out FILE]
   shrike-bench report [--machine NAME=FILE]... [--reference-machine]
                       [--out FILE] [--markdown FILE] RUN.json...
 ";
@@ -176,11 +177,34 @@ fn cmd_load(argv: impl Iterator<Item = String>) -> Result<(), String> {
     if rate == 0 {
         return Err("--rate is required and must be positive".into());
     }
+    let host = a.take("host").unwrap_or("bench.test".into());
+    let requests_file = a.take("requests").map(PathBuf::from);
+    let set = match &requests_file {
+        Some(p) => Some(replay::load(p, &host)?),
+        None => None,
+    };
+    let variant = a.take("variant").unwrap_or_default();
+    let body_bytes = a.num("body-bytes", 0)?;
+    if set.is_some() && body_bytes != 0 {
+        return Err("--body-bytes and --requests exclude each other".into());
+    }
+    let requests_json = match (&requests_file, &set) {
+        (Some(p), Some(s)) => json!({
+            "file": p.file_name().map(|n| n.to_string_lossy().into_owned()),
+            "sha256": s.sha256,
+            "count": s.requests.len(),
+            "distinct": s.distinct,
+            "with_body": s.with_body,
+            "mean_bytes": s.bytes as f64 / s.requests.len() as f64,
+        }),
+        _ => Value::Null,
+    };
     let opts = load::LoadOpts {
         target,
-        host: a.take("host").unwrap_or("bench.test".into()),
+        host,
         path: a.take("path").unwrap_or("/".into()),
-        body_bytes: a.num("body-bytes", 0)?,
+        body_bytes,
+        requests: set.map(|s| s.requests.into()),
         rate,
         warmup: a.secs("warmup", 10.0)?,
         duration: a.secs("duration", 60.0)?,
@@ -216,8 +240,16 @@ fn cmd_load(argv: impl Iterator<Item = String>) -> Result<(), String> {
         "label": label,
         "started_unix": started,
         "target": target_s,
-        "method": if opts.body_bytes == 0 { "GET" } else { "POST" },
+        "method": if opts.requests.is_some() {
+            "replay"
+        } else if opts.body_bytes == 0 {
+            "GET"
+        } else {
+            "POST"
+        },
         "body_bytes": opts.body_bytes,
+        "requests": requests_json,
+        "variant": variant,
         "rate": opts.rate,
         "warmup_s": opts.warmup.as_secs_f64(),
         "duration_s": opts.duration.as_secs_f64(),

@@ -1206,6 +1206,8 @@ version = "0.0.0"
 dependencies = [
  "mio",
  "serde_json",
+ "sha2",
+ "shrike-core",
 ]
 
 [[package]]

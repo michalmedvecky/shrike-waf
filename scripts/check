@@ -28,7 +28,7 @@
 #        scripts/check nginx-asan              (the same under AddressSanitizer)
 #        scripts/check events-full-disk        (event store on a full disk; Linux, sudo)
 #        scripts/check nginx-release           (release build of the module, for benchmarks)
-#        scripts/check bench-smoke             (link benchmark smoke run; after `nginx`)
+#        scripts/check bench-smoke             (benchmark smoke run, P1 to P5; after `nginx`)
 #        scripts/check control-plane           (shriked against the real shrike-cp; needs Go,
 #                                  openssl, curl, jq, python3)
 #
@@ -454,11 +454,13 @@ nginx_release() {
 }
 
 bench_smoke() {
-    # P1 to P3 at a low rate on this host: correctness of the benchmark
+    # P1 to P5 at a low rate on this host: correctness of the benchmark
     # setup only, no gate (dev-docs/bench.md). Uses the debug module that
     # `scripts/check nginx` built.
     module="$PWD/target/nginx/module/debug/libngx_http_shrike_module.so"
     [ -f "$module" ] || { echo "$module is missing: run scripts/check nginx first" >&2; exit 1; }
+    # The ML scenarios load ONNX Runtime (crates/engine-ml/README.md).
+    scripts/fetch-onnxruntime >/dev/null
     cargo build -p shriked -p shrike-bench --locked
     BENCH_NGINX="${SHRIKE_NGINX_BIN:-/usr/sbin/nginx}" BENCH_MODULE="$module" \
         BENCH_SHRIKED="$PWD/target/debug/shriked" BENCH_BIN="$PWD/target/debug/shrike-bench" \

@@ -10,6 +10,7 @@ The training pipeline and its data (spec section 10). Owned by team 2 (ML).
 | `data/manifest.schema.json` | JSON Schema of the manifest. |
 | `data/README.md` | What each manifest field means, the rules, how to add a source. |
 | `scripts/check_manifest.py` | Checks the manifest's shape and rules. CI runs it. |
+| `scripts/bench_set.py` | Writes the P4 request set of spec 11.4 (every benign test request, from ingest by id) and its counts; read-only, not a stage ([dev-docs/bench.md](../dev-docs/bench.md), "The P4 request set"). `tests-pipeline/test_pipeline.py` checks it. |
 | `scripts/diagnose.py` | Read-only diagnostics of finished runs for model reports: like-for-like comparison of models on one test split, threshold ties, false positives per field. Not a stage; its output must not choose anything. `tests-pipeline/test_model.py` checks it against evaluate and calibrate. |
 | `scripts/stability.py` | Seed-stability candidates of issue #226 (kept epochs, SWA, epoch selection, the seed ensemble of #249). Experiments only. |
 | `tests/` | Tests of the checker, with one broken manifest per rule, and `make_fixtures.py`, which regenerates them. |

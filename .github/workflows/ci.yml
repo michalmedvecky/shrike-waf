@@ -174,9 +174,15 @@ jobs:
         with:
           key: ${{ matrix.check }}
       - run: scripts/check ${{ matrix.check }}
-      # Spec 11.4 link benchmark, P1 to P3 at a low rate: correctness of the
-      # benchmark setup only, never a gate (shared runners).
-      - name: link benchmark smoke run
+      # Spec 11.4 benchmark, P1 to P5 at a low rate: correctness of the
+      # benchmark setup only, never a gate (shared runners). P4 and P5 run
+      # the ML engine, which loads ONNX Runtime (cached as in the test job).
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: matrix.check == 'nginx'
+        with:
+          path: .cache/onnxruntime
+          key: onnxruntime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/fetch-onnxruntime') }}
+      - name: benchmark smoke run
         if: matrix.check == 'nginx'
         run: scripts/check bench-smoke
 

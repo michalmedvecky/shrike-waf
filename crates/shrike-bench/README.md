@@ -1,9 +1,9 @@
 # shrike-bench
 
 Load generator, stub upstream and report for the performance method of
-spec 11.4. Today it covers the link benchmark (scenarios P1 to P3, work
-package W9); the replay of request sets for detection and false positive
-measurement (P4, P5, W14) comes later.
+spec 11.4: the link benchmark (scenarios P1 to P3, work package W9) and
+the replay of a request set through the ML engine (P4, P5 and the memory
+gate, first slice of W14). P6 and P7 come later.
 
 Owner: team 1, with team 5 for the runs on the reference machines. Method,
 scenarios and how to reproduce: [dev-docs/bench.md](../../dev-docs/bench.md).
@@ -16,7 +16,8 @@ shrike-bench upstream [--listen 127.0.0.1:8081] [--response-bytes 3]
 shrike-bench load --target HOST:PORT --rate RPS [--duration 60] [--warmup 10]
                   [--connections 128] [--threads 2] [--body-bytes 0] [--path /]
                   [--host bench.test] [--timeout-ms 2000] [--scenario NAME]
-                  [--label L] [--out FILE]
+                  [--label L] [--requests FILE.jsonl] [--variant NAME]
+                  [--out FILE]
 shrike-bench report [--machine NAME=FILE]... [--reference-machine]
                     [--out report.json] [--markdown report.md] RUN.json...
 ```
@@ -26,16 +27,25 @@ shrike-bench report [--machine NAME=FILE]... [--reference-machine]
 - `load` sends `--rate` requests per second, open loop: request `n` is due
   at `start + n / rate` whatever happened before it, and its latency is
   measured from that due time (no coordinated omission). `--body-bytes 0`
-  sends GET, more sends a POST with a form body of that size. Requests due
+  sends GET, more sends a POST with a form body of that size.
+  `--requests` replays a request set instead, round robin (JSON Lines, the
+  `ml-replay` input format; dev-docs/bench.md, "ML scenarios"), and
+  `--variant` labels the run (such as the model bundle), so that the report
+  keeps variants apart. Requests due
   during `--warmup` are sent but not measured. Writes one JSON run file
   (`--out`, or standard output) and a one-line summary on standard error.
-- `report` groups run files by scenario, rate and body size, takes the
-  median over repeats, subtracts P1 at the same rate and body size, checks
+- `report` groups run files by scenario, rate, body size, request set
+  (by SHA-256) and variant, takes the median over repeats, subtracts P1 at
+  the same rate, body size and request set, checks
   the gates of spec 11.4 and writes JSON and Markdown. Every run file
   `X.json` needs `X.server.json` beside it (nginx access-log counts from
   `scripts/bench server-counts`): a run is valid only if nginx logged
   every due request with status 200 and no alert, and, in P2 and P3, the
-  daemon allowed every one with no reason (in P1, none inspected). A gate
+  daemon allowed every one with no reason (in P4 and P5, allowed; in P1,
+  none inspected). For P4 and P5 the server file also carries the ML
+  engine's counters over the run and the bundle's digest: P5 is gated on
+  every request scored with 32 windows and nothing from the cache, and P4
+  shows its cache share. A gate
   passes only with valid, error-free runs for the scenario and its P1
   baseline, and a drain of at most 100 ms. Without `--reference-machine`,
   every gate result is marked indicative.
@@ -52,6 +62,8 @@ shrike-bench report [--machine NAME=FILE]... [--reference-machine]
 | `drain_s` | Time from the last due time to the last response. More than a few milliseconds means the server fell behind the rate. |
 | `max_queue` | Most requests waiting for a connection at one time in one thread, warm-up included. |
 | `statuses` | Non-2xx statuses and their counts. |
+| `requests` | With `--requests`: `file` (name), `sha256` (of the file, the set's identity), `count` (lines), `distinct` (distinct requests as sent), `with_body`, `mean_bytes`. Otherwise `null`. |
+| `variant` | `--variant`, or empty. |
 
 ## Design
 
@@ -64,7 +76,8 @@ shrike-bench report [--machine NAME=FILE]... [--reference-machine]
   relative error at most 1/1024, values up to about 18 minutes.
 - **HTTP.** Keepalive HTTP/1.1, one request per connection at a time (no
   pipelining), `Content-Length` or chunked responses.
-- **Dependencies.** `mio` and `serde_json`, both already in the workspace.
+- **Dependencies.** `mio`, `serde_json`, `sha2` and `shrike-core` (its
+  base64 decoder), all already in the workspace.
 
 ## Tests
 

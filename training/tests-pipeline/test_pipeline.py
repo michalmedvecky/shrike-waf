@@ -100,6 +100,40 @@ class EndToEnd(Base):
         # Groups never straddle train and validation.
         self.assertFalse({r["group"] for r in train} & {r["group"] for r in validation})
 
+    def test_bench_set_is_the_benign_test_requests_from_ingest(self):
+        """training/scripts/bench_set.py (the P4 set, dev-docs/bench.md): every benign
+        test request, as ingest recorded it, by id; and its counts."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("bench_set", HERE.parent / "scripts" / "bench_set.py")
+        bench_set = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(bench_set)
+        self.assertEqual(self.cli("run", "--raw", str(self.raw))[0], 0)
+        before = {f: f.read_bytes() for f in self.work.rglob("*") if f.is_file()}
+        out = self.tmp / "p4.jsonl"
+        summary = bench_set.build(self.work, out, rate=100)
+        self.assertEqual(before, {f: f.read_bytes() for f in self.work.rglob("*") if f.is_file()})
+        test = [r for r in read(self.work / "split" / "test.jsonl.gz") if r["label"] == "benign"]
+        self.assertTrue(test)
+        ingested = {}
+        for p in (self.work / "ingest").glob("*.jsonl.gz"):
+            ingested.update({r["id"]: r["request"] for r in read(p) if "request" in r})
+        lines = [json.loads(line) for line in out.read_text().splitlines()]
+        self.assertEqual(lines, [ingested[r["id"]] for r in test])
+        for req in lines:
+            self.assertTrue({"method", "headers", "body_state"} <= set(req), req)
+        scored = [(f["kind"], records.get_bytes(f, "decoded")) for r in test for f in r["fields"] if f["windows"][1]]
+        self.assertEqual(summary["requests"], len(test))
+        self.assertEqual(summary["scored_fields"], len(scored))
+        self.assertEqual(summary["distinct_scored_values"], len(set(scored)))
+        self.assertEqual(summary["one_pass_seconds"], len(test) / 100)
+        # A split record whose request ingest does not hold is an error.
+        path = self.work / "ingest" / f"{test[0]['source']}.jsonl.gz"
+        kept = [r for r in read(path) if r["id"] != test[0]["id"]]
+        with gzip.open(path, "wt", encoding="utf-8") as f:
+            f.writelines(json.dumps(r) + "\n" for r in kept)
+        with self.assertRaisesRegex(SystemExit, "no ingest request with this id"):
+            bench_set.build(self.work, out)
+
     def test_client_addresses_never_reach_records(self):
         self.assertEqual(self.cli("run", "--raw", str(self.raw))[0], 0)
         for stage_name in ("ingest", "extract", "split", "augment"):
