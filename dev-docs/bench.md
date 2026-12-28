@@ -1,4 +1,4 @@
-# Link benchmark (spec 11.4, P1 to P3)
+# Benchmark (spec 11.4: P1 to P5)
 
 How the link between the nginx module and `shriked` is measured, and how to
 reproduce it. Owner: team 1 (tool, scenarios), team 5 (machines, runs).
@@ -73,6 +73,66 @@ test.
 | Site `deadline_ms` (`BENCH_DEADLINE_MS`) | default (20 ms); 1000 ms in the smoke | The no-op engine takes no time; a deadline miss shows as a daemon reason and makes the run invalid. The smoke runs a debug `shriked` on shared CI runners, where a 20 ms stall is not a code defect. |
 | `shrike_connections` | default (1 per worker) | One connection carries up to 4,096 streams. |
 | Generator connections, threads | 128, 2 | Enough connections for these rates; whether requests left on time shows in `service_us` against `latency_us`. (`max_queue` includes the warm-up, so it does not answer this.) |
+
+## ML scenarios (P4, P5, memory gate)
+
+The same method, with the ML engine instead of the no-op engine and a
+replayed request set instead of one fixed request (work package W14,
+first slice; P6 and P7 come later).
+
+- **Request set.** `shrike-bench load --requests FILE.jsonl` replays one
+  request per line, round robin: request `n` of the run sends line
+  `n mod count`, at the same open-loop rate. The format is the `request`
+  object of the training pipeline's records, the input of `ml-replay`
+  (method, target, headers, body, `body_state`; `_base64` keys for bytes
+  that are not UTF-8). `Host` becomes the run's `--host`,
+  `Content-Length` is recomputed and hop-by-hop headers are dropped, so
+  every request reaches the stub upstream on the same keepalive
+  connection; the rest is sent as recorded. The run file records the
+  set's file name, size and mean request size.
+- **Baseline.** P1 replays the **same** set at the same rate, so added
+  latency compares like with like. The report pairs them by file name.
+- **Variants.** `--variant NAME` labels a run, such as the model bundle it
+  used. Each variant is its own row and its own gate, against the one P1
+  baseline: two bundles measured in one session, interleaved, compare
+  directly.
+- **Daemon.** `scripts/bench server-start DIR P4 ...` with `BENCH_BUNDLE`
+  set places the bundle in the daemon's artifact store under its digest
+  and runs EngineConfig `ml` (`model: sha256:<digest>`, sensitivity
+  `medium`) in mode `detect`, with the default body limit, as the default
+  policy does. The bundle goes through every load check of contract C6.
+- **Valid run.** As for P2 and P3, except that a reason may be logged: in
+  detect mode a detection is still allowed. A deadline miss, an
+  `overloaded` or an engine error shows as `fail_open` and makes the run
+  invalid, so P5's gate ("no deadline failures") is a valid, error-free run.
+- **Memory gate.** `server-stop` reads `shriked`'s peak resident memory
+  (`VmHWM`) just before stopping it; `server-counts` adds it as
+  `shriked_peak_rss_kib`. The P4 gate requires it in every run and at most
+  300 MiB.
+
+| Scenario | Daemon resources | Requests | Rate (rps) | Gate |
+| --- | --- | --- | --- | --- |
+| P1 | none | the P4 (or P5) request set | 5,000 (500) | baseline |
+| P4 | ML engine, `BENCH_BUNDLE`, detect, `medium` | a sample of the benign test set | 5,000 | added ≤ 1 ms p50, ≤ 3 ms p99; peak memory ≤ 300 MiB |
+| P5 | the same | requests that each need the full 32 windows | 500 | no deadline failure (valid, error-free runs) |
+
+A run on the reference pair, with two bundles paired in one session:
+
+```sh
+BENCH_ML=1 BENCH_REQUESTS=benign-sample.jsonl \
+  BENCH_BUNDLES="A=a.swm E=e.swm" [BENCH_P5_REQUESTS=p5.jsonl] \
+  scripts/bench ref OUTDIR
+```
+
+It fetches ONNX Runtime on the build host (`scripts/fetch-onnxruntime`),
+copies the bundles to host A and the request sets to host B, and runs,
+per repeat: P1 on the P4 set, P4 for each bundle, then the same for P5 if
+a P5 set is given. The request sets and bundles stay outside the
+repository; the results directory records their file names.
+
+The P5 request set is not generated here yet: it must defeat the
+prefilter and the score cache in every field, which depends on the
+model's prefilter version, so team 2 supplies it with the bundles.
 
 ## Machines
 

@@ -35,8 +35,12 @@ pub struct LoadOpts {
     pub host: String,
     /// Request path.
     pub path: String,
-    /// Body size; 0 sends GET, more sends POST.
+    /// Body size; 0 sends GET, more sends POST. Ignored with `requests`.
     pub body_bytes: usize,
+    /// A request set to replay (P4, P5): request `n` sends
+    /// `requests[n % len]`. `None` sends the one request of `path` and
+    /// `body_bytes`.
+    pub requests: Option<Arc<[Vec<u8>]>>,
     /// Requests per second.
     pub rate: u64,
     /// Requests due in this first part are sent but not measured.
@@ -114,7 +118,11 @@ pub fn run(opts: &LoadOpts) -> io::Result<LoadResult> {
             "rate and threads must be positive, and connections at least threads",
         ));
     }
-    let request: Arc<[u8]> = http::request(&opts.host, &opts.path, opts.body_bytes).into();
+    let requests: Arc<[Vec<u8>]> = match &opts.requests {
+        Some(r) if !r.is_empty() => r.clone(),
+        Some(_) => return Err(io::Error::other("the request set is empty")),
+        None => vec![http::request(&opts.host, &opts.path, opts.body_bytes)].into(),
+    };
     // Connect everything first, then start the clock.
     let mut per_thread = Vec::new();
     for k in 0..opts.threads {
@@ -131,10 +139,10 @@ pub fn run(opts: &LoadOpts) -> io::Result<LoadResult> {
         .enumerate()
         .map(|(k, conns)| {
             let opts = opts.clone();
-            let request = request.clone();
+            let requests = requests.clone();
             std::thread::Builder::new()
                 .name(format!("load-{k}"))
-                .spawn(move || Worker::new(k, &opts, conns, request, start)?.run())
+                .spawn(move || Worker::new(k, &opts, conns, requests, start)?.run())
         })
         .collect::<io::Result<_>>()?;
     let mut r = LoadResult {
@@ -177,6 +185,8 @@ fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
 struct InFlight {
     due: Instant,
     sent: Instant,
+    /// Index into the request set.
+    request: usize,
 }
 
 struct Conn {
@@ -196,11 +206,12 @@ struct Worker {
     end: Instant,
     timeout: Duration,
     target: SocketAddr,
-    request: Arc<[u8]>,
+    requests: Arc<[Vec<u8>]>,
     poll: Poll,
     conns: Vec<Conn>,
     idle: Vec<usize>,
-    queue: VecDeque<Instant>,
+    /// Due requests waiting for a connection: due time and request number.
+    queue: VecDeque<(Instant, u64)>,
     next: u64,
     latency: Histogram,
     service: Histogram,
@@ -223,7 +234,7 @@ impl Worker {
         k: usize,
         opts: &LoadOpts,
         streams: Vec<TcpStream>,
-        request: Arc<[u8]>,
+        requests: Arc<[Vec<u8>]>,
         start: Instant,
     ) -> io::Result<Worker> {
         let poll = Poll::new()?;
@@ -247,7 +258,7 @@ impl Worker {
             end: start + opts.warmup + opts.duration,
             timeout: opts.timeout,
             target: opts.target,
-            request,
+            requests,
             poll,
             idle: (0..conns.len()).rev().collect(),
             conns,
@@ -280,7 +291,7 @@ impl Worker {
         loop {
             let now = Instant::now();
             while next_due <= now && next_due < self.end {
-                self.queue.push_back(next_due);
+                self.queue.push_back((next_due, self.next));
                 let (t, m) = self.tally(next_due);
                 t.due += 1;
                 if let Some(m) = m {
@@ -292,8 +303,9 @@ impl Worker {
             self.max_queue = self.max_queue.max(self.queue.len());
             while !self.queue.is_empty() {
                 let Some(ci) = self.idle.pop() else { break };
-                let due = self.queue.pop_front().expect("not empty");
-                self.send(ci, due, now);
+                let (due, n) = self.queue.pop_front().expect("not empty");
+                let request = (n % self.requests.len() as u64) as usize;
+                self.send(ci, due, request, now);
             }
             if now.duration_since(last_sweep) >= Duration::from_millis(10) {
                 last_sweep = now;
@@ -332,7 +344,7 @@ impl Worker {
                 self.count(f.due, f.sent, Instant::now(), Outcome::Timeout);
             }
         }
-        while let Some(due) = self.queue.pop_front() {
+        while let Some((due, _)) = self.queue.pop_front() {
             let (t, m) = self.tally(due);
             t.unsent += 1;
             if let Some(m) = m {
@@ -346,9 +358,13 @@ impl Worker {
         self.conns.iter().all(|c| c.stream.is_none())
     }
 
-    fn send(&mut self, ci: usize, due: Instant, now: Instant) {
+    fn send(&mut self, ci: usize, due: Instant, request: usize, now: Instant) {
         let c = &mut self.conns[ci];
-        c.flight = Some(InFlight { due, sent: now });
+        c.flight = Some(InFlight {
+            due,
+            sent: now,
+            request,
+        });
         c.written = 0;
         c.rbuf.clear();
         self.write(ci);
@@ -356,11 +372,12 @@ impl Worker {
 
     fn write(&mut self, ci: usize) {
         let c = &mut self.conns[ci];
-        let (Some(s), Some(_)) = (c.stream.as_mut(), c.flight.as_ref()) else {
+        let (Some(s), Some(f)) = (c.stream.as_mut(), c.flight.as_ref()) else {
             return;
         };
-        while c.written < self.request.len() {
-            match s.write(&self.request[c.written..]) {
+        let request = &self.requests[f.request];
+        while c.written < request.len() {
+            match s.write(&request[c.written..]) {
                 Ok(0) => return self.fail(ci, Outcome::Io),
                 Ok(n) => c.written += n,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
@@ -385,7 +402,12 @@ impl Worker {
                     c.rbuf.extend_from_slice(&chunk[..n]);
                     match http::parse_response(&c.rbuf) {
                         Ok(None) => {}
-                        Ok(Some(r)) if r.len == c.rbuf.len() && c.written == self.request.len() => {
+                        Ok(Some(r))
+                            if r.len == c.rbuf.len()
+                                && c.flight.as_ref().is_some_and(|f| {
+                                    c.written == self.requests[f.request].len()
+                                }) =>
+                        {
                             let f = c.flight.take().expect("checked");
                             let now = Instant::now();
                             let outcome = if (200..300).contains(&r.status) {
@@ -519,6 +541,7 @@ mod tests {
             host: "bench".into(),
             path: "/".into(),
             body_bytes: 0,
+            requests: None,
             rate: 2000,
             warmup: Duration::from_millis(100),
             duration: Duration::from_millis(400),
@@ -556,6 +579,67 @@ mod tests {
             assert_eq!(served.load(Ordering::Relaxed) - before, 1000);
             assert!(r.latency.quantile(0.5) >= r.service.quantile(0.5));
         }
+    }
+
+    /// A request set is replayed in order, round robin: request `n` sends
+    /// entry `n % len`, across all threads, each one whole.
+    #[test]
+    fn replays_a_request_set_round_robin() {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let log = log.clone();
+                std::thread::spawn(move || {
+                    let resp = http::response(0);
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        while let Some(r) = http::parse_request(&buf).unwrap() {
+                            let line = buf.split(|&b| b == b'\r').next().unwrap();
+                            log.lock()
+                                .unwrap()
+                                .push(String::from_utf8_lossy(line).into_owned());
+                            buf.drain(..r.len);
+                            s.write_all(&resp).unwrap();
+                        }
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                });
+            }
+        });
+        let set = crate::replay::parse(
+            concat!(
+                r#"{"method":"GET","target":"/a","headers":[]}"#,
+                "\n",
+                r#"{"method":"POST","target":"/b","headers":[],"body":"x=1","body_state":"complete"}"#,
+                "\n",
+                r#"{"method":"GET","target":"/c","headers":[]}"#,
+            ),
+            "bench",
+        )
+        .unwrap();
+        let r = run(&LoadOpts {
+            requests: Some(set.requests.into()),
+            rate: 1000,
+            ..opts(addr)
+        })
+        .unwrap();
+        assert_eq!(r.total.due, 500);
+        assert_eq!(r.total.errors(), 0, "{:?}", r.total);
+        let mut seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 500);
+        seen.sort();
+        let count = |line: &str| seen.iter().filter(|l| *l == line).count();
+        assert_eq!(count("GET /a HTTP/1.1"), 167);
+        assert_eq!(count("POST /b HTTP/1.1"), 167);
+        assert_eq!(count("GET /c HTTP/1.1"), 166);
     }
 
     /// A server that stalls makes every request behind it late: the

@@ -1,5 +1,6 @@
 #!/bin/sh
-# Link benchmark of spec 11.4 (scenarios P1 to P3) with shrike-bench.
+# Benchmark of spec 11.4 with shrike-bench: the link (P1 to P3) and the
+# ML engine on a replayed request set (P4, P5, memory gate).
 # Method and how to read the results: dev-docs/bench.md.
 #
 # Usage:
@@ -7,7 +8,9 @@
 #                                         correctness only (CI)
 #   scripts/bench ref [OUTDIR]            from a workstation: build on host
 #                                         A, deploy to the pair, run P1 to
-#                                         P3, write the report
+#                                         P3 (or, with BENCH_ML=1, P1 and P4
+#                                         per bundle, and P5), write the
+#                                         report
 #   scripts/bench server-start DIR SCENARIO LISTEN UPSTREAM
 #   scripts/bench server-stop DIR
 #   scripts/bench server-counts DIR       access-log counts as JSON
@@ -15,7 +18,7 @@
 #   scripts/bench cpu-split SECONDS       CPU used by nginx workers, shriked
 #                                         and the host over SECONDS
 #
-# The server-* commands run nginx (and shriked for P2, P3) on the host
+# The server-* commands run nginx (and shriked for P2 to P5) on the host
 # under test; `ref` calls them over ssh. Binaries default to the layout of
 # a built repository (or of the deployed copy, which has the same layout):
 #   BENCH_NGINX    nginx binary              (/usr/sbin/nginx)
@@ -25,6 +28,8 @@
 # Tuning knobs, each with a reason in dev-docs/bench.md:
 #   BENCH_NGINX_WORKERS (auto), BENCH_SHRIKE_TIMEOUT (1s),
 #   BENCH_DEADLINE_MS (20, the default site deadline; the smoke uses 1000)
+# P4 and P5 run the ML engine on BENCH_BUNDLE (a model bundle, .swm), in
+# detect mode at sensitivity medium.
 set -eu
 root="$(cd "$(dirname "$0")/.." && pwd)"
 NGINX="${BENCH_NGINX:-/usr/sbin/nginx}"
@@ -59,29 +64,41 @@ stop_pid() {
 server_stop() {
     dir="$1"
     stop_pid "$dir/nginx.pid" QUIT
+    # The memory gate (spec 11.4): shriked's peak resident memory over the
+    # run, read just before it stops (Linux).
+    if [ -f "$dir/shriked.pid" ]; then
+        awk '/^VmHWM:/ {print $2}' "/proc/$(cat "$dir/shriked.pid")/status" >"$dir/shriked.hwm" 2>/dev/null || true
+    fi
     stop_pid "$dir/shriked.pid" TERM
 }
 
 write_resources() {
-    # $1: scenario, $2: file. P2: the no-op engine on headers only.
-    # P3: the no-op engine declares the body phase, so the daemon asks the
-    # module for the body (NEED_BODY) up to the policy's limit.
+    # $1: scenario, $2: file, $3: bundle digest (P4, P5). P2: the no-op
+    # engine on headers only. P3: the no-op engine declares the body phase,
+    # so the daemon asks the module for the body (NEED_BODY) up to the
+    # policy's limit. P4, P5: the ML engine with the bundle, as the default
+    # policy runs it (detect, medium, the default body limit).
     case "$1" in
         P2) phases="[request_headers]"; policy_body="" ;;
-        P3) phases="[request_headers, request_body]"; policy_body="body: {inspect: true, max_bytes: 131072}" ;;
+        P3|P4|P5) phases="[request_headers, request_body]"; policy_body="body: {inspect: true, max_bytes: 131072}" ;;
         *) die "no resources for scenario $1" ;;
+    esac
+    case "$1" in
+        P4|P5) name=ml engine="engine: ml
+spec: {model: \"sha256:$3\", sensitivity: medium}" ;;
+        *) name=noop engine="engine: noop
+spec: {verdict: allow, phases: $phases}" ;;
     esac
     cat >"$2" <<EOF
 kind: EngineConfig
-name: noop
-engine: noop
-spec: {verdict: allow, phases: $phases}
+name: $name
+$engine
 ---
 kind: Policy
 name: default
 $policy_body
 engines:
-  - {config: noop, mode: detect}
+  - {config: $name, mode: detect}
 ---
 kind: Site
 name: default
@@ -95,16 +112,28 @@ server_start() {
     mkdir -p "$dir"
     dir="$(cd "$dir" && pwd)"
     server_stop "$dir"
-    rm -rf "$dir/state" "$dir/resources" "$dir"/*.log "$dir/s.sock"
+    rm -rf "$dir/state" "$dir/resources" "$dir"/*.log "$dir/s.sock" "$dir/shriked.hwm"
     load_module="" shrike_conf=""
     log_format='$status - -'
     case "$scenario" in
         P1) ;;
-        P2|P3)
+        P2|P3|P4|P5)
             [ -x "$SHRIKED" ] || die "no shriked at $SHRIKED (BENCH_SHRIKED)"
             [ -f "$MODULE" ] || die "no module at $MODULE (BENCH_MODULE)"
+            digest=""
+            case "$scenario" in
+                P4|P5)
+                    [ -f "${BENCH_BUNDLE:-}" ] || die "$scenario needs a model bundle in BENCH_BUNDLE"
+                    # Placed in the daemon's artifact store under its
+                    # digest, as an upload through the admin API would be.
+                    digest="$(sha256sum "$BENCH_BUNDLE" | cut -d' ' -f1)"
+                    mkdir -p "$dir/state/artifacts"
+                    chmod 700 "$dir/state" "$dir/state/artifacts"
+                    cp "$BENCH_BUNDLE" "$dir/state/artifacts/$digest"
+                    ;;
+            esac
             mkdir -p "$dir/resources"
-            write_resources "$scenario" "$dir/resources/bench.yaml"
+            write_resources "$scenario" "$dir/resources/bench.yaml" "$digest"
             cat >"$dir/shriked.yaml" <<EOF
 connector:
   socket: $dir/s.sock
@@ -121,7 +150,7 @@ EOF
             shrike_conf="shrike on; shrike_socket unix:$dir/s.sock; shrike_timeout ${BENCH_SHRIKE_TIMEOUT:-1s};"
             log_format='$status $shrike_action $shrike_reason'
             ;;
-        *) die "unknown scenario $scenario (P1, P2, P3)" ;;
+        *) die "unknown scenario $scenario (P1 to P5)" ;;
     esac
     mkdir -p "$dir/tmp"
     cat >"$dir/nginx.conf" <<EOF
@@ -173,10 +202,14 @@ EOF
 server_counts() {
     dir="$1"
     alerts="$(grep -cE '\[(alert|emerg|crit)\]' "$dir/error.log" 2>/dev/null || true)"
-    awk -v alerts="${alerts:-0}" '
+    hwm="$(cat "$dir/shriked.hwm" 2>/dev/null || true)"
+    awk -v alerts="${alerts:-0}" -v hwm="$hwm" '
         function obj(a,  k, s, sep) { s = "{"; sep = ""; for (k in a) { s = s sep "\"" k "\": " a[k]; sep = ", " } return s "}" }
         { n++; st[$1]++; ac[$2]++; re[$3]++ }
-        END { printf "{\"lines\": %d, \"statuses\": %s, \"actions\": %s, \"reasons\": %s, \"error_log_alerts\": %d}\n", n, obj(st), obj(ac), obj(re), alerts }
+        END {
+            rss = (hwm ~ /^[0-9]+$/) ? ", \"shriked_peak_rss_kib\": " hwm : ""
+            printf "{\"lines\": %d, \"statuses\": %s, \"actions\": %s, \"reasons\": %s, \"error_log_alerts\": %d%s}\n", n, obj(st), obj(ac), obj(re), alerts, rss
+        }
     ' "$dir/access.log"
 }
 
@@ -300,8 +333,12 @@ ref() {
     # NGINX_CC_OPT where the -dev packages are not installed.
     # BENCH_BUILD_JOBS: parallel jobs (default: every CPU of the build host;
     # 2 on a host with 4 GiB, where the linker runs out of memory).
+    # BENCH_ML=1: the ML scenarios need ONNX Runtime where shriked is built
+    # (its path is recorded at build, crates/engine-ml/README.md).
+    ort=":"
+    [ "${BENCH_ML:-0}" = 1 ] && ort="scripts/fetch-onnxruntime"
     s "$build" "cd ~/bench-build && . ~/.cargo/env && ${BENCH_BUILD_ENV:-:} &&
-        export CARGO_BUILD_JOBS=${BENCH_BUILD_JOBS:-\$(nproc)} &&
+        export CARGO_BUILD_JOBS=${BENCH_BUILD_JOBS:-\$(nproc)} && $ort &&
         cargo build --release --locked -p shriked -p shrike-bench &&
         scripts/check nginx-release"
     files="scripts/bench target/release/shriked target/release/shrike-bench target/nginx/module/release/libngx_http_shrike_module.so"
@@ -310,6 +347,28 @@ ref() {
         # shellcheck disable=SC2086 # a word list
         s "$build" "cd ~/bench-build && tar -c $files" | s "$h" 'mkdir -p ~/bench && tar -x -C ~/bench'
     done
+
+    # The ML scenarios: model bundles to host A, request sets to host B.
+    runs="P1:20000:0: P2:20000:0: P1:40000:0: P2:40000:0: P1:10000:4096: P3:10000:4096:"
+    if [ "${BENCH_ML:-0}" = 1 ]; then
+        [ -n "${BENCH_BUNDLES:-}" ] || die "BENCH_ML=1 needs BENCH_BUNDLES=\"NAME=FILE.swm ...\""
+        [ -f "${BENCH_REQUESTS:-}" ] || die "BENCH_ML=1 needs BENCH_REQUESTS (the P4 request set, JSON Lines)"
+        a 'rm -rf ~/bench/bundles && mkdir -p ~/bench/bundles'
+        b 'rm -rf ~/bench/requests && mkdir -p ~/bench/requests'
+        b 'cat >~/bench/requests/p4.jsonl' <"$BENCH_REQUESTS"
+        runs="P1:5000:0:p4"
+        for nb in $BENCH_BUNDLES; do
+            n="${nb%%=*}" f="${nb#*=}"
+            [ -f "$f" ] || die "no bundle $f"
+            a "cat >~/bench/bundles/$n.swm" <"$f"
+            runs="$runs P4:5000:0:p4:$n"
+        done
+        if [ -n "${BENCH_P5_REQUESTS:-}" ]; then
+            b 'cat >~/bench/requests/p5.jsonl' <"$BENCH_P5_REQUESTS"
+            runs="$runs P1:500:0:p5"
+            for nb in $BENCH_BUNDLES; do runs="$runs P5:500:0:p5:${nb%%=*}"; done
+        fi
+    fi
 
     # Nothing else may run during a measurement. The 1-minute load average
     # still counts the build and the copy for a while: wait up to 5 minutes
@@ -338,13 +397,21 @@ ref() {
     # Interleaved, so that drift of the shared host hits every scenario.
     r=1
     while [ "$r" -le "$repeats" ]; do
-        for run in "P1 20000 0" "P2 20000 0" "P1 40000 0" "P2 40000 0" "P1 10000 4096" "P3 10000 4096"; do
+        for run in $runs; do
+            # scenario:rate:body:request set:bundle
+            old_ifs="$IFS"; IFS=:
             # shellcheck disable=SC2086 # a word list
             set -- $run
-            label="$1-$(($2 / 1000))k-$3b-r$r"
+            IFS="$old_ifs"
+            set_name="${4:-}" bundle="${5:-}"
+            label="$1-$(($2 / 1000))k-$3b"
+            extra="--body-bytes $3"
+            [ -n "$set_name" ] && { label="$1-$2-$set_name"; extra="--requests ~/bench/requests/$set_name.jsonl"; }
+            [ -n "$bundle" ] && { label="$label-$bundle"; extra="$extra --variant $bundle"; }
+            label="$label-r$r"
             echo "== $label"
-            a "~/bench/scripts/bench server-start ~/bench/run $1 0.0.0.0:8080 $addr_b:8081"
-            b "~/bench/target/release/shrike-bench load --target $addr_a:8080 --rate $2 --body-bytes $3 \
+            a "BENCH_BUNDLE=~/bench/bundles/$bundle.swm ~/bench/scripts/bench server-start ~/bench/run $1 0.0.0.0:8080 $addr_b:8081"
+            b "~/bench/target/release/shrike-bench load --target $addr_a:8080 --rate $2 $extra \
                 --warmup $warmup --duration $duration --scenario $1 --label $label --out ~/bench/out/$label.json"
             a "~/bench/scripts/bench server-stop ~/bench/run && ~/bench/scripts/bench server-counts ~/bench/run" \
                 >"$out/$label.server.json"

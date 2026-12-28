@@ -1,9 +1,9 @@
 # shrike-bench
 
 Load generator, stub upstream and report for the performance method of
-spec 11.4. Today it covers the link benchmark (scenarios P1 to P3, work
-package W9); the replay of request sets for detection and false positive
-measurement (P4, P5, W14) comes later.
+spec 11.4: the link benchmark (scenarios P1 to P3, work package W9) and
+the replay of a request set through the ML engine (P4, P5 and the memory
+gate, first slice of W14). P6 and P7 come later.
 
 Owner: team 1, with team 5 for the runs on the reference machines. Method,
 scenarios and how to reproduce: [dev-docs/bench.md](../../dev-docs/bench.md).
@@ -16,7 +16,8 @@ shrike-bench upstream [--listen 127.0.0.1:8081] [--response-bytes 3]
 shrike-bench load --target HOST:PORT --rate RPS [--duration 60] [--warmup 10]
                   [--connections 128] [--threads 2] [--body-bytes 0] [--path /]
                   [--host bench.test] [--timeout-ms 2000] [--scenario NAME]
-                  [--label L] [--out FILE]
+                  [--label L] [--requests FILE.jsonl] [--variant NAME]
+                  [--out FILE]
 shrike-bench report [--machine NAME=FILE]... [--reference-machine]
                     [--out report.json] [--markdown report.md] RUN.json...
 ```
@@ -26,7 +27,11 @@ shrike-bench report [--machine NAME=FILE]... [--reference-machine]
 - `load` sends `--rate` requests per second, open loop: request `n` is due
   at `start + n / rate` whatever happened before it, and its latency is
   measured from that due time (no coordinated omission). `--body-bytes 0`
-  sends GET, more sends a POST with a form body of that size. Requests due
+  sends GET, more sends a POST with a form body of that size.
+  `--requests` replays a request set instead, round robin (JSON Lines, the
+  `ml-replay` input format; dev-docs/bench.md, "ML scenarios"), and
+  `--variant` labels the run (such as the model bundle), so that the report
+  keeps variants apart. Requests due
   during `--warmup` are sent but not measured. Writes one JSON run file
   (`--out`, or standard output) and a one-line summary on standard error.
 - `report` groups run files by scenario, rate and body size, takes the
