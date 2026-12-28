@@ -19,8 +19,8 @@ use shrike_core::window::{
     SEQUENCE_LENGTH, VOCABULARY_SIZE, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
 };
 use shrike_core::{
-    BodyState, Bytes, Header, HttpVersion, LocationKind, NORMALISER_VERSION, PREFILTER_VERSION,
-    Request,
+    BodyState, Bytes, Header, HttpVersion, LocationKind, NORMALISER_VERSION, NormalisedView,
+    PREFILTER_VERSION, Request, SpanSource,
 };
 
 fn kind_by_name(name: &str) -> PyResult<LocationKind> {
@@ -39,6 +39,93 @@ fn body_state(name: &str) -> PyResult<BodyState> {
             "unknown body_state {name:?}: expected none, complete or truncated"
         ))),
     }
+}
+
+/// The normaliser's view of one request, from the arguments `normalise`
+/// and `spans` share.
+fn normalise_view(
+    py: Python<'_>,
+    method: &[u8],
+    target: &[u8],
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    body: Option<&[u8]>,
+    body_state: &str,
+) -> PyResult<NormalisedView> {
+    let state = self::body_state(body_state)?;
+    let mut request = Request::new(
+        Bytes::copy_from_slice(method),
+        Bytes::copy_from_slice(target),
+        HttpVersion::Http11,
+    );
+    request.headers = headers
+        .into_iter()
+        .map(|(name, value)| Header {
+            name: name.into(),
+            value: value.into(),
+        })
+        .collect();
+    let body = Bytes::copy_from_slice(body.unwrap_or_default());
+    request.has_body = !body.is_empty();
+    Ok(py.detach(|| normaliser::normalise(&request, &body, state)))
+}
+
+/// One field's span: `(source, header_index, raw_start, raw_end,
+/// value_start, value_end)`.
+type PySpan = (
+    &'static str,
+    Option<usize>,
+    usize,
+    usize,
+    Option<usize>,
+    Option<usize>,
+);
+
+/// spans(method, target, headers, body=b"", body_state="none")
+/// --
+///
+/// Where each field's raw bytes are in the request (contract C5 "Raw
+/// spans"), for the same arguments as `normalise`: one tuple per field, in
+/// the order of `normalise`'s fields,
+/// `(source, header_index, raw_start, raw_end, value_start, value_end)`.
+///
+/// `source` is `"target"`, `"header"` or `"body"`; `header_index` is the
+/// header's index in `headers` (skipped headers counted) for a header, else
+/// `None`. `raw_start:raw_end` is the half-open byte range of the field's
+/// raw bytes in that source (the target, the header's value, the body as
+/// given). `value_start:value_end` is set only for `json_name` (the key's
+/// whole value as written) and `multipart_filename` (the part's content),
+/// else both are `None`.
+#[pyfunction]
+#[pyo3(signature = (method, target, headers, body = None, body_state = "none"))]
+fn spans(
+    py: Python<'_>,
+    method: &[u8],
+    target: &[u8],
+    headers: Vec<(Vec<u8>, Vec<u8>)>,
+    body: Option<&[u8]>,
+    body_state: &str,
+) -> PyResult<Vec<PySpan>> {
+    let view = normalise_view(py, method, target, headers, body, body_state)?;
+    (0..view.fields().len())
+        .map(|i| {
+            let s = view
+                .span(i)
+                .ok_or_else(|| PyValueError::new_err(format!("field {i} has no span")))?;
+            let (source, header) = match s.source {
+                SpanSource::Target => ("target", None),
+                SpanSource::Header(h) => ("header", Some(h)),
+                SpanSource::Body => ("body", None),
+            };
+            Ok((
+                source,
+                header,
+                s.raw.start,
+                s.raw.end,
+                s.value.as_ref().map(|v| v.start),
+                s.value.as_ref().map(|v| v.end),
+            ))
+        })
+        .collect()
 }
 
 /// One field: `(kind, name, raw, decoded)`.
@@ -71,22 +158,7 @@ fn normalise<'py>(
     body: Option<&[u8]>,
     body_state: &str,
 ) -> PyResult<(Vec<PyField<'py>>, bool)> {
-    let state = self::body_state(body_state)?;
-    let mut request = Request::new(
-        Bytes::copy_from_slice(method),
-        Bytes::copy_from_slice(target),
-        HttpVersion::Http11,
-    );
-    request.headers = headers
-        .into_iter()
-        .map(|(name, value)| Header {
-            name: name.into(),
-            value: value.into(),
-        })
-        .collect();
-    let body = Bytes::copy_from_slice(body.unwrap_or_default());
-    request.has_body = !body.is_empty();
-    let view = py.detach(|| normaliser::normalise(&request, &body, state));
+    let view = normalise_view(py, method, target, headers, body, body_state)?;
     let fields = view
         .fields()
         .iter()
@@ -166,6 +238,7 @@ fn tokens(kind: &str, value: &[u8], prefilter_version: u32) -> PyResult<Vec<Vec<
 fn shrike_core_py(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(normalise, m)?)?;
     m.add_function(wrap_pyfunction!(decode, m)?)?;
+    m.add_function(wrap_pyfunction!(spans, m)?)?;
     m.add_function(wrap_pyfunction!(prefilter_clears, m)?)?;
     m.add_function(wrap_pyfunction!(tokens, m)?)?;
     m.add("NORMALISER_VERSION", NORMALISER_VERSION)?;

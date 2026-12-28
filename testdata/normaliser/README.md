@@ -58,11 +58,11 @@ differences") becomes a new case here.
 `request.headers`, skipped headers counted), plus `"raw": [start, end]`, the
 byte range of the field's raw bytes in that source, and for `json_name` and
 `multipart_filename` fields `"value": [start, end]` (C5 "Raw spans"). Ranges
-are half-open byte offsets. The Rust test checks spans; the Python test
-ignores them until the bindings expose spans.
+are half-open byte offsets. The Rust test checks spans, and the Python test
+checks them through `shrike_core.spans`.
 
 A test of a case checks that normalising the request gives exactly `fields`
-(all five keys, and `span` in the Rust test, in order) and `partial_parse`, and that
+(all five keys, and `span`, in order) and `partial_parse`, and that
 `decode(kind, raw) == decoded` for every field. The Rust test also checks
 that a transaction that gets the body after its headers view was built ends
 with the same view.
