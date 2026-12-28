@@ -19,6 +19,7 @@ This module needs the standard library only.
 """
 
 import base64
+import bisect
 import collections
 import hashlib
 import json
@@ -89,3 +90,52 @@ def bare_name(rec, fields, pool):
     if not is_bare(rec, fields):
         return None
     return draw(rec["id"], fields[0][0], pool)
+
+
+# Arm N1b (issue #253): name substitution in train. The name slot of every named field of an attack record in the
+# train table is replaced, with probability p, by a name drawn from the benign names of the same kind in train,
+# weighted by how often each occurs, so that a name alone does not separate the classes. The records keep their
+# names; only the train table rows change. Validation, test and evasion tables are not touched.
+def benign_counts(train_path):
+    """{kind: (names, cumulative counts)}: every name of a benign value per named kind in a train file, in
+    (-count, name) order, for `weighted_draw`."""
+    counts = {k: collections.Counter() for k in NAMED_KINDS}
+    for rec in records.read_jsonl_gz(train_path):
+        if rec["label"] != "benign":
+            continue
+        for f in rec["fields"]:
+            if f["kind"] in counts:
+                name = records.get_bytes(f, "name")
+                if name:
+                    counts[f["kind"]][name] += 1
+    out = {}
+    for k, c in counts.items():
+        items = sorted(c.items(), key=lambda t: (-t[1], t[0]))
+        cum, total = [], 0
+        for _n, n in items:
+            total += n
+            cum.append(total)
+        out[k] = ([n for n, _c in items], cum)
+    return out
+
+
+def _unit(key):
+    return int(hashlib.sha256(key.encode()).hexdigest(), 16)
+
+
+def weighted_draw(key, kind, counts):
+    """A benign name of `kind` drawn by sha256 of `key`, each name as often as it occurs; b"" when there is none."""
+    names, cum = counts.get(kind) or ([], [])
+    if not names:
+        return b""
+    return names[bisect.bisect_right(cum, _unit(key) % cum[-1])]
+
+
+def substituted(rec, i, kind, counts, p):
+    """The name the train table gives field i of record rec under name substitution, or None to keep its own:
+    attack records only, named kinds only, with probability p (by sha256, so the same in every run)."""
+    if rec.get("label", "benign") == "benign" or kind not in NAMED_KINDS:
+        return None
+    if p < 1 and _unit(f"{rec['id']}/{i}/p") % 1_000_000 >= round(p * 1_000_000):
+        return None
+    return weighted_draw(f"{rec['id']}/{i}", kind, counts)

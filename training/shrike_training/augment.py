@@ -321,7 +321,10 @@ def _evasion_records(work, raw, rep, table, blocked_keys, blocked_payloads):
                 yield v
 
 
-def run(manifest, work):
+def run(manifest, work, name_substitution=None):
+    """`name_substitution`: p of arm N1b (issue #253) for a format 2 run, or None: the names of attack records in
+    the train table are replaced, with probability p, by benign names of the same kind drawn by frequency
+    (names.substituted)."""
     errors = check_lists()
     if errors:
         raise StageError("the training and evasion transform lists overlap:\n" + "\n".join(errors))
@@ -332,6 +335,11 @@ def run(manifest, work):
     prefilter = windows.recorded_prefilter_version(sp)
     fmt = windows.recorded_bundle_format(sp)
     pool = names.read(work / "extract" / names.FILE_NAME) if fmt != 1 else None
+    substitute = None
+    if name_substitution is not None:
+        if fmt == 1 or not 0 < name_substitution <= 1:
+            raise StageError("name substitution needs a bundle format 2 run and 0 < p <= 1")
+        substitute = (names.benign_counts(work / "split" / "train.jsonl.gz"), name_substitution)
     raw = _raw_values(work, ing["report"]["sources"])
     eval_keys, eval_payloads = _split_sets(work, ("validation", "test"))
 
@@ -350,7 +358,7 @@ def run(manifest, work):
     rep = _counter() | {"copied": 0, "dropped_originals_payload_overlap": 0, "not_varied_requests": 0,
                         "not_placeable": 0, "decodes_to_plain": {}, "in_files": {}}
     path = out / "train.jsonl.gz"
-    with windows.TokenTable(windows.table_path(path), prefilter, fmt, pool) as table:
+    with windows.TokenTable(windows.table_path(path), prefilter, fmt, pool, substitute) as table:
         rep["records"] = records.write_jsonl_gz(
             path, _train_records(work, raw, listed, rep, table, eval_keys, eval_payloads, train_payloads))
     rep["windows"] = table.stats
@@ -368,6 +376,9 @@ def run(manifest, work):
     rep = report["body_probes"] = {}
     records.write_jsonl_gz(out / bodies.PROBE_FILE, _body_probes(work, listed, train_payloads, rep))
 
+    if substitute is not None:
+        report["name_substitution"] = {"p": name_substitution, "kinds": list(names.NAMED_KINDS),
+                                       "draw": "benign names of the same kind in split train, by frequency"}
     if pool is not None:
         report["name_pool_sha256"] = sp["report"]["name_pool_sha256"]
     errors = check_files(manifest, work, sp["report"]["line"], windows.layout(fmt)["sequence_length"])

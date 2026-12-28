@@ -409,6 +409,65 @@ class EndToEnd(unittest.TestCase):
         with self.assertRaisesRegex(StageError, "name pool"):
             split.run(m, w3)
 
+    def test_name_substitution_changes_only_attack_names_in_the_train_table(self):
+        # Arm N1b (issue #253): with p = 1, every named field of an attack record gets a benign name of its kind in
+        # the train table; records, benign rows and every other file stay as in N1.
+        import json
+
+        from shrike_training import augment
+        from shrike_training.manifest import Manifest
+
+        m = Manifest(self.manifest)
+        w5 = self.tmp / "w5"
+        for st in ("ingest", "extract", "split"):
+            shutil.copytree(self.w2 / st, w5 / st)
+        rep = augment.run(m, w5, 1.0)
+        self.assertEqual(rep["name_substitution"]["p"], 1.0)
+        self.assertGreater(rep["train"]["windows"]["substituted_names"], 0)
+        for rel in ("test-evasion.jsonl.gz", "test-evasion.tokens.gz", "body-probes.jsonl.gz"):
+            self.assertEqual((w5 / "augment" / rel).read_bytes(), (self.w2 / "augment" / rel).read_bytes(), rel)
+        self.assertEqual(self._without_windows(w5 / "augment/train.jsonl.gz"),
+                         self._without_windows(self.w2 / "augment/train.jsonl.gz"))
+        sp = json.loads((self.w2 / "split" / "stage.json").read_text())
+        prefilter, width = windows.recorded_prefilter_version(sp), 290
+        counts = names.benign_counts(w5 / "split" / "train.jsonl.gz")
+        benign = {k: set(v[0]) for k, v in counts.items()}
+        table = windows.read_table(w5 / "augment" / "train.tokens.gz", width)
+        checked = {"attack": 0, "benign": 0}
+        for rec in records.read_jsonl_gz(w5 / "augment" / "train.jsonl.gz"):
+            fields = windows.fields_of_record(rec)
+            for i, f in enumerate(rec["fields"]):
+                if not f["windows"][1]:
+                    continue
+                kind, name, decoded = fields[i]
+                if rec["label"] != "benign" and kind in names.NAMED_KINDS:
+                    slot = names.substituted(rec, i, kind, counts, 1.0)
+                    self.assertIn(slot, benign[kind] | {b""})
+                    checked["attack"] += 1
+                elif rec["label"] == "benign" and kind in names.NAMED_KINDS and not names.is_bare(rec, fields):
+                    slot = name
+                    checked["benign"] += 1
+                else:
+                    continue
+                want = shrike_core.tokens(kind, decoded, prefilter, name=slot, format=2)
+                self.assertEqual(windows.rows(table, f["windows"], width), want)
+        self.assertGreater(min(checked.values()), 0)
+        # Deterministic, and p decides per field.
+        self.assertEqual(names.substituted({"id": "a", "label": "sqli"}, 0, "query", counts, 1.0),
+                         names.substituted({"id": "a", "label": "sqli"}, 0, "query", counts, 1.0))
+        self.assertIsNone(names.substituted({"id": "a", "label": "benign"}, 0, "query", counts, 1.0))
+        self.assertIsNone(names.substituted({"id": "a", "label": "sqli"}, 0, "path", counts, 1.0))
+        some = [names.substituted({"id": f"r{j}", "label": "sqli"}, 0, "query", counts, 0.5) for j in range(400)]
+        self.assertTrue(150 < sum(x is None for x in some) < 250)
+        with self.assertRaisesRegex(StageError, "format 2"):
+            augment.run(m, self.w1, 1.0)
+
+    def test_weighted_draw_follows_the_counts(self):
+        counts = {"query": ([b"a", b"b"], [3, 4])}
+        got = [names.weighted_draw(f"k{j}", "query", counts) for j in range(4000)]
+        self.assertAlmostEqual(got.count(b"a") / len(got), 0.75, delta=0.03)
+        self.assertEqual(names.weighted_draw("x", "form", counts), b"")
+
     def test_format_2_needs_a_pool_and_format_1_refuses_one(self):
         from shrike_training import extract
         from shrike_training.manifest import Manifest

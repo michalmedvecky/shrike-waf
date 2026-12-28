@@ -203,7 +203,7 @@ class TokenTable:
     included, needs about 0.9 GB while it is written.
     """
 
-    def __init__(self, path, prefilter, fmt=1, pool=None):
+    def __init__(self, path, prefilter, fmt=1, pool=None, substitute=None):
         """`fmt`: the run's bundle format. `pool`: the run's name pool (names.read), for a format 2 table whose
         bare payload-list records get a drawn name (train and validation); None for every other table."""
         self.path = path
@@ -212,6 +212,11 @@ class TokenTable:
         if pool is not None and self.format == 1:
             raise ValueError("a name pool is for format 2 tables only")
         self.pool = pool
+        # Arm N1b: (benign name counts, p) to substitute the names of attack records (names.substituted); the
+        # train table only.
+        if substitute is not None and (self.format == 1 or pool is None):
+            raise ValueError("name substitution is for a format 2 train table only")
+        self.substitute = substitute
         self._raw = open(path, "wb")
         self._gz = gzip.GzipFile(fileobj=self._raw, mode="wb", mtime=0, filename="", compresslevel=_COMPRESSLEVEL)
         self._index = {}
@@ -220,6 +225,8 @@ class TokenTable:
         self.stats["max_windows_per_record"] = 0
         if self.pool is not None:
             self.stats["named_bare_records"] = 0
+        if self.substitute is not None:
+            self.stats["substituted_names"] = 0
 
     def __enter__(self):
         return self
@@ -272,8 +279,14 @@ class TokenTable:
         drawn = names.bare_name(rec, fields, self.pool) if self.pool is not None and rec is not None else None
         if drawn is not None:
             self.stats["named_bare_records"] += 1
-        for kind, name, decoded in fields:
-            start, count = self.add(kind, decoded, drawn if drawn is not None else name)
+        for i, (kind, name, decoded) in enumerate(fields):
+            slot = drawn if drawn is not None else name
+            if self.substitute is not None and rec is not None:
+                new = names.substituted(rec, i, kind, *self.substitute)
+                if new is not None:
+                    slot = new
+                    self.stats["substituted_names"] += 1
+            start, count = self.add(kind, decoded, slot)
             e = records.put_bytes(records.put_bytes({"kind": kind}, "name", name), "decoded", decoded)
             e["windows"] = [start, count]
             entries.append(e)

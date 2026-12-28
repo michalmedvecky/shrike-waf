@@ -71,7 +71,10 @@ def _parser():
     _prefilter_option(c)
     cmd("split", "assign train, validation and test by source", split=True)
     cmd("check-split", "verify a finished split again, for example after copying WORK (spec 10.4)")
-    cmd("augment", "variants of training attacks, and the test evasion subset")
+    c = cmd("augment", "variants of training attacks, and the test evasion subset")
+    c.add_argument("--name-substitution", type=float, default=None, metavar="P",
+                   help="arm N1b (issue #253), format 2 only: replace the names of attack records in the train "
+                        "table, with probability P, by benign names of the same kind drawn by frequency")
     cmd("check-augment", "verify a finished augment stage again (spec 10.4, transform lists)")
     c = cmd("name-pool", "write the name pool of a finished split's train file, for a bundle format 2 run")
     c.add_argument("--out", type=pathlib.Path, required=True)
@@ -119,7 +122,7 @@ def main(argv=None):
             rep = split.run(manifest, work, args.line)
             _summary(f"split ({rep['line']} line)", {s: r["records"] for s, r in rep["splits"].items()})
         if args.command in ("augment", "run"):
-            rep = augment.run(manifest, work)
+            rep = augment.run(manifest, work, getattr(args, "name_substitution", None))
             _summary("augment", {"train": rep["train"]["records"], "train_variants": rep["train"]["variants"],
                                  "test-evasion": rep["test_evasion"]["records"]})
         if args.command in ("train", "model"):
