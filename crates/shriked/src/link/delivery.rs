@@ -12,19 +12,18 @@
 use std::fs;
 use std::io::{ErrorKind, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shrike_api::artifacts::Artifacts;
 
 use super::Context;
 use super::credential::Store;
-use super::status::{PEER_TEXT, peer_text};
+use super::status::{PEER_TEXT, Shared, peer_text};
 use super::transport::{self, Bulk};
 use crate::manager::{Delivered, ValidationError, WriteError};
 use crate::resource::{CpSource, Kind, Resource, is_label};
@@ -37,9 +36,12 @@ pub const MAX_ARTIFACT: u64 = 256 << 20;
 const MAX_ERRORS: usize = 100;
 /// `429` or `503` answers in a row to one fetch before the offer fails.
 const MAX_SLOWED: u32 = 10;
-/// Dropped connections in a row, without a byte of progress, before the
-/// offer fails.
+/// Dropped or stalled connections in a row, without a byte of progress,
+/// before the offer fails.
 const MAX_DROPS: u32 = 3;
+/// Other `5xx` answers to one fetch before the offer fails (waits of 2, 4
+/// and 8 times the backoff base: 14 s in all).
+const MAX_SERVER_ERRORS: u32 = 3;
 /// The longest `Retry-After` honoured within an offer.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
 /// The largest problem body read from a refused fetch.
@@ -89,6 +91,49 @@ impl State {
     pub fn to_json(&self) -> Value {
         json!({"digest": self.digest, "config_sets": self.config_sets})
     }
+
+    /// Whether every resource this delivery owns is active as a delivered
+    /// resource. A start that repairs the newest revision (#170) can leave
+    /// one out; then the delivery is not what runs.
+    pub fn complete(&self, active: &[(Kind, String)]) -> bool {
+        self.owners
+            .iter()
+            .all(|o| active.iter().any(|(k, n)| *k == o.kind && *n == o.name))
+    }
+}
+
+/// The active delivery, in memory, and its copy in [`Shared`] for
+/// `Status.control_plane.delivery`. The activation sets it under the
+/// configuration lock right after it writes `delivery.json`, so memory and
+/// disk agree even when the offer is abandoned (the link drops) while the
+/// activation runs.
+#[derive(Clone)]
+pub struct Held {
+    state: Arc<Mutex<Option<State>>>,
+    shared: Arc<Shared>,
+}
+
+impl Held {
+    /// No delivery yet.
+    pub fn new(shared: Arc<Shared>) -> Held {
+        Held {
+            state: Arc::default(),
+            shared,
+        }
+    }
+
+    /// The active delivery.
+    pub fn get(&self) -> Option<State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Sets the active delivery.
+    pub fn set(&self, state: Option<State>) {
+        let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.shared
+            .set_delivery(state.as_ref().map_or(Value::Null, State::to_json));
+        *g = state;
+    }
 }
 
 /// Reads `delivery.json`. Missing is `None`; unreadable or unparsable
@@ -123,11 +168,6 @@ pub fn load(store: &Store, url: &str, instance_id: &str) -> Option<State> {
         return None;
     }
     Some(state)
-}
-
-/// Removes temporary artifact files a fetch left (C10 rule 1: at start).
-pub fn clean_temp(artifacts: &Artifacts) {
-    artifacts.clean_temp();
 }
 
 /// A `config_offer` body (C10 `ConfigOfferBody`).
@@ -208,7 +248,8 @@ impl Outcome {
         }
     }
 
-    fn failed(revision: u64, message: String) -> Outcome {
+    /// `failed` with one error.
+    pub fn failed(revision: u64, message: String) -> Outcome {
         Outcome {
             errors: vec![json!({"path": "", "message": message})],
             ..Outcome::plain("failed", revision)
@@ -383,14 +424,26 @@ fn free_bytes(dir: &Path) -> std::io::Result<u64> {
     Ok((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
 }
 
+/// Why a fetch attempt is tried again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Again {
+    /// `429` or `503`: the control plane asks to slow down.
+    Slowed,
+    /// The connection dropped, ended early or stalled (no byte for the
+    /// no-progress limit): resumed with `Range`.
+    Dropped,
+    /// Another `5xx` (`500`, `502`, `504`, ...): retried a few times, as
+    /// only a repeated one is persistent (dev-docs/control-plane.md).
+    Server,
+}
+
 /// One fetch attempt's end.
 enum Step {
     /// Done.
     Done,
-    /// Try again: a `429` or `503` (`slowed`, with its `Retry-After`) or a
-    /// dropped connection.
+    /// Try again, after `wait` (`Retry-After`) if given.
     Retry {
-        slowed: bool,
+        again: Again,
         wait: Option<Duration>,
         why: String,
     },
@@ -398,12 +451,24 @@ enum Step {
     Fail(String),
 }
 
+impl Step {
+    fn dropped(why: String) -> Step {
+        Step::Retry {
+            again: Again::Dropped,
+            wait: None,
+            why,
+        }
+    }
+}
+
 /// Retries within one offer (#239): `429` and `503` honour `Retry-After`;
-/// a dropped connection resumes; only persistent failures end the offer.
+/// a dropped or stalled connection resumes; another `5xx` is retried with
+/// backoff; only persistent failures end the offer.
 struct Retries {
     base: Duration,
     slowed: u32,
     drops: u32,
+    server: u32,
 }
 
 impl Retries {
@@ -412,33 +477,47 @@ impl Retries {
             base,
             slowed: 0,
             drops: 0,
+            server: 0,
         }
     }
 
     /// Waits before the next attempt, or says why the offer fails.
     async fn next(
         &mut self,
-        slowed: bool,
+        again: Again,
         progressed: bool,
         wait: Option<Duration>,
         why: String,
     ) -> Result<(), String> {
-        let wait = if slowed {
-            self.slowed += 1;
-            if self.slowed > MAX_SLOWED {
-                return Err(format!("{why}; {MAX_SLOWED} retries did not help"));
-            }
-            wait.unwrap_or(self.base).min(MAX_RETRY_AFTER)
-        } else {
+        if again != Again::Slowed {
             self.slowed = 0;
-            if progressed {
-                self.drops = 0;
+        }
+        let wait = match again {
+            Again::Slowed => {
+                self.slowed += 1;
+                if self.slowed > MAX_SLOWED {
+                    return Err(format!("{why}; {MAX_SLOWED} retries did not help"));
+                }
+                wait.unwrap_or(self.base).min(MAX_RETRY_AFTER)
             }
-            self.drops += 1;
-            if self.drops > MAX_DROPS {
-                return Err(format!("{why}; {MAX_DROPS} retries made no progress"));
+            Again::Dropped => {
+                if progressed {
+                    self.drops = 0;
+                }
+                self.drops += 1;
+                if self.drops > MAX_DROPS {
+                    return Err(format!("{why}; {MAX_DROPS} retries made no progress"));
+                }
+                wait.unwrap_or(self.base * self.drops)
             }
-            wait.unwrap_or(self.base * self.drops)
+            Again::Server => {
+                self.server += 1;
+                if self.server > MAX_SERVER_ERRORS {
+                    return Err(format!("{why}; {MAX_SERVER_ERRORS} retries did not help"));
+                }
+                wait.unwrap_or(self.base * (1 << self.server))
+                    .min(MAX_RETRY_AFTER)
+            }
         };
         tracing::debug!(
             why = why.as_str(),
@@ -476,8 +555,14 @@ pub async fn handle(
     let Some(instance_id) = ctx.instance_id() else {
         return Outcome::failed(revision, "no instance id yet".into());
     };
-    let held = ctx.delivery();
-    if held.as_ref().is_some_and(|s| s.digest == offer.digest) {
+    // The shortcut only while what the delivery owns is all active (a
+    // start repair, #170, may have left some out: then it is fetched and
+    // activated again).
+    let held = ctx.delivery.get();
+    if held
+        .as_ref()
+        .is_some_and(|s| s.digest == offer.digest && s.complete(&ctx.manager.delivered()))
+    {
         return Outcome::plain("unchanged", revision);
     }
     let f = Fetcher { ctx, bearer };
@@ -527,32 +612,33 @@ pub async fn handle(
         .collect();
     let manager = Arc::clone(&ctx.manager);
     let store = ctx.store.clone();
-    let saved = state.clone();
+    let held = ctx.delivery.clone();
     committing.store(true, Ordering::SeqCst);
+    // The state in memory is set with the file, under the configuration
+    // lock: an offer abandoned while this runs still leaves both right.
     let done = tokio::task::spawn_blocking(move || {
-        manager.deliver(resources, |_: &Delivered| {
-            let json = serde_json::to_vec_pretty(&saved).map_err(|e| e.to_string())?;
-            store.write(FILE, &json)
+        manager.deliver(resources, move |_: &Delivered| {
+            let json = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
+            store.write(FILE, &json)?;
+            held.set(Some(state));
+            Ok(())
         })
     })
     .await;
     committing.store(false, Ordering::SeqCst);
     let revision = (ctx.sources.revision)();
     match done {
-        Ok(Ok(d)) => {
-            ctx.set_delivery(Some(state));
-            Outcome {
-                replaced: if d.activated { d.replaced } else { Vec::new() },
-                ..Outcome::plain(
-                    if d.activated {
-                        "activated"
-                    } else {
-                        "unchanged"
-                    },
-                    d.result.revision,
-                )
-            }
-        }
+        Ok(Ok(d)) => Outcome {
+            replaced: if d.activated { d.replaced } else { Vec::new() },
+            ..Outcome::plain(
+                if d.activated {
+                    "activated"
+                } else {
+                    "unchanged"
+                },
+                d.result.revision,
+            )
+        },
         Ok(Err(WriteError::Invalid(errors))) => Outcome::rejected(revision, errors),
         Ok(Err(e)) => Outcome::failed(revision, format!("activating the bundle failed: {e}")),
         Err(e) => Outcome::failed(revision, format!("activating the bundle failed: {e}")),
@@ -633,7 +719,12 @@ impl Fetcher<'_> {
         let at = self.at(path);
         match status {
             429 | 503 => Step::Retry {
-                slowed: true,
+                again: Again::Slowed,
+                wait: retry,
+                why: format!("{at} answered {status}{said}"),
+            },
+            500..=599 => Step::Retry {
+                again: Again::Server,
                 wait: retry,
                 why: format!("{at} answered {status}{said}"),
             },
@@ -657,8 +748,8 @@ impl Fetcher<'_> {
         loop {
             match self.bundle_once(&path, digest).await {
                 Ok(b) => return Ok(b),
-                Err(Step::Retry { slowed, wait, why }) => {
-                    retries.next(slowed, false, wait, why).await?;
+                Err(Step::Retry { again, wait, why }) => {
+                    retries.next(again, false, wait, why).await?;
                 }
                 Err(Step::Fail(m)) => return Err(m),
                 Err(Step::Done) => unreachable!("bundle_once returns the bytes"),
@@ -667,12 +758,7 @@ impl Fetcher<'_> {
     }
 
     async fn bundle_once(&self, path: &str, digest: &str) -> Result<Vec<u8>, Step> {
-        let dropped = |why: String| Step::Retry {
-            slowed: false,
-            wait: None,
-            why,
-        };
-        let mut bulk = self.get(path, None).await.map_err(dropped)?;
+        let mut bulk = self.get(path, None).await.map_err(Step::dropped)?;
         if bulk.status != 200 {
             return Err(self.refused(path, bulk).await);
         }
@@ -695,9 +781,9 @@ impl Fetcher<'_> {
                     bytes.extend_from_slice(&c);
                 }
                 Ok(None) => break,
-                Err(Read::Stalled) => return Err(Step::Fail(self.stalled(path))),
+                Err(Read::Stalled) => return Err(Step::dropped(self.stalled(path))),
                 Err(Read::Dropped(e)) => {
-                    return Err(dropped(format!("{} failed: {e}", self.at(path))));
+                    return Err(Step::dropped(format!("{} failed: {e}", self.at(path))));
                 }
             }
         }
@@ -761,8 +847,8 @@ impl Fetcher<'_> {
             let before = part.held;
             match self.artifact_once(&url_path, &mut part).await {
                 Step::Done => break,
-                Step::Retry { slowed, wait, why } => {
-                    retries.next(slowed, part.held > before, wait, why).await?;
+                Step::Retry { again, wait, why } => {
+                    retries.next(again, part.held > before, wait, why).await?;
                 }
                 Step::Fail(m) => return Err(m),
             }
@@ -800,13 +886,7 @@ impl Fetcher<'_> {
         let range = (part.held > 0).then_some(part.held);
         let mut bulk = match self.get(path, range).await {
             Ok(b) => b,
-            Err(why) => {
-                return Step::Retry {
-                    slowed: false,
-                    wait: None,
-                    why,
-                };
-            }
+            Err(why) => return Step::dropped(why),
         };
         let at = self.at(path);
         match bulk.status {
@@ -829,7 +909,7 @@ impl Fetcher<'_> {
                         return Step::Fail(write_error(&at, &e));
                     }
                     return Step::Retry {
-                        slowed: false,
+                        again: Again::Dropped,
                         wait: Some(Duration::ZERO),
                         why: format!("{at} answered 206 not from byte {}", part.held),
                     };
@@ -850,7 +930,7 @@ impl Fetcher<'_> {
                     return Step::Fail(write_error(&at, &e));
                 }
                 return Step::Retry {
-                    slowed: false,
+                    again: Again::Dropped,
                     wait: Some(Duration::ZERO),
                     why: format!("{at} answered 416; fetching from byte 0"),
                 };
@@ -875,22 +955,17 @@ impl Fetcher<'_> {
                 }
                 Ok(None) if part.held == part.size => return Step::Done,
                 Ok(None) => {
-                    return Step::Retry {
-                        slowed: false,
-                        wait: None,
-                        why: format!("{at} ended after {} of {} bytes", part.held, part.size),
-                    };
+                    return Step::dropped(format!(
+                        "{at} ended after {} of {} bytes",
+                        part.held, part.size
+                    ));
                 }
-                Err(Read::Stalled) => return Step::Fail(self.stalled(path)),
+                Err(Read::Stalled) => return Step::dropped(self.stalled(path)),
                 Err(Read::Dropped(e)) => {
-                    return Step::Retry {
-                        slowed: false,
-                        wait: None,
-                        why: format!(
-                            "{at} failed after {} of {} bytes: {e}",
-                            part.held, part.size
-                        ),
-                    };
+                    return Step::dropped(format!(
+                        "{at} failed after {} of {} bytes: {e}",
+                        part.held, part.size
+                    ));
                 }
             }
         }

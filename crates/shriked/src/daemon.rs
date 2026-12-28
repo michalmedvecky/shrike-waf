@@ -110,13 +110,17 @@ impl Daemon {
         let manager = tokio::task::spawn_blocking(move || {
             // Engines read model bundles from the same directories the
             // admin API uploads to and lists (spec 6.6).
+            let store = shrike_api::artifacts::Artifacts::open(
+                &state_dir.join("artifacts"),
+                std::path::Path::new(crate::api::BUILTIN_ARTIFACTS_DIR),
+            )?;
+            // Temporary files an upload or a delivery fetch left: once, at
+            // start, before the admin API and the link can start new ones
+            // (C10 rule 1: no fetch resumes across restarts).
+            store.clean_temp();
             let registry = if registry.has_artifacts() {
                 registry
             } else {
-                let store = shrike_api::artifacts::Artifacts::open(
-                    &state_dir.join("artifacts"),
-                    std::path::Path::new(crate::api::BUILTIN_ARTIFACTS_DIR),
-                )?;
                 registry.with_artifacts(Arc::new(store))
             };
             ConfigManager::open(&state_dir, &resources_dir, registry, defaults)

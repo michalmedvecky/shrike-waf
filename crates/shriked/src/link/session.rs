@@ -425,6 +425,10 @@ impl<'a> Session<'a> {
                 error = first.as_str(),
                 "delivery failed; the running configuration stays, and the control plane offers it again"
             ),
+            "superseded" => tracing::warn!(
+                digest,
+                "delivery superseded by a newer offer before it was activated"
+            ),
             o => tracing::info!(
                 digest,
                 outcome = o,
@@ -479,6 +483,14 @@ impl<'a> Session<'a> {
                     }
                 }
                 _ = status_tick.tick() => {
+                    // The status reads the configuration manager, whose
+                    // lock an activation holds while it builds engines:
+                    // skipped meanwhile, so that pings and reads go on.
+                    // Exact, as the flag is set and cleared on this
+                    // thread.
+                    if running.as_ref().is_some_and(|((_, _, c), _)| c.load(Ordering::SeqCst)) {
+                        continue;
+                    }
                     let status = self.ctx.status();
                     let fp = fingerprint(&status);
                     let due = match &sent {
@@ -511,9 +523,13 @@ impl<'a> Session<'a> {
                     match action(&env) {
                         Action::Ignore => {}
                         Action::Offer => match delivery::parse_offer(&env.id, &env.body) {
+                            // Answered like any offer, with config_result
+                            // failed and the active revision (the envelope
+                            // always has an id to answer).
                             Err(why) => {
-                                let body = json!({"code": "bad_request", "message": why});
-                                if let Err(end) = self.send(message("error", Some(&env.id), body)).await {
+                                let revision = (self.ctx.sources.revision)();
+                                let digest = peer_text(env.body.get("digest").and_then(Value::as_str).unwrap_or(""), 80);
+                                if let Err(end) = self.answer(&env.id, &digest, Outcome::failed(revision, why)).await {
                                     return end;
                                 }
                             }

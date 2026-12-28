@@ -94,6 +94,8 @@ struct State {
     fetches: Vec<(String, Option<String>)>,
     messages: Vec<Value>,
     to_daemon: Option<mpsc::UnboundedSender<Value>>,
+    /// Answer `/v1/link` with `503` while set.
+    refuse_link: bool,
 }
 
 #[derive(Clone)]
@@ -182,6 +184,15 @@ impl Stub {
             .collect()
     }
 
+    /// Sends `msg` on the open link.
+    async fn send(&self, msg: Value) {
+        let tx = until("an open link", Duration::from_secs(5), || {
+            self.st.lock().unwrap().to_daemon.clone()
+        })
+        .await;
+        tx.send(msg).unwrap();
+    }
+
     /// Sends a `config_offer` with id `id` on the open link.
     async fn offer(&self, id: &str, digest: &str) {
         let tx = until("an open link", Duration::from_secs(5), || {
@@ -191,6 +202,28 @@ impl Stub {
         let msg = json!({"type": "config_offer", "id": id, "reply_to": null,
             "body": {"digest": digest, "size_bytes": 10, "config_sets": [{"name": "prod", "version": 7}]}});
         tx.send(msg).unwrap();
+    }
+
+    /// Drops the open link without a close frame, as a network failure
+    /// does.
+    async fn kick(&self) {
+        let tx = until("an open link", Duration::from_secs(5), || {
+            self.st.lock().unwrap().to_daemon.clone()
+        })
+        .await;
+        tx.send(Value::Null).unwrap();
+    }
+
+    /// Waits for hello number `n` (from 1) and returns it.
+    async fn hello(&self, n: usize) -> Value {
+        until(&format!("hello {n}"), Duration::from_secs(10), || {
+            self.messages("hello").get(n - 1).cloned()
+        })
+        .await
+    }
+
+    fn refuse_link(&self, on: bool) {
+        self.st.lock().unwrap().refuse_link = on;
     }
 
     /// The `config_result` answering `id`.
@@ -221,6 +254,10 @@ impl Stub {
                 json!({"instance_id": ID}).to_string().as_bytes(),
             )
             .await;
+            return;
+        }
+        if path == "/v1/link" && self.st.lock().unwrap().refuse_link {
+            respond(&mut tls, 503, &[], br#"{"detail":"not now"}"#).await;
             return;
         }
         if path == "/v1/link" {
@@ -332,7 +369,10 @@ impl Stub {
         loop {
             tokio::select! {
                 m = rx.recv() => {
-                    let Some(m) = m else { return };
+                    let Some(m) = m.filter(|m| !m.is_null()) else {
+                        self.st.lock().unwrap().to_daemon = None;
+                        return;
+                    };
                     if ws.send(Message::text(m.to_string())).await.is_err() {
                         return;
                     }
@@ -442,12 +482,75 @@ fn site(name: &str, policy: &str) -> Value {
     json!({"kind": "Site", "name": name, "policy": policy})
 }
 
+/// A test engine kind `gate` whose build waits while the gate is closed:
+/// it holds an activation (which builds engines) open.
+#[derive(Default)]
+struct Gate {
+    /// Closed, and builds started.
+    state: Mutex<(bool, usize)>,
+    turn: std::sync::Condvar,
+}
+
+impl Gate {
+    fn close(&self) {
+        self.state.lock().unwrap().0 = true;
+    }
+
+    fn open(&self) {
+        self.state.lock().unwrap().0 = false;
+        self.turn.notify_all();
+    }
+
+    fn builds(&self) -> usize {
+        self.state.lock().unwrap().1
+    }
+}
+
+struct GateFactory(Arc<Gate>);
+
+impl shrike_core::EngineFactory for GateFactory {
+    fn kind(&self) -> &'static str {
+        "gate"
+    }
+    fn version(&self) -> &'static str {
+        "0"
+    }
+    fn config_schema(&self) -> Value {
+        json!({})
+    }
+    fn build(
+        &self,
+        _: &Value,
+        deps: &shrike_core::EngineDeps,
+    ) -> Result<Arc<dyn shrike_core::Engine>, shrike_core::ConfigError> {
+        let mut g = self.0.state.lock().unwrap();
+        g.1 += 1;
+        while g.0 {
+            g = self.0.turn.wait(g).unwrap();
+        }
+        drop(g);
+        shrike_core::EngineFactory::build(&engine_noop::NoopFactory, &json!({}), deps)
+    }
+}
+
+/// SHA-256 of `testdata/model-bundle/valid/tiny.swm`.
+const TINY: &str = "9455ae1fe494b61cbd613b6dbd42a8229328e23b1021d925449f10197c73b629";
+
+fn tiny_bundle() -> Vec<u8> {
+    std::fs::read(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/model-bundle/valid/tiny.swm"),
+    )
+    .unwrap()
+}
+
 /// A daemon with a `control_plane` block and the admin API (no token).
 struct Node {
     daemon: Option<Daemon>,
     server: Option<shrike_api::Server>,
     config: DaemonConfig,
     timings: Timings,
+    gate: Arc<Gate>,
 }
 
 impl Node {
@@ -477,8 +580,13 @@ impl Node {
     }
 
     async fn start(config: DaemonConfig, timings: Timings) -> Node {
+        let gate = Arc::new(Gate::default());
+        let mut registry = Registry::builtin();
+        registry
+            .register(Arc::new(GateFactory(Arc::clone(&gate))))
+            .unwrap();
         let options = Options {
-            registry: Registry::builtin(),
+            registry,
             defaults: Vec::new(),
             limits: test_limits(),
             link: timings.clone(),
@@ -494,6 +602,7 @@ impl Node {
             server: Some(server),
             config,
             timings,
+            gate,
         }
     }
 
@@ -802,6 +911,20 @@ async fn delivered_resources_shadow_api_ones_and_survive_a_restart() {
     let node = node.restart().await;
     assert!(node.status()["delivery"].is_null());
     assert!(!node.state_file().exists());
+
+    // And when the control plane url changes.
+    let mut node = node;
+    node.halt().await;
+    std::fs::write(
+        node.state_file(),
+        json!({"url": "https://cp.example.com", "instance_id": ID, "digest": d1,
+               "config_sets": [], "owners": []})
+        .to_string(),
+    )
+    .unwrap();
+    let node = node.restart().await;
+    assert!(node.status()["delivery"].is_null());
+    assert!(!node.state_file().exists());
     node.stop().await;
 }
 
@@ -981,24 +1104,47 @@ async fn fetch_failures_are_reported_and_leave_nothing_behind() {
     let m = failed(&stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R42").await);
     assert!(m.contains("4 MiB"), "{m}");
 
-    // A persistent error on an artifact.
+    // A persistent error on an artifact: the first 500s are retried
+    // (Retry-After 0 keeps the test short), the fourth ends the offer.
     let art = vec![1u8; 1000];
     let with_art = stub.bundle(&[("prod", site("other", "local"))], &[&art]);
     let path = format!("/v1/link/artifacts/sha256:{}", sha256(&art));
-    stub.fault(&path, Fault::Status(500, None));
+    for _ in 0..4 {
+        stub.fault(&path, Fault::Status(500, Some(0)));
+    }
     stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R43", &with_art).await;
     let m = failed(&stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R43").await);
-    assert!(m.contains("500") && m.contains("stub fault"), "{m}");
+    assert!(
+        m.contains("500") && m.contains("stub fault") && m.contains("3 retries"),
+        "{m}"
+    );
+    assert_eq!(stub.fetches(&path).len(), 4);
 
-    // A stalled artifact fetch: no progress for the limit.
-    stub.fault(&path, Fault::StallAfter(100, Duration::from_secs(3)));
+    // A stalled artifact fetch, no byte for the limit, again and again:
+    // retried like a dropped connection, then failed.
+    for _ in 0..4 {
+        stub.fault(&path, Fault::StallAfter(0, Duration::from_secs(3)));
+    }
     stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R44", &with_art).await;
     let m = failed(&stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R44").await);
-    assert!(m.contains("no progress for 1 s"), "{m}");
+    assert!(
+        m.contains("no progress for 1 s") && m.contains("3 retries made no progress"),
+        "{m}"
+    );
+
+    // A malformed offer is answered failed, with the revision.
+    stub.send(
+        json!({"type": "config_offer", "id": "01JF8Z3W5V9Q4H2N6M7K8P0R46", "reply_to": null,
+        "body": {"digest": "md5:x"}}),
+    )
+    .await;
+    let m = failed(&stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R46").await);
+    assert!(m.contains("digest"), "{m}");
+    assert!(stub.messages("error").is_empty());
 
     assert_eq!(node.manager().revision(), rev);
     assert!(node.temp_files().is_empty(), "{:?}", node.temp_files());
-    assert_eq!(metric(&node, "failed"), 5);
+    assert_eq!(metric(&node, "failed"), 6);
 
     // Not enough free space: checked before the first artifact byte.
     let fetched = stub.fetches(&path).len();
@@ -1035,9 +1181,13 @@ async fn fetches_resume_retry_and_accept_416_when_complete() {
     let bundle_path = format!("/v1/link/bundles/{d}");
     stub.fault(&bundle_path, Fault::Status(503, Some(0)));
     stub.fault(&bundle_path, Fault::Status(429, Some(0)));
-    // Artifact a: dropped twice, resumed with Range each time.
+    // Then a single 502, which is retried too.
+    stub.fault(&bundle_path, Fault::Status(502, None));
+    // Artifact a: dropped twice, then stalled past the no-progress limit,
+    // resumed with Range each time.
     stub.fault(&pa, Fault::DropAfter(70_000));
     stub.fault(&pa, Fault::DropAfter(70_000));
+    stub.fault(&pa, Fault::StallAfter(50_000, Duration::from_secs(3)));
     // Artifact b: every byte, then the connection fails; the resume gets
     // 416 with bytes */5000, which is complete.
     stub.fault(&pb, Fault::Length(5001));
@@ -1046,14 +1196,15 @@ async fn fetches_resume_retry_and_accept_416_when_complete() {
     // Nothing to change: the artifacts are fetched, the (empty) set of
     // delivered resources is the same.
     assert_eq!(r["outcome"], "unchanged", "{r}");
-    assert_eq!(stub.fetches(&bundle_path).len(), 3);
+    assert_eq!(stub.fetches(&bundle_path).len(), 4);
     let ranges: Vec<Option<String>> = stub.fetches(&pa).into_iter().map(|(_, r)| r).collect();
     assert_eq!(
         ranges,
         [
             None,
             Some("bytes=70000-".to_owned()),
-            Some("bytes=140000-".to_owned())
+            Some("bytes=140000-".to_owned()),
+            Some("bytes=190000-".to_owned())
         ]
     );
     let ranges: Vec<Option<String>> = stub.fetches(&pb).into_iter().map(|(_, r)| r).collect();
@@ -1099,5 +1250,222 @@ async fn a_new_offer_supersedes_the_running_one() {
     // The superseded fetch left no temporary file.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(node.temp_files().is_empty(), "{:?}", node.temp_files());
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_link_break_abandons_an_offer_and_its_fetch() {
+    let stub = Stub::start().await;
+    let node = Node::start(Node::config(&stub), timings()).await;
+    node.apply(&[
+        engine("pass", "pass"),
+        policy("local", "pass"),
+        site("default", "local"),
+    ]);
+    node.connected().await;
+    stub.hello(1).await;
+    let art = vec![5u8; 100_000];
+    let d = stub.bundle(&[("prod", site("other", "local"))], &[&art]);
+    let path = format!("/v1/link/artifacts/sha256:{}", sha256(&art));
+    stub.fault(&path, Fault::StallAfter(1000, Duration::from_millis(900)));
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R70", &d).await;
+    until("a temporary file", Duration::from_secs(5), || {
+        (!node.temp_files().is_empty()).then_some(())
+    })
+    .await;
+    stub.kick().await;
+    stub.hello(2).await;
+    // Abandoned: no answer, not counted, no temporary file.
+    assert!(
+        !stub
+            .messages("config_result")
+            .iter()
+            .any(|m| m["reply_to"] == "01JF8Z3W5V9Q4H2N6M7K8P0R70")
+    );
+    assert!(node.temp_files().is_empty(), "{:?}", node.temp_files());
+    assert!(node.origin(Kind::Site, "other").is_none());
+    // The control plane offers it again on the new link.
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R71", &d).await;
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R71").await;
+    assert_eq!(r["outcome"], "activated", "{r}");
+    assert_eq!(metric(&node, "activated"), 1);
+    assert_eq!(node.verdict().await, Action::Allow);
+    node.stop().await;
+}
+
+fn gated() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "prod",
+            json!({"kind": "EngineConfig", "name": "g", "engine": "gate", "spec": {}}),
+        ),
+        ("prod", policy("gp", "g")),
+        ("prod", site("gs", "gp")),
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_activation_cut_off_by_a_link_break_is_still_recorded() {
+    let stub = Stub::start().await;
+    let node = Node::start(Node::config(&stub), timings()).await;
+    node.apply(&[
+        engine("pass", "pass"),
+        policy("local", "pass"),
+        site("default", "local"),
+    ]);
+    node.connected().await;
+    stub.hello(1).await;
+    let d = stub.bundle(&gated(), &[]);
+    node.gate.close();
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R80", &d).await;
+    until("the activation", Duration::from_secs(5), || {
+        (node.gate.builds() > 0).then_some(())
+    })
+    .await;
+    // The link drops while the activation runs, and stays down until it
+    // has finished.
+    stub.refuse_link(true);
+    stub.kick().await;
+    until("the link down", Duration::from_secs(5), || {
+        (node.status()["state"] != "connected").then_some(())
+    })
+    .await;
+    node.gate.open();
+    until("delivery.json", Duration::from_secs(5), || {
+        let b = std::fs::read(node.state_file()).ok()?;
+        let v: Value = serde_json::from_slice(&b).ok()?;
+        (v["digest"] == d).then_some(())
+    })
+    .await;
+    assert_eq!(node.origin(Kind::Site, "gs"), Some(json!("control_plane")));
+    // Memory agrees with the file: Status, then the next hello.
+    until("Status delivery", Duration::from_secs(5), || {
+        (node.status()["delivery"]["digest"] == d).then_some(())
+    })
+    .await;
+    stub.refuse_link(false);
+    let hello = stub.hello(2).await;
+    assert_eq!(hello["body"]["delivery"]["digest"], d, "{hello}");
+    assert!(
+        !stub
+            .messages("config_result")
+            .iter()
+            .any(|m| m["reply_to"] == "01JF8Z3W5V9Q4H2N6M7K8P0R80")
+    );
+    let fetched = stub.fetches("/v1/link/bundles/").len();
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R81", &d).await;
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R81").await;
+    assert_eq!(r["outcome"], "unchanged", "{r}");
+    assert_eq!(stub.fetches("/v1/link/bundles/").len(), fetched);
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn offers_during_an_activation_wait_and_only_the_newest_runs() {
+    let stub = Stub::start().await;
+    let node = Node::start(Node::config(&stub), timings()).await;
+    node.apply(&[
+        engine("pass", "pass"),
+        policy("local", "pass"),
+        site("default", "local"),
+    ]);
+    node.connected().await;
+    let a = stub.bundle(&gated(), &[]);
+    let b = stub.bundle(&[("prod", site("b", "local"))], &[]);
+    let c = stub.bundle(&[("prod", site("c", "local"))], &[]);
+    node.gate.close();
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R90", &a).await;
+    until("the activation", Duration::from_secs(5), || {
+        (node.gate.builds() > 0).then_some(())
+    })
+    .await;
+    // b waits for the activation; c replaces it while waiting.
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R91", &b).await;
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0R92", &c).await;
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R91").await;
+    assert_eq!(r["outcome"], "superseded", "{r}");
+    // The activation is not superseded, and nothing was fetched for b.
+    assert!(
+        !stub
+            .messages("config_result")
+            .iter()
+            .any(|m| m["reply_to"] == "01JF8Z3W5V9Q4H2N6M7K8P0R90")
+    );
+    assert!(stub.fetches(&format!("/v1/link/bundles/{b}")).is_empty());
+    node.gate.open();
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R90").await;
+    assert_eq!(r["outcome"], "activated", "{r}");
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0R92").await;
+    assert_eq!(r["outcome"], "activated", "{r}");
+    assert_eq!(node.origin(Kind::Site, "c"), Some(json!("control_plane")));
+    assert!(node.origin(Kind::Site, "b").is_none());
+    assert!(node.origin(Kind::Site, "gs").is_none());
+    assert_eq!(node.status()["delivery"]["digest"], c);
+    assert_eq!(metric(&node, "superseded"), 1);
+    assert_eq!(metric(&node, "activated"), 2);
+    node.stop().await;
+}
+
+/// An `ml` EngineConfig that references a delivered model bundle by
+/// digest. When the artifact is lost, a start repair (#170) leaves the
+/// delivered resources out: the delivery is then reported as none, and
+/// the same offer is fetched and activated again rather than answered
+/// unchanged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delivered_model_bundle_is_used_and_restored_after_a_start_repair() {
+    let stub = Stub::start().await;
+    let node = Node::start(Node::config(&stub), timings()).await;
+    node.connected().await;
+    stub.hello(1).await;
+    let tiny = tiny_bundle();
+    assert_eq!(sha256(&tiny), TINY);
+    let d = stub.bundle(
+        &[
+            (
+                "prod",
+                json!({"kind": "EngineConfig", "name": "m", "engine": "ml",
+                       "spec": {"model": format!("sha256:{TINY}"), "runtime": {"workers": 1}}}),
+            ),
+            ("prod", policy("mp", "m")),
+            ("prod", site("default", "mp")),
+        ],
+        &[&tiny],
+    );
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0RA0", &d).await;
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0RA0").await;
+    assert_eq!(r["outcome"], "activated", "{r}");
+    assert!(
+        node.manager()
+            .engines()
+            .iter()
+            .any(|(c, k, _)| c == "m" && *k == "ml")
+    );
+    node.verdict().await;
+    let stored = node.config.state_dir.join("artifacts").join(TINY);
+    assert!(stored.is_file());
+
+    // The artifact is lost; the start leaves the delivered resources out.
+    let mut node = node;
+    node.halt().await;
+    std::fs::remove_file(&stored).unwrap();
+    let node = node.restart().await;
+    node.connected().await;
+    assert!(node.origin(Kind::EngineConfig, "m").is_none());
+    let hello = stub.hello(2).await;
+    assert!(hello["body"]["delivery"].is_null(), "{hello}");
+    assert!(node.status()["delivery"].is_null());
+    assert!(node.state_file().is_file());
+
+    // The same offer is fetched and activated again.
+    stub.offer("01JF8Z3W5V9Q4H2N6M7K8P0RA1", &d).await;
+    let r = stub.result("01JF8Z3W5V9Q4H2N6M7K8P0RA1").await;
+    assert_eq!(r["outcome"], "activated", "{r}");
+    assert!(stored.is_file());
+    assert_eq!(
+        node.origin(Kind::EngineConfig, "m"),
+        Some(json!("control_plane"))
+    );
+    assert_eq!(node.status()["delivery"]["digest"], d);
+    node.verdict().await;
     node.stop().await;
 }

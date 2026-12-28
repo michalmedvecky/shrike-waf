@@ -1388,6 +1388,16 @@ impl ConfigManager {
             .collect()
     }
 
+    /// The kinds and names of the active delivered resources.
+    pub fn delivered(&self) -> Vec<(Kind, String)> {
+        self.lock()
+            .set
+            .iter()
+            .filter(|(_, s)| s.origin == Origin::ControlPlane)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// The kept revisions, newest first.
     pub fn revisions(&self) -> Vec<Revision> {
         self.lock().revisions.list().cloned().collect()

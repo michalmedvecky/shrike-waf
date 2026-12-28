@@ -139,7 +139,7 @@ pub(crate) struct Context {
     artifacts: Arc<shrike_api::artifacts::Artifacts>,
     artifacts_dir: PathBuf,
     /// The active delivery (`delivery.json`).
-    delivery: std::sync::Mutex<Option<delivery::State>>,
+    delivery: delivery::Held,
 }
 
 impl Context {
@@ -150,24 +150,24 @@ impl Context {
             .clone()
     }
 
-    fn delivery(&self) -> Option<delivery::State> {
-        self.delivery
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_delivery(&self, state: Option<delivery::State>) {
-        self.shared
-            .set_delivery(state.as_ref().map_or(Value::Null, delivery::State::to_json));
-        *self.delivery.lock().unwrap_or_else(|e| e.into_inner()) = state;
-    }
-
     /// Reads `delivery.json` for the active credential: reset when its
-    /// url or instance id changed (enrolment rule 11).
+    /// url or instance id changed (enrolment rule 11). A delivery whose
+    /// resources are not all active (a start repair left some out, #170)
+    /// is reported as null, so that the control plane offers it again; the
+    /// file stays until the next delivery replaces it.
     fn load_delivery(&self, instance_id: &str) {
-        let state = delivery::load(&self.store, &self.endpoint.url.to_string(), instance_id);
-        self.set_delivery(state);
+        let state = delivery::load(&self.store, &self.endpoint.url.to_string(), instance_id)
+            .filter(|s| {
+                let complete = s.complete(&self.manager.delivered());
+                if !complete {
+                    tracing::warn!(
+                        digest = s.digest.as_str(),
+                        "delivered resources were left out at start; the delivery is reported as none, so that the control plane offers it again"
+                    );
+                }
+                complete
+            });
+        self.delivery.set(state);
     }
 
     fn set_instance_id(&self, id: &str) {
@@ -186,7 +186,7 @@ impl Context {
             "commit": crate::api::COMMIT,
             "capabilities": session::CAPABILITIES,
             "revision": if revision == 0 { Value::Null } else { revision.into() },
-            "delivery": self.delivery().map_or(Value::Null, |d| d.to_json()),
+            "delivery": self.delivery.get().map_or(Value::Null, |d| d.to_json()),
         })
     }
 
@@ -277,8 +277,6 @@ impl Link {
             artifacts: Arc::clone(&artifacts),
             artifacts_dir: artifacts_dir.clone(),
         };
-        // C10 rule 1: no fetch resumes across restarts.
-        delivery::clean_temp(&artifacts);
         let known_id = id.clone();
         let ctx = Context {
             endpoint: Endpoint {
@@ -296,7 +294,7 @@ impl Link {
             manager,
             artifacts,
             artifacts_dir,
-            delivery: std::sync::Mutex::new(None),
+            delivery: delivery::Held::new(Arc::clone(&shared)),
         };
         if let Some(id) = &known_id
             && !matches!(plan, Plan::Fail(..))
