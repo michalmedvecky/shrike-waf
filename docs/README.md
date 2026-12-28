@@ -28,9 +28,10 @@ Read in this order:
 5. [Go from detect to block](detect-to-block.md): switch to block mode,
    check, switch back.
 6. [Troubleshoot](troubleshoot.md): daemon down, rejected changes, API
-   errors, logs and metrics.
+   errors, the control plane link, logs and metrics.
 7. [Attach to a control plane](control-plane.md): the enrolment
-   snippet, the link's status, proxy and CA, detaching, decommissioning.
+   snippet, the link's status, proxy and CA, delivered resources,
+   rollback, detaching, decommissioning.
 8. Upgrade: [the packages](install.md#upgrade),
    [the internal capture package](install-internal-deb.md#upgrade).
 

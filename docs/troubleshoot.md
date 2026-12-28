@@ -160,6 +160,7 @@ Fix the file and reload again.
 | `429` | `too many failed authentication attempts; retry after 1 second` | More than 10 failed attempts per second. Fix the token, then retry. |
 | `415` | `Content-Type application/x-www-form-urlencoded is not accepted here: send application/json` | Use `curl --json`, or add `-H 'Content-Type: application/json'`. |
 | `409` | `Site "shop" is defined in /etc/shrike/resources/shop.yaml; edit the file and reload` | The resource comes from a file. Change the file. |
+| `409` | `Site "default" is managed by the control plane https://cp.example (config set prod-web): change it there` | The resource comes from a control plane. Change it there, in the config set named ([While attached](control-plane.md#while-attached)). |
 | `409` | `cannot delete Policy "default": used by Site "default"` | Change or delete the resource named in `referrers` first. |
 | `412` | `Site "default" has changed since it was read; read it again and retry` | Someone changed it after your `GET`. Read it again. |
 
@@ -186,6 +187,38 @@ If the address is taken by another process:
 {"level":"error","msg":"shriked cannot start","error":"cannot listen on api.listen 127.0.0.1:7480: Address already in use (os error 98)"}
 ```
 
+## The control plane link is not connected
+
+This applies only to hosts with a `control_plane` block in
+`/etc/shrike/shriked.yaml` ([Attach a daemon to a control plane](control-plane.md)).
+Requests are inspected whatever the link does: the last configuration
+keeps serving.
+
+Read the link state:
+
+```sh
+sudo shrikectl status
+```
+
+```text
+shriked 0.1.0 on web-01, up 2s, revision 1
+connectors   0
+engines      none
+control plane https://cp.example: enrol_failed, no contact yet
+  last error token_file_permissions at 2026-12-28T14:15:41.071Z: the enrolment token file /etc/shrike/enrolment-token is readable by group or others (mode 0644); run `sudo chown shrike:shrike /etc/shrike/enrolment-token && sudo chmod 0600 /etc/shrike/enrolment-token`, then restart shriked
+  pending    0 events
+  delivery   none
+```
+
+The state, after the url, and each `last error` code with its fix are
+explained in [Check the link](control-plane.md#check-the-link), as is
+`sudo shrikectl status --wait 60s`, which waits for the link after a fix
+and a restart. The daemon logs the same line (`journalctl -u shriked`).
+
+The attach lines in [Attach a daemon to a control plane](control-plane.md#attach)
+write the token file and enable the drop-in that lets `shriked` connect
+out. Each line is safe to run again.
+
 ## Logs and metrics
 
 | What | Where |
@@ -193,7 +226,7 @@ If the address is taken by another process:
 | Daemon log | `journalctl -u shriked`. One JSON object per line. Request contents are never logged. |
 | nginx | `/var/log/nginx/error.log` (level `warn` for Shrike's lines), access log with `$shrike_*` variables. |
 | Metrics | `curl -s $API/metrics`, Prometheus format, no token needed. |
-| Status | `curl -s -H "Authorization: Bearer $TOKEN" $API/v1/status`: version, revision, connected nginx workers, engine state. |
+| Status | `sudo shrikectl status`: version, revision, connected nginx workers, engine state, and the control plane link when configured. |
 
 Metrics worth an alert:
 
