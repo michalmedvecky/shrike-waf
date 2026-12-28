@@ -12,7 +12,8 @@ changes, so `export` (or, for an ensemble, `calibrate`) and the later stages run
                                           a tie goes to the later epoch); writes OUT/train/
     ensemble OUT BASE [BASE ...]          one graph whose probabilities are the mean of the exported models of
                                           the BASEs (each after `export`); writes OUT/train/ (the first BASE's)
-                                          and OUT/export/, with its golden vectors
+                                          and OUT/export/, with its golden vectors. Every BASE must have the
+                                          first BASE's split, augment and network shape
 
 EPOCHS is the directory `train --keep-epochs` wrote for BASE. Every command takes --manifest (default
 training/data/manifest.yaml) and --device (default auto).
@@ -20,6 +21,7 @@ training/data/manifest.yaml) and --device (default auto).
 
 import argparse
 import json
+import math
 import os
 import pathlib
 import shutil
@@ -146,6 +148,9 @@ def select(args, manifest, torch):
         net = network(state, torch, dev)
         cmdi, t, per = validation_metric(net, vtable, reqs, torch, dev)
         epoch = int(f.stem.split("-")[1])
+        if math.isnan(cmdi):
+            raise SystemExit(f"select: epoch {epoch} has no validation cmdi detection (no cmdi request in "
+                             "validation?), so there is nothing to select on")
         rows.append({"epoch": epoch, "cmdi": cmdi, "threshold": t, "per_class": per})
         print(f"select: epoch {epoch} validation cmdi {cmdi:.4f} at {t:.4f}")
         if best is None or cmdi >= best[0]:
@@ -155,6 +160,17 @@ def select(args, manifest, torch):
                 {"kind": "select", "metric": f"validation cmdi request detection at {SELECT_FPR:.1%} FPR",
                  "epoch": best[1], "epochs": rows})
     print(f"select: epoch {best[1]} -> {args.out}")
+
+
+# What the members of an ensemble must share: OUT is measured on the first BASE's data, so every BASE must have
+# been trained on the same split and augment, with the same network shape (and so the same token layout).
+SHARED = ("split/stage.json", "augment/stage.json", "train/config.json")
+
+
+def unshared(bases):
+    """The files of SHARED that differ between the first BASE and another one, as "BASE: file" (empty: none)."""
+    first = {rel: sha256_file(bases[0] / rel) for rel in SHARED}
+    return [f"{b}: {rel}" for b in bases[1:] for rel in SHARED if sha256_file(b / rel) != first[rel]]
 
 
 def merge(models, onnx):
@@ -210,6 +226,10 @@ def ensemble(args, manifest):
     bases = args.bases
     for b in bases:
         read_stage(b, "export", manifest)
+    differ = unshared(bases)
+    if differ:
+        raise SystemExit(f"the ensemble's members must share {bases[0]}'s data and network shape; these differ:\n"
+                         + "\n".join(differ))
     new_work(bases[0], args.out, copy=("train",))
     q = [onnx.load(str(b / "export" / "model.onnx")) for b in bases]
     f = [onnx.load(str(b / "export" / "model-float.onnx")) for b in bases]
