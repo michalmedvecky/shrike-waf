@@ -15,6 +15,7 @@ use crate::config::DaemonConfig;
 use crate::conn::{self, Limits, Shared};
 use crate::connections::Connections;
 use crate::id::IdGen;
+use crate::link::{Link, Sources};
 use crate::manager::{ConfigManager, WriteError, WriteResult};
 use crate::registry::Registry;
 use crate::report::{NoEvents, Observers, ReportSink};
@@ -33,6 +34,9 @@ pub struct Options {
     pub sink: Arc<dyn ReportSink>,
     /// Protocol timeouts and limits.
     pub limits: Limits,
+    /// The control plane link's time limits (C10 "Limits"; tests shorten
+    /// them).
+    pub link: crate::link::Timings,
 }
 
 impl Default for Options {
@@ -42,6 +46,7 @@ impl Default for Options {
             defaults: resource::defaults(),
             sink: Arc::new(NoEvents),
             limits: Limits::default(),
+            link: crate::link::Timings::default(),
         }
     }
 }
@@ -57,6 +62,7 @@ pub struct Daemon {
     accept: Vec<JoinHandle<()>>,
     socket: PathBuf,
     tcp_listen: Option<std::net::SocketAddr>,
+    link: Option<Link>,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -95,6 +101,7 @@ impl Daemon {
             defaults,
             sink,
             limits,
+            link: link_timings,
         } = options;
         // Engine instances register their series in the registry the
         // metrics endpoint reads (W6).
@@ -133,6 +140,30 @@ impl Daemon {
             shutdown: shutdown_rx,
             connections: Arc::new(Connections::default()),
         });
+        // The control plane link (C10), on its own thread, never in the
+        // request path. It reads the revision and the status as the admin
+        // API does.
+        let link = match &config.control_plane {
+            None => None,
+            Some(cp) => {
+                let (m, m2) = (Arc::clone(&manager), Arc::clone(&manager));
+                let connections = Arc::clone(&shared.connections);
+                let instance = config.instance.clone();
+                let sources = Sources {
+                    revision: Box::new(move || m.revision()),
+                    status: Box::new(move || {
+                        crate::api::status_json(&m2, &connections, &instance, started_at)
+                    }),
+                };
+                Some(Link::start(
+                    cp,
+                    &config.state_dir,
+                    &config.instance,
+                    sources,
+                    link_timings,
+                )?)
+            }
+        };
         Ok(Daemon {
             manager,
             stats,
@@ -143,6 +174,7 @@ impl Daemon {
             accept: Vec::new(),
             socket: config.connector.socket.clone(),
             tcp_listen: config.connector.tcp_listen,
+            link,
         })
     }
 
@@ -240,6 +272,11 @@ impl Daemon {
         &self.connections
     }
 
+    /// The control plane link's state, with a `control_plane` block.
+    pub fn link(&self) -> Option<&Arc<crate::link::Shared>> {
+        self.link.as_ref().map(Link::shared)
+    }
+
     /// When the daemon started.
     pub fn started_at(&self) -> SystemTime {
         self.started_at
@@ -268,12 +305,21 @@ impl Daemon {
     /// Stops gracefully (spec 6.1): stops accepting connections, answers
     /// new streams with `SHUTTING_DOWN`, waits up to the drain timeout for
     /// the streams in flight, then closes every connection.
-    pub async fn stop(self) {
+    pub async fn stop(mut self) {
         tracing::info!("stopping");
+        // The link closes with 1001 (bounded by the close wait) while the
+        // connectors drain, so neither waits for the other.
+        let link = self
+            .link
+            .take()
+            .map(|link| tokio::task::spawn_blocking(move || link.stop()));
         let _ = self.shutdown.send(true);
         let listened = !self.accept.is_empty();
         for task in self.accept {
             let _ = task.await;
+        }
+        if let Some(link) = link {
+            let _ = link.await;
         }
         if listened {
             let _ = std::fs::remove_file(&self.socket);

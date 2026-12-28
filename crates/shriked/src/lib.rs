@@ -19,6 +19,7 @@ pub mod connections;
 mod daemon;
 pub mod events;
 mod id;
+pub mod link;
 pub mod log;
 pub mod manager;
 pub mod notify;

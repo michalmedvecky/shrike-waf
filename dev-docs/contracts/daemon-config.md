@@ -43,10 +43,16 @@ only; `SIGHUP` re-reads resources, not this file.
 | `events.clean_sample_ratio` | `0.0` | 0 to 1 (renamed from `sample_clean_rate`, #41) |
 | `events.redaction` | `default` | `default` or `none`; `none` turns redaction and withholding off for lab and honeypot instances only, with an error log at every start and reload and the gauge `shrike_events_redaction_disabled` (C7, product owner decision 2026-12-09) |
 | `events.redact_names` | `[]` | extra sensitive-name strings, added to the default list of contract C7; each 1 to 64 printable ASCII characters, compared like the default list (ASCII case, `-` and `_` ignored); at most 64 entries. Spec 6.7 lets operators extend redaction, and application-specific secret names (`pin`, `iban`) cannot be listed in advance. A string that is empty once `-` and `_` are removed is rejected (it would match every name). |
+| `control_plane` | `null` | object; `null` or absent means no link and nothing outbound. Defined by C10, [control-plane-link.md](control-plane-link.md) ("`shriked.yaml`: the control_plane block"); the rows below repeat its rules as `shriked` enforces them |
+| `control_plane.url` | none; required in the block | `https://host` or `https://host:port`: a DNS name (letters, digits, `.`, `-`), an IPv4 literal or a bracketed IPv6 literal, a port from 1 to 65535; no path (not even a trailing `/`), query, fragment or userinfo. The scheme and host are compared without case; the port defaults to 443, so `https://cp.example` and `https://cp.example:443` are the same origin for the credential |
+| `control_plane.enrolment_token_file` | `/etc/shrike/enrolment-token` | absolute path |
+| `control_plane.ca_file` | `null` | absolute path to PEM CA certificates; when set, only these are trusted |
+| `control_plane.proxy` | `null` | `http://host:port`, the port required; no userinfo, path or query |
 
-The `control_plane` block (milestone M5; keys `url`,
-`enrolment_token_file`, `ca_file`, `proxy`) is defined by C10,
-[control-plane-link.md](control-plane-link.md). Like every key here, it
+`shriked --check` checks the block's syntax and these rules. It does not
+read the token file or `ca_file`: neither affects serving, and a reload
+(which runs `--check`) must not be refused for them; the link reports
+them in `Status.control_plane` instead. Like every key here, the block
 takes effect at restart; a reload does not re-read it.
 
 YAML is read with strict booleans: only `true` and `false` are booleans, so

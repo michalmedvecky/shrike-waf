@@ -346,6 +346,49 @@ pub mod types {
             value.parse()
         }
     }
+    #[doc = "The active delivered bundle and the config sets merged into it (C10 `Delivery`)."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct ControlPlaneDelivery {
+        pub config_sets: ::std::vec::Vec<ControlPlaneDeliveryConfigSetsItem>,
+        pub digest: Digest,
+    }
+    #[doc = "`ControlPlaneDeliveryConfigSetsItem`"]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct ControlPlaneDeliveryConfigSetsItem {
+        pub name: Name,
+        pub version: ::std::num::NonZeroU64,
+    }
+    #[doc = "An error of the control plane link."]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct ControlPlaneError {
+        #[doc = "What failed (C10, \"`last_error.code`\"): `token_file_missing`,\n`token_file_permissions`, `state_dir_permissions`,\n`token_invalid`, `token_expired`,\n`token_used`, `secret_mismatch`, `rate_limited`,\n`control_plane_error`, `egress_blocked`, `network`, `tls`,\n`proxy`, `credential_rejected`, `unsupported_link_version`,\n`conflict`, `protocol`. An open enum: clients accept values not\nlisted here.\n"]
+        pub code: ::std::string::String,
+        #[doc = "What failed, where and what to do. Text from the control plane in it is cut to 512 bytes, control characters replaced."]
+        pub message: ::std::string::String,
+        pub time: Timestamp,
+    }
+    #[doc = "The state of the daemon's link to its control plane (C10,\n\"`Status.control_plane`\"). `state` is authoritative; `last_error`\nstays until a newer error replaces it, also while `connected`.\n"]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct ControlPlaneLink {
+        #[doc = "The active delivered bundle, or `null` when none is active."]
+        #[serde(deserialize_with = "::std::option::Option::deserialize")]
+        pub delivery: ::std::option::Option<ControlPlaneDelivery>,
+        #[doc = "Events not yet uploaded to the control plane; may be approximate."]
+        pub events_pending: u64,
+        #[doc = "The instance id of the active credential, or `null` before the first enrolment."]
+        #[serde(deserialize_with = "::std::option::Option::deserialize")]
+        pub instance_id: ::std::option::Option<Ulid>,
+        #[doc = "When the last frame came from the control plane, or `null` before the first."]
+        #[serde(deserialize_with = "::std::option::Option::deserialize")]
+        pub last_contact_at: ::std::option::Option<Timestamp>,
+        #[doc = "The newest error, or `null` when there has been none since the start."]
+        #[serde(deserialize_with = "::std::option::Option::deserialize")]
+        pub last_error: ::std::option::Option<ControlPlaneError>,
+        #[doc = "`enrolling`, `connecting` (both transient), `connected`, and,\nneeding the operator, `enrol_failed`, `credential_rejected`,\n`unsupported_link_version`, `conflict`. An open enum: clients\naccept values not listed here.\n"]
+        pub state: ::std::string::String,
+        #[doc = "`control_plane.url` from `shriked.yaml`."]
+        pub url: ::std::string::String,
+    }
     #[doc = "One engine's decision for one phase (spec 3.4), as the core types serialize it."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Decision {
@@ -2882,6 +2925,9 @@ pub mod types {
         pub commit: ::std::string::String,
         #[doc = "Connected connectors, one entry per connection."]
         pub connectors: ::std::vec::Vec<Connector>,
+        #[doc = "The link to the control plane (C10), present exactly when `shriked.yaml` has a `control_plane` block. Through the control plane gateway it is the instance's own view."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub control_plane: ::std::option::Option<ControlPlaneLink>,
         #[doc = "Health of each engine instance (one per EngineConfig used by an active policy)."]
         pub engines: ::std::vec::Vec<EngineHealth>,
         pub instance: Instance,
@@ -4237,6 +4283,15 @@ pub(crate) fn decode_as(
         "ByteRange" => serde_json::from_value::<types::ByteRange>(value.clone()).map(|_| ()),
         "Change" => serde_json::from_value::<types::Change>(value.clone()).map(|_| ()),
         "Connector" => serde_json::from_value::<types::Connector>(value.clone()).map(|_| ()),
+        "ControlPlaneDelivery" => {
+            serde_json::from_value::<types::ControlPlaneDelivery>(value.clone()).map(|_| ())
+        }
+        "ControlPlaneError" => {
+            serde_json::from_value::<types::ControlPlaneError>(value.clone()).map(|_| ())
+        }
+        "ControlPlaneLink" => {
+            serde_json::from_value::<types::ControlPlaneLink>(value.clone()).map(|_| ())
+        }
         "Decision" => serde_json::from_value::<types::Decision>(value.clone()).map(|_| ()),
         "Digest" => serde_json::from_value::<types::Digest>(value.clone()).map(|_| ()),
         "DurationMs" => serde_json::from_value::<types::DurationMs>(value.clone()).map(|_| ()),

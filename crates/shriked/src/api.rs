@@ -79,6 +79,7 @@ pub async fn start_with(
         started_at: daemon.started_at(),
         instance: config.instance.clone(),
         events,
+        link: daemon.link().cloned(),
     });
     shrike_api::serve(
         shrike_api::Config {
@@ -101,6 +102,7 @@ struct DaemonBackend {
     started_at: SystemTime,
     instance: Instance,
     events: Option<Events>,
+    link: Option<Arc<crate::link::Shared>>,
 }
 
 fn api_kind(k: Kind) -> shrike_api::Kind {
@@ -204,6 +206,65 @@ fn parse(body: Value, prefix: &str) -> Result<Resource, ValidationError> {
     })
 }
 
+/// The C3 `Status` without `control_plane` (the admin API and the
+/// control plane link add it).
+pub(crate) fn status_json(
+    manager: &ConfigManager,
+    connections: &Connections,
+    instance: &Instance,
+    started_at: SystemTime,
+) -> Value {
+    let connectors: Vec<Value> = connections
+        .list()
+        .into_iter()
+        .map(|c| {
+            let mut m = Map::new();
+            m.insert("kind".into(), c.kind.into());
+            if let Some(pid) = c.pid {
+                m.insert("pid".into(), pid.into());
+            }
+            if let Some(a) = c.address {
+                m.insert(
+                    "address".into(),
+                    json!({"address": a.ip().to_string(), "port": a.port()}),
+                );
+            }
+            m.insert(
+                "connected_at".into(),
+                log::format_time(c.connected_at).into(),
+            );
+            m.insert("streams_in_flight".into(), c.streams_in_flight.into());
+            Value::Object(m)
+        })
+        .collect();
+    let engines: Vec<Value> = manager
+        .engines()
+        .into_iter()
+        .map(|(config, kind, engine)| {
+            let mut m = match serde_json::to_value(health(&engine)) {
+                Ok(Value::Object(m)) => m,
+                _ => Map::new(),
+            };
+            m.insert("config".into(), config.into());
+            m.insert("engine".into(), kind.into());
+            let phases = std::panic::catch_unwind(AssertUnwindSafe(|| engine.phases()))
+                .map(|p| p.iter().map(|p| p.as_str()).collect::<Vec<_>>())
+                .unwrap_or_default();
+            m.insert("phases".into(), phases.into());
+            Value::Object(m)
+        })
+        .collect();
+    json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": COMMIT,
+        "instance": {"name": instance.name, "labels": instance.labels},
+        "started_at": log::format_time(started_at),
+        "revision": manager.revision(),
+        "connectors": connectors,
+        "engines": engines,
+    })
+}
+
 /// An engine's health without letting a panicking engine take the API
 /// down (contract C1: engine code runs guarded).
 fn health(engine: &Arc<dyn Engine>) -> Health {
@@ -248,57 +309,16 @@ impl Backend for DaemonBackend {
     }
 
     fn status(&self) -> Value {
-        let connectors: Vec<Value> = self
-            .connections
-            .list()
-            .into_iter()
-            .map(|c| {
-                let mut m = Map::new();
-                m.insert("kind".into(), c.kind.into());
-                if let Some(pid) = c.pid {
-                    m.insert("pid".into(), pid.into());
-                }
-                if let Some(a) = c.address {
-                    m.insert(
-                        "address".into(),
-                        json!({"address": a.ip().to_string(), "port": a.port()}),
-                    );
-                }
-                m.insert(
-                    "connected_at".into(),
-                    log::format_time(c.connected_at).into(),
-                );
-                m.insert("streams_in_flight".into(), c.streams_in_flight.into());
-                Value::Object(m)
-            })
-            .collect();
-        let engines: Vec<Value> = self
-            .manager
-            .engines()
-            .into_iter()
-            .map(|(config, kind, engine)| {
-                let mut m = match serde_json::to_value(health(&engine)) {
-                    Ok(Value::Object(m)) => m,
-                    _ => Map::new(),
-                };
-                m.insert("config".into(), config.into());
-                m.insert("engine".into(), kind.into());
-                let phases = std::panic::catch_unwind(AssertUnwindSafe(|| engine.phases()))
-                    .map(|p| p.iter().map(|p| p.as_str()).collect::<Vec<_>>())
-                    .unwrap_or_default();
-                m.insert("phases".into(), phases.into());
-                Value::Object(m)
-            })
-            .collect();
-        json!({
-            "version": env!("CARGO_PKG_VERSION"),
-            "commit": COMMIT,
-            "instance": {"name": self.instance.name, "labels": self.instance.labels},
-            "started_at": log::format_time(self.started_at),
-            "revision": self.manager.revision(),
-            "connectors": connectors,
-            "engines": engines,
-        })
+        let mut status = status_json(
+            &self.manager,
+            &self.connections,
+            &self.instance,
+            self.started_at,
+        );
+        if let (Some(link), Some(o)) = (&self.link, status.as_object_mut()) {
+            o.insert("control_plane".into(), link.to_json());
+        }
+        status
     }
 
     fn ready(&self) -> Result<(), String> {
@@ -582,5 +602,9 @@ impl Backend for DaemonBackend {
                 0.0
             },
         );
+        // C8: only with a control_plane block.
+        if let Some(link) = &self.link {
+            link.metrics(enc);
+        }
     }
 }

@@ -1,6 +1,15 @@
 # shrike-e2e
 
-End-to-end tests of the nginx connector (spec 11.1, 11.2): real nginx, the
+`control-plane.sh` is the end-to-end test of the control plane link (C10):
+`shriked` against the real `shrike-cp`, both built from this tree. Run it
+with `scripts/check control-plane` (needs cargo, Go, openssl, curl, jq, python3;
+no root); CI runs it in the `control-plane` job. It enrols, links, checks
+`shrike-cp instance list` (online, a stored status) and the C8 gauge,
+restarts `shriked` (no second enrolment) and revokes the instance
+(`credential_rejected`). On failure it keeps its directory and prints both
+logs.
+
+The rest of this crate: end-to-end tests of the nginx connector (spec 11.1, 11.2): real nginx, the
 real module, a test peer in place of `shriked`, and a stub upstream.
 
 Owner: team 1. Never shipped.

@@ -52,7 +52,10 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
 3. **Proxy.** With `control_plane.proxy` set, connections use `CONNECT
    <host>:<port>` with the control plane's host name, which the daemon does
    not resolve itself; TLS end to end. No proxy authentication in v1; no
-   environment variable (`HTTPS_PROXY`, `NO_PROXY`) is read.
+   environment variable (`HTTPS_PROXY`, `NO_PROXY`) is read. The one
+   environment the link reads: without `ca_file`, the system CA store is
+   loaded the standard way, which honours `SSL_CERT_FILE` and
+   `SSL_CERT_DIR` when set (systemd sets neither).
 4. **Authentication.** Every request, the upgrade included, carries
    `Authorization: Bearer <instance id>.<secret>`; enrolment carries the
    enrolment token. The daemon sends no `Origin` header: the control plane
@@ -132,7 +135,7 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
    `pending` at start with the same token, is retried with the same secret
    and gets the same id (`201`, not counted as a use, also after the token
    expired or ran out); a new token gets a new secret.
-7. **Answers.** `400` and `401` `enrolment-rejected` (with `reason`) set
+7. **Answers.** `400`, `415` and `401` `enrolment-rejected` (with `reason`) set
    `last_error` and state `enrol_failed`, which waits for a restart; an
    active credential, if any, keeps its link (state `connected`, the
    rejection in `last_error`). `429`, any `5xx` and network, TLS or
@@ -152,7 +155,8 @@ cursor are in decision [0012](../decisions/0012-control-plane-link-transport.md)
     `credential_rejected`, serving continues, the credential is kept (a
     restored control plane may accept it) and retried hourly.
 11. **Origin binding.** The credential goes only to the origin it was
-    issued for (scheme, lowercased host, explicit port); a new `url` needs
+    issued for (scheme, lowercased host, port; the default port 443 is the
+    same origin as no port, RFC 6454); a new `url` needs
     a new token. `delivery.json` is reset when the active credential's url
     or instance id changes. Pick a stable host name before enrolling
     (renaming re-enrols the fleet); a path prefix is not supported.
@@ -192,8 +196,10 @@ enum values with the fallback the schema names, and answer an unknown
 | `api_request` | CP | `api_response` or `error` | A tunnelled admin API call |
 | `error` | either | | A request that cannot be served |
 
-Capabilities in v1: `config`, `events`, `labels`, `api`; a v1 daemon
-announces all four. A sender uses only types the peer announced; unknown
+Capabilities in v1: `config`, `events`, `labels`, `api`; a daemon
+announces those it implements (all four once it has them; the daemon is
+built in steps, issue #241, and versioning rule 1 puts behaviour behind a
+capability). A sender uses only types the peer announced; unknown
 capabilities are ignored.
 
 **Order and liveness.** `hello` comes first; anything else, or no
@@ -410,6 +416,7 @@ messages say what failed, where and what to do):
 | --- | --- | --- |
 | `token_file_missing` | No credential and no token file | write the token file (snippet), restart |
 | `token_file_permissions` | Token file readable by others, or unreadable | the `chown shrike:shrike` and `chmod 0600` named, restart |
+| `state_dir_permissions` | `state_dir/control-plane` cannot be created or set to 0700 (owned by another user, or not a directory); the link stays off (`enrol_failed`) and the daemon serves. Added with issue #241 part A | the `chown shrike:shrike` and `chmod 0700` named (or remove a non-directory), restart |
 | `token_invalid`, `token_expired`, `token_used` | `enrolment-rejected` `reason` | create a new token, write it, restart |
 | `secret_mismatch` | The control plane's best guess (rule 7): a retry sent another secret because the state directory was reset during enrolment, or the token was spent by another instance with the same name | create a new token, write it, restart |
 | `rate_limited` | `429` on enrolment, or on the upgrade after `401` from this source address | none; retried after `Retry-After` |

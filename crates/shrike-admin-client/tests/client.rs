@@ -178,3 +178,20 @@ fn the_http_transport_sends_the_token_and_reads_status_and_etag() {
     );
     assert_eq!(body, br#"{"mode":"block"}"#);
 }
+
+/// `Status.control_plane.state` and `last_error.code` are open enums (C10):
+/// a value a newer daemon adds must still decode. Fails if someone closes
+/// them with an `enum:` in the contract (team 4, #242).
+#[test]
+fn control_plane_link_state_and_code_stay_open() {
+    let link: types::ControlPlaneLink = serde_json::from_str(
+        r#"{"state": "future_state", "url": "https://cp.example",
+            "instance_id": null, "last_contact_at": null, "delivery": null,
+            "events_pending": 0,
+            "last_error": {"code": "future_code", "message": "m",
+                           "time": "2026-12-28T12:00:00Z"}}"#,
+    )
+    .unwrap();
+    assert_eq!(link.state, "future_state");
+    assert_eq!(link.last_error.unwrap().code, "future_code");
+}

@@ -906,6 +906,80 @@ type Connector struct {
 // ConnectorKind The transport.
 type ConnectorKind string
 
+// ControlPlaneDelivery The active delivered bundle and the config sets merged into it (C10 `Delivery`).
+type ControlPlaneDelivery struct {
+	ConfigSets []struct {
+		// Name An RFC 1123 label, used for resource and site names.
+		//
+		// Examples: default
+		Name    Name `json:"name"`
+		Version int  `json:"version"`
+	} `json:"config_sets"`
+
+	// Digest A SHA-256 digest as `sha256:<64 lowercase hex digits>`.
+	//
+	// Examples: sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+	Digest Digest `json:"digest"`
+}
+
+// ControlPlaneError An error of the control plane link.
+type ControlPlaneError struct {
+	// Code What failed (C10, "`last_error.code`"): `token_file_missing`,
+	// `token_file_permissions`, `state_dir_permissions`,
+	// `token_invalid`, `token_expired`,
+	// `token_used`, `secret_mismatch`, `rate_limited`,
+	// `control_plane_error`, `egress_blocked`, `network`, `tls`,
+	// `proxy`, `credential_rejected`, `unsupported_link_version`,
+	// `conflict`, `protocol`. An open enum: clients accept values not
+	// listed here.
+	//
+	//
+	// Examples: tls
+	Code string `json:"code"`
+
+	// Message What failed, where and what to do. Text from the control plane in it is cut to 512 bytes, control characters replaced.
+	Message string `json:"message"`
+
+	// Time A point in time, RFC 3339 in UTC with milliseconds.
+	//
+	// Examples: 2026-12-03T09:15:30.123Z
+	Time Timestamp `json:"time"`
+}
+
+// ControlPlaneLink The state of the daemon's link to its control plane (C10,
+// "`Status.control_plane`"). `state` is authoritative; `last_error`
+// stays until a newer error replaces it, also while `connected`.
+type ControlPlaneLink struct {
+	// Delivery The active delivered bundle, or `null` when none is active.
+	Delivery *ControlPlaneDelivery `json:"delivery"`
+
+	// EventsPending Events not yet uploaded to the control plane; may be approximate.
+	EventsPending int `json:"events_pending"`
+
+	// InstanceId The instance id of the active credential, or `null` before the first enrolment.
+	InstanceId *Ulid `json:"instance_id"`
+
+	// LastContactAt When the last frame came from the control plane, or `null` before the first.
+	LastContactAt *Timestamp `json:"last_contact_at"`
+
+	// LastError The newest error, or `null` when there has been none since the start.
+	LastError *ControlPlaneError `json:"last_error"`
+
+	// State `enrolling`, `connecting` (both transient), `connected`, and,
+	// needing the operator, `enrol_failed`, `credential_rejected`,
+	// `unsupported_link_version`, `conflict`. An open enum: clients
+	// accept values not listed here.
+	//
+	//
+	// Examples: connected
+	State string `json:"state"`
+
+	// Url `control_plane.url` from `shriked.yaml`.
+	//
+	// Examples: https://cp.example
+	Url string `json:"url"`
+}
+
 // Decision One engine's decision for one phase (spec 3.4), as the core types serialize it.
 type Decision struct {
 	Findings []Finding `json:"findings"`
@@ -1875,6 +1949,9 @@ type Status struct {
 
 	// Connectors Connected connectors, one entry per connection.
 	Connectors []Connector `json:"connectors"`
+
+	// ControlPlane The link to the control plane (C10), present exactly when `shriked.yaml` has a `control_plane` block. Through the control plane gateway it is the instance's own view.
+	ControlPlane *ControlPlaneLink `json:"control_plane,omitempty"`
 
 	// Engines Health of each engine instance (one per EngineConfig used by an active policy).
 	Engines []EngineHealth `json:"engines"`

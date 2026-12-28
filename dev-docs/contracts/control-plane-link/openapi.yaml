@@ -489,7 +489,7 @@ components:
       pattern: '^[0-9]{1,15}-[0-7][0-9A-HJKMNP-TV-Z]{25}$'
       examples: ['1734426930123-01JF8Z3W5V9Q4H2N6M7K8P0R1S']
     Capability:
-      description: A link capability. Version 1 has these four; a daemon announces all of them. Receivers ignore unknown capabilities.
+      description: A link capability. Version 1 has these four; a daemon announces those it implements. Receivers ignore unknown capabilities.
       type: string
       enum: [config, events, labels, api]
     ConfigSetVersion:

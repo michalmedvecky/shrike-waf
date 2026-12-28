@@ -254,6 +254,23 @@ jobs:
       - run: scripts/check clients
       - run: scripts/check go
 
+  control-plane:
+    # C10 end to end: shriked enrols with and links to the real shrike-cp
+    # (tests/e2e/control-plane.sh).
+    name: control plane link end to end
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: controlplane/go.mod
+          cache-dependency-path: controlplane/go.sum
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: scripts/check control-plane
+
   apidocs:
     # X10: docs/api-reference.md is what scripts/generate-api-docs writes
     # from the contract (decision 0010's pattern: output committed, stale

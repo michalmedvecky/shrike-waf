@@ -29,6 +29,8 @@
 #        scripts/check events-full-disk        (event store on a full disk; Linux, sudo)
 #        scripts/check nginx-release           (release build of the module, for benchmarks)
 #        scripts/check bench-smoke             (link benchmark smoke run; after `nginx`)
+#        scripts/check control-plane           (shriked against the real shrike-cp; needs Go,
+#                                  openssl, curl, jq, python3)
 #
 # CI calls the same steps, so a green run here means a green run there
 # (except the second architecture, which only CI covers). `fuzz` is not part
@@ -579,6 +581,7 @@ usage() {
     echo "       scripts/check deny-prep" >&2
     echo "       scripts/check nginx|nginx-asan|nginx-release|bench-smoke" >&2
     echo "       scripts/check events-full-disk" >&2
+    echo "       scripts/check control-plane" >&2
     exit 2
 }
 
@@ -594,6 +597,7 @@ case "${1:-all}" in
     fuzz) shift; fuzz "$@" ;;
     fuzz-cmin) shift; fuzz_cmin "$@" ;;
     deny-prep) deny_prep ;;
+    control-plane) tests/e2e/control-plane.sh ;;
     openapi) openapi ;;
     manifest) manifest ;;
     pipeline) pipeline ;;
