@@ -124,6 +124,33 @@ def _fullwidth(p, _rng):
     return b"".join(chr(b + 0xFEE0).encode() if 0x21 <= b <= 0x7E else bytes([b]) for b in p)
 
 
+# A command injection follows the value an application expects (`alice;id`, `8080|cat …`), where the payload lists
+# start at the separator (issue #226). Only a payload that starts with a separator, a substitution, a quote or a line
+# break keeps its meaning after a value; others are a no-op.
+_CONTEXT_START = re.compile(rb"^(?:[;|&`$'\"\n\r)]|%0[aAdD])")
+_CONTEXT_WORDS = ("report", "budget", "notes", "invoice", "draft", "summary", "meeting", "archive", "music", "backup",
+                  "plan", "design", "contract", "travel", "garden", "recipe", "family", "team", "shared", "public",
+                  "alice", "bob", "carol", "dave", "erin", "frank", "grace", "heidi", "ivan", "judy")
+
+
+def ordinary_value(rng):
+    """A value an application expects in a parameter: a word, a number, a documentation address or a `.test` host."""
+    kind = rng.randrange(5)
+    if kind == 0:
+        return rng.choice(_CONTEXT_WORDS).encode()
+    if kind == 1:
+        return str(rng.randrange(0, 10 ** rng.randrange(1, 7))).encode()
+    if kind == 2:
+        return f"{rng.choice(('192.0.2', '198.51.100', '203.0.113'))}.{rng.randrange(1, 255)}".encode()  # RFC 5737
+    if kind == 3:
+        return f"{rng.choice(_CONTEXT_WORDS)}.{rng.choice(('lab', 'shop', 'mail', 'files'))}.test".encode()
+    return f"{rng.choice(_CONTEXT_WORDS)}{rng.choice(('_', '-', ''))}{rng.randrange(1, 100)}".encode()
+
+
+def _context_prefix(p, rng):
+    return ordinary_value(rng) + p if _CONTEXT_START.match(p) else p
+
+
 TRAINING = (
     Transform("over_encoded", "percent-encoding", _over_encoded,
               doc="ASCII punctuation percent-encoded four times; the normaliser decodes three (C5 G4)"),
@@ -131,6 +158,9 @@ TRAINING = (
     Transform("sql_comments", "sql-inline-comment", _sql_comments, labels={"sqli"}, doc="each run of spaces becomes /**/"),
     Transform("whitespace", "ascii-whitespace", _whitespace, doc="each space becomes a tab, LF, CRLF or two spaces"),
     Transform("unicode_escape", "backslash-u-escape", _unicode_escape, doc="each ASCII punctuation byte as \\u00XX"),
+    Transform("context_prefix", "benign-value-prefix", _context_prefix, labels={"cmdi"},
+              doc="an ordinary value (word, number, documentation address, .test host) before a payload that starts "
+                  "with a separator, substitution, quote or line break"),
 )
 
 EVASION = (

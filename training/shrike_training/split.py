@@ -91,6 +91,16 @@
   validation and test too (the safe direction; `dropped_overlap` counts
   them).
 
+- **Train-only sources and groups** (`TRAIN_ONLY_SOURCES`,
+  `TRAIN_ONLY_GROUPS`, issue #226): the CRS regression tests, and the
+  extension lists of script file names. Every such group goes to train, never to validation, so calibration and
+  model selection never see it. Its records give way to validation and
+  test: one whose key occurs in a validation or test record of another
+  source, or one of whose payload fields (`labels.payload`) equals, folded
+  as dedup folds, a payload field of a validation or test attack, is left
+  out (`left_out_train_only`, per source and reason). Validation and test
+  are then byte-identical with and without the source.
+
 `check` verifies spec 10.4 on the written files before `stage.json` is
 written, so a split that fails it is never marked finished. `check-split`
 runs the same check again on a finished split, for example after WORK was
@@ -99,7 +109,7 @@ copied to another machine.
 
 import hashlib
 
-from . import adapters, labels, records, windows
+from . import adapters, dedup, labels, records, windows
 from .ingest import refusal
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 
@@ -119,6 +129,17 @@ TOOL_CLASS_CAP = 1000
 # validation, few enough that a pair with a few dozen distinct requests
 # still fills two buckets. Recorded in split/stage.json.
 GROUP_BUCKETS = 20
+# Sources that only train (issue #226): the CRS regression tests are requests written to test rules, so they are kept
+# out of the sets that calibrate and select a model, and never cost validation or test a record.
+TRAIN_ONLY_SOURCES = frozenset({"crs-regression-tests"})
+# Groups that only train, by prefix: the extension lists of script file names are no payloads; augment builds the
+# training uploads from them (scriptnames.py), and validation could not use them.
+TRAIN_ONLY_GROUPS = ("payloadsallthethings/Upload Insecure Files/",)
+
+
+def train_only(rec):
+    """Whether rec only trains (TRAIN_ONLY_SOURCES, TRAIN_ONLY_GROUPS)."""
+    return rec["source"] in TRAIN_ONLY_SOURCES or rec["group"].startswith(TRAIN_ONLY_GROUPS)
 
 
 def tool_of(rec):
@@ -268,6 +289,45 @@ def later_run_overlap(manifest, inputs, line):
     return {i: (name, tool) for i, k, name, tool in candidates if k in test_keys and k not in other_keys}
 
 
+def payload_values(rec):
+    """Folded values of the fields of rec that carry a payload (labels.payload)."""
+    out, name = set(), None
+    for f in rec["fields"]:
+        if labels.payload(f, name):
+            out.add(dedup.fold(records.get_bytes(f, "decoded")))
+        name = records.get_bytes(f, "decoded") if f["kind"].endswith("_name") else None
+    return out
+
+
+def train_only_overlap(manifest, inputs, line, sides, group_buckets, give_way):
+    """{record id: (source, reason)} of the records of train-only sources that would duplicate validation or test.
+
+    reason `key`: its dedup key occurs in a validation or test record of another source; `payload`: one of its
+    payload fields equals a payload field of a validation or test attack.
+    """
+    dests = {name: destination(manifest.source(name), line) for name, _ in inputs}
+    keys, payloads, candidates = set(), set(), []
+    for name, path in inputs:
+        if dests[name] is None:
+            continue
+        for rec in records.read_jsonl_gz(path):
+            if rec["id"] in give_way:
+                continue
+            if train_only(rec):
+                candidates.append((rec["id"], name, rec["dedup_key"], payload_values(rec)))
+            elif dests[name] == "test" or sides.get(split_group(rec, group_buckets)) == "validation":
+                keys.add(rec["dedup_key"])
+                if rec["label"] != "benign":
+                    payloads |= payload_values(rec)
+    out = {}
+    for ident, name, key, values in candidates:
+        if key in keys:
+            out[ident] = (name, "key")
+        elif values & payloads:
+            out[ident] = (name, "payload")
+    return out
+
+
 def _sources(work, ext):
     return [(n, work / "extract" / f"{n}.jsonl.gz") for n in sorted(ext["report"]["sources"])]
 
@@ -290,7 +350,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         return (rec for rec in records.read_jsonl_gz(path) if rec["id"] not in give_way)
 
     # Pass 1: the groups of auto sources and their classes, then their sides.
-    group_labels, group_tools, excluded = {}, {}, {}
+    group_labels, group_tools, excluded, train_only_groups = {}, {}, {}, set()
     for name, path in inputs:
         dest = destination(manifest.source(name), line)
         if dest == "test":
@@ -298,6 +358,9 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         for rec in read(path):
             if dest is None:
                 excluded[name] = excluded.get(name, 0) + 1
+                continue
+            if train_only(rec):
+                train_only_groups.add(rec["group"])
                 continue
             g = split_group(rec, group_buckets)
             labels = group_labels.setdefault(g, set())
@@ -308,6 +371,12 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
             if tool is not None and rec["label"] != "benign":
                 group_tools.setdefault(g, set()).add(f"{tool}/{rec['label']}")
     sides, moved, _ = assign_groups(group_labels, validation_percent, group_tools)
+    sides.update((g, "train") for g in train_only_groups)
+    left_out_train_only = {}
+    for ident, (name, why) in train_only_overlap(manifest, inputs, line, sides, group_buckets, give_way).items():
+        give_way[ident] = (name, None)
+        counts = left_out_train_only.setdefault(name, {})
+        counts[why] = counts.get(why, 0) + 1
     wanted = {"class": {lb for ls in group_labels.values() for lb in ls},
               "tool_class": {p for ps in group_tools.values() for p in ps}}
 
@@ -352,6 +421,8 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         "validation_percent": validation_percent,
         "excluded_by_line": excluded,
         "left_out_for_test": left_out_for_test,
+        "train_only": {"sources": sorted(TRAIN_ONLY_SOURCES), "groups": list(TRAIN_ONLY_GROUPS)},
+        "left_out_train_only": left_out_train_only,
         "groups": {"attack_lab": "<source>/<tool>/<class>/b<bucket>, bucket = SHA-256 of the dedup key "
                                  "modulo group_buckets (issue #117); other sources: the record's group",
                    "group_buckets": group_buckets},
@@ -469,6 +540,8 @@ def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GR
                 errors.append(f"{where}: source {src['name']} has split {src['split']}; test data must never reach {split} (spec 10.4)")
             if split != "test" and line == "public" and (not src["public_model"] or src["live_traffic"]):
                 errors.append(f"{where}: source {src['name']} may not train or select the public model (spec 10.5.6)")
+            if split == "validation" and train_only(rec):
+                errors.append(f"{where}: its source or group only trains (issue #226)")
             if split != "test" and unflagged(rec):
                 errors.append(f"{where}: an attack request with no prefilter-flagged field is never trained "
                               "or validated on (issue #110)")

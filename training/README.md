@@ -233,6 +233,13 @@ same `pip install` of the lock file), with `shrike_core` built there from
     This is the safe direction for leakage, and it means `dropped_overlap`
     of validation and test also counts records that only overlap with
     records capped or dropped;
+  - train-only sources and groups (`TRAIN_ONLY_SOURCES`, `TRAIN_ONLY_GROUPS`:
+    the CRS regression tests and the extension lists of script file names,
+    issue #226) go to train whole, never to validation; a record of theirs
+    whose key occurs in a validation or test record of another source, or
+    one of whose payload fields equals a payload field of a validation or
+    test attack, is left out (`left_out_train_only`), so validation and
+    test are the same with and without them;
 
   - every split gets its own token table, written again with
     `shrike_core.tokens`; `split` refuses to start when the module's
@@ -272,12 +279,15 @@ same `pip install` of the lock file), with `shrike_core` built there from
     `augment.payload_offset` where the payload starts in it (after the
     path prefix for `path`, else 0). A payload with a `location` is placed
     only there (counted as `not_placeable` when that kind is not a
-    placement);
+    placement; the extension lists of location `multipart_filename` become
+    script-name uploads instead, see "Command injection data");
   - **training transforms** (`transforms.TRAINING`): `over_encoded`
     (ASCII punctuation percent-encoded four times), `case` (each letter's
     case flipped with probability 1/2), `sql_comments` (runs of spaces
     become `/**/`, `sqli` only), `whitespace` (each space a tab, LF, CRLF
-    or two spaces), `unicode_escape` (ASCII punctuation as `\u00XX`). Each
+    or two spaces), `unicode_escape` (ASCII punctuation as `\u00XX`),
+    `context_prefix` (an ordinary value before a cmdi payload that starts
+    with a separator, `cmdi` only; issue #226). Each
     one that changes the payload gives one variant at a drawn placement,
     after the plain payload at every placement;
   - **URL and double URL encoding** (spec 10.2) are met by the normaliser,
@@ -379,8 +389,8 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
 ### The hard negatives
 
 `hard-negatives` (split `auto`) is generated, not read from RAW
-(`shrike_training/hardneg.py`, generator version 8, one fixed seed): 14,500
-benign requests in nine families, `webdav` (WebDAV, CalDAV and CardDAV
+(`shrike_training/hardneg.py`, generator version 9, one fixed seed): 16,500
+benign requests in ten families, `webdav` (WebDAV, CalDAV and CardDAV
 methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
 documents), `tokens` (opaque values in cookies, bearer and CSRF
 headers, query and form fields; `text/plain` and octet-stream bodies) and
@@ -400,7 +410,10 @@ parts, version 6; issue #217),
 fields, version 7; issue #217) and
 `upload_text` (the same files with harmless text in their comments, tags
 and stored members or between two bytes, version 8; the benign side of
-"Attacks in binary bodies"). No family puts a URL in a parameter, form or JSON value
+"Attacks in binary bodies") and `upload_names` (multipart uploads with
+ordinary document, picture, media and text file names, `.txt`, `.json`,
+`.csv` and the like, never a server-side script, version 9; the benign
+side of "Command injection data"). No family puts a URL in a parameter, form or JSON value
 (from version 4, issue #139): parameter names are not model input, so a
 benign URL there teaches every URL there, open-redirect and SSRF
 targets included; a test checks it. The header values keep a shape a
@@ -484,6 +497,41 @@ and seed 1 blocks 18 of 96. A likely cause is that 287 of the 2,539
 attack file records hold a URL (145 of the 399 `other_attack` ones), while
 benign files have URLs only inside markup. Issue #227 tracks it; it must be
 fixed before any release built on this data.
+
+### Command injection data
+
+Issue #226 found where cmdi without commix (decision 0017) is missed:
+script-file-name uploads, payloads after an ordinary value, and shapes
+that only one list source had. Three additions, from sources already
+cleared (PayloadsAllTheThings, MIT; the CRS regression tests, Apache-2.0):
+
+- **Script-name uploads** (`shrike_training/scriptnames.py`). Decision 0016
+  scores an upload of a server-side script as cmdi, by its file name: the
+  file's content is never read. The two `extensions.lst` files of
+  PayloadsAllTheThings' Upload Insecure Files give the extensions (PHP and
+  ASP; no JSP). `augment` builds 50 multipart uploads per extension, with a
+  base from `hardneg.upload_base` and the request from
+  `hardneg.named_upload`; the benign `upload_names` family uses both with
+  ordinary extensions, so only the extension tells them apart. Deduplication
+  folds digits, so `.php3` to `.php8` are one extension (24 of 30 remain).
+  **The false-positive cost of script names cannot be measured on our
+  benign data:** no benign request of train, validation or test uploads
+  one. A file host or code-review site would show it first.
+- **The CRS regression tests** of REQUEST-932, 933 and 934
+  (`adapters.CrsRegressionTests`): one request record per go-ftw stage,
+  attacks where the stage expects a rule match, benign where it only
+  expects none. 932 and 933, and the Node.js, Perl, Ruby and PHP-data rules
+  of 934, are cmdi; SSTI rules ssti; SSRF, prototype-pollution and ORM
+  rules other_attack; the Node.js denial-of-service rule is not read. The
+  adapter checks a digest of the selected files (`CRS_DIGEST`). Train only
+  (see `split`). Spec 11.3's CRS comparison runs the CRS rules, not these
+  tests; a later benchmark built from CRS's tests would flatter a model
+  trained on them, and must say so.
+- **A value before the payload**: the training transform `context_prefix`
+  puts an ordinary value (a word, a number, a documentation address, a
+  `.test` host) before a cmdi payload that starts with a separator, a
+  substitution, a quote or a line break, as requests carry them
+  (`alice;id`). It is not in the evasion list (`check_lists`).
 
 ### Deduplication
 

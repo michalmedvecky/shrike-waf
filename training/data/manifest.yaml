@@ -21,7 +21,8 @@ sources:
       The Intruder payload lists, one directory per vulnerability class (SQL
       injection, XSS, command injection, traversal, SSTI, XXE and more).
       The Markdown pages are not read: their code blocks mix payloads with
-      tool command lines and prose.
+      tool command lines and prose. The two extensions.lst files of Upload
+      Insecure Files give the extensions of script file names (#226).
     kind: attack
     origin: https://github.com/swisskyrepo/PayloadsAllTheThings
     pin: 08ea40e77db3f42ef8f20c65196f3936a19b6c86
@@ -39,6 +40,9 @@ sources:
       - "!**/LDAP_attributes.txt"
       - "!**/jsonp_endpoint.txt"
       - "!**/0xcela_event_handlers.txt"
+      # File extensions a server runs as a script (issue #226): the adapter
+      # makes them multipart file names, class cmdi (decision 0016).
+      - "Upload Insecure Files/Extension */extensions.lst"
     licence: MIT
     licence_url: https://github.com/swisskyrepo/PayloadsAllTheThings/blob/08ea40e77db3f42ef8f20c65196f3936a19b6c86/LICENSE
     attribution: PayloadsAllTheThings, Copyright (c) 2019 Swissky, MIT License
@@ -63,8 +67,10 @@ sources:
         others) were not traced one by one, and other lists shared with
         FuzzDB remain under their own names (about a quarter of the
         selected lines also occur in FuzzDB); W10's deduplication handles
-        them. The selection was checked against the tree at the pin (47
-        files).
+        them. The selection was checked against the tree at the pin (49
+        files: the 47 Intruder lists and, from 2026-12-21, the two
+        extensions.lst files of Upload Insecure Files, which list file
+        extensions, not payloads).
       reviewed_at: "2026-12-03"
     split: auto
     live_traffic: false
@@ -196,13 +202,21 @@ sources:
 
   - name: crs-regression-tests
     description: >-
-      Regression tests of the OWASP Core Rule Set (go-ftw YAML). Tests that
-      expect a rule match are attacks; tests that expect none are benign.
+      Regression tests of the OWASP Core Rule Set (go-ftw YAML) of the rule
+      files REQUEST-932 (remote command execution), 933 (PHP injection) and
+      934 (generic application attacks), one request record per stage.
+      Stages that expect a rule match are attacks; stages that expect none
+      are benign. Train only (#226).
     kind: mixed
     origin: https://github.com/coreruleset/coreruleset
     pin: af4996c059bb1bdfc269f685b5c816d33027f242 # tag v4.31.0
     paths:
-      - "tests/regression/tests/**"
+      # Remote command execution, PHP injection and the generic application
+      # attacks (Node.js, Perl, Ruby, SSTI, SSRF): issue #226. The adapter
+      # checks the digest of exactly these files (adapters.CRS_DIGEST).
+      - "tests/regression/tests/REQUEST-932-APPLICATION-ATTACK-RCE/*.yaml"
+      - "tests/regression/tests/REQUEST-933-APPLICATION-ATTACK-PHP/*.yaml"
+      - "tests/regression/tests/REQUEST-934-APPLICATION-ATTACK-GENERIC/*.yaml"
     licence: Apache-2.0
     licence_url: https://github.com/coreruleset/coreruleset/blob/af4996c059bb1bdfc269f685b5c816d33027f242/LICENSE
     attribution: OWASP CRS regression tests, Copyright the OWASP CRS project, Apache License 2.0
@@ -210,12 +224,18 @@ sources:
       outcome: cleared
       notes: >-
         Apache-2.0, the same licence as Shrike. There is no NOTICE file at
-        the pinned tag.
-      reviewed_at: "2026-12-03"
+        the pinned tag. Re-read on 2026-12-21 for its first use (#226): the
+        test requests of REQUEST-932, 933 and 934 train only, never
+        validation or test (split.TRAIN_ONLY_SOURCES), and give way to any
+        validation or test record they would duplicate. The CRS comparison
+        of spec 11.3 runs the CRS rules, not these tests; a later benchmark
+        built from CRS's tests would flatter a model trained on them and
+        must say so.
+      reviewed_at: "2026-12-21"
     split: auto
     live_traffic: false
     public_model: true
-    expected_requests: 300
+    expected_requests: 1828
 
   - name: sqlmap-payload-files
     description: >-
