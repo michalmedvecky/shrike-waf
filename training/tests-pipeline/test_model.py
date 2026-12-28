@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+import unittest.mock
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -411,6 +412,11 @@ class Tiny(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             stability.main([*common, "select", str(other), str(ep), str(self.tmp / "sel")])
             stability.main([*common, "swa", str(other), str(ep), str(self.tmp / "swa"), "--last", EPOCHS])
+        # No cmdi request in validation gives no metric (NaN): select refuses instead of keeping epoch 1 silently.
+        nan = unittest.mock.patch.object(stability, "validation_metric", return_value=(float("nan"), 0.5, {}))
+        with nan, contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            stability.main([*common, "select", str(other), str(ep), str(self.tmp / "sel-nan")])
+        self.assertIn("no validation cmdi detection", str(ctx.exception))
         sel = json.loads((self.tmp / "sel" / "train" / "stage.json").read_text())["report"]["candidate"]
         self.assertEqual(sel["kind"], "select")
         self.assertEqual(len(sel["epochs"]), int(EPOCHS))
@@ -445,6 +451,43 @@ class Tiny(unittest.TestCase):
             for st in ("calibrate", "evaluate"):
                 self.assertEqual(cli.main([st, "--manifest", str(self.manifest_path), "--work",
                                            str(self.tmp / "ens"), "--workers", "2"]), 0, st)
+
+        # An ensemble of two different models is the mean of the two, each wired to its own weights (a
+        # self-ensemble cannot show cross-wiring).
+        with contextlib.redirect_stdout(io.StringIO()):
+            stability.main([*common, "ensemble", str(self.tmp / "ens2"), str(self.tmp / "sel"), str(self.tmp / "swa")])
+        members = [export.window_scores((self.tmp / n / "export" / "model.onnx").read_bytes(), x)
+                   for n in ("sel", "swa")]
+        self.assertGreater(np.abs(members[0] - members[1]).max(), 1e-4)
+        np.testing.assert_allclose(export.window_scores((self.tmp / "ens2" / "export" / "model.onnx").read_bytes(), x),
+                                   (members[0] + members[1]) / 2, atol=1e-6)
+
+    def test_ensemble_members_must_share_data(self):
+        # The ensemble is measured on the first BASE's data: a member with another split, augment or network shape
+        # (for example another token layout) is refused.
+        sys.path.insert(0, str(HERE.parent / "scripts"))
+        import stability
+
+        bases = []
+        for i in range(3):
+            b = self.tmp / f"member-{i}"
+            for rel in stability.SHARED:
+                (b / rel).parent.mkdir(parents=True, exist_ok=True)
+                (b / rel).write_text(rel)
+            bases.append(b)
+        self.assertEqual(stability.unshared(bases), [])
+        for rel in stability.SHARED:
+            (bases[2] / rel).write_text("other")
+            self.assertEqual(stability.unshared(bases), [f"{bases[2]}: {rel}"])
+            (bases[2] / rel).write_text(rel)
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            other = self.tmp / "other-shape"
+            shutil.copytree(self.work, other)
+            cfg = json.loads((other / "train" / "config.json").read_text())
+            (other / "train" / "config.json").write_text(json.dumps(dict(cfg, sequence=290)))
+            stability.main(["--manifest", str(self.manifest_path), "--device", "cpu", "ensemble",
+                            str(self.tmp / "mixed"), str(self.work), str(other)])
+        self.assertIn("train/config.json", str(ctx.exception))
 
     def test_export_passes_the_engine_checks(self):
         model = (self.work / "export" / "model.onnx").read_bytes()
