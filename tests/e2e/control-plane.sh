@@ -3,7 +3,9 @@
 # issue #241 part A). Builds both, gives shrike-cp a certificate from a
 # throwaway CA, creates an enrolment token and checks that shriked enrols,
 # links (shriked's status says connected, `shrike-cp instance list` says
-# online), links again after a restart without enrolling, and reports
+# online), links again after a restart without enrolling, gets a config
+# set delivered (part B: origin control_plane, read-only locally, revision
+# cause delivery) and reports an invalid one as rejected, and reports
 # credential_rejected once the instance is revoked.
 #
 # Usage: tests/e2e/control-plane.sh   (or scripts/check control-plane)
@@ -129,6 +131,57 @@ stop_shriked
 start_shriked
 wait_for 30 '.control_plane.state == "connected"' status || fail "no link after a restart"
 [ "$(instances | jq length)" = 1 ] || fail "a restart enrolled again: $(instances)"
+
+echo "delivery: a config set for env=e2e"
+api() {
+    curl -s -H "Authorization: Bearer $(cat "$d/sd/api-token")" "$@"
+}
+show() { cpc instance show "$id" --output json; }
+cat >"$d/set.yaml" <<EOF
+kind: EngineConfig
+name: e2e-block
+engine: noop
+spec: {verdict: block}
+---
+kind: Policy
+name: e2e-strict
+engines:
+  - {config: e2e-block, mode: block}
+---
+kind: Site
+name: e2e-shop
+policy: e2e-strict
+EOF
+cpc configset put e2e -f "$d/set.yaml" --selector env=e2e >/dev/null || fail "configset put"
+wait_for 60 '.control_plane.delivery.digest != null' status ||
+    fail "no delivery: $(status | jq -c .control_plane) $(show | jq -c .delivery)"
+digest="$(status | jq -r .control_plane.delivery.digest)"
+rev="$(status | jq -r .revision)"
+api "http://127.0.0.1:$api_port/v1/revisions/$rev" | jq -e '.cause == "delivery"' >/dev/null ||
+    fail "revision $rev is not a delivery"
+site="$(api "http://127.0.0.1:$api_port/v1/sites/e2e-shop")"
+echo "$site" | jq -e '.origin == "control_plane" and .control_plane.config_set == "e2e"' >/dev/null ||
+    fail "the delivered Site is not origin control_plane: $site"
+code="$(api -o "$d/put.json" -w '%{http_code}' -X PUT -H 'Content-Type: application/json' \
+    -d '{"kind":"Site","name":"e2e-shop","policy":"default"}' "http://127.0.0.1:$api_port/v1/sites/e2e-shop")"
+[ "$code" = 409 ] &&
+    jq -e '.type == "urn:shrike:problem:read-only" and .control_plane.config_set == "e2e"' "$d/put.json" >/dev/null ||
+    fail "a local write to a delivered Site gave $code: $(cat "$d/put.json")"
+wait_for 30 ".delivery.delivered.digest == \"$digest\" and .delivery.last_result.outcome == \"activated\"" show ||
+    fail "the control plane does not show the delivery: $(show | jq -c .delivery)"
+curl -sf "http://127.0.0.1:$api_port/metrics" |
+    grep -q '^shrike_control_plane_deliveries_total{outcome="activated"} 1' ||
+    fail "shrike_control_plane_deliveries_total{outcome=activated} is not 1"
+
+echo "delivery: an invalid config set is rejected"
+sed 's/config: e2e-block/config: e2e-missing/' "$d/set.yaml" >"$d/bad.yaml"
+cpc configset put e2e -f "$d/bad.yaml" --selector env=e2e >/dev/null || fail "configset put (invalid)"
+wait_for 60 '.delivery.last_result.outcome == "rejected"' show ||
+    fail "no rejected result: $(show | jq -c .delivery)"
+show | jq -e '.delivery.last_result.errors[0].path | startswith("/resources/")' >/dev/null ||
+    fail "the rejection has no path into the bundle: $(show | jq -c .delivery.last_result)"
+[ "$(status | jq -r .control_plane.delivery.digest)" = "$digest" ] || fail "a rejected bundle changed the delivery"
+[ "$(status | jq -r .revision)" = "$rev" ] || fail "a rejected bundle changed the revision"
 
 echo "revoke: credential_rejected"
 cpc instance revoke "$id" >/dev/null
