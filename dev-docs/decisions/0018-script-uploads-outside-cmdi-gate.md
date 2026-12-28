@@ -32,14 +32,15 @@ reads, these are **234 requests**, all from nuclei tag runs (#231):
 | cmdi | 233 |
 | traversal | 1 |
 
-- A request whose file name also carries another payload stays in its
+- A request whose file name or file parameter also carries another payload stays in its
   class. Examples are a traversal (`filename=../../wp-config.php`) or a
   URL (`dest=http://interact.sh`). 13 requests that only an R2 pattern
   match would count are therefore not on the line.
 - The 233 are part of the 1,442 cmdi requests without commix (decision
   0017).
-- The model detects the script-name uploads at 2.9% at 0.02% FPR (#202, on the 238 that R2's pattern matches). That rises to 4.0%
-  if lab-host `Referer` and `Origin` are ignored, as decision 0011 does.
+- The model detects the 234 at 2.8% at 0.02% FPR and 6.1% at each run's
+  own threshold, with lab-host `Referer` and `Origin` ignored as decision
+  0011 does (#231 review).
 - Training on 1,176 generated script-name uploads did not teach them
   (#228). Arm C detected the script names at 8.3%, and commix fell about
   50 points against arm L, the arm without those records.
@@ -94,7 +95,8 @@ Arm A (main), 5 seeds (#231):
 | | Uploads in | Uploads out |
 | --- | ---: | ---: |
 | cmdi without commix, 0.02% FPR | 39.8% (1,442) | 46.9% (1,209) |
-| all classes, 0.02% FPR | 90.4% | 91.05% |
+| cmdi without commix, own threshold | 49.8% | 58.2% |
+| all classes, 0.02% FPR | 90.41% | 91.05% |
 
 - Per seed, cmdi without commix with the uploads out, at 0.02% FPR:
   45.2 / 47.3 / 54.9 / 39.0 / 47.9.
