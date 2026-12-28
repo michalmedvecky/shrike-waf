@@ -44,9 +44,13 @@ cheap, explainable, and does not vary by seed.
      whose file name is a server-side script's (`labels.SCRIPT_FILE`,
      `labels.FILE_NAME`, the lists of 0016 and 0018).
    - **R3 loader variable:** a query, form or JSON parameter name
-     starting with `LD_` or `DYLD_`, or in the fixed list
-     `labels.PAYLOAD_NAME`.
-     - The engine and the labels use one list, so they cannot drift.
+     starting with `LD_` or `DYLD_`, or in the fixed 28-name list
+     measured on #202.
+     - The list becomes one shared constant, which the engine and the
+       loader-variable part of `labels.PAYLOAD_NAME` both use, so they
+       cannot drift.
+     - `PAYLOAD_NAME`'s argument pattern (`-x`, `--opt`) is not part of
+       R3.
      - `PATH`, `ENV`, `HOME`, `IFS`, `SHELL` and `TERM` stay out as
        ordinary parameter names.
 2. **Detect first, as decision 0015 requires.** Every rule ships in
