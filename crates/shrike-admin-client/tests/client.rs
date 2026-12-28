@@ -195,3 +195,43 @@ fn control_plane_link_state_and_code_stay_open() {
     assert_eq!(link.state, "future_state");
     assert_eq!(link.last_error.unwrap().code, "future_code");
 }
+
+/// `origin`, `cause` and `changes[].operation` are open enums (C10): a
+/// value a newer daemon adds must still decode, and a rollback result
+/// carries `skipped` (team 4, #244).
+#[test]
+fn origin_cause_and_operation_stay_open_and_rollback_has_skipped() {
+    let rev: types::RevisionSummary = serde_json::from_str(
+        r#"{"revision": 4, "time": "2026-12-28T12:00:00Z", "cause": "future_cause",
+            "source_revision": null,
+            "changes": [{"kind": "Policy", "name": "edge",
+                         "operation": "future_operation", "origin": "future_origin"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(rev.cause, "future_cause");
+    assert_eq!(rev.changes[0].operation, "future_operation");
+    assert_eq!(rev.changes[0].origin.as_ref().unwrap().0, "future_origin");
+
+    let policy: types::Policy = serde_json::from_str(
+        r#"{"kind": "Policy", "name": "edge", "origin": "future_origin",
+            "control_plane": {"url": "https://cp.example", "config_set": "edge-set"},
+            "engines": []}"#,
+    )
+    .unwrap();
+    assert_eq!(policy.origin.unwrap().0, "future_origin");
+    assert_eq!(
+        policy.control_plane.unwrap().config_set.as_str(),
+        "edge-set"
+    );
+
+    let r: types::RollbackResult = serde_json::from_str(
+        r#"{"revision": 9, "dry_run": false,
+            "changes": [{"kind": "Policy", "name": "edge", "operation": "replaced",
+                         "origin": "control_plane"}],
+            "skipped": [{"kind": "Site", "name": "shop"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(r.skipped.len(), 1);
+    assert_eq!(r.skipped[0].name.as_str(), "shop");
+    assert_eq!(r.changes[0].origin.as_ref().unwrap().0, "control_plane");
+}

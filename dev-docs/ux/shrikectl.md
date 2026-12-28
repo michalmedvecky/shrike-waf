@@ -401,6 +401,13 @@ differences; details in [crates/shrikectl/README.md](../../crates/shrikectl/READ
   structure of `errors[]`; `detail` and messages become placeholders,
   because a reload or rollback error can quote an exception derived from
   an event.
+- **Control plane link (C10, M5).** `status` shows the link; `status
+  --wait <duration>` waits out `enrolling`/`connecting` and exits 0 only
+  on `connected` (new client problem `not-connected`). Redacted views keep
+  the link's state, error code and time, counts, delivery digest and
+  config sets, a change's `origin`, rollback `skipped` and a delivered
+  resource's config set; never the control plane url or its error text.
+  Delivered resources show their config set in `list` and `show`.
 
 ## 12. Open questions for the product owner
 

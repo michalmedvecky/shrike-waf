@@ -12,15 +12,24 @@
 
 use serde_json::{Map, Value};
 
-/// One resource as a YAML document. `origin` is read only, so it is
-/// written as a comment above the document, not as a key.
+/// One resource as a YAML document. `origin` and a delivered resource's
+/// `control_plane` are read only, so they are written as comments above
+/// the document, not as keys.
 pub fn resource(value: &Value) -> String {
     let mut text = String::new();
     let mut body = value.clone();
-    if let Some(map) = body.as_object_mut()
-        && let Some(origin) = map.remove("origin")
-    {
-        text.push_str(&format!("# origin: {}\n", origin.as_str().unwrap_or("?")));
+    if let Some(map) = body.as_object_mut() {
+        if let Some(origin) = map.remove("origin") {
+            text.push_str(&format!("# origin: {}\n", origin.as_str().unwrap_or("?")));
+        }
+        if let Some(cp) = map.remove("control_plane") {
+            let f = |k| cp[k].as_str().map(crate::events::clean);
+            text.push_str(&format!(
+                "# config set {} of the control plane {}: change it there\n",
+                f("config_set").unwrap_or_else(|| "?".into()),
+                f("url").unwrap_or_else(|| "?".into())
+            ));
+        }
     }
     text.push_str(&to_yaml(&body));
     text

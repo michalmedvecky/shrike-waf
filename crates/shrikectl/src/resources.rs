@@ -17,7 +17,7 @@ use crate::write::{self, Plan, Prompt, Undo, WriteFlags};
 /// The verbs every resource noun has.
 #[derive(Debug, Subcommand)]
 pub enum ResourceCommand {
-    /// List one page, with each resource's ORIGIN (file or api).
+    /// List one page, with each resource's ORIGIN (file, api or control_plane).
     List {
         /// The most items on the page.
         #[arg(long, value_name = "N")]
@@ -149,11 +149,16 @@ impl Kind {
 // (they are derived from events by labelling), its `reason`, an engine
 // config's `spec` (engine-specific, may hold paths or rules).
 
+/// `control_plane` of a delivered resource (and of a `read-only`
+/// problem): the config set name. The url is left out, as in `status`.
+pub const CONTROL_PLANE_SOURCE: Rule = Rule::Object(&[("config_set", Rule::Scalar)]);
+
 /// `Site`.
 pub static SITE: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
     ("name", Rule::Scalar),
     ("origin", Rule::Scalar),
+    ("control_plane", CONTROL_PLANE_SOURCE),
     ("policy", Rule::Scalar),
     ("fail_mode", Rule::Scalar),
     ("deadline_ms", Rule::Scalar),
@@ -171,6 +176,7 @@ pub static POLICY: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
     ("name", Rule::Scalar),
     ("origin", Rule::Scalar),
+    ("control_plane", CONTROL_PLANE_SOURCE),
     ("body", POLICY_BODY),
     ("block", POLICY_BLOCK),
     ("engines", POLICY_ENGINES),
@@ -181,6 +187,7 @@ pub static ENGINE_CONFIG: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
     ("name", Rule::Scalar),
     ("origin", Rule::Scalar),
+    ("control_plane", CONTROL_PLANE_SOURCE),
     ("engine", Rule::Scalar),
     ("spec", Rule::Placeholder("{spec}")),
 ]);
@@ -209,6 +216,7 @@ pub static EXCEPTION: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
     ("name", Rule::Name),
     ("origin", Rule::Scalar),
+    ("control_plane", CONTROL_PLANE_SOURCE),
     ("site", Rule::Scalar),
     ("configs", Rule::Array(&Rule::Scalar)),
     ("match", EXCEPTION_MATCH),
@@ -223,6 +231,7 @@ pub static RESOURCE: Rule = Rule::Object(&[
     ("kind", Rule::Scalar),
     ("name", Rule::Name),
     ("origin", Rule::Scalar),
+    ("control_plane", CONTROL_PLANE_SOURCE),
     ("policy", Rule::Scalar),
     ("fail_mode", Rule::Scalar),
     ("deadline_ms", Rule::Scalar),
@@ -364,6 +373,14 @@ pub fn run(
     }
 }
 
+/// The ORIGIN column: `file`, `api`, or `control_plane (<config set>)`.
+fn origin(v: &Value) -> String {
+    match v["control_plane"]["config_set"].as_str() {
+        Some(set) => format!("{} ({set})", s(v, "origin")),
+        None => s(v, "origin"),
+    }
+}
+
 fn s(v: &Value, key: &str) -> String {
     match v.get(key) {
         Some(Value::String(s)) => s.clone(),
@@ -422,10 +439,13 @@ fn render_list(kind: Kind, page: &Value, limit: Option<u64>) -> String {
             items
                 .iter()
                 .map(|i| {
-                    ["name", "origin", "policy", "fail_mode", "deadline_ms"]
-                        .iter()
-                        .map(|k| s(i, k))
-                        .collect()
+                    vec![
+                        s(i, "name"),
+                        origin(i),
+                        s(i, "policy"),
+                        s(i, "fail_mode"),
+                        s(i, "deadline_ms"),
+                    ]
                 })
                 .collect(),
         ),
@@ -448,7 +468,7 @@ fn render_list(kind: Kind, page: &Value, limit: Option<u64>) -> String {
                     } else {
                         engines.join(", ")
                     };
-                    vec![s(i, "name"), s(i, "origin"), engines]
+                    vec![s(i, "name"), origin(i), engines]
                 })
                 .collect(),
         ),
@@ -456,7 +476,7 @@ fn render_list(kind: Kind, page: &Value, limit: Option<u64>) -> String {
             &["NAME", "ORIGIN", "ENGINE"],
             items
                 .iter()
-                .map(|i| vec![s(i, "name"), s(i, "origin"), s(i, "engine")])
+                .map(|i| vec![s(i, "name"), origin(i), s(i, "engine")])
                 .collect(),
         ),
         Kind::Exception => (
@@ -471,7 +491,7 @@ fn render_list(kind: Kind, page: &Value, limit: Option<u64>) -> String {
                         .unwrap_or_default();
                     vec![
                         s(i, "name"),
-                        s(i, "origin"),
+                        origin(i),
                         s(i, "site"),
                         s(i, "action"),
                         configs.join(","),
@@ -698,6 +718,50 @@ mod tests {
              edge     file    -\n\
              more: shrikectl policies list --limit 2 --cursor abc\n"
         );
+    }
+
+    fn delivered() -> Value {
+        json!({"kind": "Policy", "name": "edge", "origin": "control_plane",
+               "control_plane": {"url": "https://CANARY-url.example", "config_set": "edge-set",
+                                 "future": "CANARY-future"},
+               "body": {"inspect": true, "max_bytes": 1}, "block": {"status": 403},
+               "engines": []})
+    }
+
+    #[test]
+    fn delivered_resources_keep_the_config_set_not_the_url() {
+        for rule in [&SITE, &POLICY, &ENGINE_CONFIG, &EXCEPTION, &RESOURCE] {
+            let r = document(&delivered(), rule);
+            assert!(!r.to_string().contains("CANARY"), "{r}");
+            assert_eq!(r["origin"], "control_plane");
+            assert_eq!(r["control_plane"], json!({"config_set": "edge-set"}));
+        }
+        let p = json!({"type": "urn:shrike:problem:read-only", "title": "T", "status": 409,
+            "detail": "Policy \"edge\" is managed by the control plane https://CANARY-url.example",
+            "control_plane": {"url": "https://CANARY-url.example", "config_set": "edge-set"}});
+        let r = crate::redact::problem(&p);
+        assert!(!r.to_string().contains("CANARY"), "{r}");
+        assert_eq!(r["control_plane"], json!({"config_set": "edge-set"}));
+    }
+
+    #[test]
+    fn list_and_show_name_the_config_set_of_a_delivered_resource() {
+        let page = json!({"items": [delivered()], "next_cursor": null});
+        assert_eq!(
+            render_list(Kind::Policy, &page, None),
+            "NAME  ORIGIN                    ENGINES\n\
+             edge  control_plane (edge-set)  -\n"
+        );
+        let text = crate::yaml::resource(&delivered());
+        assert!(
+            text.starts_with(
+                "# origin: control_plane\n\
+                 # config set edge-set of the control plane https://CANARY-url.example: change it there\n\
+                 kind: Policy\nname: edge\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("config_set:"), "{text}");
     }
 
     // --- If-Match on set-mode and delete (fake transport) -----------------

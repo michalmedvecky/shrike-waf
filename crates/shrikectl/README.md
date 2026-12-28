@@ -16,10 +16,31 @@ list|show|upload|delete`.
 sudo shrikectl status                    # exit 0: reachable and every engine ready
 sudo shrikectl --output json status      # the API's JSON, unchanged
 sudo shrikectl --output redacted status  # only what the WAF produced, "redacted": true
+sudo shrikectl status --wait 60s         # after enrolment: exit 0 once the control plane link is connected
 sudo shrikectl events list --since 1h --action block --limit 20
 sudo shrikectl events summary --group-by path --since 7d
 sudo shrikectl events label 01JDZ3K7Q4R8S6T2V9W5X1Y0AB legit   # adds exceptions; prints the undo
 ```
+
+### Status and the control plane link (C10)
+
+- With a `control_plane` block, `status` adds the link: url, state, last
+  contact, the last error (code, time, message), pending events and the
+  active delivery (digest, config sets with versions). The link state does
+  not change the exit code.
+- `--wait <duration>` (`60s`, `2m`, `1h`; a bare number is seconds) reads
+  the status every second while the link is `enrolling` or `connecting`,
+  and while the daemon does not answer yet (just restarted). It then
+  prints the status once and exits 0 on `connected`, 1 otherwise
+  (`not-connected`: a state that needs the operator, the wait ran out, or
+  no `control_plane` block), naming the state and `last_error`. A state
+  this `shrikectl` does not know ends the wait. Engine readiness still
+  applies after a connected link.
+- Redacted: `state`, `last_error` `time` and `code`, `last_contact_at`,
+  `events_pending`, `delivery` (digest, config set names and versions);
+  never `url`, `instance_id` or `last_error.message` (control plane text,
+  also left out of the `not-connected` message). A `null` `last_error` or
+  `delivery` stays `null`.
 
 ### Events
 
@@ -79,6 +100,15 @@ What asks:
 | `sites delete`, `engine-configs delete` | always |
 | `policies delete`, `exceptions delete`, `reload`, `artifacts` | never |
 
+Delivered resources (origin `control_plane`): `list` shows ORIGIN as
+`control_plane (<config set>)`, `show` names the config set and control
+plane in a comment above the YAML, a `replaced` change prints `(by
+<origin>)`, and `revisions rollback` lists its `skipped` names (shadowed
+by a file or the control plane). The `read-only` message adds "edit the
+file, then: shrikectl reload" only when the problem names a `file`;
+otherwise (delivered, packaged artifact) the daemon's detail is shown
+alone.
+
 `set-mode` and `delete` send `If-Match` with the `ETag` read before the
 preview. `apply` and `rollback` have no `If-Match` in the API, so a change
 made between preview and write is not detected there.
@@ -101,7 +131,8 @@ entry's kind, by reason: an upper bound, and says so.
 
 | Field | Shown as |
 | --- | --- |
-| Site, Policy (all fields), EngineConfig `engine`, names, modes, revisions, changes, artifact metadata | as is |
+| Site, Policy (all fields), EngineConfig `engine`, names, modes, revisions, changes (with `origin`), rollback `skipped` (kind, name), artifact metadata | as is |
+| `control_plane` of a delivered resource or a `read-only` problem | `config_set` only; `url` dropped |
 | A name derived from an event, `event-<id>-<kind>-<8 hex>` (the hash is of the field name), wherever a resource name is shown | `event-<id>-<kind>-{h}` (`Rule::Name`) |
 | Exception `match.path.value` | `{path}` (`match.path.kind` is kept) |
 | Exception `match.field.name`, `name_base64` | `{name}` (`match.field.kind` is kept) |
@@ -117,7 +148,7 @@ own file, which decision 0013 allows, except that exceptions derived from
 events by labelling carry request paths and field names, and a reload or
 rollback error can quote them. So every daemon problem keeps only its
 `type`, `title`, `status`, `errors[]` `kind`/`name`/`path`/`line`,
-`referrers` and `revisions`. The `invalid-file` problem (a YAML error
+`referrers`, `revisions` and `control_plane.config_set`. The `invalid-file` problem (a YAML error
 quotes the file) and `unexpected-response` are reduced the same way (see
 [Errors](#errors)). The other client-side problems are built from
 `shrikectl`'s own text and are kept. The human message and `--output json`
@@ -155,6 +186,7 @@ the response):
 | `confirmation-required` | a change needs confirmation: declined, or no terminal and no `--yes` (exit 3) |
 | `invalid-file` | `apply -f` or `artifacts upload`: the file cannot be read, or is not YAML resources (exit 1) |
 | `not-ready` | `status`: the daemon answers, but an engine is not `ready` (exit 1) |
+| `not-connected` | `status --wait`: the control plane link is not `connected` (exit 1) |
 | `unexpected-response` | a success body the contract does not describe, or in `redacted` one that is not JSON (exit 1) |
 | `client-error` | the request could not be built, or the endpoint is https (`api.tls`), which is not supported yet (exit 1) |
 

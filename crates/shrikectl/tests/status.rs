@@ -254,6 +254,15 @@ fn binary_exit_codes() {
     );
     assert_eq!(ok.status.code(), Some(0), "{ok:?}");
 
+    // No control_plane block: nothing to wait for, exit 1 at once.
+    let env = [("SHRIKE_ENDPOINT", &*d.endpoint), ("SHRIKE_TOKEN", &*token)];
+    let no_link = binary(&["--output", "json", "status", "--wait", "60s"], &env);
+    assert_eq!(no_link.status.code(), Some(1), "{no_link:?}");
+    let p: Value = serde_json::from_slice(&no_link.stderr).unwrap();
+    assert_eq!(p["type"], "urn:shrike:problem:not-connected");
+    let bad = binary(&["status", "--wait", "1d"], &env);
+    assert_eq!(bad.status.code(), Some(2), "{bad:?}");
+
     let unreachable = binary(
         &["--output", "json", "status"],
         &[
