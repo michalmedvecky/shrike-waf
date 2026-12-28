@@ -274,7 +274,8 @@ func TestDeliveryChangeSupersedeAndReoffers(t *testing.T) {
 	d.result(b, "failed", 4, map[string]any{"errors": []any{map[string]any{"path": "", "message": "disk full"}}})
 	d.quiet(200 * time.Millisecond)
 	fl := f.instance(id).Delivery.Failed
-	if fl == nil || fl.Count != 1 || time.Until(fl.RetryAt) < 50*time.Second {
+	// One minute with up to 20 % jitter either way: 48 s to 72 s.
+	if fl == nil || fl.Count != 1 || time.Until(fl.RetryAt) < 45*time.Second || time.Until(fl.RetryAt) > 73*time.Second {
 		t.Fatalf("failed %+v", fl)
 	}
 	// An unknown outcome reads as failed.
