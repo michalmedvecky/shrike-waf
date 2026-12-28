@@ -82,54 +82,96 @@ func TestConfigSetVersions(t *testing.T) {
 	ctx, now := context.Background(), time.Now()
 	put := func(sel *delivery.Selector, y string) (ConfigSet, bool) {
 		t.Helper()
-		c, changed, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "prod", Selector: sel, Resources: resources(t, y), Now: now})
+		c, changed, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "prod", Selector: sel, Resources: resources(t, y), Now: now, Actor: "ops"})
 		if err != nil {
 			t.Fatal(err)
 		}
 		return c, changed
 	}
-	c, changed := put(nil, siteShop)
-	if !changed || c.Version != 1 || !c.Selector.Empty() || len(c.Resources) != 2 || c.Resources[0].Kind != "Policy" {
-		t.Fatalf("create without selector: %+v %v", c, changed)
+	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "prod", Resources: resources(t, siteShop), Now: now}); !errors.Is(err, ErrSelectorRequired) {
+		t.Fatalf("create without selector: %v", err)
 	}
-	if c, changed = put(nil, siteShop); changed || c.Version != 1 {
-		t.Fatalf("identical put bumped: %+v", c)
+	for _, name := range []string{"Prod", "", "a_b", strings.Repeat("a", 64)} {
+		if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: name, Selector: selector(t, ""), Now: now}); !errors.Is(err, ErrInvalidName) {
+			t.Errorf("name %q: %v", name, err)
+		}
 	}
-	if c, changed = put(selector(t, "env=prod"), siteShop); !changed || c.Version != 2 || c.Selector.String() != "env=prod" {
+	c, changed := put(selector(t, ""), siteShop)
+	if !changed || c.Version != 1 || !c.Selector.Empty() || len(c.Resources) != 2 || c.Resources[0].Kind != "Policy" || len(c.ETag) != 32 {
+		t.Fatalf("create with the empty selector: %+v %v", c, changed)
+	}
+	tag := c.ETag
+	if c, changed = put(nil, siteShop); changed || c.Version != 1 || c.ETag != tag {
+		t.Fatalf("identical put changed: %+v", c)
+	}
+	// A selector change keeps the version (C10 ConfigSetVersion counts
+	// resources) and changes the ETag.
+	if c, changed = put(selector(t, "env=prod"), siteShop); !changed || c.Version != 1 || c.Selector.String() != "env=prod" || c.ETag == tag {
 		t.Fatalf("selector change: %+v", c)
 	}
 	// No selector on an existing set keeps it.
-	if c, changed = put(nil, siteShop+"---\nkind: Site\nname: blog\npolicy: shop\n"); !changed || c.Version != 3 ||
+	if c, changed = put(nil, siteShop+"---\nkind: Site\nname: blog\npolicy: shop\n"); !changed || c.Version != 2 ||
 		c.Selector.String() != "env=prod" {
 		t.Fatalf("content change: %+v", c)
 	}
-	if c, changed = put(selector(t, "env=prod"), siteShop+"---\nkind: Site\nname: blog\npolicy: shop\n"); changed || c.Version != 3 {
+	if c, changed = put(selector(t, "env=prod"), siteShop+"---\nkind: Site\nname: blog\npolicy: shop\n"); changed || c.Version != 2 {
 		t.Fatalf("identical with the same explicit selector: %+v", c)
 	}
-	if c, changed = put(&delivery.Selector{All: true}, siteShop); !changed || c.Version != 4 || !c.Selector.All {
-		t.Fatalf("--all: %+v", c)
+	if c, changed = put(&delivery.Selector{All: true}, siteShop); !changed || c.Version != 3 || !c.Selector.All {
+		t.Fatalf("--all and content: %+v", c)
 	}
-	// An explicit empty selector selects nothing.
-	if c, changed = put(selector(t, ""), siteShop); !changed || c.Version != 5 || !c.Selector.Empty() {
-		t.Fatalf("explicit empty: %+v", c)
-	}
-	if err := s.DeleteConfigSet(ctx, "prod", now); err != nil {
+	if err := s.DeleteConfigSet(ctx, ConfigSetDelete{Name: "prod", Now: now, Actor: "ops"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.ConfigSet(ctx, "prod"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted set read: %v", err)
 	}
-	if err := s.DeleteConfigSet(ctx, "prod", now); !errors.Is(err, ErrNotFound) {
+	if err := s.DeleteConfigSet(ctx, ConfigSetDelete{Name: "prod", Now: now}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second delete: %v", err)
 	}
 	if list, _ := s.ConfigSets(ctx); len(list) != 0 {
 		t.Fatalf("list after delete: %v", list)
 	}
-	// Created again: versions continue, the old selector does not return.
-	if c, changed = put(nil, siteShop); !changed || c.Version != 6 || !c.Selector.Empty() {
+	// Created again: it needs a selector, and versions continue, even
+	// with the resources it had.
+	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "prod", Resources: resources(t, siteShop), Now: now}); !errors.Is(err, ErrSelectorRequired) {
+		t.Fatalf("re-create without selector: %v", err)
+	}
+	if c, changed = put(selector(t, "env=prod"), siteShop); !changed || c.Version != 4 {
 		t.Fatalf("re-created: %+v", c)
 	}
+	// The history has every change, append-only.
+	rows, err := s.db.Query("SELECT version, COALESCE(selector, '-'), resources IS NULL, actor FROM config_set_versions WHERE name = 'prod' ORDER BY rowid")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for rows.Next() {
+		var v int
+		var sel, actor string
+		var deleted bool
+		rows.Scan(&v, &sel, &deleted, &actor)
+		got = append(got, fmt.Sprintf("%d %s %v %s", v, sel, deleted, actor))
+	}
+	rows.Close()
+	want := []string{
+		`1 {"all":false,"labels":{}} false ops`,
+		`1 {"all":false,"labels":{"env":"prod"}} false ops`,
+		`2 {"all":false,"labels":{"env":"prod"}} false ops`,
+		`3 {"all":true,"labels":{}} false ops`,
+		`3 - true ops`,
+		`4 {"all":false,"labels":{"env":"prod"}} false ops`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("history:\n%s", strings.Join(got, "\n"))
+	}
 }
+
+// fakeTomb records what DeleteArtifact did with the file.
+type fakeTomb struct{ restored, unlinked int }
+
+func (f *fakeTomb) Restore() error { f.restored++; return nil }
+func (f *fakeTomb) Unlink() error  { f.unlinked++; return nil }
 
 func TestArtifactsAndReferences(t *testing.T) {
 	s, err := Open(t.TempDir() + "/cp.db")
@@ -138,8 +180,9 @@ func TestArtifactsAndReferences(t *testing.T) {
 	}
 	defer s.Close()
 	ctx, now := context.Background(), time.Now()
+	all := &delivery.Selector{All: true}
 	ec := "kind: EngineConfig\nname: m\nengine: ml\nspec: {model: \"" + refA + "\"}\n"
-	_, _, err = s.PutConfigSet(ctx, ConfigSetPut{Name: "a", Resources: resources(t, ec), Now: now})
+	_, _, err = s.PutConfigSet(ctx, ConfigSetPut{Name: "a", Selector: all, Resources: resources(t, ec), Now: now})
 	var missing *MissingArtifactsError
 	if !errors.As(err, &missing) || len(missing.Refs) != 1 || missing.Refs[0] != refA {
 		t.Fatalf("missing artifact: %v", err)
@@ -149,61 +192,70 @@ func TestArtifactsAndReferences(t *testing.T) {
 	}
 	commits := 0
 	commit := func() error { commits++; return nil }
-	if created, err := s.PutArtifact(ctx, Artifact{Ref: refA, SizeBytes: 10, CreatedAt: now}, commit); err != nil || !created {
+	if created, err := s.PutArtifact(ctx, Artifact{Ref: refA, Name: "model.bin", SizeBytes: 10, CreatedAt: now}, commit); err != nil || !created {
 		t.Fatal(err)
 	}
-	if created, err := s.PutArtifact(ctx, Artifact{Ref: refA, SizeBytes: 10, CreatedAt: now}, commit); err != nil || created || commits != 2 {
+	if created, err := s.PutArtifact(ctx, Artifact{Ref: refA, Name: "copy.bin", SizeBytes: 10, CreatedAt: now}, commit); err != nil || created || commits != 2 {
 		t.Fatalf("second put: %v %v %d", created, err, commits)
 	}
 	// A failing commit leaves no row.
 	refB := "sha256:" + strings.Repeat("b", 64)
-	if _, err := s.PutArtifact(ctx, Artifact{Ref: refB, SizeBytes: 1, CreatedAt: now}, func() error { return errors.New("disk") }); err == nil {
+	if _, err := s.PutArtifact(ctx, Artifact{Ref: refB, Name: "b", SizeBytes: 1, CreatedAt: now}, func() error { return errors.New("disk") }); err == nil {
 		t.Fatal("failed commit accepted")
 	}
 	for _, name := range []string{"a", "b"} {
-		c, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: name, Resources: resources(t, ec), Now: now})
-		if err != nil || len(c.Artifacts) != 1 || c.Artifacts[0] != refA {
+		c, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: name, Selector: all, Resources: resources(t, ec), Now: now})
+		if err != nil || len(c.Artifacts) != 1 || c.Artifacts[0].Ref != refA || c.Artifacts[0].Name != "model.bin" || c.Artifacts[0].SizeBytes != 10 {
 			t.Fatalf("%s: %+v %v", name, c, err)
 		}
 	}
 	list, err := s.Artifacts(ctx)
-	if err != nil || len(list) != 1 || list[0].SizeBytes != 10 || strings.Join(list[0].ConfigSets, ",") != "a,b" {
+	if err != nil || len(list) != 1 || list[0].SizeBytes != 10 || list[0].Name != "model.bin" || strings.Join(list[0].ConfigSets, ",") != "a,b" {
 		t.Fatalf("artifacts: %+v %v", list, err)
 	}
-	removed := false
-	remove := func() error { removed = true; return nil }
+	tomb := &fakeTomb{}
+	tombstone := func() (Tomb, error) { return tomb, nil }
 	var inUse *ArtifactInUseError
-	if err := s.DeleteArtifact(ctx, refA, remove); !errors.As(err, &inUse) || strings.Join(inUse.ConfigSets, ",") != "a,b" || removed {
-		t.Fatalf("delete in use: %v %v", err, removed)
+	if err := s.DeleteArtifact(ctx, refA, tombstone); !errors.As(err, &inUse) || strings.Join(inUse.ConfigSets, ",") != "a,b" || *tomb != (fakeTomb{}) {
+		t.Fatalf("delete in use: %v %+v", err, tomb)
 	}
 	// Dropped from a by a new version, from b by deleting it.
 	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "a", Resources: resources(t, siteShop), Now: now}); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.DeleteArtifact(ctx, refA, remove); !errors.As(err, &inUse) || strings.Join(inUse.ConfigSets, ",") != "b" {
+	if err := s.DeleteArtifact(ctx, refA, tombstone); !errors.As(err, &inUse) || strings.Join(inUse.ConfigSets, ",") != "b" {
 		t.Fatalf("delete used by b: %v", err)
 	}
-	if err := s.DeleteConfigSet(ctx, "b", now); err != nil {
+	if err := s.DeleteConfigSet(ctx, ConfigSetDelete{Name: "b", Now: now}); err != nil {
 		t.Fatal(err)
 	}
-	// A failing remove keeps the row.
-	if err := s.DeleteArtifact(ctx, refA, func() error { return errors.New("io") }); err == nil {
-		t.Fatal("failed remove accepted")
+	// A failing tombstone keeps the row.
+	if err := s.DeleteArtifact(ctx, refA, func() (Tomb, error) { return nil, errors.New("io") }); err == nil {
+		t.Fatal("failed tombstone accepted")
 	}
 	if list, _ := s.Artifacts(ctx); len(list) != 1 {
-		t.Fatal("row gone after a failed remove")
+		t.Fatal("row gone after a failed tombstone")
 	}
-	if err := s.DeleteArtifact(ctx, refA, remove); err != nil || !removed {
-		t.Fatalf("delete: %v %v", err, removed)
+	// A failing commit keeps the row and puts the file back.
+	s.commitHook = func() error { return errors.New("commit failed") }
+	if err := s.DeleteArtifact(ctx, refA, tombstone); err == nil || err.Error() != "commit failed" || *tomb != (fakeTomb{restored: 1}) {
+		t.Fatalf("failed commit: %v %+v", err, tomb)
 	}
-	if err := s.DeleteArtifact(ctx, refA, remove); !errors.Is(err, ErrNotFound) {
+	s.commitHook = nil
+	if list, _ := s.Artifacts(ctx); len(list) != 1 {
+		t.Fatal("row gone after a failed commit")
+	}
+	if err := s.DeleteArtifact(ctx, refA, tombstone); err != nil || *tomb != (fakeTomb{restored: 1, unlinked: 1}) {
+		t.Fatalf("delete: %v %+v", err, tomb)
+	}
+	if err := s.DeleteArtifact(ctx, refA, tombstone); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("delete again: %v", err)
 	}
 	// The database refuses it too (foreign key), whatever the caller.
-	if _, err := s.PutArtifact(ctx, Artifact{Ref: refA, SizeBytes: 10, CreatedAt: now}, commit); err != nil {
+	if _, err := s.PutArtifact(ctx, Artifact{Ref: refA, Name: "m", SizeBytes: 10, CreatedAt: now}, commit); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "c", Resources: resources(t, ec), Now: now}); err != nil {
+	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "c", Selector: all, Resources: resources(t, ec), Now: now}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.db.Exec("DELETE FROM artifacts WHERE ref = ?", refA); err == nil {
@@ -256,7 +308,26 @@ func TestDesiredBundles(t *testing.T) {
 	if n := bundleCount(t, s); n != 2 {
 		t.Fatalf("bundles: %d", n)
 	}
-	put("web", "tier=web", "kind: Site\nname: shop\npolicy: shop\n")
+	// A put that would move web-01 from ready to conflict is refused.
+	_, _, err = s.PutConfigSet(ctx, ConfigSetPut{Name: "web", Selector: selector(t, "tier=web"),
+		Resources: resources(t, "kind: Site\nname: shop\npolicy: shop\n"), Now: now})
+	var blockedErr *BlockedError
+	if !errors.As(err, &blockedErr) || len(blockedErr.Instances) != 1 || blockedErr.Instances[0].Name != "web-01" ||
+		blockedErr.Instances[0].Desired.State != delivery.StateConflict ||
+		strings.Join(blockedErr.Instances[0].Desired.Conflicts[0].ConfigSets, ",") != "prod,web" {
+		t.Fatalf("conflicting put: %v", err)
+	}
+	if c, _ := s.ConfigSet(ctx, "web"); c.Version != 1 || desired(t, s)["web-01"].State != delivery.StateReady {
+		t.Fatal("a refused put changed something")
+	}
+	// A hello whose labels cause the conflict cannot be refused: it is
+	// reported, and the instance gets no new bundle.
+	put("web", "tier=cache", "kind: Site\nname: shop\npolicy: shop\n")
+	r, err := s.LinkOpened(ctx, LinkOpen{InstanceID: web, LinkID: "0", SecretHash: []byte("sec-web-01"), Version: "1",
+		Labels: map[string]string{"env": "prod", "tier": "cache"}, At: now})
+	if err != nil || r.RecomputeErr != nil || r.Blocked == nil || r.Blocked.Desired.Conflicts[0].Name != "shop" {
+		t.Fatalf("hello into a conflict: %+v %v", r, err)
+	}
 	d = desired(t, s)
 	if d["web-01"].State != delivery.StateConflict || d["web-01"].Digest != "" || len(d["web-01"].Conflicts) != 1 ||
 		d["web-01"].Conflicts[0].Name != "shop" || strings.Join(d["web-01"].Conflicts[0].ConfigSets, ",") != "prod,web" ||
@@ -271,8 +342,8 @@ func TestDesiredBundles(t *testing.T) {
 	}
 
 	// Labels from hello replace the enrolment's and move the instance.
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: web, LinkID: "1", SecretHash: []byte("sec-web-01"), Version: "1",
-		Labels: map[string]string{"env": "dev"}, At: now}); err != nil {
+	if r, err := s.LinkOpened(ctx, LinkOpen{InstanceID: web, LinkID: "1", SecretHash: []byte("sec-web-01"), Version: "1",
+		Labels: map[string]string{"env": "dev"}, At: now}); err != nil || r.Blocked != nil {
 		t.Fatal(err)
 	}
 	d = desired(t, s)
@@ -286,14 +357,14 @@ func TestDesiredBundles(t *testing.T) {
 		}
 	}
 	// Nil labels (over the limit in hello) keep the stored ones.
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: web, LinkID: "2", SecretHash: []byte("sec-web-01"), At: now}); err != nil {
+	if _, err := s.LinkOpened(ctx, LinkOpen{InstanceID: web, LinkID: "2", SecretHash: []byte("sec-web-01"), At: now}); err != nil {
 		t.Fatal(err)
 	}
 	if list, _ := s.Instances(ctx); list[0].Labels["env"] != "dev" {
 		t.Fatalf("nil labels changed them: %v", list[0].Labels)
 	}
 	// A refused hello changes no labels.
-	if err := s.LinkOpened(ctx, LinkOpen{InstanceID: web, LinkID: "0", SecretHash: []byte("sec-web-01"),
+	if _, err := s.LinkOpened(ctx, LinkOpen{InstanceID: web, LinkID: "0", SecretHash: []byte("sec-web-01"),
 		Labels: map[string]string{"env": "prod", "tier": "web"}, At: now}); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("older link: %v", err)
 	}
@@ -315,7 +386,17 @@ func TestDesiredBundles(t *testing.T) {
 		len(d["db-01"].ConfigSets) != 2 {
 		t.Fatalf("--all: %+v", d)
 	}
-	if err := s.DeleteConfigSet(ctx, "everyone", now); err != nil {
+	// Deleting it would leave dev-01 and web-01 selected by no set,
+	// keeping its resources: refused unless KeepDelivered.
+	var unassign *UnassignError
+	if err := s.DeleteConfigSet(ctx, ConfigSetDelete{Name: "everyone", Now: now}); !errors.As(err, &unassign) ||
+		len(unassign.Instances) != 2 || unassign.Instances[0].Desired.State != delivery.StateNone {
+		t.Fatalf("delete that unassigns: %v", err)
+	}
+	if _, err := s.ConfigSet(ctx, "everyone"); err != nil {
+		t.Fatal("a refused delete deleted")
+	}
+	if err := s.DeleteConfigSet(ctx, ConfigSetDelete{Name: "everyone", Now: now, KeepDelivered: true}); err != nil {
 		t.Fatal(err)
 	}
 	d = desired(t, s)
@@ -337,17 +418,33 @@ func TestDesiredTooLarge(t *testing.T) {
 	}
 	defer s.Close()
 	ctx, now := context.Background(), time.Now()
-	enrolLabelled(t, s, "web-01", map[string]string{"env": "prod"})
-	for _, name := range []string{"a", "b"} {
+	id := enrolLabelled(t, s, "web-01", map[string]string{"env": "prod"})
+	big := func(name string) []delivery.Resource {
 		var b strings.Builder
 		for i := 0; i < 2200; i++ {
 			fmt.Fprintf(&b, "kind: Exception\nname: %s%d\nsite: s\nconfigs: [c]\nmatch: {method: GET}\naction: skip_engine\nreason: %s\n---\n",
 				name, i, strings.Repeat("r", 900))
 		}
-		if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: name, Selector: selector(t, "env=prod"),
-			Resources: resources(t, b.String()), Now: now}); err != nil {
-			t.Fatal(err)
-		}
+		return resources(t, b.String())
+	}
+	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "a", Selector: selector(t, "env=prod"), Resources: big("a"), Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	// Refused when it would make web-01's bundle too large.
+	_, _, err = s.PutConfigSet(ctx, ConfigSetPut{Name: "b", Selector: selector(t, "env=prod"), Resources: big("b"), Now: now})
+	var blockedErr *BlockedError
+	if !errors.As(err, &blockedErr) || blockedErr.Instances[0].Desired.State != delivery.StateTooLarge ||
+		blockedErr.Instances[0].Desired.SizeBytes <= delivery.MaxBundle {
+		t.Fatalf("too large put: %v", err)
+	}
+	// Through hello's labels it cannot be refused.
+	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "b", Selector: selector(t, "tier=web"), Resources: big("b"), Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "1", SecretHash: []byte("sec-web-01"),
+		Labels: map[string]string{"env": "prod", "tier": "web"}, At: now})
+	if err != nil || r.Blocked == nil || r.Blocked.Desired.State != delivery.StateTooLarge {
+		t.Fatalf("hello: %+v %v", r, err)
 	}
 	d := desired(t, s)["web-01"]
 	if d.State != delivery.StateTooLarge || d.Digest != "" || d.SizeBytes <= delivery.MaxBundle || len(d.ConfigSets) != 2 {
@@ -355,6 +452,41 @@ func TestDesiredTooLarge(t *testing.T) {
 	}
 	if n := bundleCount(t, s); n != 0 {
 		t.Fatalf("a too large bundle was stored: %d", n)
+	}
+}
+
+// A failing rewrite of the desired bundle does not stop the hello: the
+// link and labels are recorded, the old desired bundle stays, and the
+// next put rewrites it.
+func TestLinkOpenedRecomputeFailure(t *testing.T) {
+	s, err := Open(t.TempDir() + "/cp.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, now := context.Background(), time.Now()
+	id := enrolLabelled(t, s, "web-01", map[string]string{"env": "prod"})
+	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "prod", Selector: selector(t, "env=prod"), Resources: resources(t, siteShop), Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	// Break the stored resources of the set so that the rewrite fails.
+	if _, err := s.db.Exec("UPDATE config_sets SET resources = 'not json' WHERE name = 'prod'"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "1", SecretHash: []byte("sec-web-01"),
+		Labels: map[string]string{"env": "prod", "tier": "web"}, At: now})
+	if err != nil || r.RecomputeErr == nil {
+		t.Fatalf("hello: %+v %v", r, err)
+	}
+	list, _ := s.Instances(ctx)
+	if list[0].LinkOpenedAt == nil || list[0].Labels["tier"] != "web" || list[0].Desired.State != delivery.StateReady {
+		t.Fatalf("after a failed rewrite: %+v", list[0])
+	}
+	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "prod", Resources: resources(t, "kind: Site\nname: x\npolicy: p\n"), Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	if d := desired(t, s)["web-01"]; d.State != delivery.StateReady || d.ConfigSets[0].Version != 2 {
+		t.Fatalf("after the next put: %+v", d)
 	}
 }
 
@@ -402,8 +534,9 @@ func TestMigration3KeepsInstances(t *testing.T) {
 	}
 }
 
-// BenchmarkRecomputeAll measures a config set put at the hub's cap of
-// 4096 instances in 8 label groups, with 8 sets of 50 resources.
+// BenchmarkRecomputeAll measures a config set put at 4096 instances in 8
+// label groups, with 8 sets of 50 resources. The instances table has no
+// cap: the time grows with the number of instances.
 func BenchmarkRecomputeAll(b *testing.B) {
 	s, err := Open(b.TempDir() + "/cp.db")
 	if err != nil {
@@ -441,6 +574,40 @@ func BenchmarkRecomputeAll(b *testing.B) {
 		}
 		if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "prod", Selector: sel, Resources: r, Now: now}); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkLinkOpenedLabelChange measures a hello whose labels changed,
+// with 16 config sets of about 1 MiB each, every one selecting another
+// label group: the rewrite decodes only the set that selects the
+// instance, not all 16 MiB.
+func BenchmarkLinkOpenedLabelChange(b *testing.B) {
+	s, err := Open(b.TempDir() + "/cp.db")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer s.Close()
+	ctx, now := context.Background(), time.Now()
+	id := enrolLabelled(b, s, "web-01", map[string]string{"group": "g0"})
+	var y strings.Builder
+	for i := 0; i < 1100; i++ {
+		fmt.Fprintf(&y, "kind: Exception\nname: e%d\nsite: s\nconfigs: [c]\nmatch: {method: GET}\naction: skip_engine\nreason: %s\n---\n",
+			i, strings.Repeat("r", 900))
+	}
+	big := resources(b, y.String())
+	for g := 0; g < 16; g++ {
+		if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: fmt.Sprintf("set-%d", g), Selector: selector(b, fmt.Sprintf("group=g%d", g)),
+			Resources: big, Now: now}); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		r, err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: fmt.Sprintf("%08d", i), SecretHash: []byte("sec-web-01"),
+			Labels: map[string]string{"group": fmt.Sprintf("g%d", 1+i%2)}, At: now})
+		if err != nil || r.RecomputeErr != nil {
+			b.Fatal(err, r.RecomputeErr)
 		}
 	}
 }

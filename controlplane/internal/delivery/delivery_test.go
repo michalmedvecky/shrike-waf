@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/rand"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/c3schema"
 	"github.com/santhosh-tekuri/jsonschema/v6"
 	"go.yaml.in/yaml/v3"
 )
@@ -19,12 +21,16 @@ import (
 const contracts = "../../../dev-docs/contracts/"
 
 func TestEmbeddedC3IsTheContract(t *testing.T) {
-	want, err := os.ReadFile(contracts + "admin-api/openapi.yaml")
+	spec, err := os.ReadFile(contracts + "admin-api/openapi.yaml")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !bytes.Equal(adminAPI, want) {
-		t.Fatal("internal/delivery/admin-api.openapi.yaml differs from dev-docs/contracts/admin-api/openapi.yaml: run scripts/generate-clients")
+	want, err := c3schema.Extract(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(c3Schemas, want) {
+		t.Fatal("internal/delivery/c3-resource-schemas.gen.json is stale: run go generate ./internal/delivery")
 	}
 }
 
@@ -44,11 +50,18 @@ func TestSelector(t *testing.T) {
 		{"env=\x01", "control"},
 		{"env=" + strings.Repeat("v", 257), "over 256"},
 		{"env=prod,", "not key=value"},
+		{" env=prod , tier=web ", ""},
+		{"env = prod", "begins or ends with white space"},
+		{"env=prod ,tier=web\t", ""},
+		{"env=pr od", ""},
 	} {
 		_, err := ParseSelector(tc.in)
 		if (err == nil) != (tc.err == "") || err != nil && !strings.Contains(err.Error(), tc.err) {
 			t.Errorf("%q: %v, want %q", tc.in, err, tc.err)
 		}
+	}
+	if sp, _ := ParseSelector(" env=prod , tier=web "); sp.String() != "env=prod,tier=web" {
+		t.Errorf("trimmed: %s", sp)
 	}
 	prod, _ := ParseSelector("env=prod,tier=web")
 	empty, _ := ParseSelector("")
@@ -93,15 +106,17 @@ name: shop
 policy: shop
 deadline_ms: 30
 ---
-- {"kind": "EngineConfig", "name": "ml-strict", "engine": "ml",
-   "spec": {"model": "sha256:` + refA + `", "nested": [{"x": "builtin:general"}], "threshold": 0.9, "big": 1e3}}
-- kind: Exception
-  name: health
-  site: shop
-  configs: [ml-strict]
-  match: {path: {kind: prefix, value: /health/}}
-  action: skip_engine
-  reason: "sha256:` + refB + `"
+{"kind": "EngineConfig", "name": "ml-strict", "engine": "ml",
+ "spec": {"model": "sha256:` + refA + `", "nested": [{"x": "builtin:general"}], "threshold": 0.9, "big": 1e3,
+          "huge": 123456789012345678901234567890, "hex": 0x1F, "Unknown-Keys": "the engine checks spec"}}
+---
+kind: Exception
+name: health
+site: shop
+configs: [ml-strict]
+match: {path: {kind: prefix, value: /health/}}
+action: skip_engine
+reason: "sha256:` + refB + `"
 `
 
 var (
@@ -127,7 +142,9 @@ func TestParseResources(t *testing.T) {
 	if string(rs[3].JSON) != `{"deadline_ms":30,"kind":"Site","name":"shop","policy":"shop"}` {
 		t.Errorf("canonical: %s", rs[3].JSON)
 	}
-	if !strings.Contains(string(rs[0].JSON), `"big":1000,`) || !strings.Contains(string(rs[0].JSON), `"threshold":0.9`) {
+	// Numbers as written; other YAML integer spellings in decimal.
+	if !strings.Contains(string(rs[0].JSON), `"big":1e3,`) || !strings.Contains(string(rs[0].JSON), `"threshold":0.9`) ||
+		!strings.Contains(string(rs[0].JSON), `"huge":123456789012345678901234567890,`) || !strings.Contains(string(rs[0].JSON), `"hex":31,`) {
 		t.Errorf("numbers: %s", rs[0].JSON)
 	}
 	refs, err := ArtifactRefs(rs)
@@ -141,14 +158,15 @@ func TestParseResources(t *testing.T) {
 	// The same resources in JSON, another order and key order: same bytes.
 	j := `{"name":"shop","kind":"Site","policy":"shop","deadline_ms":30}
 ---
-[{"kind":"Exception","name":"health","site":"shop","configs":["ml-strict"],"match":{"path":{"value":"/health/","kind":"prefix"}},"action":"skip_engine","reason":"sha256:` + refB + `"},
- {"kind":"Policy","name":"shop","engines":[{"mode":"block","config":"ml-strict"}]},
- {"kind":"EngineConfig","name":"ml-strict","engine":"ml","spec":{"threshold":0.9,"big":1e3,"nested":[{"x":"builtin:general"}],"model":"sha256:` + refA + `"}}]`
-	rs2, err := ParseResources([]byte(j))
+{"kind":"Exception","name":"health","site":"shop","configs":["ml-strict"],"match":{"path":{"value":"/health/","kind":"prefix"}},"action":"skip_engine","reason":"sha256:` + refB + `"}`
+	j2 := `{"kind":"Policy","name":"shop","engines":[{"mode":"block","config":"ml-strict"}]}
+---
+{"kind":"EngineConfig","name":"ml-strict","engine":"ml","spec":{"threshold":0.9,"big":1e3,"nested":[{"x":"builtin:general"}],"model":"sha256:` + refA + `","huge":123456789012345678901234567890,"hex":31,"Unknown-Keys":"the engine checks spec"}}`
+	rs2, err := ParseFiles([]File{{"a.json", []byte(j)}, {"b.json", []byte(j2)}})
 	if err != nil || !bytes.Equal(ResourcesJSON(rs), ResourcesJSON(rs2)) {
 		t.Errorf("JSON input: %v\n%s\n%s", err, ResourcesJSON(rs), ResourcesJSON(rs2))
 	}
-	for _, empty := range []string{"", "---\n", "# nothing\n", "[]"} {
+	for _, empty := range []string{"", "---\n", "# nothing\n", "null\n"} {
 		if rs, err := ParseResources([]byte(empty)); err != nil || len(rs) != 0 {
 			t.Errorf("%q: %v %v", empty, rs, err)
 		}
@@ -157,26 +175,53 @@ func TestParseResources(t *testing.T) {
 
 func TestParseResourcesRefuses(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
-		{"kind: Site\nname: a\npolicy: p\n---\nkind: Site\nname: a\npolicy: q\n", `resource 2: Site "a" is defined twice`},
+		{"kind: Site\nname: a\npolicy: p\n---\nkind: Site\nname: a\npolicy: q\n", `resources:5: Site "a" is also defined at resources:1`},
 		{"kind: Site\nname: a\npolicy: p\n---\nkind: Policy\nname: a\nengines: []\n", ""}, // same name, other kind
-		{"kind: Site\nname: A\npolicy: p\n", `resource 1: Site "A": /name:`},
-		{"kind: Site\nname: a\n", `/: missing property 'policy'`},
-		{"kind: Site\nname: a\npolicy: p\ndeadline_ms: 0\n", "/deadline_ms: minimum"},
-		{"kind: Widget\nname: a\n", `kind "Widget": must be one of`},
+		{"kind: Site\nname: A\npolicy: p\n", `resources:2: Site "A": /name:`},
+		{"kind: Site\nname: a\n", `resources:1: Site "a": /: missing property 'policy'`},
+		{"kind: Site\nname: a\npolicy: p\ndeadline_ms: 0\n", "resources:4: Site \"a\": /deadline_ms: minimum"},
+		{"kind: Widget\nname: a\n", `resources:1: kind "Widget": must be one of`},
 		{"name: a\n", "kind (missing): must be one of"},
-		{"just text\n", "not a mapping"},
-		{"- 1\n", "resource 1: not a mapping"},
-		{"kind: Site\nkind: Site\n", "document 1:"},
+		{"just text\n", "resources:1: not a mapping"},
+		{"- {kind: Site, name: a, policy: p}\n", "resources:1: a list: write one resource per document"},
+		{"kind: Site\nkind: Site\n", `resources:2: key "kind" given twice`},
 		{"kind: Exception\nname: e\nsite: s\nconfigs: [c]\nmatch: {field: {kind: header, name: x}}\naction: skip_engine\n", "Exception \"e\""},
-		{"{1: 2}\n", "not a mapping"},
-		{"kind: Site\nname: a\npolicy: p\nx: {1: 2}\n", "not representable as JSON"},
+		{"{1: 2}\n", `resources:1: a key must be a string: "1" is not one`},
+		{"kind: Site\nname: a\npolicy: p\nx: {1: 2}\n", `resources:4: a key must be a string`},
+		// Unknown keys, at the top and nested (C3: request bodies must not
+		// contain them), with the line of the key.
+		{"kind: Site\nname: a\npolcy: p\n", `resources:3: Site "a": /: additional properties 'polcy' not allowed`},
+		{"kind: Policy\nname: p\nengines:\n  - config: c\n    mode: block\n    mdoe: x\n", `resources:6: Policy "p": /engines/0: additional properties 'mdoe' not allowed`},
+		{"kind: Policy\nname: p\nengines: []\nbody: {max_bytes: 0x10}\n", ""},
+		{"kind: Site\nname: a\npolicy: p\ndeadline_ms: .inf\n", `resources:4: number ".inf" has no JSON form`},
+		{"kind: Site\nname: a\npolicy: p\ndeadline_ms: !!binary aGk=\n", "YAML tag !!binary is not supported"},
+		{"base: &b {kind: Site}\n<<: *b\n", "merge keys"},
+		{"kind: Site\nname: a\npolicy: p\n---\nkind: [\n", "resources: line"},
 	} {
 		_, err := ParseResources([]byte(tc.in))
 		if (err == nil) != (tc.want == "") || err != nil && !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("%q: %v, want %q", tc.in, err, tc.want)
 		}
 	}
-	if _, err := ParseResources(make([]byte, MaxSetFile+1)); err == nil || !strings.Contains(err.Error(), "over 8 MiB") {
+	// Every error is listed, across files, at most 20 and a count.
+	var b0 strings.Builder
+	for i := 0; i < 25; i++ {
+		b0.WriteString("kind: Site\nname: s" + itoa(i) + "\n---\n")
+	}
+	_, err := ParseFiles([]File{{"a.yaml", []byte("kind: Site\nname: x\npolicy: p\nextra: 1\n")}, {"b.yaml", []byte(b0.String())}})
+	var errs *Errors
+	if !errors.As(err, &errs) || len(errs.List) != 20 || errs.Omitted != 6 || !strings.HasPrefix(errs.List[0], "a.yaml:4: Site \"x\"") ||
+		!strings.HasPrefix(errs.List[1], "b.yaml:1: Site \"s0\"") || !strings.HasSuffix(err.Error(), "\nand 6 more") {
+		t.Errorf("error list: %v", err)
+	}
+	// Aliases expand, within a bound.
+	bomb := "a: &a [x, x, x, x, x, x, x, x, x, x]\nb: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\nc: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]\n" +
+		"d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]\ne: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d, *d]\nf: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e, *e]\n" +
+		"g: [*f, *f, *f, *f, *f, *f, *f, *f, *f, *f]\n"
+	if _, err := ParseResources([]byte(bomb)); err == nil || !strings.Contains(err.Error(), "aliases expanded") {
+		t.Errorf("alias bomb: %v", err)
+	}
+	if _, err := ParseResources(make([]byte, MaxSetFile+1)); err == nil || !strings.Contains(err.Error(), "over 8 MiB together") {
 		t.Errorf("file limit: %v", err)
 	}
 	// Canonical resources over the bundle limit could never be delivered.
@@ -432,7 +477,7 @@ func TestArtifacts(t *testing.T) {
 		t.Error("a running upload was removed")
 	}
 	// Not in place before Commit: the final name appears only by rename.
-	if _, err := os.Stat(a.Path(s.Ref)); err == nil {
+	if _, err := os.Stat(mustPath(t, a, s.Ref)); err == nil {
 		t.Fatal("in place before commit")
 	}
 	if fi, err := os.Stat(s.tmp); err != nil || filepath.Dir(s.tmp) != dir || fi.Mode().Perm() != 0o600 {
@@ -441,14 +486,14 @@ func TestArtifacts(t *testing.T) {
 	if err := s.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	if fi, err := os.Stat(a.Path(s.Ref)); err != nil || fi.Mode().Perm() != 0o600 || fi.Size() != 5 {
+	if fi, err := os.Stat(mustPath(t, a, s.Ref)); err != nil || fi.Mode().Perm() != 0o600 || fi.Size() != 5 {
 		t.Fatalf("committed: %v %v", fi, err)
 	}
 	if _, err := os.Stat(s.tmp); err == nil {
 		t.Error("temporary file left")
 	}
 	s.Discard() // after Commit: nothing
-	if _, err := os.Stat(a.Path(s.Ref)); err != nil {
+	if _, err := os.Stat(mustPath(t, a, s.Ref)); err != nil {
 		t.Fatal("Discard after Commit removed the artifact")
 	}
 	// The same bytes again: same ref, replaced in place.
@@ -472,10 +517,81 @@ func TestArtifacts(t *testing.T) {
 	if m, _ := filepath.Glob(filepath.Join(dir, ".upload-*.tmp")); len(m) != 1 { // the fresh one
 		t.Errorf("temporary files left: %v", m)
 	}
-	if err := a.Remove(s.Ref); err != nil {
+	// Tombstone: moved aside, then put back or unlinked.
+	file := mustPath(t, a, s.Ref)
+	tomb, err := a.Tombstone(s.Ref)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := a.Remove(s.Ref); err != nil {
-		t.Errorf("removing a missing file: %v", err)
+	if _, err := os.Stat(file); err == nil {
+		t.Fatal("tombstoned file still in place")
+	}
+	if err := tomb.Restore(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(file); err != nil {
+		t.Fatal("restore")
+	}
+	if tomb, err = a.Tombstone(s.Ref); err != nil || tomb.Unlink() != nil {
+		t.Fatal(err)
+	}
+	if m, _ := filepath.Glob(filepath.Join(dir, ".tombstone-*")); len(m) != 0 {
+		t.Errorf("left after unlink: %v", m)
+	}
+	if _, err := os.Stat(file); err == nil {
+		t.Error("file back after unlink")
+	}
+	if tomb, err = a.Tombstone(s.Ref); err != nil || tomb.Restore() != nil || tomb.Unlink() != nil {
+		t.Errorf("tombstone of a missing file: %v", err)
+	}
+	if _, err := a.Path("sha256:../../etc/passwd"); err == nil {
+		t.Error("Path took an invalid ref")
+	}
+	if _, err := a.Tombstone("../x"); err == nil {
+		t.Error("Tombstone took an invalid ref")
+	}
+}
+
+func mustPath(t *testing.T, a *Artifacts, ref string) string {
+	t.Helper()
+	p, err := a.Path(ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestArtifactsDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "artifacts")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenArtifacts(dir); err == nil || !strings.Contains(err.Error(), "mode 0755") ||
+		!strings.Contains(err.Error(), "run chmod 0700 "+dir) {
+		t.Fatalf("open mode 0755: %v", err)
+	}
+	os.Chmod(dir, 0o700)
+	// Stale tombstones from a process that died: put back when the file
+	// is missing, removed when it is there; fresh ones are left alone.
+	hexA, hexB, hexC := strings.Repeat("a", 64), strings.Repeat("b", 64), strings.Repeat("c", 64)
+	old := time.Now().Add(-2 * staleTombstone).UnixNano()
+	write := func(name string) { os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600) }
+	write(".tombstone-" + itoa(int(old)) + "-" + hexA)
+	write(".tombstone-" + itoa(int(old)) + "-" + hexB)
+	write(hexB)
+	write(".tombstone-" + itoa(int(time.Now().UnixNano())) + "-" + hexC)
+	if _, err := OpenArtifacts(dir); err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	entries, _ := os.ReadDir(dir)
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	if len(names) != 3 || names[0][:11] != ".tombstone-" || !strings.HasSuffix(names[0], hexC) || names[1] != hexA || names[2] != hexB {
+		t.Fatalf("after recovery: %v", names)
+	}
+	if b, _ := os.ReadFile(filepath.Join(dir, hexB)); string(b) != hexB {
+		t.Error("an existing file was overwritten by its tombstone")
 	}
 }

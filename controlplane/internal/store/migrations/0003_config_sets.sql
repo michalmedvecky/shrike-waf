@@ -4,7 +4,9 @@
 
 -- A deleted set keeps its row (deleted_at set, resources emptied), so a
 -- set created again under the same name continues its version numbers
--- and a (name, version) pair never means two contents.
+-- and a (name, version) pair never means two contents. The version
+-- counts resource changes only (C10 ConfigSetVersion); a selector change
+-- keeps it (decision 0018).
 CREATE TABLE config_sets (
     name       TEXT PRIMARY KEY,
     version    INTEGER NOT NULL CHECK (version >= 1),
@@ -16,10 +18,27 @@ CREATE TABLE config_sets (
     deleted_at INTEGER
 ) STRICT;
 
+-- Every change of a config set, append-only: one row per put that changed
+-- the resources or the selector, and one per delete (selector and
+-- resources NULL). actor is the operator's user name. Nothing reads it
+-- yet; it is kept so that history and rollback can be added later.
+CREATE TABLE config_set_versions (
+    name      TEXT NOT NULL,
+    version   INTEGER NOT NULL,
+    selector  TEXT,                    -- JSON {"all": bool, "labels": {...}}; NULL: deleted
+    resources TEXT,                    -- canonical JSON array, as config_sets.resources; NULL: deleted
+    at        INTEGER NOT NULL,
+    actor     TEXT NOT NULL,
+    CHECK ((selector IS NULL) = (resources IS NULL))
+) STRICT;
+
+CREATE INDEX config_set_versions_name ON config_set_versions (name, version);
+
 -- sha256: artifacts the control plane holds; the bytes are files in the
 -- artifacts directory beside the database.
 CREATE TABLE artifacts (
     ref        TEXT PRIMARY KEY,
+    name       TEXT NOT NULL,          -- the file's base name at the first put, for people
     size_bytes INTEGER NOT NULL CHECK (size_bytes BETWEEN 1 AND 268435456),
     created_at INTEGER NOT NULL
 ) STRICT;

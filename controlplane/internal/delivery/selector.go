@@ -28,16 +28,21 @@ var labelKey = regexp.MustCompile(`^[a-z][a-z0-9_]{0,62}$`)
 const maxLabelValue = 256
 
 // ParseSelector parses "key=value,key=value". The empty string is the
-// empty selector, which selects nothing. Keys follow the daemon's label
-// key rule; a value is at most 256 bytes of printable UTF-8 without ','
-// and may be empty. A key given twice is an error.
+// empty selector, which selects nothing. White space around a pair and
+// around a key is dropped ("env=prod, tier=web"); a value that begins or
+// ends with white space is refused, since it would never match what the
+// operator meant. Keys follow the daemon's label key rule; a value is at
+// most 256 bytes of printable UTF-8 without ',' and may be empty. A key
+// given twice is an error.
 func ParseSelector(s string) (Selector, error) {
 	sel := Selector{Labels: map[string]string{}}
 	if s == "" {
 		return sel, nil
 	}
 	for _, pair := range strings.Split(s, ",") {
+		pair = strings.TrimSpace(pair)
 		k, v, ok := strings.Cut(pair, "=")
+		k = strings.TrimSpace(k)
 		switch {
 		case !ok:
 			return Selector{}, fmt.Errorf("%q is not key=value", pair)
@@ -47,6 +52,8 @@ func ParseSelector(s string) (Selector, error) {
 			return Selector{}, fmt.Errorf("value of %s is over %d bytes", k, maxLabelValue)
 		case !printable(v):
 			return Selector{}, fmt.Errorf("value of %s has a control or invalid character", k)
+		case strings.TrimSpace(v) != v:
+			return Selector{}, fmt.Errorf("value %q of %s begins or ends with white space", v, k)
 		}
 		if _, dup := sel.Labels[k]; dup {
 			return Selector{}, fmt.Errorf("key %s given twice", k)

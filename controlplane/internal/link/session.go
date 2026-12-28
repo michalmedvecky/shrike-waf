@@ -4,13 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/coder/websocket"
 
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/delivery"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/peertext"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/ulid"
@@ -228,7 +231,7 @@ func (s *session) hello(env envelope) bool {
 	// that the hello path stays under the daemon's 10 s hello_ack wait.
 	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
 	defer cancel()
-	err = s.h.st.LinkOpened(ctx, store.LinkOpen{InstanceID: s.peer.InstanceID, LinkID: s.id,
+	opened, err := s.h.st.LinkOpened(ctx, store.LinkOpen{InstanceID: s.peer.InstanceID, LinkID: s.id,
 		SecretHash: s.peer.SecretHash, Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, Labels: labels, At: now})
 	switch {
 	case errors.Is(err, store.ErrNotFound):
@@ -247,6 +250,7 @@ func (s *session) hello(env envelope) bool {
 		s.close(CodeGoingAway, "control plane unavailable")
 		return false
 	}
+	logDelivery(s.h.log, s.peer.InstanceID, opened)
 	old, refuse := s.h.register(s)
 	if refuse != 0 {
 		s.close(refuse, map[websocket.StatusCode]string{CodeGoingAway: "control plane stopping",
@@ -307,3 +311,25 @@ func (s *session) send(typ string, replyTo *string, body any) {
 // clip bounds peer text quoted in a log, a message or the store,
 // replacing control characters (C10: peer text is logged truncated).
 func clip(s string) string { return peertext.Clip(s, 64) }
+
+// logDelivery logs what a hello's new labels did to the instance's
+// desired delivery: a hello cannot be refused, so a move to conflict or
+// too_large is a warning, and a failed rewrite of the desired bundle an
+// error (the link stays up).
+func logDelivery(log *slog.Logger, instance string, r store.LinkOpenResult) {
+	if r.RecomputeErr != nil {
+		log.Error("link: rewriting the desired bundle after new labels failed; it is rewritten at the next config set put or delete",
+			"instance", instance, "error", r.RecomputeErr)
+	}
+	if b := r.Blocked; b != nil {
+		d := b.Desired
+		if d.State == delivery.StateTooLarge {
+			log.Warn("link: new labels make the instance's bundle too large; it keeps its current delivery",
+				"instance", instance, "size_bytes", d.SizeBytes, "limit", delivery.MaxBundle)
+		}
+		for _, c := range d.Conflicts {
+			log.Warn("link: new labels select config sets that define the same resource; the instance keeps its current delivery",
+				"instance", instance, "kind", c.Kind, "name", c.Name, "config_sets", strings.Join(c.ConfigSets, ","))
+		}
+	}
+}

@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -16,54 +18,84 @@ import (
 // every instance (C10 "Configuration delivery"). The desired bundles are
 // rewritten in the same transaction as every change that can alter them:
 // a config set put or delete, an enrolment, a hello with other labels.
+// See dev-docs/decisions/0018-config-set-model.md.
 type ConfigStore interface {
 	// PutConfigSet creates or replaces a config set. Its version counts
-	// up by 1 when the resources or the selector change; a put with
-	// identical ones changes nothing and reports changed false. A
-	// referenced sha256 artifact the store does not hold fails with a
-	// *MissingArtifactsError.
+	// up by 1 when the resources change (C10 ConfigSetVersion); a
+	// selector change keeps the version and changes the ETag. A put that
+	// changes nothing reports changed false. Every change appends a row
+	// to the set's history. Refusals, which change nothing: an invalid
+	// name (ErrInvalidName); a new set without a selector
+	// (ErrSelectorRequired); a referenced sha256 artifact the store does
+	// not hold (*MissingArtifactsError); an instance that would move
+	// from ready or none to conflict or too_large (*BlockedError).
 	PutConfigSet(ctx context.Context, p ConfigSetPut) (set ConfigSet, changed bool, err error)
 	// ConfigSets lists the config sets by name.
 	ConfigSets(ctx context.Context) ([]ConfigSet, error)
 	// ConfigSet reads one config set, or ErrNotFound.
 	ConfigSet(ctx context.Context, name string) (ConfigSet, error)
 	// DeleteConfigSet deletes a config set, or fails with ErrNotFound.
-	// Its version numbers stay reserved for its name.
-	DeleteConfigSet(ctx context.Context, name string, now time.Time) error
+	// Its version numbers stay reserved for its name. Unless
+	// KeepDelivered, it is refused with *UnassignError when an instance
+	// it selects would be selected by no set (and so keep the set's
+	// resources, C10 "Unassigned"); and, as PutConfigSet, with
+	// *BlockedError.
+	DeleteConfigSet(ctx context.Context, d ConfigSetDelete) error
 	// PutArtifact records an artifact; commit, which puts its file in
 	// place, runs inside the transaction, so that it is ordered with
-	// DeleteArtifact. created is false when it was already held.
+	// DeleteArtifact. created is false when it was already held (its
+	// name stays the one of the first put).
 	PutArtifact(ctx context.Context, a Artifact, commit func() error) (created bool, err error)
 	// Artifacts lists the artifacts by ref, each with the config sets
 	// that reference it.
 	Artifacts(ctx context.Context) ([]Artifact, error)
-	// DeleteArtifact forgets an artifact and runs remove, which deletes
-	// its file, inside the transaction. ErrNotFound if not held; an
-	// *ArtifactInUseError while a config set references it.
-	DeleteArtifact(ctx context.Context, ref string, remove func() error) error
+	// DeleteArtifact forgets an artifact. tombstone, which moves its file
+	// aside, runs inside the transaction; the file is unlinked after the
+	// commit and put back when the transaction fails. ErrNotFound if not
+	// held; an *ArtifactInUseError while a config set references it.
+	DeleteArtifact(ctx context.Context, ref string, tombstone func() (Tomb, error)) error
 	// DesiredBundle is an instance's desired delivery with, when its
 	// state is ready, the bundle's bytes and artifacts. ErrNotFound for
 	// an unknown instance.
 	DesiredBundle(ctx context.Context, instanceID string) (Desired, []byte, error)
 }
 
+// Tomb is an artifact file moved aside (delivery.Tomb).
+type Tomb interface {
+	Restore() error
+	Unlink() error
+}
+
 // ConfigSetPut is a config set to create or replace.
 type ConfigSetPut struct {
 	Name string
-	// Selector nil keeps the selector of an existing set; a new set then
-	// gets the empty selector, which selects nothing.
+	// Selector nil keeps the selector of an existing set (a convenience
+	// of the CLI; the fleet API will replace a set in full). A new set
+	// needs one.
 	Selector  *delivery.Selector
-	Resources []delivery.Resource // checked and sorted (delivery.ParseResources)
+	Resources []delivery.Resource // checked and sorted (delivery.ParseFiles)
 	Now       time.Time
+	Actor     string // who, for the history
+}
+
+// ConfigSetDelete is a config set to delete.
+type ConfigSetDelete struct {
+	Name          string
+	KeepDelivered bool // delete even if instances become unassigned
+	Now           time.Time
+	Actor         string
 }
 
 // ConfigSet is a stored config set.
 type ConfigSet struct {
-	Name      string
-	Version   int64
-	Selector  delivery.Selector
+	Name     string
+	Version  int64 // counts resource changes (C10 ConfigSetVersion)
+	Selector delivery.Selector
+	// ETag changes with the version or the selector: for concurrency
+	// control by the fleet API.
+	ETag      string
 	Resources []delivery.Resource
-	Artifacts []string // sha256 refs it references, sorted
+	Artifacts []Artifact // the sha256 artifacts it references, by ref
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
@@ -71,6 +103,7 @@ type ConfigSet struct {
 // Artifact is a sha256 artifact the control plane holds.
 type Artifact struct {
 	Ref        string
+	Name       string // the file's base name at the first put
 	SizeBytes  int64
 	CreatedAt  time.Time
 	ConfigSets []string // referencing it, sorted (Artifacts only)
@@ -86,6 +119,12 @@ type Desired struct {
 	Artifacts  []string // DesiredBundle only
 }
 
+// ErrInvalidName: a config set name must be a C3 Name.
+var ErrInvalidName = errors.New("not a name: lowercase letters, digits and -, at most 63 (RFC 1123 label)")
+
+// ErrSelectorRequired: a new config set needs a selector.
+var ErrSelectorRequired = errors.New("a new config set needs a selector")
+
 // MissingArtifactsError: a config set references artifacts not held.
 type MissingArtifactsError struct{ Refs []string }
 
@@ -100,6 +139,31 @@ func (e *ArtifactInUseError) Error() string {
 	return "used by config sets " + strings.Join(e.ConfigSets, ", ")
 }
 
+// InstanceDesired is an instance and its desired delivery.
+type InstanceDesired struct {
+	ID, Name string
+	Desired  Desired
+}
+
+// BlockedError: the change would move instances from ready or none to
+// conflict or too_large, so that they would get no new bundle. Nothing
+// changed.
+type BlockedError struct{ Instances []InstanceDesired }
+
+func (e *BlockedError) Error() string {
+	return fmt.Sprintf("%d instance(s) would get no new bundle (conflict or too large)", len(e.Instances))
+}
+
+// UnassignError: deleting the set would leave instances selected by no
+// set. Nothing changed.
+type UnassignError struct{ Instances []InstanceDesired }
+
+func (e *UnassignError) Error() string {
+	return fmt.Sprintf("%d instance(s) would be selected by no config set and keep its resources", len(e.Instances))
+}
+
+// selectorJSON is how config_sets stores a selector: the labels as a
+// JSON object (keys sorted) and select_all.
 func selectorJSON(s delivery.Selector) (string, int) {
 	labels := s.Labels
 	if labels == nil {
@@ -124,8 +188,37 @@ func scanSelector(labels string, all int) (delivery.Selector, error) {
 	return s, nil
 }
 
+// etag hashes the version and the selector.
+func etag(version int64, selJSON string, all int) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%d\x00%d\x00%s", version, all, selJSON))
+	return hex.EncodeToString(sum[:16])
+}
+
+// history appends a row to config_set_versions; sel and resources nil
+// record a deletion.
+func history(ctx context.Context, tx *sql.Tx, name string, version int64, sel *delivery.Selector, resources []byte, at time.Time, actor string) error {
+	var selArg, resArg any
+	if sel != nil {
+		b, _ := json.Marshal(map[string]any{"all": sel.All, "labels": nonNilLabels(sel.Labels)})
+		selArg, resArg = string(b), string(resources)
+	}
+	_, err := tx.ExecContext(ctx, `INSERT INTO config_set_versions (name, version, selector, resources, at, actor)
+		VALUES (?, ?, ?, ?, ?, ?)`, name, version, selArg, resArg, ms(at), actor)
+	return err
+}
+
+func nonNilLabels(l map[string]string) map[string]string {
+	if l == nil {
+		return map[string]string{}
+	}
+	return l
+}
+
 // PutConfigSet implements ConfigStore.
 func (s *SQLite) PutConfigSet(ctx context.Context, p ConfigSetPut) (ConfigSet, bool, error) {
+	if !delivery.ValidName(p.Name) {
+		return ConfigSet{}, false, ErrInvalidName
+	}
 	resources := delivery.ResourcesJSON(p.Resources)
 	refs, err := delivery.ArtifactRefs(p.Resources)
 	if err != nil {
@@ -144,13 +237,16 @@ func (s *SQLite) PutConfigSet(ctx context.Context, p ConfigSetPut) (ConfigSet, b
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
-		sel := delivery.Selector{Labels: map[string]string{}}
-		if p.Selector != nil {
+		var sel delivery.Selector
+		switch {
+		case p.Selector != nil:
 			sel = *p.Selector
-		} else if live {
+		case live:
 			if sel, err = scanSelector(oldSel, oldAll); err != nil {
 				return err
 			}
+		default:
+			return ErrSelectorRequired
 		}
 		selJSON, all := selectorJSON(sel)
 		var missing []string
@@ -166,20 +262,27 @@ func (s *SQLite) PutConfigSet(ctx context.Context, p ConfigSetPut) (ConfigSet, b
 		if len(missing) > 0 {
 			return &MissingArtifactsError{Refs: missing}
 		}
-		if live && oldRes == string(resources) && oldSel == selJSON && oldAll == all {
+		sameResources := live && oldRes == string(resources)
+		if sameResources && oldSel == selJSON && oldAll == all {
 			return nil
 		}
 		changed = true
 		if !live {
 			created = ms(p.Now)
 		}
+		if !sameResources {
+			version++
+		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO config_sets (name, version, select_all, selector, resources, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT (name) DO UPDATE SET version = excluded.version, select_all = excluded.select_all,
 			selector = excluded.selector, resources = excluded.resources, created_at = excluded.created_at,
 			updated_at = excluded.updated_at, deleted_at = NULL`,
-			p.Name, version+1, all, selJSON, string(resources), created, ms(p.Now))
+			p.Name, version, all, selJSON, string(resources), created, ms(p.Now))
 		if err != nil {
+			return err
+		}
+		if err := history(ctx, tx, p.Name, version, &sel, resources, p.Now, p.Actor); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM config_set_artifacts WHERE config_set = ?", p.Name); err != nil {
@@ -190,13 +293,32 @@ func (s *SQLite) PutConfigSet(ctx context.Context, p ConfigSetPut) (ConfigSet, b
 				return err
 			}
 		}
-		return s.recompute(ctx, tx, nil)
+		changes, err := s.recompute(ctx, tx, nil)
+		if err != nil {
+			return err
+		}
+		if b := blocked(changes); len(b) > 0 {
+			return &BlockedError{Instances: b}
+		}
+		return nil
 	})
 	if err != nil {
 		return ConfigSet{}, false, err
 	}
 	set, err := s.ConfigSet(ctx, p.Name)
 	return set, changed, err
+}
+
+// blocked are the changes from ready or none to conflict or too_large.
+func blocked(changes []change) []InstanceDesired {
+	var out []InstanceDesired
+	for _, c := range changes {
+		if (c.old == delivery.StateReady || c.old == delivery.StateNone) &&
+			(c.now.Desired.State == delivery.StateConflict || c.now.Desired.State == delivery.StateTooLarge) {
+			out = append(out, c.now)
+		}
+	}
+	return out
 }
 
 // ConfigSets implements ConfigStore.
@@ -223,8 +345,9 @@ type querier interface {
 // configSets reads the live sets, or the one named.
 func (s *SQLite) configSets(ctx context.Context, q querier, name string) ([]ConfigSet, error) {
 	query := `SELECT c.name, c.version, c.select_all, c.selector, c.resources, c.created_at, c.updated_at,
-		COALESCE((SELECT json_group_array(ref) FROM (SELECT ref FROM config_set_artifacts a
-			WHERE a.config_set = c.name ORDER BY ref)), '[]')
+		COALESCE((SELECT json_group_array(json_object('Ref', a.ref, 'Name', f.name, 'SizeBytes', f.size_bytes))
+			FROM (SELECT ref FROM config_set_artifacts WHERE config_set = c.name ORDER BY ref) a
+			JOIN artifacts f ON f.ref = a.ref), '[]')
 		FROM config_sets c WHERE c.deleted_at IS NULL`
 	var args []any
 	if name != "" {
@@ -254,6 +377,7 @@ func (s *SQLite) configSets(ctx context.Context, q querier, name string) ([]Conf
 		if err := json.Unmarshal([]byte(refs), &c.Artifacts); err != nil {
 			return nil, err
 		}
+		c.ETag = etag(c.Version, sel, all)
 		c.CreatedAt, c.UpdatedAt = fromMS(created), fromMS(updated)
 		out = append(out, c)
 	}
@@ -261,22 +385,45 @@ func (s *SQLite) configSets(ctx context.Context, q querier, name string) ([]Conf
 }
 
 // DeleteConfigSet implements ConfigStore.
-func (s *SQLite) DeleteConfigSet(ctx context.Context, name string, now time.Time) error {
+func (s *SQLite) DeleteConfigSet(ctx context.Context, d ConfigSetDelete) error {
 	return s.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `UPDATE config_sets SET deleted_at = ?, updated_at = ?, resources = '[]',
-			selector = '{}', select_all = 0 WHERE name = ? AND deleted_at IS NULL`, ms(now), ms(now), name)
+		var version int64
+		err := tx.QueryRowContext(ctx, "SELECT version FROM config_sets WHERE name = ? AND deleted_at IS NULL", d.Name).Scan(&version)
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE config_sets SET deleted_at = ?, updated_at = ?, resources = '[]',
+			selector = '{}', select_all = 0 WHERE name = ?`, ms(d.Now), ms(d.Now), d.Name); err != nil {
+			return err
+		}
+		if err := history(ctx, tx, d.Name, version, nil, nil, d.Now, d.Actor); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "DELETE FROM config_set_artifacts WHERE config_set = ?", d.Name); err != nil {
+			return err
+		}
+		changes, err := s.recompute(ctx, tx, nil)
 		if err != nil {
 			return err
 		}
-		if n, err := res.RowsAffected(); err != nil {
-			return err
-		} else if n == 0 {
-			return ErrNotFound
+		if b := blocked(changes); len(b) > 0 {
+			return &BlockedError{Instances: b}
 		}
-		if _, err := tx.ExecContext(ctx, "DELETE FROM config_set_artifacts WHERE config_set = ?", name); err != nil {
-			return err
+		if d.KeepDelivered {
+			return nil
 		}
-		return s.recompute(ctx, tx, nil)
+		var unassigned []InstanceDesired
+		for _, c := range changes {
+			if c.now.Desired.State == delivery.StateNone && c.oldSets[d.Name] {
+				unassigned = append(unassigned, c.now)
+			}
+		}
+		if len(unassigned) > 0 {
+			return &UnassignError{Instances: unassigned}
+		}
+		return nil
 	})
 }
 
@@ -284,8 +431,8 @@ func (s *SQLite) DeleteConfigSet(ctx context.Context, name string, now time.Time
 func (s *SQLite) PutArtifact(ctx context.Context, a Artifact, commit func() error) (bool, error) {
 	var created bool
 	err := s.tx(ctx, func(tx *sql.Tx) error {
-		res, err := tx.ExecContext(ctx, `INSERT INTO artifacts (ref, size_bytes, created_at) VALUES (?, ?, ?)
-			ON CONFLICT (ref) DO NOTHING`, a.Ref, a.SizeBytes, ms(a.CreatedAt))
+		res, err := tx.ExecContext(ctx, `INSERT INTO artifacts (ref, name, size_bytes, created_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT (ref) DO NOTHING`, a.Ref, a.Name, a.SizeBytes, ms(a.CreatedAt))
 		if err != nil {
 			return err
 		}
@@ -302,7 +449,7 @@ func (s *SQLite) PutArtifact(ctx context.Context, a Artifact, commit func() erro
 
 // Artifacts implements ConfigStore.
 func (s *SQLite) Artifacts(ctx context.Context) ([]Artifact, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.ref, a.size_bytes, a.created_at,
+	rows, err := s.db.QueryContext(ctx, `SELECT a.ref, a.name, a.size_bytes, a.created_at,
 		COALESCE((SELECT json_group_array(config_set) FROM (SELECT config_set FROM config_set_artifacts u
 			WHERE u.ref = a.ref ORDER BY config_set)), '[]')
 		FROM artifacts a ORDER BY a.ref`)
@@ -315,7 +462,7 @@ func (s *SQLite) Artifacts(ctx context.Context) ([]Artifact, error) {
 		var a Artifact
 		var created int64
 		var sets string
-		if err := rows.Scan(&a.Ref, &a.SizeBytes, &created, &sets); err != nil {
+		if err := rows.Scan(&a.Ref, &a.Name, &a.SizeBytes, &created, &sets); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal([]byte(sets), &a.ConfigSets); err != nil {
@@ -328,8 +475,9 @@ func (s *SQLite) Artifacts(ctx context.Context) ([]Artifact, error) {
 }
 
 // DeleteArtifact implements ConfigStore.
-func (s *SQLite) DeleteArtifact(ctx context.Context, ref string, remove func() error) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+func (s *SQLite) DeleteArtifact(ctx context.Context, ref string, tombstone func() (Tomb, error)) error {
+	var tomb Tomb
+	err := s.tx(ctx, func(tx *sql.Tx) error {
 		var one int
 		err := tx.QueryRowContext(ctx, "SELECT 1 FROM artifacts WHERE ref = ?", ref).Scan(&one)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -360,8 +508,22 @@ func (s *SQLite) DeleteArtifact(ctx context.Context, ref string, remove func() e
 		if _, err := tx.ExecContext(ctx, "DELETE FROM artifacts WHERE ref = ?", ref); err != nil {
 			return err
 		}
-		return remove()
+		tomb, err = tombstone()
+		return err
 	})
+	if tomb == nil {
+		return err
+	}
+	if err != nil {
+		if rerr := tomb.Restore(); rerr != nil {
+			return fmt.Errorf("%w; putting the artifact file back also failed: %v", err, rerr)
+		}
+		return err
+	}
+	if err := tomb.Unlink(); err != nil {
+		return fmt.Errorf("artifact %s forgotten, but its file is left: %w", ref, err)
+	}
+	return nil
 }
 
 // DesiredBundle implements ConfigStore.
@@ -419,92 +581,156 @@ func scanDesired(state, digest sql.NullString, size sql.NullInt64, sets, conflic
 	return d, nil
 }
 
+// change is an instance whose desired delivery a recompute changed.
+type change struct {
+	old     string          // the state before
+	oldSets map[string]bool // the sets that selected it before
+	now     InstanceDesired
+}
+
+// setMeta is a live config set without its resources.
+type setMeta struct {
+	name     string
+	version  int64
+	selector delivery.Selector
+}
+
 // recompute rewrites the desired bundle of the given instances (nil: of
 // every instance) from the live config sets, then drops bundles no
-// instance desires. Instances selected by the same sets share one build.
-func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) error {
-	sets, err := s.configSets(ctx, tx, "")
+// instance desires, and returns the instances whose desired delivery
+// changed. It reads the sets' selectors first and decodes the resources
+// of only the sets that select one of the instances; instances selected
+// by the same sets share one build.
+func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]change, error) {
+	var metas []setMeta
+	err := eachRow(ctx, tx, "SELECT name, version, select_all, selector FROM config_sets WHERE deleted_at IS NULL ORDER BY name", nil,
+		func(rows *sql.Rows) error {
+			var m setMeta
+			var all int
+			var sel string
+			if err := rows.Scan(&m.name, &m.version, &all, &sel); err != nil {
+				return err
+			}
+			var err error
+			if m.selector, err = scanSelector(sel, all); err != nil {
+				return fmt.Errorf("config set %s: selector: %w", m.name, err)
+			}
+			metas = append(metas, m)
+			return nil
+		})
 	if err != nil {
-		return err
-	}
-	all := make([]delivery.Set, len(sets))
-	for i, c := range sets {
-		all[i] = delivery.Set{Name: c.Name, Version: c.Version, Selector: c.Selector, Resources: c.Resources}
-	}
-	sizes := map[string]int64{}
-	rows, err := tx.QueryContext(ctx, "SELECT ref, size_bytes FROM artifacts")
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var ref string
-		var n int64
-		if err := rows.Scan(&ref, &n); err != nil {
-			rows.Close()
-			return err
-		}
-		sizes[ref] = n
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	query, args := "SELECT id, labels FROM instances", []any(nil)
-	if only != nil {
-		ids, _ := json.Marshal(only)
-		query, args = query+" WHERE id IN (SELECT value FROM json_each(?))", []any{string(ids)}
-	}
-	rows, err = tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return err
+		return nil, err
 	}
 	type inst struct {
-		id     string
-		labels map[string]string
+		id, name string
+		labels   map[string]string
+		old      Desired
+		selected []string
+	}
+	query := `SELECT i.id, i.name, i.labels, d.state, d.digest, d.size_bytes, d.config_sets, d.conflicts
+		FROM instances i LEFT JOIN instance_bundles d ON d.instance_id = i.id`
+	var args []any
+	if only != nil {
+		ids, _ := json.Marshal(only)
+		query, args = query+" WHERE i.id IN (SELECT value FROM json_each(?))", []any{string(ids)}
 	}
 	var instances []inst
-	for rows.Next() {
+	needed := map[string]bool{}
+	err = eachRow(ctx, tx, query, args, func(rows *sql.Rows) error {
 		var in inst
 		var labels string
-		if err := rows.Scan(&in.id, &labels); err != nil {
-			rows.Close()
+		var state, digest, sets, conflicts sql.NullString
+		var size sql.NullInt64
+		if err := rows.Scan(&in.id, &in.name, &labels, &state, &digest, &size, &sets, &conflicts); err != nil {
 			return err
 		}
 		if err := json.Unmarshal([]byte(labels), &in.labels); err != nil {
-			rows.Close()
 			return fmt.Errorf("instance %s: labels: %w", in.id, err)
 		}
+		var err error
+		if in.old, err = scanDesired(state, digest, size, sets, conflicts); err != nil {
+			return fmt.Errorf("instance %s: desired bundle: %w", in.id, err)
+		}
+		for _, m := range metas {
+			if m.selector.Matches(in.labels) {
+				in.selected = append(in.selected, m.name)
+				needed[m.name] = true
+			}
+		}
 		instances = append(instances, in)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
+	names := make([]string, 0, len(needed))
+	for n := range needed {
+		names = append(names, n)
+	}
+	namesJSON, _ := json.Marshal(names)
+	sets := map[string]delivery.Set{}
+	for _, m := range metas {
+		if needed[m.name] {
+			sets[m.name] = delivery.Set{Name: m.name, Version: m.version, Selector: m.selector}
+		}
+	}
+	err = eachRow(ctx, tx, "SELECT name, resources FROM config_sets WHERE name IN (SELECT value FROM json_each(?))",
+		[]any{string(namesJSON)}, func(rows *sql.Rows) error {
+			var name, res string
+			if err := rows.Scan(&name, &res); err != nil {
+				return err
+			}
+			rs, err := delivery.ResourcesFromJSON([]byte(res))
+			if err != nil {
+				return fmt.Errorf("config set %s: resources: %w", name, err)
+			}
+			set := sets[name]
+			set.Resources = rs
+			sets[name] = set
+			return nil
+		})
+	if err != nil {
+		return nil, err
+	}
+	sizes := map[string]int64{}
+	err = eachRow(ctx, tx, `SELECT ref, size_bytes FROM artifacts WHERE ref IN (SELECT ref FROM config_set_artifacts
+		WHERE config_set IN (SELECT value FROM json_each(?)))`, []any{string(namesJSON)}, func(rows *sql.Rows) error {
+		var ref string
+		var n int64
+		if err := rows.Scan(&ref, &n); err != nil {
+			return err
+		}
+		sizes[ref] = n
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
 	putBundle, err := tx.PrepareContext(ctx, "INSERT INTO bundles (digest, body, artifacts) VALUES (?, ?, ?) ON CONFLICT (digest) DO NOTHING")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer putBundle.Close()
 	putDesired, err := tx.PrepareContext(ctx, `INSERT INTO instance_bundles (instance_id, state, digest, size_bytes, config_sets, conflicts)
 		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (instance_id) DO UPDATE SET state = excluded.state, digest = excluded.digest,
 		size_bytes = excluded.size_bytes, config_sets = excluded.config_sets, conflicts = excluded.conflicts`)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer putDesired.Close()
-	built := map[string]delivery.Result{} // by the names of the selecting sets
+	var changes []change
+	built := map[string]delivery.Result{} // by the names of the selecting sets, joined with \x00
 	stored := map[string]bool{}
 	for _, in := range instances {
-		selected := delivery.Selected(in.labels, all)
-		names := make([]string, len(selected))
-		for i, c := range selected {
-			names[i] = c.Name
-		}
-		key := strings.Join(names, ",")
+		key := strings.Join(in.selected, "\x00")
 		res, ok := built[key]
 		if !ok {
+			selected := make([]delivery.Set, len(in.selected))
+			for i, n := range in.selected {
+				selected[i] = sets[n]
+			}
 			if res, err = delivery.Build(selected, sizes); err != nil {
-				return err
+				return nil, err
 			}
 			built[key] = res
 		}
@@ -514,11 +740,13 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) error
 			if !stored[res.Digest] {
 				refs, _ := json.Marshal(res.Artifacts)
 				if _, err := putBundle.ExecContext(ctx, res.Digest, res.Body, string(refs)); err != nil {
-					return err
+					return nil, err
 				}
 				stored[res.Digest] = true
 			}
 		}
+		now := Desired{State: res.State, Digest: res.Digest, SizeBytes: int64(res.Size), ConfigSets: res.ConfigSets,
+			Conflicts: res.Conflicts}
 		conflicts := res.Conflicts
 		if conflicts == nil {
 			conflicts = []delivery.Conflict{}
@@ -526,10 +754,42 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) error
 		setsJSON, _ := json.Marshal(res.ConfigSets)
 		conflictsJSON, _ := json.Marshal(conflicts)
 		if _, err := putDesired.ExecContext(ctx, in.id, res.State, digest, res.Size, string(setsJSON), string(conflictsJSON)); err != nil {
-			return err
+			return nil, err
+		}
+		if !sameDesired(in.old, now) {
+			c := change{old: in.old.State, oldSets: map[string]bool{}, now: InstanceDesired{ID: in.id, Name: in.name, Desired: now}}
+			for _, sv := range in.old.ConfigSets {
+				c.oldSets[sv.Name] = true
+			}
+			changes = append(changes, c)
 		}
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM bundles WHERE digest NOT IN
 		(SELECT digest FROM instance_bundles WHERE digest IS NOT NULL)`)
-	return err
+	return changes, err
+}
+
+// sameDesired compares what recompute writes.
+func sameDesired(a, b Desired) bool {
+	if a.State != b.State || a.Digest != b.Digest || a.SizeBytes != b.SizeBytes {
+		return false
+	}
+	ja, _ := json.Marshal([]any{a.ConfigSets, a.Conflicts})
+	jb, _ := json.Marshal([]any{b.ConfigSets, b.Conflicts})
+	return string(ja) == string(jb)
+}
+
+// eachRow runs query and fn for each row.
+func eachRow(ctx context.Context, tx *sql.Tx, query string, args []any, fn func(*sql.Rows) error) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := fn(rows); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
 }

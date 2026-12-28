@@ -61,7 +61,8 @@ type LinkStore interface {
 	// the instance's open link is newer (a greater LinkID), or the
 	// instance is unknown, revoked, re-enrolled (its credential hash is
 	// not SecretHash) or in conflict.
-	LinkOpened(ctx context.Context, o LinkOpen) error
+	// See LinkOpenResult for what new labels did.
+	LinkOpened(ctx context.Context, o LinkOpen) (LinkOpenResult, error)
 	// LinkFlush writes, in one transaction, the last status of links
 	// that sent one, the last contact of open links, and the end of
 	// links that closed.
@@ -91,6 +92,19 @@ type LinkOpen struct {
 	Version, Commit    string
 	Labels             map[string]string
 	At                 time.Time
+}
+
+// LinkOpenResult is what a hello's new labels did to the instance's
+// desired delivery. Neither stops the link.
+type LinkOpenResult struct {
+	// Blocked is set when the new labels moved the instance from ready
+	// or none to conflict or too_large: a hello cannot be refused, so the
+	// caller logs it.
+	Blocked *InstanceDesired
+	// RecomputeErr is set when rewriting the desired bundle failed. The
+	// labels are stored and the old desired bundle stays until the next
+	// config set put or delete rewrites every instance's.
+	RecomputeErr error
 }
 
 // MaxLabels bounds an instance's labels as JSON. Enrolment bodies are

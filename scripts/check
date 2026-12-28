@@ -13,7 +13,7 @@
 #        scripts/check clients    (generated admin API clients are current; needs Go)
 #        scripts/check apidocs    (docs/api-reference.md is current; needs Python 3.10
 #                                  or later with tools/apidocs/requirements.lock)
-#        scripts/check go         (controlplane/: vet, tests, contract suite
+#        scripts/check go         (controlplane/: embedded C3 schemas current, vet, tests, contract suite
 #                                  self-tests, licences, advisories; needs Go
 #                                  and Python 3.11 or later)
 #        scripts/check contract URL [go test args]   (admin API contract suite against a
@@ -222,7 +222,6 @@ clients() {
     stale=0
     diff -u crates/shrike-admin-client/src/generated.rs "$tmp/generated.rs" >&2 || stale=1
     diff -u controlplane/adminapi/client.gen.go "$tmp/client.gen.go" >&2 || stale=1
-    diff -u controlplane/internal/delivery/admin-api.openapi.yaml "$tmp/admin-api.openapi.yaml" >&2 || stale=1
     if [ "$stale" -ne 0 ]; then
         echo "the generated admin API clients are stale: run scripts/generate-clients and commit the result" >&2
         exit 1
@@ -264,6 +263,15 @@ go_() {
         exit 1
     fi
     go mod verify >/dev/null
+    # The C3 resource schemas shrike-cp embeds must be what the generator
+    # writes from the contract (Go only; `go generate ./internal/delivery`).
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+    go run ./internal/c3schema/c3gen ../dev-docs/contracts/admin-api/openapi.yaml "$tmp/c3.json"
+    if ! diff -u internal/delivery/c3-resource-schemas.gen.json "$tmp/c3.json" >&2; then
+        echo "internal/delivery/c3-resource-schemas.gen.json is stale: run (cd controlplane && go generate ./internal/delivery) and commit the result" >&2
+        exit 1
+    fi
     go vet ./...
     go test -count=1 ./...
     # go-licenses must be built by the same Go as the module, or it takes

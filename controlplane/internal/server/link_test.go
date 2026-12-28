@@ -953,7 +953,7 @@ type gateStore struct {
 	gate    chan struct{}
 }
 
-func (g *gateStore) LinkOpened(ctx context.Context, o store.LinkOpen) error {
+func (g *gateStore) LinkOpened(ctx context.Context, o store.LinkOpen) (store.LinkOpenResult, error) {
 	first := false
 	g.once.Do(func() { first = true })
 	if first {

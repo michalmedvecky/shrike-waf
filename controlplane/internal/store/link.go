@@ -45,9 +45,14 @@ func (s *SQLite) LinkChecks(ctx context.Context, instanceIDs []string) (map[stri
 // makes them fixed-width so that this is their order. A nil SecretHash
 // matches no instance, as a revoked instance's NULL hash matches nothing.
 // Labels that differ from the stored ones replace them and rewrite the
-// instance's desired bundle in the same transaction.
-func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) error {
-	return s.tx(ctx, func(tx *sql.Tx) error {
+// instance's desired bundle in the same transaction, under a savepoint:
+// if the rewrite fails, the link and the labels are still recorded, the
+// desired bundle stays as it was until the next config set put or delete
+// (which rewrites every instance's), and the result carries the error.
+func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) (LinkOpenResult, error) {
+	var out LinkOpenResult
+	err := s.tx(ctx, func(tx *sql.Tx) error {
+		out = LinkOpenResult{}
 		res, err := tx.ExecContext(ctx, `UPDATE instances SET link_id = ?, link_source = ?, link_opened_at = ?, last_contact_at = ?,
 			version = ?, build_commit = ? WHERE id = ? AND (link_id IS NULL OR link_id < ?)
 			AND secret_sha256 = ? AND conflict_at IS NULL`,
@@ -76,8 +81,22 @@ func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) error {
 		if n, err := res.RowsAffected(); err != nil || n == 0 {
 			return err
 		}
-		return s.recompute(ctx, tx, []string{o.InstanceID})
+		if _, err := tx.ExecContext(ctx, "SAVEPOINT recompute"); err != nil {
+			return err
+		}
+		changes, err := s.recompute(ctx, tx, []string{o.InstanceID})
+		if err != nil {
+			out.RecomputeErr = err
+			_, err = tx.ExecContext(ctx, "ROLLBACK TO recompute")
+			return err
+		}
+		if b := blocked(changes); len(b) > 0 {
+			out.Blocked = &b[0]
+		}
+		_, err = tx.ExecContext(ctx, "RELEASE recompute")
+		return err
 	})
+	return out, err
 }
 
 // LinkFlush implements LinkStore. Statuses first, so that a link's last

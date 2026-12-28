@@ -20,8 +20,12 @@ func TestConfigSetsAndArtifacts(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte("database_file: "+dir+"/db/cp.db\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	var stderr bytes.Buffer
+	errOut = &stderr
+	t.Cleanup(func() { errOut = os.Stderr })
 	cmd := func(args ...string) (string, error) {
 		var out bytes.Buffer
+		stderr.Reset()
 		err := run(append(args, "--config", cfg), &out)
 		return out.String(), err
 	}
@@ -35,6 +39,7 @@ func TestConfigSetsAndArtifacts(t *testing.T) {
 	}
 	write := func(name, content string) string {
 		p := filepath.Join(dir, name)
+		os.MkdirAll(filepath.Dir(p), 0o700)
 		if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -47,6 +52,7 @@ func TestConfigSetsAndArtifacts(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, now := context.Background(), time.Now()
+	ids := map[string]string{}
 	for i, in := range []struct {
 		name   string
 		labels map[string]string
@@ -54,21 +60,23 @@ func TestConfigSetsAndArtifacts(t *testing.T) {
 		{"dev-01", map[string]string{"env": "dev"}}} {
 		h := []byte{byte(i)}
 		st.CreateToken(ctx, store.NewToken{Hash: h, UsesAllowed: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour)})
-		if _, err := st.Enrol(ctx, store.Enrolment{TokenHash: h, SecretHash: h, Name: in.name, Labels: in.labels,
-			Source: "192.0.2.9", Now: now}); err != nil {
+		e, err := st.Enrol(ctx, store.Enrolment{TokenHash: h, SecretHash: h, Name: in.name, Labels: in.labels, Source: "192.0.2.9", Now: now})
+		if err != nil {
 			t.Fatal(err)
 		}
+		ids[in.name] = e.InstanceID
 	}
 	st.Close()
 
+	// artifact put prints only the ref on stdout, for ref=$(...).
 	model := write("model.bin", "model bytes")
 	v := jsonOf(cmd("artifact", "put", model, "--output", "json"))
 	ref, _ := v["ref"].(string)
-	if !strings.HasPrefix(ref, "sha256:") || v["size_bytes"] != 11.0 || v["created"] != true {
+	if !strings.HasPrefix(ref, "sha256:") || v["size_bytes"] != 11.0 || v["created"] != true || v["name"] != "model.bin" {
 		t.Fatalf("artifact put: %v", v)
 	}
-	if out, err := cmd("artifact", "put", model); err != nil || out != ref+" (already held)\n" {
-		t.Fatalf("artifact put again: %q %v", out, err)
+	if out, err := cmd("artifact", "put", model); err != nil || out != ref+"\n" || stderr.String() != ref+": already held\n" {
+		t.Fatalf("artifact put again: %q %q %v", out, stderr.String(), err)
 	}
 	if fi, err := os.Stat(filepath.Join(dir, "db", "artifacts", strings.TrimPrefix(ref, "sha256:"))); err != nil || fi.Mode().Perm() != 0o600 {
 		t.Fatalf("artifact file: %v %v", fi, err)
@@ -87,29 +95,54 @@ kind: Site
 name: shop
 policy: shop
 `)
-	out, err := cmd("configset", "put", "prod", "-f", set, "--selector", "env=prod")
+	out, err := cmd("configset", "put", "prod", "-f", set, "--selector", " env=prod ")
 	if err != nil || !strings.Contains(out, "config set prod stored: version 1, 3 resource(s), selector env=prod, selects 2 instance(s)") {
 		t.Fatalf("put: %q %v", out, err)
 	}
 	v = jsonOf(cmd("configset", "put", "prod", "-f", set, "--output", "json"))
 	if v["changed"] != false || v["version"] != 1.0 || len(v["resources"].([]any)) != 3 || len(v["instances"].([]any)) != 2 ||
-		v["selector"].(map[string]any)["labels"].(map[string]any)["env"] != "prod" || v["artifacts"].([]any)[0] != ref {
+		v["selector"].(map[string]any)["labels"].(map[string]any)["env"] != "prod" ||
+		v["artifacts"].([]any)[0].(map[string]any)["ref"] != ref || v["artifacts"].([]any)[0].(map[string]any)["name"] != "model.bin" ||
+		len(v["etag"].(string)) != 32 {
 		t.Fatalf("put again (json): %v", v)
 	}
-	if out, err := cmd("configset", "put", "empty", "-f", write("empty.yaml", "")); err != nil ||
-		!strings.Contains(out, "selects 0 instance(s)") || !strings.Contains(out, "it selects no instance: give --selector") {
-		t.Fatalf("empty set: %q %v", out, err)
+	// A new set needs --selector or --all; '' is explicit.
+	empty := write("empty.yaml", "")
+	if _, err := cmd("configset", "put", "empty", "-f", empty); err == nil || !strings.Contains(err.Error(), "config set empty is new: give --selector") {
+		t.Fatalf("new set without selector: %v", err)
 	}
-	// A clash for web-01 only: web-02's tier label is not exactly "web".
-	if _, err := cmd("configset", "put", "web", "-f", write("web.yaml", "kind: Site\nname: shop\npolicy: shop\n"),
-		"--selector", "tier=web"); err != nil {
+	if out, err := cmd("configset", "put", "empty", "-f", empty, "--selector", ""); err != nil ||
+		!strings.Contains(out, "selects 0 instance(s)") || !strings.Contains(stderr.String(), "warning: config set empty selects no instance") {
+		t.Fatalf("empty set: %q %q %v", out, stderr.String(), err)
+	}
+	// A put that would put web-01 in conflict is refused (web-02's tier
+	// label is not exactly "web").
+	web := write("web.yaml", "kind: Site\nname: shop\npolicy: shop\n")
+	_, err = cmd("configset", "put", "web", "-f", web, "--selector", "tier=web")
+	if err == nil || !strings.Contains(err.Error(), "configset put web: refused, nothing changed: 1 instance(s) would get no new bundle") ||
+		!strings.Contains(err.Error(), "web-01 ("+ids["web-01"]+`): Site "shop" is in config sets prod, web`) {
+		t.Fatalf("conflicting put: %v", err)
+	}
+	if _, err := cmd("configset", "show", "web"); err == nil {
+		t.Fatal("a refused put created the set")
+	}
+	// A selector that matches no instance warns, listing labels in use.
+	if _, err := cmd("configset", "put", "web", "-f", web, "--selector", "tier=cache"); err != nil ||
+		!strings.Contains(stderr.String(), "warning: selector tier=cache matches no instance. Labels in use: env=prod (2), env=dev (1), tier=web (1), tier=web?[2J (1)") {
+		t.Fatalf("no match: %q %v", stderr.String(), err)
+	}
+	// New labels from a hello cannot be refused: web-01 is in conflict.
+	st, _ = store.Open(dir + "/db/cp.db")
+	if _, err := st.LinkOpened(ctx, store.LinkOpen{InstanceID: ids["web-01"], LinkID: "1", SecretHash: []byte{0},
+		Labels: map[string]string{"env": "prod", "tier": "cache"}, At: now}); err != nil {
 		t.Fatal(err)
 	}
+	st.Close()
 	out, err = cmd("instance", "list")
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"DESIRED", "LABELS", "env=prod,tier=web", "env=prod,tier=web?[2J", "conflict",
+	for _, want := range []string{"DESIRED", "LABELS", "env=prod,tier=cache", "env=prod,tier=web?[2J", "conflict",
 		"web-01 (", `gets no new bundle: Site "shop" is in config sets prod, web. It keeps its current delivery`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("instance list lacks %q:\n%s", want, out)
@@ -130,18 +163,15 @@ policy: shop
 	w1, w2, d1 := byName["web-01"]["desired"].(map[string]any), byName["web-02"]["desired"].(map[string]any), byName["dev-01"]["desired"].(map[string]any)
 	if w1["state"] != "conflict" || w1["digest"] != nil || len(w1["conflicts"].([]any)) != 1 ||
 		w2["state"] != "ready" || !strings.HasPrefix(w2["digest"].(string), "sha256:") || w2["size_bytes"].(float64) < 100 ||
-		d1["state"] != "none" || len(d1["config_sets"].([]any)) != 0 || byName["web-01"]["labels"].(map[string]any)["tier"] != "web" {
+		d1["state"] != "none" || len(d1["config_sets"].([]any)) != 0 || byName["web-01"]["labels"].(map[string]any)["tier"] != "cache" {
 		t.Errorf("instance list json: %s", out)
-	}
-	if !strings.Contains(out, w2["digest"].(string)) {
-		t.Error("digest")
 	}
 	out, err = cmd("configset", "show", "prod")
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []string{"config set prod, version 1", "selector: env=prod", "resources (3):", "  EngineConfig ml-strict",
-		"artifacts (1):", ref, "instances (2):", "conflict", w2["digest"].(string)[:19], `Site "shop" is in config sets prod, web`} {
+		"artifacts (1):", ref + "  model.bin  11 bytes", "instances (2):", "conflict", w2["digest"].(string)[:19], `Site "shop" is in config sets prod, web`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("configset show lacks %q:\n%s", want, out)
 		}
@@ -157,20 +187,28 @@ policy: shop
 		t.Fatalf("configset list json: %q %v", out, err)
 	}
 	out, err = cmd("artifact", "list")
-	if err != nil || !strings.Contains(out, ref) || !strings.Contains(out, "  prod") {
+	if err != nil || !strings.Contains(out, ref+"  model.bin") || !strings.Contains(out, "  prod") {
 		t.Fatalf("artifact list: %q %v", out, err)
 	}
 	if _, err := cmd("artifact", "delete", ref); err == nil || !strings.Contains(err.Error(), "is used by config sets prod: remove it from them first") {
 		t.Fatalf("delete in use: %v", err)
 	}
-	// Deleting web: web-01 gets prod alone. Deleting prod: web-01 and
-	// web-02 are unassigned and keep what they have.
+	// Deleting web: web-01 gets prod alone.
 	if out, err := cmd("configset", "delete", "web"); err != nil || !strings.Contains(out, "1 instance(s) selected by other config sets") {
 		t.Fatalf("delete web: %q %v", out, err)
 	}
-	if out, err := cmd("configset", "delete", "prod"); err != nil || !strings.Contains(out, "2 instance(s) no other config set selects keep") ||
-		!strings.Contains(out, "put an empty config set") {
-		t.Fatalf("delete prod: %q %v", out, err)
+	// Deleting prod would leave web-01 and web-02 unassigned, keeping its
+	// resources: refused, naming the empty set; --keep-delivered deletes.
+	_, err = cmd("configset", "delete", "prod")
+	if err == nil || !strings.Contains(err.Error(), "refused, nothing changed: 2 instance(s) would be selected by no config set") ||
+		!strings.Contains(err.Error(), "shrike-cp configset put prod -f /dev/null") || !strings.Contains(err.Error(), "--keep-delivered") {
+		t.Fatalf("delete prod: %v", err)
+	}
+	if out, err := cmd("configset", "put", "prod", "-f", "/dev/null"); err != nil || !strings.Contains(out, "version 2, 0 resource(s), selector env=prod, selects 2") {
+		t.Fatalf("emptied: %q %v", out, err)
+	}
+	if out, err := cmd("configset", "delete", "prod", "--keep-delivered"); err != nil || !strings.Contains(out, "2 instance(s) no other config set selects keep") {
+		t.Fatalf("delete prod --keep-delivered: %q %v", out, err)
 	}
 	if _, err := cmd("configset", "show", "prod"); err == nil || !strings.Contains(err.Error(), "no config set prod") {
 		t.Fatalf("show deleted: %v", err)
@@ -178,11 +216,24 @@ policy: shop
 	if out, err := cmd("artifact", "delete", ref); err != nil || out != "deleted artifact "+ref+"\n" {
 		t.Fatalf("artifact delete: %q %v", out, err)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "db", "artifacts", strings.TrimPrefix(ref, "sha256:"))); err == nil {
-		t.Fatal("artifact file kept")
+	if m, _ := filepath.Glob(filepath.Join(dir, "db", "artifacts", "*")); len(m) != 0 {
+		t.Fatalf("artifact files left: %v", m)
 	}
 	if out, _ := cmd("artifact", "list", "--output", "json"); strings.TrimSpace(out) != "[]" {
 		t.Fatalf("artifact list after delete: %q", out)
+	}
+
+	// A directory: *.yaml and *.yml in name order, as resources_dir.
+	write("sets/b.yml", "kind: Site\nname: b\npolicy: p\n")
+	write("sets/a.yaml", "kind: Site\nname: a\npolicy: p\n")
+	write("sets/c.txt", "not read")
+	if out, err := cmd("configset", "put", "dir", "-f", filepath.Join(dir, "sets"), "--all"); err != nil || !strings.Contains(out, "2 resource(s)") {
+		t.Fatalf("directory: %q %v", out, err)
+	}
+	write("sets/c.yaml", "kind: Site\nname: a\npolicy: q\n")
+	if _, err := cmd("configset", "put", "dir", "-f", filepath.Join(dir, "sets")); err == nil ||
+		!strings.Contains(err.Error(), filepath.Join(dir, "sets", "c.yaml")+`:1: Site "a" is also defined at `+filepath.Join(dir, "sets", "a.yaml")+":1") {
+		t.Fatalf("defined twice across files: %v", err)
 	}
 
 	// Refusals.
@@ -191,13 +242,17 @@ policy: shop
 		want  string
 		usage bool
 	}{
-		{[]string{"configset", "put", "prod"}, "configset put: -f: the resources file is required", true},
+		{[]string{"configset", "put", "prod"}, "configset put: -f: the resources file or directory is required", true},
 		{[]string{"configset", "put", "Prod", "-f", set}, `configset put: "Prod" is not a name`, true},
 		{[]string{"configset", "put", "prod", "-f", set, "--all", "--selector", "a=b"}, "configset put: --all and --selector: give one", true},
 		{[]string{"configset", "put", "prod", "-f", set, "--selector", "a"}, `configset put: --selector: "a" is not key=value`, true},
+		{[]string{"configset", "put", "prod", "-f", set, "--selector", "a= b"}, `configset put: --selector: value " b" of a begins or ends with white space`, true},
 		{[]string{"configset", "put"}, "configset put: missing the config set NAME", true},
-		{[]string{"configset", "put", "prod", "-f", set}, "artifacts not held by the control plane: " + ref + ": upload them first", false},
-		{[]string{"configset", "put", "prod", "-f", write("bad.yaml", "kind: Site\nname: x\n")}, "resource 1: Site \"x\": /: missing property 'policy': nothing changed", false},
+		{[]string{"configset", "put", "prod", "-f", set, "--all"}, "artifacts not held by the control plane: " + ref + ": upload them first", false},
+		{[]string{"configset", "put", "prod", "-f", write("bad.yaml", "kind: Site\nname: x\n"), "--all"},
+			"configset put prod: 1 problem(s), nothing changed:\n  " + dir + `/bad.yaml:1: Site "x": /: missing property 'policy'`, false},
+		{[]string{"configset", "put", "prod", "-f", write("typo.yaml", "kind: Site\nname: x\npolicy: p\nfail_mod: open\n"), "--all"},
+			dir + `/typo.yaml:4: Site "x": /: additional properties 'fail_mod' not allowed`, false},
 		{[]string{"configset", "put", "prod", "-f", dir + "/missing.yaml"}, "no such file", false},
 		{[]string{"configset", "show"}, "configset show: missing the config set NAME", true},
 		{[]string{"configset", "delete", "nope"}, "no config set nope", false},
@@ -218,5 +273,19 @@ policy: shop
 	if out, err := cmd("configset", "put", "all", "-f", write("all.yaml", "kind: Site\nname: x\npolicy: p\n"), "--all"); err != nil ||
 		!strings.Contains(out, "selector --all, selects 3 instance(s)") {
 		t.Fatalf("--all: %q %v", out, err)
+	}
+
+	// Commands that write refuse another user than the database's owner.
+	geteuid = func() int { return os.Geteuid() + 1 }
+	t.Cleanup(func() { geteuid = os.Geteuid })
+	for _, args := range [][]string{{"configset", "put", "all", "-f", empty}, {"configset", "delete", "all"}, {"artifact", "put", model},
+		{"artifact", "delete", ref}, {"token", "revoke", "x"}, {"instance", "clear-conflict", "x"}} {
+		if _, err := cmd(args...); err == nil || !strings.Contains(err.Error(), "cp.db belongs to ") ||
+			!strings.Contains(err.Error(), "Run as the service user, e.g. sudo -u ") {
+			t.Errorf("%v as another user: %v", args, err)
+		}
+	}
+	if _, err := cmd("configset", "list"); err != nil {
+		t.Errorf("a read as another user: %v", err)
 	}
 }

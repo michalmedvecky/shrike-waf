@@ -22,6 +22,7 @@ internal/store/    Store interface, SQLite, migrations/NNNN_*.sql (embedded)
 internal/server/   HTTPS: POST /v1/enrol, rate limit, authenticate, the refusals of GET /v1/link
 internal/link/     the WebSocket link: Hub (one link per instance), session (messages, liveness)
 internal/delivery/ config set files and their C3 check, selectors, bundle building, the artifact directory
+internal/c3schema/ extracts the C3 resource schemas delivery embeds (c3gen, go generate)
 internal/creds/    token and credential formats, SHA-256, constant-time check
 internal/peertext/ peer text made safe to log, quote or store (Clip)
 internal/ulid/     ULIDs of instances, tokens and link messages
@@ -263,7 +264,13 @@ is kept in memory for a conflict record. The hello's `labels` replace the
 stored ones (enrolment's or an earlier hello's) in the same write that
 records the link: the daemon's `shriked.yaml` owns them, so hello is
 authoritative. A change rewrites the instance's desired bundle in that
-transaction. Labels over 64 KiB as JSON (`store.MaxLabels`, the
+transaction, under a savepoint: if the rewrite fails, the link and the
+labels are still recorded, the error is logged, and the old desired
+bundle stays until the next config set put or delete, which rewrites
+every instance's (no mark is kept: that rewrite covers it). New labels
+that put the instance in `conflict` or `too_large` cannot be refused;
+each conflicting kind and name is logged at `warn` with the instance
+and the sets (decision 0018). Labels over 64 KiB as JSON (`store.MaxLabels`, the
 enrolment body limit) keep the stored ones and log a `warn`; the link is
 accepted.
 
@@ -422,42 +429,107 @@ C10 "Configuration delivery": the control plane merges config sets into
 one bundle per instance; the daemon never merges. This section is what
 decides **what** each instance gets. Offering it (`config_offer`,
 `config_result`) and serving it (`GET /v1/link/bundles/<digest>`,
-`GET /v1/link/artifacts/<ref>`) come in the next change.
+`GET /v1/link/artifacts/<ref>`) come in the next change. The model, and
+why conflicts are refused: [decision 0018](decisions/0018-config-set-model.md).
 
-**A config set** is a name (C3 `Name`), a version, a label selector and a
-list of C3 resources (`internal/delivery`, table `config_sets`). The
-version starts at 1 and counts up by 1 on every put that changes the
-resources or the selector; a put with identical ones keeps it. A deleted
-set keeps its row (`deleted_at`), so a set created again under the same
-name continues from the old version and a C10 `ConfigSetVersion` (name,
-version) never names two contents.
+**A config set** is one object: a name (C3 `Name`, checked by the store
+too), a selector (`all`, or label equalities) and a list of C3 resources
+(`internal/delivery`, table `config_sets`). The fleet API will replace it
+in full; there is no separate assignment. Its **version** (C10
+`ConfigSetVersion`) starts at 1 and counts up by 1 on every put that
+changes the resources; a selector change keeps it, and a put with
+identical resources and selector changes nothing. Its **etag**, the
+first 128 bits of SHA-256 over the version and the selector, changes
+with either: the fleet API will use it for `If-Match`. A deleted set
+keeps its row (`deleted_at`), so a set created again under the same name
+continues from the old version and a `(name, version)` never names two
+contents.
 
-**The file** of `configset put NAME -f FILE` is the daemon's
-`resources_dir` format: a YAML stream (JSON is YAML) whose documents are
-C3 resources exactly as an operator would `PUT` them to the local admin
-API, or lists of them. Empty documents are skipped, so an empty file is
-an empty set (which, delivered, removes the set's resources; see
-"Unassigned" below). Each resource is checked against the C3 schema of
-its `kind` (an embedded copy of `dev-docs/contracts/admin-api/openapi.yaml`,
-kept identical by a test and by `scripts/generate-clients`; `go:embed`
-cannot reach outside the module), a kind and name appear once per set,
-and `origin` is dropped (C3 ignores a sent value; C10 bundles carry
-none). Engine `spec` contents and references between resources (a Site's
-policy, an Exception's configs) are the daemon's to check at delivery
-(C10 rule 3): the control plane does not have the engines' schemas.
+**History.** Every put that changes something appends a row to
+`config_set_versions` (name, version, selector, resources, time, actor),
+and a delete appends one with selector and resources NULL. The actor is
+`SUDO_USER`, else the OS user name, else the uid. Nothing reads it yet: a
+history or rollback command comes when it is needed, and the rows will
+be there.
+
+**The files** of `configset put NAME -f FILE|DIR` are exactly the
+daemon's `resources_dir` format (dev-docs/contracts/daemon-config.md):
+`-f` names one file, or a directory whose `*.yaml` and `*.yml` files
+(directly in it, regular files) are read in name order. Each file is a
+YAML stream (JSON is YAML) whose documents are each one C3 resource as
+an operator would `PUT` it to the local admin API; a document that is a
+list is refused. Empty documents are skipped, so an empty file
+(`/dev/null`) is an empty set (which, delivered, removes the set's
+resources; see "Unassigned" below). Together the files are at most
+8 MiB.
+
+**The check**, before anything is stored:
+
+- each resource against the C3 schema of its `kind`, from
+  `internal/delivery/c3-resource-schemas.gen.json` (below);
+- **unknown keys are refused at any depth**, as the daemon refuses them
+  (C3: request bodies must not contain unknown keys): every schema with
+  `properties` and no `additionalProperties` is closed when loaded.
+  EngineConfig `spec` has no `properties` and stays open: engine
+  schemas, and references between resources (a Site's policy, an
+  Exception's configs), are the daemon's to check at delivery (C10
+  rule 3);
+- a kind and name appear once among all the files;
+- `origin` is dropped (C3 ignores a sent value; C10 bundles carry none).
+
+Every problem is reported, at most 20 and `and N more`, each as
+`file:line: Kind "name": /json/pointer: message` with the line of the
+offending key (from `yaml.Node`). Non-string keys (`1: x`), duplicate
+keys, merge keys (`<<`) and other YAML tags (`!!binary`) are refused
+with the line; aliases are expanded, at most 2^20 values per resource.
+
+**Numbers pass through as written.** A YAML integer or float whose text
+is a JSON number (`30`, `0.9`, `1e3`, `123456789012345678901234567890`)
+goes into the bundle with exactly that text, so the daemon decides what
+fits a field. Integers YAML spells otherwise (`0x1F`, `0o17`, `1_000`,
+`+1`) become their decimal value; other floats (`.inf`, `.nan`, `.5`)
+are refused, with the line. Strings, booleans, null and YAML timestamps
+(kept as their text) are as written.
+
+**The embedded schemas.** `go:embed` cannot reach outside the module, so
+`internal/c3schema/c3gen` extracts the four resource schemas and every
+schema they reference from `dev-docs/contracts/admin-api/openapi.yaml`
+into `c3-resource-schemas.gen.json` (`go generate ./internal/delivery`;
+`scripts/generate-clients` runs it too). Go only, no Rust needed. A test
+and `scripts/check go` fail when the file is stale; `.gitattributes`
+marks it generated.
+
+**Version skew.** The control plane validates against the C3 it was
+built with. A new resource field is accepted by `configset put` only
+once the control plane knows it, and delivered daemons that do not know
+it yet reject the bundle (`rejected`, C10 rule 4). Upgrade the control
+plane first, and use a new field only once every instance a set selects
+runs a daemon that knows it.
 
 **Artifacts** (`sha256:`) are files in `artifacts/` beside the database
 (`/var/lib/shrike-cp/artifacts/` by default; directory 0700, files 0600,
-named by the hex digest), with a row each in `artifacts` (size, time).
-`artifact put` streams the file to `.upload-<random>.tmp` in that
-directory while hashing it, `fsync`s it, then renames it into place and
-`fsync`s the directory inside the transaction that inserts the row, so
-it is ordered with a concurrent delete. Temporary files over an hour old
-(a put that died) are removed by the next put. A set may reference only
-artifacts the control plane holds (`builtin:` ones are packaged with the
-daemon and never stored); `config_set_artifacts` records who references
-what, and deleting a referenced artifact is refused (by the command and
-by a foreign key).
+named by the hex digest), with a row each in `artifacts` (size, time, and
+the file's base name at the first put, shown by `artifact list` and
+`configset show`; a later put of the same bytes keeps the first name).
+An existing directory that group or others may use is refused with the
+`chmod 0700` to run. `artifact put` streams the file to
+`.upload-<random>.tmp` in that directory while hashing it, `fsync`s it,
+then renames it into place and `fsync`s the directory inside the
+transaction that inserts the row, so it is ordered with a concurrent
+delete. Temporary files over an hour old (a put that died) are removed
+by the next put. `artifact delete` renames the file to
+`.tombstone-<ns>-<hex>` inside the transaction that deletes the row,
+unlinks it after the commit, and renames it back if the transaction
+fails; a tombstone over a minute old (a process that died in between)
+is put back at the next `artifact put` or `delete` when its file is missing, else
+removed (an artifact file without a row is only disk space; a row
+without its file would break delivery). `delivery.Artifacts` checks
+every ref against `sha256:<64 hex>` before it builds a path, whatever
+the caller checked. A set may reference only artifacts the control
+plane holds (`builtin:` ones are packaged with the daemon and never
+stored); `config_set_artifacts` records who references what, and
+deleting a referenced artifact is refused (by the command and by a
+foreign key).
 
 **Which artifacts a set references.** Every string anywhere inside an
 EngineConfig's `spec` that is a whole `sha256:<64 hex>` reference. C3
@@ -468,24 +540,35 @@ one artifact more.
 
 **The selector** is `key=value` pairs that must all match the instance's
 labels exactly (`--selector env=prod,tier=web`); `--all` selects every
-instance; the empty selector selects none. Keys follow the daemon's
-label key rule (snake_case, at most 63), values at most 256 bytes
-without `,` or control characters, as `instance.labels` (C4). On put, no
-`--selector` and no `--all` keeps an existing set's selector (a new set
-gets the empty one); `--selector ''` sets the empty selector explicitly.
+instance; the empty selector selects none. White space around pairs and
+keys is dropped (`env=prod, tier=web`); a value that begins or ends with
+white space is refused. Keys follow the daemon's label key rule
+(snake_case, at most 63), values at most 256 bytes without `,` or
+control characters, as `instance.labels` (C4). **Creating a set needs
+`--selector` or `--all`** (`--selector ''` creates it selecting nothing);
+without either, a usage error (exit 2). On a put to an existing set,
+neither keeps its selector (a CLI convenience: re-putting resources
+should never unassign the fleet). A non-empty selector that matches no
+instance prints a warning on stderr with the eight most common labels in
+use and their counts, since a typo is the likely cause.
 
 **Labels** come from enrolment and are replaced by every `hello` (see
 "The link"). Selectors match the labels as stored, byte for byte; only
-the display is cleaned.
+the display is cleaned. **Config sets are not a confidentiality
+boundary between enrolled instances:** an instance asserts its own
+labels, so any enrolled credential can claim any labels and receive the
+sets they select. Do not put secrets meant for one group into sets that
+other instances must not see (decision 0018).
 
 **The bundle** of an instance (`delivery.Build`) merges every live set
 whose selector selects it:
 
 - **No set selects it:** state `none`. Nothing is offered and the
-  instance keeps what it has (C10 "Unassigned"). Deleting the last set
-  that selected an instance therefore leaves its delivered resources in
-  place; to remove them, put an empty set that selects it.
-  `configset delete` says which instances this applies to.
+  instance keeps what it has (C10 "Unassigned"). So `configset delete`
+  is refused when an instance it selects would be selected by no set:
+  the error lists them and says to empty the set instead (`configset put
+  NAME -f /dev/null`, which delivers the removal) or to add
+  `--keep-delivered` to delete it and leave the resources in place.
 - **Two sets define the same kind and name** (even with identical
   content): state `conflict`. No new bundle; the instance keeps its
   current delivery. The conflicts (kind, name, the sets) are stored and
@@ -494,18 +577,29 @@ whose selector selects it:
   treatment, with its size shown.
 - Otherwise state `ready`, with the bundle's bytes and digest.
 
+**A change that would cause `conflict` or `too_large` is refused.** A
+config set put or delete that would move any instance from `ready` or
+`none` to `conflict` or `too_large` is rolled back inside its
+transaction, exits 1 and lists each instance with the kinds and names
+and the sets (or the size), ending in "nothing changed". Only an
+instance's own new labels (enrolment or `hello`) can put it there; those
+cannot be refused, so a hello logs them at `warn` (see "The link").
+
 **Bytes and digest.** The same input always gives the same bytes, so the
 same digest: the C10 `Bundle` object with keys in the order `format`
 (`shrike-bundle`), `format_version` (1), `resources`, `artifacts`;
 resources sorted by kind, then name (byte order; unique once conflicts
 are excluded), each `{"config_set": ..., "resource": ...}` with the
 resource as canonical JSON (object keys sorted by bytes, numbers as
-written in the file after YAML decoding, no HTML escaping); artifacts
-sorted by ref, each `{"ref", "size_bytes"}`, `builtin:` not listed;
-compact, no trailing newline. The digest is `sha256:` and the SHA-256 of
-exactly these bytes. A test pins one digest, because a change in the
-encoding changes every instance's digest and so re-offers to the whole
-fleet. Tests validate built bundles against the C10 `Bundle` schema.
+written, see above, no HTML escaping); artifacts sorted by ref, each
+`{"ref", "size_bytes"}`, `builtin:` not listed; compact, no trailing
+newline. The digest is `sha256:` and the SHA-256 of exactly these bytes.
+A test pins one digest, because a change in the encoding changes every
+instance's digest and so re-offers to the whole fleet. Tests validate
+built bundles against the C10 `Bundle` schema. **Whether to offer is
+decided by comparing digests only, never versions**: a selector change
+keeps every version but can change a bundle, and a digest names the
+exact bytes.
 
 **Stored, not computed on demand.** `instance_bundles` holds each
 instance's desired state, digest, size, the `{name, version}` of the
@@ -523,15 +617,26 @@ rare (an operator's command, a hello with new labels), while reads come
 with every link. The next change will keep offered bundles too, so that
 a fetch in progress survives a config change.
 
-**Cost, measured.** `BenchmarkRecomputeAll` (`internal/store`): a put
-at 4096 instances in 8 label groups, 9 sets, rewrites every desired
-bundle in about 110 to 130 ms (three runs, SQLite in WAL mode, Go 1.26,
-amd64, 4 vCPU). Instances selected by the same sets share one build.
-That holds the database's write lock as long, well inside the 5 s
-`busy_timeout` a `hello` waits on.
+A rewrite reads the sets' selectors first and decodes the resources of
+only the sets that select one of the instances concerned, so a hello
+decodes the sets that select that instance, not every set. Instances
+selected by the same sets share one build (the cache key is the set
+names joined with `\x00`).
+
+**Cost, measured** (SQLite in WAL mode, Go 1.26, amd64, 4 vCPU, three
+runs of 20 iterations each):
+
+- `BenchmarkRecomputeAll`: a put at 4096 instances in 8 label groups, 9
+  sets, rewrites every desired bundle in 107 to 110 ms. The instances
+  table has no cap, so this grows linearly with the fleet; it holds the
+  database's write lock as long, and a `hello` waits on it within the
+  5 s `busy_timeout`.
+- `BenchmarkLinkOpenedLabelChange`: a hello with new labels, with 16
+  sets of about 1 MiB each selecting different groups, takes 31 to
+  34 ms: it builds the one 1 MiB set that selects the instance.
 
 ```sh
-go test -run '^$' -bench RecomputeAll -benchtime 10x ./internal/store
+go test -run '^$' -bench 'RecomputeAll|LinkOpenedLabelChange' -benchtime 20x ./internal/store
 ```
 
 **Limits.**
@@ -540,7 +645,9 @@ go test -run '^$' -bench RecomputeAll -benchtime 10x ./internal/store
 | --- | --- | --- |
 | Bundle | 4 MiB | C10 |
 | One set's resources, as canonical JSON | 4 MiB: a larger set could never be delivered, so the put is refused | ours |
-| `configset put` file | 8 MiB (YAML is wordier than JSON) | ours |
+| `configset put` files, together | 8 MiB (YAML is wordier than JSON) | ours |
+| Errors listed | 20, then `and N more` | ours |
+| Values per resource after aliases | 2^20 | ours |
 | Artifact | 1 byte to 256 MiB | C10 (`size_bytes` minimum 1; the C3 upload limit) |
 | Labels per instance, as JSON | 64 KiB | ours (the enrolment body limit) |
 
@@ -548,33 +655,46 @@ go test -run '^$' -bench RecomputeAll -benchtime 10x ./internal/store
 spec 16.2, as tokens do):
 
 ```sh
-shrike-cp configset put NAME -f FILE [--selector key=value,...|--all] [--output json]
+shrike-cp configset put NAME -f FILE|DIR [--selector key=value,...|--all] [--output json]
 shrike-cp configset list [--output json]
 shrike-cp configset show NAME [--output json]
-shrike-cp configset delete NAME
+shrike-cp configset delete NAME [--keep-delivered]
 shrike-cp artifact put FILE [--output json]
 shrike-cp artifact list [--output json]
 shrike-cp artifact delete REF
 ```
 
+**Commands that write run as the database's owner.** `token create`,
+`token revoke`, `instance revoke`, `instance clear-conflict`, `configset
+put` and `delete`, `artifact put` and `delete` refuse to run when the
+effective uid is not the owner of `database_file` (or, before it exists,
+of its directory): files they create (SQLite's `-wal` and `-shm`,
+artifacts) would belong to that user, root included, and the service
+could no longer read them. The error says to run as the service user,
+for example `sudo -u shrike-cp shrike-cp configset put ...`. Reading
+commands run as anyone who can read the database.
+
 `configset put` prints the version, whether it changed, how many
 instances the set selects, and a note for each selected instance in
-`conflict` or `too large`; nothing is stored when any resource or
-artifact is refused. `configset show` lists the resources (kind, name),
-artifacts and the selected instances with their desired state.
-`artifact put` prints the `sha256:` ref to use in an EngineConfig.
-`--output json` shapes: `configset put` and `show` print `{name,
-version, selector: {all, labels}, resource_count, artifacts,
+`conflict` or `too large` (from their labels); warnings (no instance
+selected, an empty directory) go to stderr. `configset show` lists the
+resources (kind, name), artifacts (ref, name, size) and the selected
+instances with their desired state. `artifact put` prints only the
+`sha256:` ref on stdout, so that `ref=$(shrike-cp artifact put FILE)`
+works; `already held` goes to stderr. `--output json` shapes:
+`configset put` and `show` print `{name, version, etag, selector: {all,
+labels}, resource_count, artifacts: [{ref, name, size_bytes}],
 instance_count, created_at, updated_at, resources, instances: [{id,
 name, desired}]}` (`put` adds `changed`; `list` prints the same without
-`resources` and `instances`); `artifact put` prints `{ref, size_bytes,
-created}`; `artifact list` `[{ref, size_bytes, created_at,
-config_sets}]`. Like `token` and `instance`, the shapes are the CLI's
-own until the fleet API lands in C3.
+`resources` and `instances`); `artifact put` prints `{ref, name,
+size_bytes, created}`; `artifact list` `[{ref, name, size_bytes,
+created_at, config_sets}]`. Like `token` and `instance`, the shapes are
+the CLI's own until the fleet API lands in C3.
 
 ### Choices
 
-Where C10 is silent, the conservative option:
+Where C10 is silent, the conservative option (decision 0018 records the
+first five):
 
 1. **Conflicts refuse, they do not resolve.** C10 says the control plane
    "resolves their conflicts" without a rule. Any order of precedence
@@ -582,7 +702,7 @@ Where C10 is silent, the conservative option:
    build a new bundle keeps the instance on a configuration that was
    valid, and the operator sees why. Identical definitions conflict too,
    because the resource's `config_set` (named by a local `409`) would be
-   ambiguous.
+   ambiguous. A change by the operator that would cause one is refused.
 2. **Too large: the same treatment.** C10 gives the 4 MiB limit, not
    what happens over it.
 3. **Equality selectors, empty selects nothing, `--all` explicit.** The
@@ -590,26 +710,29 @@ Where C10 is silent, the conservative option:
    that selected everything would make a typo or a forgotten flag deliver
    a set to the whole fleet. Set-based operators (`in`, `!=`) can be
    added later without changing what an existing selector means.
-4. **Put without a selector keeps the selector.** Re-putting a set to
-   change its resources should never unassign it from the fleet, which
-   would leave instances unassigned (keeping old resources) without a
-   word.
-5. **Versions are monotonic per name, across delete.** C10's
-   `ConfigSetVersion` would otherwise name two contents after a delete
-   and re-create.
-6. **Artifact references are any `sha256:` string in an EngineConfig
+4. **One object with a selector, not a separate assignment.** What a
+   declarative API and an OpenTofu resource need; a put without a
+   selector keeps it only as a CLI convenience for existing sets.
+5. **Versions count resources and are monotonic per name, across
+   delete.** C10's `ConfigSetVersion` would otherwise name two contents
+   after a delete and re-create; selector changes are tracked by the
+   etag.
+6. **Deleting the last set of an instance is refused** without
+   `--keep-delivered`: C10 leaves an unassigned instance's resources in
+   place, which a delete would otherwise do without a word.
+7. **Artifact references are any `sha256:` string in an EngineConfig
    spec** (above). C10 says "every `sha256:` artifact the resources
    reference" without saying how the control plane finds them.
-7. **Empty artifacts are refused**: C10 `Bundle` requires `size_bytes`
+8. **Empty artifacts are refused**: C10 `Bundle` requires `size_bytes`
    of at least 1.
-8. **Hello labels over 64 KiB keep the stored ones** rather than closing
+9. **Hello labels over 64 KiB keep the stored ones** rather than closing
    the link: the schema bounds neither the count nor the total, and a
    protocol close would cut the instance off for a label problem. The
    daemon limits values to 256 bytes (C4) but not their number.
-9. **Desired bundles are computed for revoked instances too.** They
-   cannot link, and re-enrolment restores them with their labels; the
-   cost is one row each.
-10. **The artifact directory is not a key**: it sits beside
+10. **Desired bundles are computed for revoked instances too.** They
+    cannot link, and re-enrolment restores them with their labels; the
+    cost is one row each.
+11. **The artifact directory is not a key**: it sits beside
     `database_file`, which is already one, so moving the database moves
     both and backups take one directory.
 

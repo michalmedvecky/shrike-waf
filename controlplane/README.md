@@ -14,6 +14,7 @@ progress) and what other Go code needs from the admin API contract (C3,
 | `internal/server/` | The HTTPS link endpoints of C10 (`POST /v1/enrol`, the refusals of `GET /v1/link`) and the instance credential check. |
 | `internal/link/` | The WebSocket link: one link per instance, hello, status, liveness, supersede and conflict. |
 | `internal/delivery/` | Config set files and their check against the C3 schemas, label selectors, bundle building, the artifact directory. |
+| `internal/c3schema/` | Extracts the C3 resource schemas `internal/delivery` embeds (`go generate ./internal/delivery`). |
 | `internal/creds/` | Formats and hashes of enrolment tokens and instance credentials. |
 | `internal/peertext/` | Peer text made safe to log, quote or store. |
 | `internal/ulid/` | ULIDs. |
@@ -41,10 +42,10 @@ shrike-cp token revoke ID
 shrike-cp instance list [--output json]
 shrike-cp instance revoke ID
 shrike-cp instance clear-conflict ID
-shrike-cp configset put NAME -f FILE [--selector key=value,...|--all] [--output json]
+shrike-cp configset put NAME -f FILE|DIR [--selector key=value,...|--all] [--output json]
 shrike-cp configset list [--output json]
 shrike-cp configset show NAME [--output json]
-shrike-cp configset delete NAME
+shrike-cp configset delete NAME [--keep-delivered]
 shrike-cp artifact put FILE [--output json]
 shrike-cp artifact list [--output json]
 shrike-cp artifact delete REF
@@ -65,29 +66,56 @@ replaced by every `hello`) and its desired delivery: a bundle digest,
 host has been enrolled as a new instance; then restart shriked on the
 other host, which otherwise retries only hourly.
 
-**Config sets.** A config set is a named list of resources, delivered
-to the instances its selector picks:
+**Config sets.** A config set is a name, a selector and a list of
+resources, delivered to the instances its selector picks:
 
 ```sh
-ref=$(shrike-cp artifact put model.bundle)      # sha256:..., for an EngineConfig spec
+ref=$(shrike-cp artifact put model.bundle)      # prints only the sha256: ref
+cat > prod-web.yaml <<END
+kind: EngineConfig
+name: ml-strict
+engine: ml
+spec: {model: "$ref"}
+---
+kind: Policy
+name: shop
+engines: [{config: ml-strict, mode: block}]
+---
+kind: Site
+name: shop
+policy: shop
+END
 shrike-cp configset put prod-web -f prod-web.yaml --selector env=prod,tier=web
-shrike-cp configset show prod-web                # resources, version, instances it selects
+shrike-cp configset show prod-web                # resources, artifacts, instances it selects
 ```
 
-The file holds C3 resources in the daemon's `resources_dir` format (YAML
-documents separated by `---`, or JSON), each as it would be `PUT` to the
-local admin API; an empty file is an empty set. The selector's pairs must
-all match an instance's labels; `--all` selects every instance; with
-neither, a new set selects nothing and an existing set keeps its
-selector. Each change of resources or selector counts the version up by
-one. Two sets defining the same kind and name for one instance, or a
-bundle over 4 MiB, give that instance no new bundle: `instance list`
-and `configset show` say why. **Deleting a set does not remove its
-resources from an instance that no other set selects** (an unassigned
-instance keeps what it has, C10); put an empty set to remove them.
-Artifacts live in `artifacts/` beside the database; one still referenced
-cannot be deleted. Details and reasons: [dev-docs/control-plane.md,
-"Config sets and bundles"](../dev-docs/control-plane.md#config-sets-and-bundles).
+`-f` takes a file or a directory, read as the daemon reads
+`resources_dir`: `*.yaml` and `*.yml` files in name order, one C3
+resource per YAML document (`---` between them; JSON is YAML), each as it
+would be `PUT` to the local admin API. Every resource is checked against
+the C3 schema, unknown keys included, and every problem is listed with
+its file and line; nothing is stored unless all pass. Engine settings
+inside `spec` are checked by the daemon when the bundle is delivered. An
+empty file (`/dev/null`) is an empty set. A new set needs `--selector
+key=value,...` (all pairs must match an instance's labels) or `--all`;
+`--selector ''` selects nothing. On an existing set, neither keeps its
+selector. The version counts changes of the resources. A change that
+would leave an instance with two sets defining the same kind and name,
+or a bundle over 4 MiB, is refused and changes nothing; an instance can
+still get there by changing its own labels, and `instance list` and
+`configset show` then say why it gets no new bundle. **`configset
+delete` is refused when an instance would be left selected by no set**,
+because such an instance keeps the resources it has (C10): empty the set
+with `-f /dev/null` to remove them, or add `--keep-delivered` to leave
+them. Every change is recorded with the operator's user name; there is
+no history command yet. **Config sets are not confidential between
+instances:** an instance asserts its own labels, so do not put secrets
+for one group into sets other enrolled instances must not see.
+Artifacts live in `artifacts/` beside the database (mode 0700); one
+still referenced cannot be deleted. Details and reasons:
+[dev-docs/control-plane.md, "Config sets and
+bundles"](../dev-docs/control-plane.md#config-sets-and-bundles) and
+[decision 0018](../dev-docs/decisions/0018-config-set-model.md).
 
 One `serve` process per database: `serve` locks `<database_file>.lock`
 and a second one exits saying so. The other commands run beside it.
@@ -99,7 +127,11 @@ admin API contract (C3); do not treat them as stable.
 
 **Administration needs a shell on the control plane host.** The
 `token`, `instance`, `configset` and `artifact` commands work directly
-on the local database; there is no remote fleet API yet. Who may
+on the local database; there is no remote fleet API yet. Commands that
+write refuse to run as any user but the database file's owner, root
+included, since files they create would be unreadable for the service:
+run them as the service user, for example `sudo -u shrike-cp shrike-cp
+configset put ...`. Who may
 administer a control plane (roles, single sign-on) is an open
 product-owner question (spec 16.2), and until it is answered only
 someone who can already read the database can issue tokens, revoke
@@ -115,7 +147,7 @@ The configuration keys, their defaults and how to run it locally are in
 [dev-docs/control-plane.md](../dev-docs/control-plane.md).
 
 ```sh
-scripts/check go        # gofmt, vet, tests and self-tests, licences
+scripts/check go        # gofmt, embedded C3 schemas current, vet, tests and self-tests, licences
 scripts/check clients   # the generated clients match the contract
 ```
 
@@ -135,7 +167,8 @@ reason:
   schemas, and `shrike-cp` checks config set resources against the C3
   schemas.
 - `go.yaml.in/yaml/v3` (MIT, Apache-2.0): the suite reads the YAML
-  contract; `shrike-cp` reads the embedded contract and config set files.
+  contract; `shrike-cp` reads config set files, and `c3gen` the contract
+  when it extracts the schemas `shrike-cp` embeds.
 - `golang.org/x/text` (BSD-3-Clause, through jsonschema): raised
   to v0.44.0 because the version jsonschema asks for has advisories
   (GO-2026-5970, GO-2026-6629). Used directly for the English messages

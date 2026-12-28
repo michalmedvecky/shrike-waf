@@ -26,7 +26,12 @@ import (
 var migrations embed.FS
 
 // SQLite is the SQLite implementation of Store.
-type SQLite struct{ db *sql.DB }
+type SQLite struct {
+	db *sql.DB
+	// commitHook, when set (tests), runs before each commit; an error
+	// rolls the transaction back instead.
+	commitHook func() error
+}
 
 var _ Store = (*SQLite)(nil)
 
@@ -169,6 +174,12 @@ func (s *SQLite) tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if err := fn(tx); err != nil {
 		tx.Rollback()
 		return err
+	}
+	if s.commitHook != nil {
+		if err := s.commitHook(); err != nil {
+			tx.Rollback()
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -419,8 +430,10 @@ func (s *SQLite) Enrol(ctx context.Context, e Enrolment) (Enrolled, error) {
 		if err != nil {
 			return err
 		}
-		// New labels, or a new instance: its desired bundle.
-		return s.recompute(ctx, tx, []string{out.InstanceID})
+		// New labels, or a new instance: its desired bundle. A change to
+		// conflict cannot be refused here: the instance list shows it.
+		_, err = s.recompute(ctx, tx, []string{out.InstanceID})
+		return err
 	})
 	return out, err
 }
