@@ -38,6 +38,17 @@ type session struct {
 	mu      sync.Mutex
 	pending *store.LinkStatus // the newest status, not yet written
 
+	// Delivery (delivery.go). config is set by hello: the daemon
+	// announced the config capability. dmu serialises offers with
+	// results; the fields below it are what the daemon reported and the
+	// outstanding offer, and gen counts their changes.
+	config    bool
+	dmu       sync.Mutex
+	offer     *offer
+	delivered string
+	revision  *int64
+	gen       uint64
+
 	// Inbound limits, used by the read loop only.
 	answers    float64
 	filled     time.Time
@@ -191,9 +202,13 @@ func (s *session) handle(data []byte) bool {
 		return false
 	case "status":
 		s.status(env, now)
-	case "config_result", "event_label_ack", "api_response", "error":
-		// Answers: this control plane has sent no request yet, so there
-		// is nothing to match. Never answer an answer.
+	case "config_result":
+		s.result(env) // never answered
+	case "error":
+		s.offerError(env) // never answered
+	case "event_label_ack", "api_response":
+		// Answers to requests this control plane does not send yet.
+		// Never answer an answer.
 		s.h.log.Debug("link: unexpected answer ignored", "instance", s.peer.InstanceID, "type", clip(env.Type))
 	default:
 		if !s.allowAnswer(now) {
@@ -218,6 +233,18 @@ func (s *session) hello(env envelope) bool {
 		s.close(CodeProtocol, "hello instance_id is not the credential's instance")
 		return false
 	}
+	revision, delivered, err := helloDelivery(h)
+	if err != nil {
+		s.close(CodeProtocol, err.Error())
+		return false
+	}
+	for _, c := range *h.Capabilities {
+		s.config = s.config || c == "config"
+	}
+	s.revision = revision
+	if delivered != nil {
+		s.delivered = delivered.Digest
+	}
 	s.name = clip(*h.Name)
 	labels := *h.Labels
 	if b, _ := json.Marshal(labels); len(b) > store.MaxLabels {
@@ -232,7 +259,8 @@ func (s *session) hello(env envelope) bool {
 	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
 	defer cancel()
 	opened, err := s.h.st.LinkOpened(ctx, store.LinkOpen{InstanceID: s.peer.InstanceID, LinkID: s.id,
-		SecretHash: s.peer.SecretHash, Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, Labels: labels, At: now})
+		SecretHash: s.peer.SecretHash, Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, Labels: labels, At: now,
+		Revision: revision, Delivered: delivered})
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		// Not recorded: the instance was revoked or re-enrolled (4001) or
@@ -260,11 +288,12 @@ func (s *session) hello(env envelope) bool {
 	s.helloDone.Store(true)
 	s.h.log.Info("link up", "instance", s.peer.InstanceID, "source", s.peer.Source, "name", s.name,
 		"version", clip(*h.Version))
-	s.reply(env, "hello_ack", helloAck{InstanceID: s.peer.InstanceID, Capabilities: []string{},
+	s.reply(env, "hello_ack", helloAck{InstanceID: s.peer.InstanceID, Capabilities: Capabilities,
 		EventsCursor: nil, Time: stamp(now)})
 	if old != nil {
 		go s.h.supersede(old, s)
 	}
+	s.deliverNow()
 	return true
 }
 
@@ -280,6 +309,7 @@ func (s *session) status(env envelope, now time.Time) {
 		s.reply(env, "error", errorBody{Code: errBadRequest, Message: err.Error()})
 		return
 	}
+	s.statusRevision(status)
 	st := &store.LinkStatus{InstanceID: s.peer.InstanceID, LinkID: s.id, Status: status,
 		ClockOffset: daemonTime.Sub(now), At: now}
 	s.mu.Lock()
@@ -295,12 +325,17 @@ func (s *session) reply(env envelope, typ string, body any) {
 // send writes one message. A failed write ends the link (the library
 // closes the connection), which the read loop then sees.
 func (s *session) send(typ string, replyTo *string, body any) {
+	s.sendID(ulid.New(time.Now()), typ, replyTo, body)
+}
+
+// sendID is send with the message's id.
+func (s *session) sendID(id, typ string, replyTo *string, body any) {
 	b, err := json.Marshal(body)
 	if err != nil {
 		s.h.log.Error("link: encoding a message failed", "type", typ, "error", err)
 		return
 	}
-	msg, _ := json.Marshal(envelope{Type: typ, ID: ulid.New(time.Now()), ReplyTo: replyTo, Body: b})
+	msg, _ := json.Marshal(envelope{Type: typ, ID: id, ReplyTo: replyTo, Body: b})
 	ctx, cancel := context.WithTimeout(context.Background(), s.h.opt.Write)
 	defer cancel()
 	if err := s.conn.Write(ctx, websocket.MessageText, msg); err != nil {

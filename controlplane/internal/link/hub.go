@@ -109,7 +109,12 @@ const (
 )
 
 // Store is what the hub needs from the store.
-type Store = store.LinkStore
+type Store interface {
+	store.LinkStore
+	DeliveryStates(ctx context.Context, instanceIDs []string) (map[string]store.DeliveryState, error)
+	RecordOffer(ctx context.Context, o store.Offer) error
+	RecordResult(ctx context.Context, r store.OfferResult) error
+}
 
 // Peer is an authenticated upgrade request.
 type Peer struct {
@@ -439,6 +444,7 @@ func (h *Hub) recheck() {
 	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
 	checks, err := h.st.LinkChecks(ctx, ids)
 	cancel()
+	var keep []*session
 	if err != nil {
 		h.log.Error("link: re-checking open links failed", "links", len(open), "error", err)
 	} else {
@@ -450,10 +456,43 @@ func (h *Hub) recheck() {
 				go s.close(CodeRejected, rejectedReason)
 			case c.Conflict:
 				go s.close(CodeConflict, conflictReason)
+			default:
+				keep = append(keep, s)
 			}
 		}
 	}
 	h.flush(open, ended)
+	h.deliver(keep)
+}
+
+// deliver reads the delivery state of the given links in one query and
+// offers each its desired bundle where needed (delivery.go).
+func (h *Hub) deliver(links []*session) {
+	var ids []string
+	gens := map[*session]uint64{}
+	for _, s := range links {
+		if s.config {
+			ids = append(ids, s.peer.InstanceID)
+			gens[s] = s.deliveryGen()
+		}
+	}
+	if len(ids) == 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
+	states, err := h.st.DeliveryStates(ctx, ids)
+	cancel()
+	if err != nil {
+		h.log.Error("link: reading delivery states failed", "links", len(ids), "error", err)
+		return
+	}
+	for s, gen := range gens {
+		if st, ok := states[s.peer.InstanceID]; ok {
+			// Concurrently: a slow peer's write (up to Write) must not
+			// hold up the others' offers. dmu orders each session's own.
+			go s.deliver(st, gen)
+		}
+	}
 }
 
 // flush writes the newest status of each link that sent one, the last

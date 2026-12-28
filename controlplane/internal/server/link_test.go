@@ -58,7 +58,7 @@ func newLinkFixtureOver(t testing.TB, opt link.Options, wrap func(*store.SQLite)
 	if wrap != nil {
 		st = wrap(f.st)
 	}
-	f.srv = newServer(st, slog.New(slog.NewTextHandler(io.Discard, nil)), opt)
+	f.srv = newServer(st, f.arts, slog.New(slog.NewTextHandler(io.Discard, nil)), opt)
 	lf := &linkFixture{fixture: f}
 	f.srv.now = func() time.Time { return time.Now().Add(time.Duration(lf.skew.Load())) }
 	hs := httptest.NewServer(f.srv.Handler())
@@ -388,7 +388,8 @@ func TestLinkHelloAckBody(t *testing.T) {
 	d.send("hello", d.helloBody())
 	ack := d.recv()
 	body := ack["body"].(map[string]any)
-	if body["instance_id"] != id || body["events_cursor"] != nil || len(body["capabilities"].([]any)) != 0 {
+	caps := body["capabilities"].([]any)
+	if body["instance_id"] != id || body["events_cursor"] != nil || len(caps) != 1 || caps[0] != "config" {
 		t.Fatalf("hello_ack %v", ack)
 	}
 }
@@ -596,7 +597,9 @@ func TestLinkUnknownTypeAndBadMessages(t *testing.T) {
 		t.Fatalf("bad status: %v", e)
 	}
 	// Answers to nothing are ignored, never answered.
-	d.send("config_result", map[string]any{"outcome": "activated"})
+	// (Malformed too: no reply_to, no revision, so sent raw.)
+	raw, _ = json.Marshal(map[string]any{"type": "config_result", "id": ulid.New(time.Now()), "body": map[string]any{"outcome": "activated"}})
+	d.sendRaw(raw)
 	d.send("telemetry", map[string]any{})
 	if e := d.recv(); e["body"].(map[string]any)["code"] != "unsupported" {
 		t.Fatalf("after an answer: %v", e)
@@ -1128,6 +1131,8 @@ var linkTitles = map[string]string{
 	"forbidden-origin":          "Cross-origin requests are refused",
 	"bad-request":               "The request is malformed",
 	"slow-down":                 "Send fewer requests",
+	"not-found":                 "The resource does not exist",
+	"range-not-satisfiable":     "The range cannot be served",
 }
 
 // checkProblem validates an upgrade refusal: LinkProblem, its type,

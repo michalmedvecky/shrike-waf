@@ -74,19 +74,40 @@ func (c *contract) at(ptr string) (map[string]any, string) {
 	return m, ptr
 }
 
-// checkEnrol returns every way a response of POST /v1/enrol breaks C10:
-// undocumented status, media type, headers, body schema, and for problems
-// the type and title of the response's example.
+// checkEnrol returns every way a response of POST /v1/enrol breaks C10.
 func (c *contract) checkEnrol(status int, h http.Header, body []byte) error {
-	resp, rptr := c.at("/paths/~1v1~1enrol/post/responses/" + strconv.Itoa(status))
+	return c.checkResponse("/v1/enrol", "post", status, h, body)
+}
+
+// checkResponse returns every way a response of an operation breaks
+// C10: undocumented status, media type, headers, body schema (JSON
+// bodies; an octet-stream body is checked by the caller), and for
+// problems the type and title of the response's example.
+func (c *contract) checkResponse(path, method string, status int, h http.Header, body []byte) error {
+	esc := strings.ReplaceAll(strings.ReplaceAll(path, "~", "~0"), "/", "~1")
+	resp, rptr := c.at("/paths/" + esc + "/" + method + "/responses/" + strconv.Itoa(status))
 	if resp == nil {
 		return fmt.Errorf("status %d is not documented", status)
+	}
+	headers, _ := resp["headers"].(map[string]any)
+	for name := range headers {
+		v := h.Get(name)
+		if name == "Retry-After" {
+			if n, err := strconv.Atoi(v); err != nil || n < 1 {
+				return fmt.Errorf("header %s: %q", name, v)
+			}
+		} else if v == "" {
+			return fmt.Errorf("header %s missing", name)
+		}
 	}
 	media, _, _ := mime.ParseMediaType(h.Get("Content-Type"))
 	content, _ := resp["content"].(map[string]any)
 	mt, ok := content[media].(map[string]any)
 	if !ok {
 		return fmt.Errorf("Content-Type %q is not documented for %d", media, status)
+	}
+	if !strings.HasSuffix(media, "json") {
+		return nil
 	}
 	sch, err := c.compiler.Compile(c10URL + "#" + rptr + "/content/" + strings.ReplaceAll(media, "/", "~1") + "/schema")
 	if err != nil {
@@ -98,12 +119,6 @@ func (c *contract) checkEnrol(status int, h http.Header, body []byte) error {
 	}
 	if err := sch.Validate(inst); err != nil {
 		return err
-	}
-	headers, _ := resp["headers"].(map[string]any)
-	for name := range headers {
-		if n, err := strconv.Atoi(h.Get(name)); err != nil || n < 1 {
-			return fmt.Errorf("header %s: %q", name, h.Get(name))
-		}
 	}
 	if ex, ok := mt["example"].(map[string]any); ok {
 		got := inst.(map[string]any)

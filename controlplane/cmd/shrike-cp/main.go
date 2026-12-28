@@ -40,6 +40,7 @@ import (
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/config"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/creds"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/delivery"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/server"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
 )
@@ -288,8 +289,13 @@ func serve(args []string) error {
 	log := newLogger()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	arts, err := delivery.OpenArtifacts(delivery.ArtifactsDir(c.cfg.DatabaseFile))
+	if err != nil {
+		ln.Close()
+		return err
+	}
 	log.Info("starting", "external_url", c.cfg.ExternalURL, "database_file", c.cfg.DatabaseFile)
-	if err := server.New(st, log).ServeTLS(ctx, ln, c.cfg.TLS.CertFile, c.cfg.TLS.KeyFile); err != nil {
+	if err := server.New(st, arts, log).ServeTLS(ctx, ln, c.cfg.TLS.CertFile, c.cfg.TLS.KeyFile); err != nil {
 		return fmt.Errorf("serve %s: %w", c.cfg.Listen, err)
 	}
 	log.Info("stopped")

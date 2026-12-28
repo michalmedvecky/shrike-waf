@@ -101,10 +101,14 @@ func parseStatus(body json.RawMessage) (time.Time, json.RawMessage, error) {
 // stamp formats a C3 Timestamp: RFC 3339, UTC, milliseconds.
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
 
-// helloAck is HelloAckBody. Capabilities lists what this control plane
-// serves: none yet, so a daemon uses no capability (C10 "A sender uses
-// only types the peer announced"). The event cursor is null until there
-// is an event store.
+// Capabilities are what this control plane serves, announced in
+// hello_ack: config (delivery). Not yet events, labels or api, so a
+// daemon uses none of those (C10 "A sender uses only types the peer
+// announced").
+var Capabilities = []string{"config"}
+
+// helloAck is HelloAckBody. The event cursor is null until there is an
+// event store.
 type helloAck struct {
 	InstanceID   string   `json:"instance_id"`
 	Capabilities []string `json:"capabilities"`

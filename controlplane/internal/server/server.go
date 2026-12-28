@@ -1,7 +1,7 @@
 // Package server is the HTTPS side of shrike-cp: the link endpoints of
 // contract C10 (dev-docs/contracts/control-plane-link.md). So far it serves
-// POST /v1/enrol and the WebSocket upgrade GET /v1/link, whose links
-// internal/link runs.
+// POST /v1/enrol, the WebSocket upgrade GET /v1/link, whose links
+// internal/link runs, and the bundle and artifact fetches of delivery.
 package server
 
 import (
@@ -16,7 +16,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/delivery"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/link"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
 )
 
 // Server serves the link API.
@@ -26,6 +28,7 @@ type Server struct {
 	now   func() time.Time
 	fails *limiter
 	links *link.Hub
+	arts  *delivery.Artifacts
 	// authLog limits the error lines of failed credential reads.
 	authLog authLog
 	// onShutdown runs when ServeTLS starts shutting down (OnShutdown).
@@ -37,13 +40,18 @@ type Store interface {
 	enrolStore
 	CredentialHash(ctx context.Context, instanceID string) ([]byte, error)
 	link.Store
+	ScopedBundle(ctx context.Context, instanceID, digest string) ([]byte, error)
+	ScopedArtifact(ctx context.Context, instanceID, ref string) (store.Artifact, error)
 }
 
-// New returns a server over st, logging to log.
-func New(st Store, log *slog.Logger) *Server { return newServer(st, log, link.Options{}) }
+// New returns a server over st and the artifact directory arts, logging
+// to log.
+func New(st Store, arts *delivery.Artifacts, log *slog.Logger) *Server {
+	return newServer(st, arts, log, link.Options{})
+}
 
-func newServer(st Store, log *slog.Logger, opt link.Options) *Server {
-	s := &Server{store: st, log: log, now: time.Now, fails: newLimiter(), links: link.New(st, log, opt)}
+func newServer(st Store, arts *delivery.Artifacts, log *slog.Logger, opt link.Options) *Server {
+	s := &Server{store: st, arts: arts, log: log, now: time.Now, fails: newLimiter(), links: link.New(st, log, opt)}
 	s.OnShutdown(s.links.Shutdown)
 	return s
 }
@@ -61,6 +69,8 @@ func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/enrol", s.enrol)
 	mux.HandleFunc("/v1/link", s.link)
+	mux.HandleFunc("/v1/link/bundles/", s.bundle)
+	mux.HandleFunc("/v1/link/artifacts/", s.artifact)
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		s.problem(w, http.StatusNotFound, "not-found", "no operation at "+r.URL.Path, "")
 	})
@@ -128,6 +138,7 @@ var titles = map[string]string{
 	"unsupported-link-version":  "The link version is not supported",
 	"control-plane-unavailable": "The control plane cannot serve this now",
 	"slow-down":                 "Send fewer requests",
+	"range-not-satisfiable":     "The range cannot be served",
 }
 
 // problem writes an RFC 9457 problem. reason is set for enrolment-rejected.
