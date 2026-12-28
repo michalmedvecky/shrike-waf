@@ -347,7 +347,7 @@ async fn every_operation_meets_the_contract() {
         .iter()
         .map(|e| e["kind"].as_str().unwrap().to_owned())
         .collect();
-    assert_eq!(kinds, ["ml", "noop"]);
+    assert_eq!(kinds, ["ml", "noop", "rules"]);
     let r = api.get("/v1/engines/ml/schema").await;
     assert_eq!(r.json()["required"], json!(["model"]));
     let r = api.get("/v1/engines?limit=5000").await;

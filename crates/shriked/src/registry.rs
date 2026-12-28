@@ -40,11 +40,13 @@ impl Registry {
         Registry::default()
     }
 
-    /// The engines of this build: `ml` (spec 9), and `noop` with the `noop`
-    /// feature.
+    /// The engines of this build: `ml` (spec 9), `rules` (decision 0019),
+    /// and `noop` with the `noop` feature.
     pub fn builtin() -> Self {
         let mut r = Registry::new();
         r.register(Arc::new(engine_ml::MlFactory))
+            .unwrap_or_else(|e| unreachable!("{e}"));
+        r.register(Arc::new(engine_rules::RulesFactory))
             .unwrap_or_else(|e| unreachable!("{e}"));
         #[cfg(feature = "noop")]
         r.register(Arc::new(engine_noop::NoopFactory))

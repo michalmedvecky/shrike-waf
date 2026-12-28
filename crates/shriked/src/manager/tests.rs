@@ -45,10 +45,12 @@ impl EngineFactory for FakeMl {
     }
 }
 
-/// `noop` and the fake `ml`: the real ML engine needs a model bundle.
+/// `noop`, `rules` and the fake `ml`: the real ML engine needs a model
+/// bundle.
 fn registry(builds: &Arc<AtomicUsize>) -> Registry {
     let mut r = Registry::new();
     r.register(Arc::new(engine_noop::NoopFactory)).unwrap();
+    r.register(Arc::new(engine_rules::RulesFactory)).unwrap();
     r.register(Arc::new(FakeMl(Arc::clone(builds)))).unwrap();
     r
 }
@@ -111,6 +113,7 @@ fn first_start_seeds_the_defaults_as_revision_1() {
         names(&rev.changes),
         [
             "Created EngineConfig ml-default",
+            "Created EngineConfig rules-default",
             "Created Policy default",
             "Created Site default"
         ]
@@ -180,6 +183,53 @@ fn switch_to_block_and_roll_back_to_revision_1() {
     ));
 }
 
+/// Decision 0019: the default Policy runs the rules engine beside the ML
+/// engine in mode detect, and no Policy may put it in mode block.
+#[test]
+fn rules_engine_runs_in_detect_mode_only() {
+    let env = Env::new();
+    let m = env.open();
+    let policy = m.get(Kind::Policy, "default").unwrap().0;
+    assert_eq!(
+        policy["engines"],
+        json!([{"config": "ml-default", "mode": "detect"},
+               {"config": "rules-default", "mode": "detect"}])
+    );
+    let e = m
+        .apply(
+            vec![res(
+                json!({"kind": "Policy", "name": "default", "engines": [
+                {"config": "ml-default", "mode": "block"},
+                {"config": "rules-default", "mode": "block"}]}),
+            )],
+            Cause::Apply,
+            false,
+        )
+        .unwrap_err();
+    let WriteError::Invalid(errors) = e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_eq!(errors[0].path, "/resources/0/engines/1/mode");
+    assert!(
+        errors[0].message.contains("detect only (decision 0019)"),
+        "{}",
+        errors[0].message
+    );
+    assert_eq!(m.revision(), 1);
+    // Mode off is allowed.
+    m.apply(
+        vec![res(
+            json!({"kind": "Policy", "name": "default", "engines": [
+            {"config": "ml-default", "mode": "block"},
+            {"config": "rules-default", "mode": "off"}]}),
+        )],
+        Cause::Apply,
+        false,
+    )
+    .unwrap();
+}
+
 #[test]
 fn invalid_change_sets_change_nothing() {
     let env = Env::new();
@@ -211,7 +261,7 @@ fn invalid_change_sets_change_nothing() {
     assert!(
         errors[2]
             .message
-            .contains("not available in this build (available: ml, noop)"),
+            .contains("not available in this build (available: ml, noop, rules)"),
         "{}",
         errors[2].message
     );
@@ -353,6 +403,7 @@ fn file_resources_are_read_only_and_win_clashes() {
         origins,
         [
             ("ml-default".to_owned(), json!("api")),
+            ("rules-default".to_owned(), json!("api")),
             ("default".to_owned(), json!("api")),
             ("default".to_owned(), json!("file")),
             ("shop".to_owned(), json!("file")),
@@ -514,11 +565,11 @@ fn check_validates_what_a_start_would_activate_and_writes_nothing() {
         )
     };
     // First start: the defaults with no files.
-    assert_eq!(check(), Ok(3));
+    assert_eq!(check(), Ok(4));
     assert!(!env.state.exists(), "check created the state directory");
     // A file Site may use the default Policy.
     env.write("a.yaml", "kind: Site\nname: shop\npolicy: default\n");
-    assert_eq!(check(), Ok(4));
+    assert_eq!(check(), Ok(5));
     // Errors come one per line, with file, line and pointer.
     env.write(
         "a.yaml",
@@ -553,7 +604,7 @@ fn check_validates_what_a_start_would_activate_and_writes_nothing() {
     m.delete(Kind::Site, "default", false).unwrap();
     let revision = m.revision();
     drop(m);
-    assert_eq!(check(), Ok(3));
+    assert_eq!(check(), Ok(4));
     // With a revision that builds, an invalid file is still an error: a
     // reload refuses it, and ExecReload runs the check first.
     env.write("b.yaml", "kind: Site\nname: blog\npolicy: nowhere\n");
@@ -657,6 +708,7 @@ fn a_later_start_seeds_the_defaults_that_are_missing() {
         names(&rev.changes),
         [
             "Created EngineConfig ml-default",
+            "Created EngineConfig rules-default",
             "Created Policy default",
             "Created Site default"
         ]
@@ -947,6 +999,7 @@ fn defaults_a_file_defines_are_not_seeded_the_others_are() {
         rev_file(&env, 1)["internal"]["seeded_defaults"],
         json!([
             {"kind": "EngineConfig", "name": "ml-default"},
+            {"kind": "EngineConfig", "name": "rules-default"},
             {"kind": "Policy", "name": "default"}
         ])
     );
@@ -965,7 +1018,7 @@ fn defaults_a_file_defines_are_not_seeded_the_others_are() {
             .as_array()
             .unwrap()
             .len(),
-        3
+        4
     );
 }
 
@@ -1022,10 +1075,10 @@ fn check_reads_the_shadowed_resources_of_the_newest_revision() {
             .count()
     };
     let before = files();
-    assert_eq!(check(), Ok(4));
+    assert_eq!(check(), Ok(5));
     std::fs::remove_file(env.files.join("s.yaml")).unwrap();
-    // The shadowed api Site `shop` is back: 3 defaults and shop.
-    assert_eq!(check(), Ok(4));
+    // The shadowed api Site `shop` is back: 4 defaults and shop.
+    assert_eq!(check(), Ok(5));
     assert_eq!(files(), before, "check wrote a revision");
 
     let mut rev = rev_file(&env, 3);
@@ -1142,10 +1195,10 @@ fn a_start_leaves_out_the_invalid_resources_of_the_newest_revision() {
             .any(|r| r["name"] == "y")
     );
     let seeded = &rev_file(&env, 3)["internal"]["seeded_defaults"];
-    assert_eq!(seeded.as_array().unwrap().len(), 3, "{seeded}");
+    assert_eq!(seeded.as_array().unwrap().len(), 4, "{seeded}");
     // The next start and `--check` find nothing more to do.
     drop(m);
-    assert_eq!(check(&env, registry(&env.builds)), Ok(4));
+    assert_eq!(check(&env, registry(&env.builds)), Ok(5));
     let m = env.open();
     assert_eq!(m.revision(), 3);
     assert_eq!(m.revisions().len(), 3);
@@ -1213,9 +1266,9 @@ fn what_a_start_left_out_comes_back_once_it_builds() {
         assert!(m.get(Kind::Site, "blog").is_some());
         drop(m);
         // Nothing changes at the next start: a warning, not an error.
-        assert_eq!(check(&env, registry(&env.builds)), Ok(4));
+        assert_eq!(check(&env, registry(&env.builds)), Ok(5));
     }
-    assert_eq!(check(&env, with_extra()), Ok(7));
+    assert_eq!(check(&env, with_extra()), Ok(8));
     let m = open_with(&env, with_extra());
     assert_eq!(m.revision(), 4);
     let rev = m.get_revision(4).unwrap();

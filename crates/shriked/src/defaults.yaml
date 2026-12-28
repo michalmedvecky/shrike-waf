@@ -11,12 +11,20 @@ spec:
   model: builtin:general
   sensitivity: medium
 ---
+# Structural rules beside the model (decision 0019). Detect mode only: the
+# daemon refuses mode block for this engine kind.
+kind: EngineConfig
+name: rules-default
+engine: rules
+spec: {}
+---
 kind: Policy
 name: default
 body: {inspect: true, max_bytes: 131072}
 block: {status: 403}
 engines:
   - {config: ml-default, mode: detect}
+  - {config: rules-default, mode: detect}
 ---
 kind: Site
 name: default

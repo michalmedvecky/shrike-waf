@@ -14,16 +14,23 @@ API=http://127.0.0.1:7480
 
 ## Before you switch
 
-Every event with the flag `would_block` is a request that block mode would
-have refused. Look at what would have been blocked over the last days.
-`min_score=0.5` leaves out requests without findings, which the internal
-capture package also stores:
+An event whose `ml` decision has verdict `block` is a request that block
+mode would have refused. Look at what would have been blocked over the
+last days. `min_score=0.5` leaves out requests without findings, which the
+internal capture package also stores:
 
 ```sh
-curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events/summary?group_by=path&since=168h&min_score=0.5"
 curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?since=168h&min_score=0.5&limit=100" \
-  | jq -c '.items[] | select(.flags | index("would_block")) | {id, method, target}'
+  | jq -c '.items[] | select(any(.decisions[]; .engine == "ml" and .decision.verdict == "block")) | {id, method, target}'
 ```
+
+The flag `would_block` alone is not enough: the
+[rules engine](rules-engine.md) sets it too, and it stays in detect mode
+when you switch `ml-default`, so block mode does not refuse what only a
+rule flagged. Those events are listed separately, as on that page. For
+the same reason a summary such as `group_by=path` counts them too, and
+shows a request that both engines flag under its `rules.*` reason (a rule
+match scores 1.0).
 
 The list shows at most 100 events. If the answer's `next_cursor` is not
 `null`, there are more: repeat the call with `&cursor=<next_cursor>`
@@ -58,7 +65,8 @@ Expected:
 ```
 
 This changes only the mode of `ml-default` in Policy `default`. It takes
-effect at once, without a restart.
+effect at once, without a restart. `rules-default` stays in detect mode:
+it cannot block ([The rules engine](rules-engine.md)).
 
 ## Check
 
@@ -173,7 +181,7 @@ curl -s -H "Authorization: Bearer $TOKEN" $API/v1/policies/default
 ```
 
 ```json
-{"block":{"status":403},"body":{"inspect":true,"max_bytes":131072},"engines":[{"config":"ml-default","mode":"detect"}],"kind":"Policy","name":"default","origin":"api"}
+{"block":{"status":403},"body":{"inspect":true,"max_bytes":131072},"engines":[{"config":"ml-default","mode":"detect"},{"config":"rules-default","mode":"detect"}],"kind":"Policy","name":"default","origin":"api"}
 ```
 
 Rolling back to an older revision also removes exceptions created after

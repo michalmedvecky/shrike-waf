@@ -605,7 +605,7 @@ impl ConfigManager {
     /// 2. Candidates whose references resolve to neither a resource nor
     ///    another candidate are dropped (for example Policy `default` when
     ///    EngineConfig `ml-default` was created and later deleted).
-    /// 3. If the three defaults cannot be built together in this daemon
+    /// 3. If the defaults cannot be built together in this daemon
     ///    (no `ml` engine, model missing), none is seeded: logged `warn`,
     ///    or `info` when a Site `default` exists anyway. Their engines are
     ///    otherwise kept for the commit to reuse.
@@ -1393,6 +1393,32 @@ impl ConfigManager {
                         s,
                         path,
                         format!("{kind} {name:?} does not exist"),
+                        None,
+                    ));
+                }
+            }
+        }
+        // Decision 0019: the structural rules run in mode detect only. The
+        // check is per engine kind, not per rule: promoting one rule to
+        // block needs the per-rule switch that 0019 rule 6 defers until
+        // then, not just the removal of this check.
+        for s in set.values() {
+            let Resource::Policy(p) = &s.resource else {
+                continue;
+            };
+            for (i, e) in p.engines.iter().enumerate() {
+                let rules = matches!(
+                    set.get(&(Kind::EngineConfig, e.config.clone())).map(|c| &c.resource),
+                    Some(Resource::EngineConfig(c)) if c.engine == engine_rules::KIND
+                );
+                if rules && e.mode == shrike_core::Mode::Block {
+                    errors.push(err(
+                        s,
+                        format!("/engines/{i}/mode"),
+                        format!(
+                            "engine kind {} runs in mode detect only (decision 0019); use detect or off",
+                            engine_rules::KIND
+                        ),
                         None,
                     ));
                 }

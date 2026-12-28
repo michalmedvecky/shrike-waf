@@ -104,7 +104,7 @@ The daemon starts at once. Check it:
 ```sh
 systemctl is-active shriked                 # prints: active
 curl http://127.0.0.1:7480/healthz          # prints: ok
-sudo shrikectl status                       # lists: ml-default (ml): ready
+sudo shrikectl status                       # lists: ml-default (ml): ready, rules-default (rules): ready
 ```
 
 `shrikectl` is the command line client of the admin API, installed with
@@ -168,7 +168,7 @@ recorded. If nothing is listed, see
 
 ## What runs by default
 
-On its first start the daemon creates three resources, which you can read
+On its first start the daemon creates four resources, which you can read
 and change through the admin API on `127.0.0.1:7480`:
 
 - the site `default`, used for every request, with fail mode `open`: when
@@ -176,7 +176,10 @@ and change through the admin API on `127.0.0.1:7480`:
 - the policy `default`, which inspects up to 128 KiB of each request body
   and blocks with status 403 when an engine is in block mode;
 - the engine config `ml-default`: the built-in model `builtin:general` at
-  sensitivity `medium`, in **detect** mode.
+  sensitivity `medium`, in **detect** mode;
+- the engine config `rules-default`: fixed checks for script uploads and
+  loader variables, in **detect** mode only
+  ([The rules engine](rules-engine.md)).
 
 The model, its settings and metrics: [The ML engine](ml-engine.md).
 

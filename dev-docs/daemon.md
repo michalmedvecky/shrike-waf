@@ -197,8 +197,8 @@ stops the start: it is never silently replaced.
 
 - **Seeding, once per default** (issues #46, #63 M4; one helper,
   `ConfigManager::seeds`, for start and `--check`): at start, each
-  built-in default (`defaults.yaml`, spec 6.3: EngineConfig `ml-default`,
-  Policy `default`, Site `default`) is added with origin `api` if its name
+  built-in default (`defaults.yaml`, spec 6.3: EngineConfigs `ml-default`
+  and `rules-default`, Policy `default`, Site `default`) is added with origin `api` if its name
   was never seeded and no resource, file or api (active or shadowed), has
   that kind and name. Of those, a default whose references resolve to
   neither a resource nor another seed is left out (`info`). The seeded
@@ -206,7 +206,7 @@ stops the start: it is never silently replaced.
   default is an ordinary api-origin resource: `DELETE`, a rollback or a
   change sticks across restarts. A default a file defines is not seeded
   and not recorded; the first start after no file defines it seeds it.
-  Before seeding, the three defaults are built alone; if they cannot be
+  Before seeding, the defaults are built alone; if they cannot be
   built (no `ml` engine in the build, or `builtin:general` cannot be
   opened), none is seeded and each start says so: `info` when a Site
   `default` exists anyway (the capture build's file), `warn` otherwise
