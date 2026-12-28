@@ -39,6 +39,9 @@ pub struct DaemonConfig {
     pub state_dir: PathBuf,
     /// The event store (W7).
     pub events: Events,
+    /// The link to a control plane (C10); `None` (the default) means no
+    /// link and nothing outbound.
+    pub control_plane: Option<ControlPlane>,
 }
 
 impl Default for DaemonConfig {
@@ -51,7 +54,192 @@ impl Default for DaemonConfig {
             resources_dir: PathBuf::from("/etc/shrike/resources"),
             state_dir: PathBuf::from("/var/lib/shrike"),
             events: Events::default(),
+            control_plane: None,
         }
+    }
+}
+
+/// `control_plane` (contract C10, "`shriked.yaml`: the control_plane
+/// block"). Read at start only.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ControlPlane {
+    /// The control plane's origin: `https://host` or `https://host:port`.
+    #[serde(deserialize_with = "from_url")]
+    pub url: CpUrl,
+    /// The enrolment token, first line.
+    #[serde(default = "default_token_file")]
+    pub enrolment_token_file: PathBuf,
+    /// PEM CA certificates; when set, the only ones trusted.
+    #[serde(default)]
+    pub ca_file: Option<PathBuf>,
+    /// An HTTP proxy reached with `CONNECT`.
+    #[serde(default, deserialize_with = "opt_from_proxy")]
+    pub proxy: Option<ProxyUrl>,
+}
+
+fn default_token_file() -> PathBuf {
+    PathBuf::from("/etc/shrike/enrolment-token")
+}
+
+/// `control_plane.url`, parsed: the origin the credential is bound to
+/// (scheme `https`, lowercased host, port).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CpUrl {
+    /// The host, lowercased; an IPv6 literal without its brackets.
+    pub host: String,
+    /// The port, 443 unless given.
+    pub port: u16,
+    /// Whether the port was written in the url.
+    pub explicit_port: bool,
+}
+
+impl CpUrl {
+    /// Parses `https://host` or `https://host:port`; no path, query,
+    /// fragment or userinfo.
+    pub fn parse(s: &str) -> Result<CpUrl, String> {
+        let (host, port) =
+            parse_origin(s, "https", "https://cp.example or https://cp.example:8443")?;
+        Ok(CpUrl {
+            host,
+            port: port.unwrap_or(443),
+            explicit_port: port.is_some(),
+        })
+    }
+
+    /// Whether the host is an IPv6 literal.
+    pub fn is_ipv6(&self) -> bool {
+        self.host.contains(':')
+    }
+
+    /// `host:port` with IPv6 literals in brackets, as `CONNECT` and `Host`
+    /// take it (`Host` without the port when it is implicit).
+    pub fn authority(&self, with_port: bool) -> String {
+        let host = if self.is_ipv6() {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if with_port {
+            format!("{host}:{}", self.port)
+        } else {
+            host
+        }
+    }
+
+    /// Two urls name the same origin (C10 enrolment rule 11).
+    pub fn same_origin(&self, other: &CpUrl) -> bool {
+        self.host == other.host && self.port == other.port
+    }
+}
+
+impl fmt::Display for CpUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "https://{}", self.authority(self.explicit_port))
+    }
+}
+
+/// `control_plane.proxy`, parsed: `http://host:port`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyUrl {
+    /// The host, lowercased; an IPv6 literal without its brackets.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+}
+
+impl ProxyUrl {
+    /// Parses `http://host:port`; no userinfo, path or query.
+    pub fn parse(s: &str) -> Result<ProxyUrl, String> {
+        let example = "http://proxy.example:3128";
+        match parse_origin(s, "http", example)? {
+            (host, Some(port)) => Ok(ProxyUrl { host, port }),
+            (_, None) => Err(format!(
+                "{} must give a port, such as {example}",
+                crate::parse_error::show_value(s, true)
+            )),
+        }
+    }
+}
+
+impl fmt::Display for ProxyUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.host.contains(':') {
+            write!(f, "http://[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "http://{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// Splits `<scheme>://host[:port]` into the lowercased host and the port.
+/// The host is a DNS name (letters, digits, `.` and `-`), an IPv4 literal
+/// or a bracketed IPv6 literal.
+fn parse_origin(s: &str, scheme: &str, example: &str) -> Result<(String, Option<u16>), String> {
+    let shown = crate::parse_error::show_value(s, true);
+    let bad = |why: &str| format!("{shown} {why}; write it as {example}");
+    let prefix = format!("{scheme}://");
+    let rest = match s.get(..prefix.len()) {
+        Some(p) if p.eq_ignore_ascii_case(&prefix) => &s[prefix.len()..],
+        _ => return Err(bad(&format!("must start with {prefix}"))),
+    };
+    if rest.contains('@') {
+        return Err(bad("must not hold a user name or password"));
+    }
+    if rest.contains(['/', '?', '#']) {
+        return Err(bad("must not have a path, query or fragment"));
+    }
+    let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+        let Some((addr, after)) = v6.split_once(']') else {
+            return Err(bad("has an unclosed ["));
+        };
+        if addr.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(bad("has an invalid IPv6 address"));
+        }
+        let port = match after {
+            "" => None,
+            p => Some(p.strip_prefix(':').ok_or_else(|| bad("has text after ]"))?),
+        };
+        (addr.to_ascii_lowercase(), port)
+    } else {
+        let (host, port) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        let dns_ok = !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|l| {
+                !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-')
+            })
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+        if !dns_ok {
+            return Err(bad("has no valid host name"));
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        None => None,
+        Some(p) => match p.parse::<u16>() {
+            Ok(n) if n > 0 && p.bytes().all(|b| b.is_ascii_digit()) => Some(n),
+            _ => return Err(bad("has a port that is not from 1 to 65535")),
+        },
+    };
+    Ok((host, port))
+}
+
+fn from_url<'de, D: Deserializer<'de>>(d: D) -> Result<CpUrl, D::Error> {
+    let s = String::deserialize(d)?;
+    CpUrl::parse(&s).map_err(serde::de::Error::custom)
+}
+
+fn opt_from_proxy<'de, D: Deserializer<'de>>(d: D) -> Result<Option<ProxyUrl>, D::Error> {
+    match Option::<String>::deserialize(d)? {
+        None => Ok(None),
+        Some(s) => ProxyUrl::parse(&s)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
     }
 }
 
@@ -462,6 +650,23 @@ impl DaemonConfig {
                 self.events.redaction
             ));
         }
+        if let Some(cp) = &self.control_plane {
+            let mut paths = vec![(
+                "control_plane.enrolment_token_file",
+                &cp.enrolment_token_file,
+            )];
+            if let Some(ca) = &cp.ca_file {
+                paths.push(("control_plane.ca_file", ca));
+            }
+            for (key, p) in paths {
+                if !p.is_absolute() {
+                    return Err(format!(
+                        "{key}: {:?} must be an absolute path",
+                        p.display().to_string()
+                    ));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -711,5 +916,142 @@ events:
         assert!(e.0.contains("at most 64"), "{e}");
         let e = parse("events: {max_bytes: 1048576, capture_body_bytes: 32768}\n").unwrap_err();
         assert!(e.0.contains("64 times"), "{e}");
+    }
+
+    #[test]
+    fn control_plane_block() {
+        assert_eq!(parse("").unwrap().control_plane, None);
+        assert_eq!(parse("control_plane: null\n").unwrap().control_plane, None);
+        let c = parse("control_plane:\n  url: https://CP.Example\n")
+            .unwrap()
+            .control_plane
+            .unwrap();
+        assert_eq!(c.url.host, "cp.example");
+        assert_eq!(c.url.port, 443);
+        assert_eq!(c.url.to_string(), "https://cp.example");
+        assert_eq!(
+            c.enrolment_token_file,
+            Path::new("/etc/shrike/enrolment-token")
+        );
+        assert_eq!(c.ca_file, None);
+        assert_eq!(c.proxy, None);
+        let c = parse(
+            "control_plane:\n  url: 'https://[2001:DB8::1]:8443'\n  enrolment_token_file: /run/t\n  ca_file: /etc/shrike/cp-ca.pem\n  proxy: 'http://proxy.example:3128'\n",
+        )
+        .unwrap()
+        .control_plane
+        .unwrap();
+        assert_eq!(c.url.host, "2001:db8::1");
+        assert_eq!(c.url.authority(true), "[2001:db8::1]:8443");
+        assert_eq!(c.url.to_string(), "https://[2001:db8::1]:8443");
+        let p = c.proxy.unwrap();
+        assert_eq!((p.host.as_str(), p.port), ("proxy.example", 3128));
+        assert_eq!(p.to_string(), "http://proxy.example:3128");
+        let c = parse("control_plane: {url: 'https://10.0.0.5:9443'}\n").unwrap();
+        assert_eq!(
+            c.control_plane.unwrap().url.authority(true),
+            "10.0.0.5:9443"
+        );
+        // Origins: the default port is the same origin.
+        let a = CpUrl::parse("https://cp.example").unwrap();
+        assert!(a.same_origin(&CpUrl::parse("https://CP.example:443").unwrap()));
+        assert!(!a.same_origin(&CpUrl::parse("https://cp.example:8443").unwrap()));
+        assert!(!a.same_origin(&CpUrl::parse("https://cp2.example").unwrap()));
+    }
+
+    #[test]
+    fn control_plane_block_errors() {
+        let cases = [
+            ("control_plane: {}\n", "control_plane.url: missing key"),
+            (
+                "control_plane: {url: 'http://cp.example'}\n",
+                "control_plane.url: \"http://cp.example\" must start with https://",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example/'}\n",
+                "must not have a path, query or fragment",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example/shrike'}\n",
+                "must not have a path",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example?a=b'}\n",
+                "must not have a path",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example#x'}\n",
+                "must not have a path",
+            ),
+            (
+                "control_plane: {url: 'https://user:pw@cp.example'}\n",
+                "must not hold a user name or password",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example:0'}\n",
+                "port that is not from 1 to 65535",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example:99999'}\n",
+                "port that is not from 1 to 65535",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example:+1'}\n",
+                "port that is not from 1 to 65535",
+            ),
+            (
+                "control_plane: {url: 'https://'}\n",
+                "has no valid host name",
+            ),
+            (
+                "control_plane: {url: 'https://cp_example'}\n",
+                "has no valid host name",
+            ),
+            (
+                "control_plane: {url: 'https://-cp.example'}\n",
+                "has no valid host name",
+            ),
+            ("control_plane: {url: 'https://[::1'}\n", "unclosed ["),
+            (
+                "control_plane: {url: 'https://[zz::1]'}\n",
+                "invalid IPv6 address",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example', proxy: 'http://proxy'}\n",
+                "control_plane.proxy: \"http://proxy\" must give a port",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example', proxy: 'https://proxy:3128'}\n",
+                "must start with http://",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example', proxy: 'http://u:p@proxy:3128'}\n",
+                "must not hold a user name",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example', proxy: 'http://proxy:3128/'}\n",
+                "must not have a path",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example', ca_file: ca.pem}\n",
+                "control_plane.ca_file: \"ca.pem\" must be an absolute path",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example', enrolment_token_file: token}\n",
+                "control_plane.enrolment_token_file: \"token\" must be an absolute path",
+            ),
+            (
+                "control_plane: {url: 'https://cp.example', token: x}\n",
+                "control_plane.token: unknown key",
+            ),
+            (
+                "control_plane: https://cp.example\n",
+                "control_plane: must be a mapping",
+            ),
+        ];
+        for (text, want) in cases {
+            let e = parse(text).unwrap_err();
+            assert!(e.0.contains(want), "{text:?}: {e}");
+        }
     }
 }
