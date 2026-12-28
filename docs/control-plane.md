@@ -108,10 +108,14 @@ control_plane:
   port. TLS stays end to end; the proxy needs no authentication (none is
   supported). `HTTPS_PROXY` and similar variables are not read.
 
-### Narrow the outbound filter
+### Narrow the IP filter
 
 The drop-in allows connections to any address, because the control
-plane's addresses can change behind its name. To allow only some, edit
+plane's addresses can change behind its name. systemd's filter works in
+both directions, so the drop-in also lets every address reach the
+daemon's sockets. With the default `api.listen` on loopback that changes
+nothing; if you moved `api.listen` off loopback, narrow the drop-in as
+below or put a firewall in front of the admin API. To allow only some, edit
 your copy, `/etc/systemd/system/shriked.service.d/control-plane-link.conf`:
 replace `any` with the control plane's (or the proxy's) prefixes and your
 DNS resolver's address, if it is not on loopback:

@@ -220,7 +220,10 @@ the path above.
 - **Control plane drop-in** (C10): the package ships it inactive; the
   enrolment snippet copies it to `/etc/systemd/system/shriked.service.d/`.
   It adds `IPAddressAllow=any` to the unit, which otherwise allows only
-  `localhost`; nothing else. The base unit is the same with or without
+  `localhost`, and nothing else. The filter covers both directions, so
+  with the drop-in a non-loopback `api.listen` is no longer limited by
+  it: the docs say to keep `api.listen` on loopback or narrow the
+  drop-in. The base unit is the same with or without
   the link, and the `systemd-analyze security` gate holds with the
   drop-in enabled too.
 - **`dpkg-reconfigure shrike`** creates a token if the file is missing and

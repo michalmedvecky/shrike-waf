@@ -24,7 +24,7 @@
 # from a capture pair to a release pair the capture resources must go),
 # remove and install again, a new token through dpkg-reconfigure, purge
 # (with the enrolment token and the enabled drop-in),
-# install again, purge. The host
+# install again, purge with an edited drop-in (kept). The host
 # must have no login account named shrike: the package refuses to use one.
 # Leaves the host as it found it, except the shrike user and group, which
 # purge keeps (Debian policy).
@@ -656,14 +656,29 @@ check_installed
 [ "$release" = no ] || check_release
 check_shrikectl
 
+# The installed model's digest, to compare with packaging/model.lock.
+model=""
+[ "$release" = no ] || model=", model sha256:$(sha256sum /usr/share/shrike/artifacts/general | cut -d' ' -f1)"
+
+step "purge keeps an edited drop-in"
+dropin=/etc/systemd/system/shriked.service.d/control-plane-link.conf
+install -D -m 0644 /usr/share/shrike/systemd/control-plane-link.conf "$dropin"
+printf 'IPAddressAllow=192.0.2.0/24\n' >>"$dropin"
+edited="$(sha256sum "$dropin")"
+systemctl daemon-reload
+# apt passes the maintainer scripts' stderr on to its own stdout.
+out="$(apt-get purge -y -q shrike "$pkg" 2>&1)" || fail "purge with an edited drop-in failed: $out"
+[ "$(sha256sum "$dropin" 2>/dev/null)" = "$edited" ] || fail "purge deleted or changed the edited drop-in"
+printf '%s\n' "$out" | grep -q "kept $dropin" || fail "purge did not say it kept the edited drop-in"
+rm -rf /etc/systemd/system/shriked.service.d
+systemctl daemon-reload
+[ ! -e /etc/shrike ] || fail "/etc/shrike left after purge"
+
 step "all passed"
 # One line to copy into a results table (dev-docs/packaging.md); CI puts it
 # in the job summary.
 versions="$(dpkg-deb -f "$deb" Version)"
 [ -z "$new_deb" ] || versions="$versions -> $(dpkg-deb -f "$new_deb" Version)"
-# The installed model's digest, to compare with packaging/model.lock.
-model=""
-[ "$release" = no ] || model=", model sha256:$(sha256sum /usr/share/shrike/artifacts/general | cut -d' ' -f1)"
 echo "summary: $(sed -n "s/^VERSION_CODENAME=//p" /etc/os-release) $(dpkg --print-architecture)," \
     "shrike $versions (release build: $release$model), nginx $(dpkg-query -W -f '${Version}' nginx)," \
     "exposure $score ($score_cp with the control plane drop-in), module signature $got (as nginx's)"

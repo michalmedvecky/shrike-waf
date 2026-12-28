@@ -534,7 +534,8 @@ Not made here; each lands with M5 through its owner's process.
   `/usr/share/shrike/systemd/control-plane-link.conf` with `[Service]` and
   `IPAddressAllow=any` (CP addresses change behind its name; the resolver
   may be off loopback); snippet line 1 enables it. Enabling the link
-  removes the daemon's outbound IP filter, nothing else. No
+  removes the daemon's IP filter, nothing else (the filter covers both
+  directions: keep `api.listen` on loopback or narrow the drop-in). No
   `network-online.target` (it delays protection at boot; backoff covers a
   late network). Base unit unchanged; the `systemd-analyze security` gate
   covers it with and without the drop-in. `EPERM` on connect gives

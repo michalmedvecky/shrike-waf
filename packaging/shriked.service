@@ -66,8 +66,9 @@ ProtectProc=invisible
 ProcSubset=pid
 
 # Network: the connector socket (unix), the admin API on loopback. The
-# daemon makes no outbound connections (spec 6.1). A non-loopback
-# api.listen needs IPAddressAllow extended in a drop-in.
+# daemon makes no outbound connections (spec 6.1) unless the control
+# plane drop-in is enabled (C10). A non-loopback api.listen needs
+# IPAddressAllow extended in a drop-in.
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 IPAddressDeny=any
 IPAddressAllow=localhost
