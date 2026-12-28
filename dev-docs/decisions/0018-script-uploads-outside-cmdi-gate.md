@@ -25,18 +25,22 @@ file part (spec 3.2), so the engine sees only a random name with a
 script extension.
 
 On arm A's test set (main d11d3e1), applied exactly as rule 1 below
-reads, these are **247 requests**, all from nuclei tag runs:
+reads, these are **234 requests**, all from nuclei tag runs (#231):
 
 | Class | Requests |
 | --- | ---: |
-| cmdi | 238 |
-| other_attack | 6 |
-| traversal | 3 |
+| cmdi | 233 |
+| traversal | 1 |
 
-- The 238 are part of the 1,442 cmdi requests without commix (decision
+- A request whose file name or file parameter also carries another payload stays in its
+  class. Examples are a traversal (`filename=../../wp-config.php`) or a
+  URL (`dest=http://interact.sh`). 13 requests that only an R2 pattern
+  match would count are therefore not on the line.
+- The 233 are part of the 1,442 cmdi requests without commix (decision
   0017).
-- The model detects them at 2.9% at 0.02% FPR (#202). That rises to 4.0%
-  if lab-host `Referer` and `Origin` are ignored, as decision 0011 does.
+- The model detects the 234 at 2.8% at 0.02% FPR and 6.1% at each run's
+  own threshold, with lab-host `Referer` and `Origin` ignored as decision
+  0011 does (#231 review).
 - Training on 1,176 generated script-name uploads did not teach them
   (#228). Arm C detected the script names at 8.3%, and commix fell about
   50 points against arm L, the arm without those records.
@@ -86,20 +90,21 @@ engine does read.
 
 ## Consequences
 
-Arm A (main), 5 seeds (#202 and the #230 review recount):
+Arm A (main), 5 seeds (#231):
 
 | | Uploads in | Uploads out |
 | --- | ---: | ---: |
-| cmdi without commix, 0.02% FPR | 39.8% (1,442) | 47.0% (1,204) |
-| cmdi without commix, own threshold | 49.8% | 58.3% |
-| all classes, 0.02% FPR | 90.4% | 91.1% |
+| cmdi without commix, 0.02% FPR | 39.8% (1,442) | 46.9% (1,209) |
+| cmdi without commix, own threshold | 49.8% | 58.2% |
+| all classes, 0.02% FPR | 90.41% | 91.05% |
 
 - Per seed, cmdi without commix with the uploads out, at 0.02% FPR:
-  45.4 / 47.5 / 55.1 / 39.1 / 48.1.
-- Decision 0017's set falls to 1,204 requests, still above its minimum of
+  45.2 / 47.3 / 54.9 / 39.0 / 47.9.
+- Decision 0017's set falls to 1,209 requests, still above its minimum of
   500.
 - The cmdi gate stays 80%, and no value above passes it.
-- Other_attack and traversal lose 6 and 3 requests.
+- Traversal loses 1 request.
+- The first counts in PR #230 (247 requests, 47.0%) matched any field against R2's pattern. #231 applies rule 1 as written, and this table follows #231.
 - A model can no longer fail a class because of file contents it cannot
   read. It also cannot be credited for them.
 - The rules of decision 0019 do not carry this change or any gate. R2's
