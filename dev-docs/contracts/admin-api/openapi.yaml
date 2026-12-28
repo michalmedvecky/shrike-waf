@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Shrike admin API
-  version: 1.4.0
+  version: 1.5.0
   summary: Local admin API of shriked, also served through the control plane gateway.
   license:
     name: Apache-2.0
@@ -263,6 +263,14 @@ paths:
                     engine: ml
                     state: ready
                     phases: [request_headers, request_body]
+                control_plane:
+                  state: connected
+                  last_error: null
+                  url: https://cp.example
+                  instance_id: 01JF8Z3W5V9Q4H2N6M7K8P0R1S
+                  last_contact_at: '2026-12-03T09:15:30.123Z'
+                  delivery: null
+                  events_pending: 0
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -3023,6 +3031,92 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/EngineHealth'
+        control_plane:
+          description: The link to the control plane (C10), present exactly when `shriked.yaml` has a `control_plane` block. Through the control plane gateway it is the instance's own view.
+          $ref: '#/components/schemas/ControlPlaneLink'
+    ControlPlaneLink:
+      description: |
+        The state of the daemon's link to its control plane (C10,
+        "`Status.control_plane`"). `state` is authoritative; `last_error`
+        stays until a newer error replaces it, also while `connected`.
+      type: object
+      required: [state, last_error, url, instance_id, last_contact_at, delivery, events_pending]
+      properties:
+        state:
+          description: |
+            `enrolling`, `connecting` (both transient), `connected`, and,
+            needing the operator, `enrol_failed`, `credential_rejected`,
+            `unsupported_link_version`, `conflict`. An open enum: clients
+            accept values not listed here.
+          type: string
+          examples: [connected]
+        last_error:
+          description: The newest error, or `null` when there has been none since the start.
+          anyOf:
+            - $ref: '#/components/schemas/ControlPlaneError'
+            - type: 'null'
+        url:
+          description: '`control_plane.url` from `shriked.yaml`.'
+          type: string
+          examples: ['https://cp.example']
+        instance_id:
+          description: The instance id of the active credential, or `null` before the first enrolment.
+          anyOf:
+            - $ref: '#/components/schemas/Ulid'
+            - type: 'null'
+        last_contact_at:
+          description: When the last frame came from the control plane, or `null` before the first.
+          anyOf:
+            - $ref: '#/components/schemas/Timestamp'
+            - type: 'null'
+        delivery:
+          description: The active delivered bundle, or `null` when none is active.
+          anyOf:
+            - $ref: '#/components/schemas/ControlPlaneDelivery'
+            - type: 'null'
+        events_pending:
+          description: Events not yet uploaded to the control plane; may be approximate.
+          type: integer
+          minimum: 0
+    ControlPlaneError:
+      description: An error of the control plane link.
+      type: object
+      required: [time, code, message]
+      properties:
+        time:
+          $ref: '#/components/schemas/Timestamp'
+        code:
+          description: |
+            What failed (C10, "`last_error.code`"): `token_file_missing`,
+            `token_file_permissions`, `token_invalid`, `token_expired`,
+            `token_used`, `secret_mismatch`, `rate_limited`,
+            `control_plane_error`, `egress_blocked`, `network`, `tls`,
+            `proxy`, `credential_rejected`, `unsupported_link_version`,
+            `conflict`, `protocol`. An open enum: clients accept values not
+            listed here.
+          type: string
+          examples: [tls]
+        message:
+          description: What failed, where and what to do. Text from the control plane in it is cut to 512 bytes, control characters replaced.
+          type: string
+    ControlPlaneDelivery:
+      description: The active delivered bundle and the config sets merged into it (C10 `Delivery`).
+      type: object
+      required: [digest, config_sets]
+      properties:
+        digest:
+          $ref: '#/components/schemas/Digest'
+        config_sets:
+          type: array
+          items:
+            type: object
+            required: [name, version]
+            properties:
+              name:
+                $ref: '#/components/schemas/Name'
+              version:
+                type: integer
+                minimum: 1
     Instance:
       description: The instance identity from `shriked.yaml`.
       type: object

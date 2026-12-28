@@ -320,6 +320,20 @@ the product owner and the architect.
     the client to narrow `since`/`until` or add filters. `422` rather
     than `503`: retrying the same query does not help. Summaries run on
     their own read connection, so a list page never waits behind one.
+26. **`Status.control_plane` (C10, issue #241, 1.5.0, additive).** The
+    optional object of C10 "Planned changes" for `Status`, present exactly
+    when `shriked.yaml` has a `control_plane` block: `state`,
+    `last_error` `{time, code, message}`, `url`, `instance_id`,
+    `last_contact_at`, `delivery` and `events_pending`, every key always
+    present (`null` where not known yet). `state` and `last_error.code`
+    are open enums written as plain strings with their values in the
+    description, so the generated Rust client accepts values a newer
+    daemon adds (typify makes an `enum` closed); the Go client's string
+    types are open as long as `Valid()` is not called. The daemon sends
+    the same object in the link's `status` message. Until configuration
+    delivery and event upload land, `delivery` is `null` and
+    `events_pending` is `0`. The rest of C10's planned C3 changes come
+    with delivery.
 
 ### For the product owner and the architect
 

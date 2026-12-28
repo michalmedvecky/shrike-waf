@@ -4,7 +4,7 @@
 
 > This page is generated from the OpenAPI contract [`dev-docs/contracts/admin-api/openapi.yaml`](../dev-docs/contracts/admin-api/openapi.yaml) by `scripts/generate-api-docs`. Do not edit it by hand: change the contract and regenerate.
 
-API version 1.4.0. Local admin API of shriked, also served through the control plane gateway.
+API version 1.5.0. Local admin API of shriked, also served through the control plane gateway.
 
 - Server: `http://127.0.0.1:7480`: The daemon's default listen address (`api.listen` in `shriked.yaml`).
 - Authentication: HTTP `bearer` (The token from `api.token_file` (generated on first start, 256 bits). Not needed when the daemon runs with `api.auth: none`.)
@@ -280,7 +280,16 @@ Response example (`200`):
         "request_body"
       ]
     }
-  ]
+  ],
+  "control_plane": {
+    "state": "connected",
+    "last_error": null,
+    "url": "https://cp.example",
+    "instance_id": "01JF8Z3W5V9Q4H2N6M7K8P0R1S",
+    "last_contact_at": "2026-12-03T09:15:30.123Z",
+    "delivery": null,
+    "events_pending": 0
+  }
 }
 ```
 
@@ -3658,6 +3667,50 @@ The daemon's identity, revision and health.
 | `revision` | [RevisionNumber](#schema-revisionnumber) | yes | The active revision. |
 | `connectors` | array of [Connector](#schema-connector) | yes | Connected connectors, one entry per connection. |
 | `engines` | array of [EngineHealth](#schema-enginehealth) | yes | Health of each engine instance (one per EngineConfig used by an active policy). |
+| `control_plane` | [ControlPlaneLink](#schema-controlplanelink) | no | The link to the control plane (C10), present exactly when `shriked.yaml` has a `control_plane` block. Through the control plane gateway it is the instance's own view. |
+
+<a id="schema-controlplanelink"></a>
+
+### ControlPlaneLink
+
+The state of the daemon's link to its control plane (C10,
+"`Status.control_plane`"). `state` is authoritative; `last_error`
+stays until a newer error replaces it, also while `connected`.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `state` | string | yes | `enrolling`, `connecting` (both transient), `connected`, and, needing the operator, `enrol_failed`, `credential_rejected`, `unsupported_link_version`, `conflict`. An open enum: clients accept values not listed here. |
+| `last_error` | [ControlPlaneError](#schema-controlplaneerror) or null | yes | The newest error, or `null` when there has been none since the start. |
+| `url` | string | yes | `control_plane.url` from `shriked.yaml`. |
+| `instance_id` | [Ulid](#schema-ulid) or null | yes | The instance id of the active credential, or `null` before the first enrolment. |
+| `last_contact_at` | [Timestamp](#schema-timestamp) or null | yes | When the last frame came from the control plane, or `null` before the first. |
+| `delivery` | [ControlPlaneDelivery](#schema-controlplanedelivery) or null | yes | The active delivered bundle, or `null` when none is active. |
+| `events_pending` | integer | yes | Events not yet uploaded to the control plane; may be approximate.<br>Minimum 0. |
+
+<a id="schema-controlplaneerror"></a>
+
+### ControlPlaneError
+
+An error of the control plane link.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `time` | [Timestamp](#schema-timestamp) | yes | A point in time, RFC 3339 in UTC with milliseconds. |
+| `code` | string | yes | What failed (C10, "`last_error.code`"): `token_file_missing`, `token_file_permissions`, `token_invalid`, `token_expired`, `token_used`, `secret_mismatch`, `rate_limited`, `control_plane_error`, `egress_blocked`, `network`, `tls`, `proxy`, `credential_rejected`, `unsupported_link_version`, `conflict`, `protocol`. An open enum: clients accept values not listed here. |
+| `message` | string | yes | What failed, where and what to do. Text from the control plane in it is cut to 512 bytes, control characters replaced. |
+
+<a id="schema-controlplanedelivery"></a>
+
+### ControlPlaneDelivery
+
+The active delivered bundle and the config sets merged into it (C10 `Delivery`).
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `digest` | [Digest](#schema-digest) | yes | A SHA-256 digest as `sha256:<64 lowercase hex digits>`. |
+| `config_sets` | array of object | yes |  |
+| `config_sets[].name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
+| `config_sets[].version` | integer | yes | Minimum 1. |
 
 <a id="schema-instance"></a>
 

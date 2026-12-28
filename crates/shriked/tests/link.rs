@@ -3,6 +3,8 @@
 //! daemon keeps serving verdicts.
 
 mod common;
+#[allow(dead_code)]
+mod contract;
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -376,6 +378,17 @@ fn timings() -> Timings {
     }
 }
 
+/// Checks a `Status` with `control_plane` against C3, as the admin API
+/// would serve it.
+fn check_status(status: &Value) {
+    let resp = contract::Resp {
+        status: 200,
+        headers: vec![("content-type".into(), "application/json".into())],
+        body: serde_json::to_vec(status).unwrap(),
+    };
+    contract::Contract::load().check("GET", "/v1/status", &resp);
+}
+
 /// A daemon with one Site served by the `noop` engine and a
 /// `control_plane` block.
 struct Node {
@@ -576,6 +589,7 @@ async fn enrols_links_reports_and_relinks_after_restart() {
     assert_eq!(body["status"]["control_plane"]["state"], "connected");
     assert_eq!(body["status"]["instance"]["name"], "web-01");
     assert_eq!(body["status"]["revision"], 1);
+    check_status(&body["status"]);
 
     // Metrics and last contact.
     let shared = node.daemon.as_ref().unwrap().link().unwrap().clone();
@@ -681,6 +695,11 @@ async fn rejected_enrolment_waits_for_a_restart() {
         "{m}"
     );
     assert!(!m.contains(TOKEN), "{m}");
+    check_status(
+        &json!({"version": "0", "commit": "x", "instance": {"name": "web-01", "labels": {}},
+        "started_at": "2026-12-28T10:00:00.000Z", "revision": 1, "connectors": [], "engines": [],
+        "control_plane": s}),
+    );
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(stub.requests("/v1/enrol").len(), 1);
     assert_eq!(stub.requests("/v1/link").len(), 0);
