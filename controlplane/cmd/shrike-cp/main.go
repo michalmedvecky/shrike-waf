@@ -8,6 +8,13 @@
 //	shrike-cp instance list [--output json]
 //	shrike-cp instance revoke ID
 //	shrike-cp instance clear-conflict ID
+//	shrike-cp configset put NAME -f FILE [--selector k=v,...|--all] [--output json]
+//	shrike-cp configset list [--output json]
+//	shrike-cp configset show NAME [--output json]
+//	shrike-cp configset delete NAME
+//	shrike-cp artifact put FILE [--output json]
+//	shrike-cp artifact list [--output json]
+//	shrike-cp artifact delete REF
 //
 // Every command but serve works directly on the local database: only
 // someone with a shell on the control plane host administers it.
@@ -45,10 +52,18 @@ var usages = map[string]string{
 	"instance list":           "shrike-cp instance list [--output json] [--config PATH]",
 	"instance revoke":         "shrike-cp instance revoke ID [--config PATH]",
 	"instance clear-conflict": "shrike-cp instance clear-conflict ID [--config PATH]",
+	"configset put":           "shrike-cp configset put NAME -f FILE [--selector key=value,...|--all] [--output json] [--config PATH]",
+	"configset list":          "shrike-cp configset list [--output json] [--config PATH]",
+	"configset show":          "shrike-cp configset show NAME [--output json] [--config PATH]",
+	"configset delete":        "shrike-cp configset delete NAME [--config PATH]",
+	"artifact put":            "shrike-cp artifact put FILE [--output json] [--config PATH]",
+	"artifact list":           "shrike-cp artifact list [--output json] [--config PATH]",
+	"artifact delete":         "shrike-cp artifact delete REF [--config PATH]",
 }
 
 var order = []string{"serve", "token create", "token list", "token revoke", "instance list", "instance revoke",
-	"instance clear-conflict"}
+	"instance clear-conflict", "configset put", "configset list", "configset show", "configset delete",
+	"artifact put", "artifact list", "artifact delete"}
 
 // usageError is a wrong invocation: exit code 2, the problem and the
 // usage of the command (every command when cmd is unknown).
@@ -201,7 +216,21 @@ func run(args []string, out io.Writer) error {
 		})
 	case verb == "instance clear-conflict":
 		return clearConflict(args[2:], out)
-	case args[0] == "token" || args[0] == "instance":
+	case verb == "configset put":
+		return configsetPut(args[2:], out)
+	case verb == "configset list":
+		return configsetList(args[2:], out)
+	case verb == "configset show":
+		return configsetShow(args[2:], out)
+	case verb == "configset delete":
+		return configsetDelete(args[2:], out)
+	case verb == "artifact put":
+		return artifactPut(args[2:], out)
+	case verb == "artifact list":
+		return artifactList(args[2:], out)
+	case verb == "artifact delete":
+		return artifactDelete(args[2:], out)
+	case args[0] == "token" || args[0] == "instance" || args[0] == "configset" || args[0] == "artifact":
 		if len(args) == 1 {
 			return usageErr(args[0], "missing subcommand")
 		}
@@ -416,7 +445,8 @@ func instanceList(args []string, out io.Writer) error {
 				"commit": in.Commit, "created_at": stamp(in.CreatedAt), "enrolled_at": stamp(in.EnrolledAt),
 				"revoked_at": stampOrNil(in.RevokedAt), "last_source": in.LastSource,
 				"online": in.Online(now), "link_source": nil, "last_contact_at": stampOrNil(in.LastContactAt),
-				"last_status_at": stampOrNil(in.LastStatusAt), "clock_offset_ms": nil, "conflict": nil}
+				"last_status_at": stampOrNil(in.LastStatusAt), "clock_offset_ms": nil, "conflict": nil,
+				"desired": desiredJSON(in.Desired)}
 			if in.Online(now) {
 				v["link_source"] = in.LinkSource
 			}
@@ -432,7 +462,7 @@ func instanceList(args []string, out io.Writer) error {
 		return printJSON(out, list)
 	}
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tLINK\tLAST CONTACT\tVERSION\tSOURCE")
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tLINK\tLAST CONTACT\tVERSION\tSOURCE\tDESIRED\tLABELS")
 	var conflicts, clocks []store.Instance
 	for _, in := range instances {
 		state, linked, source := "active", "offline", in.LastSource
@@ -453,7 +483,8 @@ func instanceList(args []string, out io.Writer) error {
 		if in.RevokedAt == nil && in.ClockOffset != nil && in.ClockOffset.Abs() > maxClockOffset {
 			clocks = append(clocks, in)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, linked, contact, dash(in.Version), dash(source))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, linked, contact, dash(in.Version),
+			dash(source), desiredText(in.Desired), labelsText(in.Labels))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -466,6 +497,7 @@ func instanceList(args []string, out io.Writer) error {
 			"(sudo systemctl restart shriked), or it reconnects only within an hour.\n",
 			in.ID, stamp(c.At), dash(c.Names[0]), dash(c.Sources[0]), dash(c.Names[1]), dash(c.Sources[1]), in.ID)
 	}
+	printDeliveryNotes(out, instances)
 	for _, in := range clocks {
 		dir, off := "ahead of", *in.ClockOffset
 		if off < 0 {
