@@ -1222,6 +1222,15 @@ class LabelRules(unittest.TestCase):
                                                 ("query", b"$(whoami)")), "nuclei"))
         self.assertFalse(labels.script_upload(R(("path", b"/upload.php"), ("multipart_filename", b"../x.php")),
                                               "nuclei"))
+        # A file parameter whose value is a URL or a traversal: the payload is the URL or the traversal, not a
+        # script's name, so the request stays in its gated class (the 13 requests of the #230 recount, PR #231).
+        for value, cls in ((b"http://interact.sh", "other_attack"), (b"//interact.sh/x.php", "other_attack"),
+                           (b"../../../../wp-config.php", "traversal")):
+            for name in (b"dest", b"filename"):
+                rec = R(("path", b"/index.php"), ("query_name", name), ("query", value), label=cls)
+                self.assertIsNone(labels.set_aside(rec), (name, value))
+                self.assertFalse(labels.script_upload(rec, "nuclei-tags"), (name, value))
+                self.assertEqual(labels.evaluation_label(rec, "nuclei-tags"), (cls, None), (name, value))
 
     def test_set_aside_review_families(self):
         # The payloads the review of issue #157 found set aside: each one now keeps its request in the attack set.
