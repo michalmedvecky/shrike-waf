@@ -391,7 +391,6 @@ class Tiny(unittest.TestCase):
         # WORK the later stages accept.
         sys.path.insert(0, str(HERE.parent / "scripts"))
         import stability
-        import onnxruntime as ort
         import torch
 
         other, ep = self.tmp / "kept", self.tmp / "kept-epochs"
@@ -435,10 +434,10 @@ class Tiny(unittest.TestCase):
         both = (self.tmp / "ens" / "export" / "model.onnx").read_bytes()
         bundlecheck.check_model_proto(both)
         bundlecheck.check_session_io(both)
-        x = np.load(self.work / "train" / "check.npz")["tokens"].astype(np.int64)
-        one = ort.InferenceSession((self.work / "export" / "model.onnx").read_bytes())
-        two = ort.InferenceSession(both)
-        np.testing.assert_allclose(two.run(None, {"tokens": x})[0], one.run(None, {"tokens": x})[0], atol=1e-6)
+        x = np.load(self.work / "train" / "check.npz")["tokens"]
+        np.testing.assert_allclose(export.window_scores(both, x),
+                                   export.window_scores((self.work / "export" / "model.onnx").read_bytes(), x),
+                                   atol=1e-6)
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["calibrate", "--manifest", str(self.manifest_path), "--work",
                                        str(self.tmp / "ens"), "--workers", "2"]), 0)
