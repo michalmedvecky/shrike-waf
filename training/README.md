@@ -11,6 +11,7 @@ The training pipeline and its data (spec section 10). Owned by team 2 (ML).
 | `data/README.md` | What each manifest field means, the rules, how to add a source. |
 | `scripts/check_manifest.py` | Checks the manifest's shape and rules. CI runs it. |
 | `scripts/diagnose.py` | Read-only diagnostics of finished runs for model reports: like-for-like comparison of models on one test split, threshold ties, false positives per field. Not a stage; its output must not choose anything. `tests-pipeline/test_model.py` checks it against evaluate and calibrate. |
+| `scripts/stability.py` | Seed-stability candidates of issue #226 (kept epochs, SWA, epoch selection, the seed ensemble of #249). Experiments only. |
 | `tests/` | Tests of the checker, with one broken manifest per rule, and `make_fixtures.py`, which regenerates them. |
 | `shrike_training/` | The pipeline: stages `ingest`, `extract`, `split` and `augment` (W10), `train`, `export`, `calibrate`, `evaluate` and `bundle` (W11) of spec 10.2. |
 | `tests-pipeline/` | Tests of the pipeline, end to end on a synthetic dataset that `fixtures.py` builds in a temporary directory. |
