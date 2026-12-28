@@ -31,7 +31,7 @@ answers `415`. Some examples use `jq` to shorten the output
 
 ## The default resources
 
-A fresh install has three resources, all in detect mode:
+A fresh install has four resources, all in detect mode:
 
 ```yaml
 kind: EngineConfig
@@ -41,12 +41,18 @@ spec:
   model: builtin:general
   sensitivity: medium
 ---
+kind: EngineConfig
+name: rules-default
+engine: rules
+spec: {}
+---
 kind: Policy
 name: default
 body: {inspect: true, max_bytes: 131072}
 block: {status: 403}
 engines:
   - {config: ml-default, mode: detect}
+  - {config: rules-default, mode: detect}
 ---
 kind: Site
 name: default
@@ -56,9 +62,10 @@ deadline_ms: 20
 ```
 
 nginx sends every request as site `default` unless you set `shrike_site`,
-so these three cover all traffic.
+so these cover all traffic. `rules-default` runs in detect mode only:
+[The rules engine](rules-engine.md).
 
-The daemon creates these three on its first start, from the model the
+The daemon creates these four on its first start, from the model the
 package ships as `builtin:general`. Before the first release that model is
 a test fixture that must never run in block mode on real traffic: see
 [Get the packages](install.md#get-the-packages). Check what exists:
@@ -185,7 +192,8 @@ a change without activating it:
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/apply?dry_run=true" --json '{"resources": [
-  {"kind": "Policy", "name": "default", "engines": [{"config": "ml-default", "mode": "detect"}]}
+  {"kind": "Policy", "name": "default", "engines": [{"config": "ml-default", "mode": "detect"},
+                                                  {"config": "rules-default", "mode": "detect"}]}
 ]}'
 ```
 

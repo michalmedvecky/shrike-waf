@@ -35,5 +35,7 @@ Read in this order:
 ## Reference
 
 - [The ML engine](ml-engine.md): model bundles, settings, metrics.
+- [The rules engine](rules-engine.md): script uploads and loader
+  variables, detect mode only.
 - [Admin API reference](api-reference.md): every operation, parameter,
   response and schema of the local admin API, generated from the contract.

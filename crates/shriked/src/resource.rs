@@ -632,7 +632,7 @@ mod tests {
     #[test]
     fn defaults_parse_and_validate() {
         let d = defaults();
-        assert_eq!(d.len(), 3);
+        assert_eq!(d.len(), 4);
         for r in &d {
             assert!(r.validate().is_empty(), "{r:?}");
         }
@@ -643,12 +643,18 @@ mod tests {
         );
         assert_eq!(
             d[1].to_json(Origin::Api),
-            json!({"kind": "Policy", "name": "default", "origin": "api",
-                   "body": {"inspect": true, "max_bytes": 131072}, "block": {"status": 403},
-                   "engines": [{"config": "ml-default", "mode": "detect"}]})
+            json!({"kind": "EngineConfig", "name": "rules-default", "origin": "api",
+                   "engine": "rules", "spec": {}})
         );
         assert_eq!(
             d[2].to_json(Origin::Api),
+            json!({"kind": "Policy", "name": "default", "origin": "api",
+                   "body": {"inspect": true, "max_bytes": 131072}, "block": {"status": 403},
+                   "engines": [{"config": "ml-default", "mode": "detect"},
+                               {"config": "rules-default", "mode": "detect"}]})
+        );
+        assert_eq!(
+            d[3].to_json(Origin::Api),
             json!({"kind": "Site", "name": "default", "origin": "api", "policy": "default",
                    "fail_mode": "open", "deadline_ms": 20})
         );

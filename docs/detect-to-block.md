@@ -58,7 +58,8 @@ Expected:
 ```
 
 This changes only the mode of `ml-default` in Policy `default`. It takes
-effect at once, without a restart.
+effect at once, without a restart. `rules-default` stays in detect mode:
+it cannot block ([The rules engine](rules-engine.md)).
 
 ## Check
 
