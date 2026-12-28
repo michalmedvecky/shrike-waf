@@ -75,6 +75,9 @@ func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) (LinkOpenResult, er
 		} else if n == 0 {
 			return ErrNotFound
 		}
+		if err := s.helloDelivery(ctx, tx, o); err != nil {
+			return err
+		}
 		if o.Labels == nil {
 			return nil
 		}
@@ -108,6 +111,25 @@ func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) (LinkOpenResult, er
 		return err
 	})
 	return out, err
+}
+
+// helloDelivery records hello's revision and delivery and forgets the
+// outstanding offer of an earlier link.
+func (s *SQLite) helloDelivery(ctx context.Context, tx *sql.Tx, o LinkOpen) error {
+	if err := ensureDelivery(ctx, tx, o.InstanceID); err != nil {
+		return err
+	}
+	var digest, sets any
+	if o.Delivered != nil {
+		b, _ := json.Marshal(nonNilSets(o.Delivered.ConfigSets))
+		digest, sets = o.Delivered.Digest, string(b)
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE instance_delivery SET "+clearOffer+
+		", delivered_digest = ?, delivered_config_sets = ?, revision = ? WHERE instance_id = ?",
+		digest, sets, o.Revision, o.InstanceID); err != nil {
+		return err
+	}
+	return dropUnusedBundles(ctx, tx)
 }
 
 // LinkFlush implements LinkStore. Statuses first, so that a link's last
@@ -149,26 +171,57 @@ func (s *SQLite) LinkFlush(ctx context.Context, f LinkFlush) error {
 		if err != nil {
 			return err
 		}
-		return run(`UPDATE instances SET link_id = NULL, link_opened_at = NULL,
+		err = run(`UPDATE instances SET link_id = NULL, link_opened_at = NULL,
 			last_contact_at = MAX(COALESCE(last_contact_at, 0), ?) WHERE id = ? AND link_id = ?`,
 			len(f.Closed), func(i int) []any {
 				c := f.Closed[i]
 				return []any{ms(c.At), c.InstanceID, c.LinkID}
 			})
+		if err != nil || len(f.Closed) == 0 {
+			return err
+		}
+		// A link break abandons its offer (C10 rule 5).
+		err = run("UPDATE instance_delivery SET "+clearOffer+" WHERE instance_id = ? AND offer_link_id = ?",
+			len(f.Closed), func(i int) []any { return []any{f.Closed[i].InstanceID, f.Closed[i].LinkID} })
+		if err != nil {
+			return err
+		}
+		return dropUnusedBundles(ctx, tx)
 	})
 }
 
 // SetConflict implements LinkStore.
 func (s *SQLite) SetConflict(ctx context.Context, instanceID string, c Conflict) error {
-	return s.exec(ctx, `UPDATE instances SET conflict_at = ?, conflict_source_a = ?, conflict_source_b = ?,
-		conflict_name_a = ?, conflict_name_b = ?, link_id = NULL, link_opened_at = NULL WHERE id = ?`,
-		ms(c.At), c.Sources[0], c.Sources[1], c.Names[0], c.Names[1], instanceID)
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, `UPDATE instances SET conflict_at = ?, conflict_source_a = ?, conflict_source_b = ?,
+			conflict_name_a = ?, conflict_name_b = ?, link_id = NULL, link_opened_at = NULL WHERE id = ?`,
+			ms(c.At), c.Sources[0], c.Sources[1], c.Names[0], c.Names[1], instanceID)
+		if err != nil {
+			return err
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return err
+		} else if n == 0 {
+			return ErrNotFound
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE instance_delivery SET "+clearOffer+" WHERE instance_id = ?", instanceID); err != nil {
+			return err
+		}
+		return dropUnusedBundles(ctx, tx)
+	})
 }
 
 // ResetLinks implements LinkStore.
 func (s *SQLite) ResetLinks(ctx context.Context) error {
-	_, err := s.db.ExecContext(ctx, "UPDATE instances SET link_id = NULL, link_opened_at = NULL WHERE link_id IS NOT NULL")
-	return err
+	return s.tx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, "UPDATE instances SET link_id = NULL, link_opened_at = NULL WHERE link_id IS NOT NULL"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, "UPDATE instance_delivery SET "+clearOffer+" WHERE offer_id IS NOT NULL"); err != nil {
+			return err
+		}
+		return dropUnusedBundles(ctx, tx)
+	})
 }
 
 // ClearConflict implements Store.

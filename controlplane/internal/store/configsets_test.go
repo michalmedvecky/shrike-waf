@@ -525,8 +525,8 @@ func TestMigration3KeepsInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer s.Close()
-	if v := userVersion(t, s); v != 3 {
-		t.Fatalf("user_version %d", v)
+	if names, _ := migrationFiles(); userVersion(t, s) != len(names) {
+		t.Fatalf("user_version %d", userVersion(t, s))
 	}
 	d := desired(t, s)
 	if d["web-01"].State != delivery.StateNone {

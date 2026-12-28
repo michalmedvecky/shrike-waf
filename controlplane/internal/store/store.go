@@ -39,6 +39,7 @@ type Store interface {
 	ClearConflict(ctx context.Context, instanceID string) (bool, error)
 	LinkStore
 	ConfigStore
+	DeliveryStore
 	Close() error
 }
 
@@ -92,6 +93,11 @@ type LinkOpen struct {
 	Version, Commit    string
 	Labels             map[string]string
 	At                 time.Time
+	// Revision and Delivered are hello's revision and delivery (nil:
+	// none). They replace what the store knew, and the instance's
+	// outstanding offer is forgotten (a new link abandons it, C10 rule 5).
+	Revision  *int64
+	Delivered *Delivered
 }
 
 // LinkOpenResult is what a hello's new labels did to the instance's
@@ -195,6 +201,8 @@ type Instance struct {
 	Conflict    *Conflict
 	// Desired is the bundle the control plane would deliver.
 	Desired Desired
+	// Delivery is what it knows of the instance's delivery.
+	Delivery Delivery
 }
 
 // Online reports whether the instance has an open link at now.

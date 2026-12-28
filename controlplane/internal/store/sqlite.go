@@ -284,7 +284,17 @@ func (s *SQLite) RevokeInstance(ctx context.Context, id string, now time.Time) e
 		_, err = tx.ExecContext(ctx, `UPDATE enrolment_tokens SET revoked_at = ?
 			WHERE instance_id = ? AND revoked_at IS NULL
 			AND NOT EXISTS (SELECT 1 FROM token_uses u WHERE u.token_id = enrolment_tokens.id)`, ms(now), id)
-		return err
+		if err != nil {
+			return err
+		}
+		// It cannot link: its offer and delivery no longer hold bundles
+		// (and so artifacts). A re-enrolled instance reports its delivery
+		// again in hello.
+		if _, err := tx.ExecContext(ctx, "UPDATE instance_delivery SET "+clearOffer+
+			", delivered_digest = NULL, delivered_config_sets = NULL WHERE instance_id = ?", id); err != nil {
+			return err
+		}
+		return dropUnusedBundles(ctx, tx)
 	})
 }
 
@@ -308,8 +318,9 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 		i.link_opened_at, COALESCE(i.link_source, ''), i.last_contact_at, i.last_status_at, i.clock_offset_ms,
 		i.conflict_at, COALESCE(i.conflict_source_a, ''), COALESCE(i.conflict_source_b, ''),
 		COALESCE(i.conflict_name_a, ''), COALESCE(i.conflict_name_b, ''),
-		d.state, d.digest, d.size_bytes, d.config_sets, d.overlaps
-		FROM instances i LEFT JOIN instance_bundles d ON d.instance_id = i.id ORDER BY i.created_at, i.id`)
+		d.state, d.digest, d.size_bytes, d.config_sets, d.overlaps, `+deliveryCols+`
+		FROM instances i LEFT JOIN instance_bundles d ON d.instance_id = i.id
+		LEFT JOIN instance_delivery e ON e.instance_id = i.id ORDER BY i.created_at, i.id`)
 	if err != nil {
 		return nil, err
 	}
@@ -323,11 +334,15 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 		var sources, names [2]string
 		var dState, dDigest, dSets, dOverlaps sql.NullString
 		var dSize sql.NullInt64
-		if err := rows.Scan(&in.ID, &in.Name, &labels, &in.Version, &in.Commit,
+		var e deliveryRow
+		if err := rows.Scan(append([]any{&in.ID, &in.Name, &labels, &in.Version, &in.Commit,
 			&created, &enrolled, &revoked, &in.LastSource,
 			&opened, &in.LinkSource, &contact, &status, &offset, &conflict, &sources[0], &sources[1],
-			&names[0], &names[1], &dState, &dDigest, &dSize, &dSets, &dOverlaps); err != nil {
+			&names[0], &names[1], &dState, &dDigest, &dSize, &dSets, &dOverlaps}, e.dest()...)...); err != nil {
 			return nil, err
+		}
+		if in.Delivery, err = e.delivery(); err != nil {
+			return nil, fmt.Errorf("instance %s: %w", in.ID, err)
 		}
 		d, err := scanDesired(dState, dDigest, dSize, dSets, dOverlaps)
 		if err != nil {
