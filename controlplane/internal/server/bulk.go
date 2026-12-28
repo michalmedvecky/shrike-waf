@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"regexp"
@@ -20,8 +21,8 @@ import (
 // rules 1 and 2): GET /v1/link/bundles/<digest> and
 // GET /v1/link/artifacts/<ref>. Refusals in the order of GET /v1/link:
 // method (405), Origin (403), credential (503, 429, 401); then scope: an
-// instance gets only the bundle of its outstanding offer or its delivered
-// bundle, and the artifacts those list; anything else is 404, never 403.
+// instance gets only the bundle of its outstanding offer and the
+// artifacts it lists; anything else is 404, never 403.
 
 // noProgress bounds each write of a fetch (C10 "Limits": an HTTPS bulk
 // request without progress, 60 s).
@@ -29,6 +30,12 @@ const noProgress = 60 * time.Second
 
 // chunk is how much an artifact fetch writes between deadline resets.
 const chunk = 1 << 20
+
+// maxBundleReads bounds the bundle fetches served at once: each holds
+// its body (at most 4 MiB) in memory, so 16 hold at most 64 MiB. More
+// wait for a place (the outstanding offer cap, 64, bounds how many can
+// wait).
+const maxBundleReads = 16
 
 // bulkPrelude runs the refusals every fetch shares and returns the
 // authenticated instance and the digest from the path after prefix.
@@ -54,6 +61,12 @@ func (s *Server) bulkPrelude(w http.ResponseWriter, r *http.Request, prefix stri
 func (s *Server) bundle(w http.ResponseWriter, r *http.Request) {
 	id, digest, ok := s.bulkPrelude(w, r, "/v1/link/bundles/")
 	if !ok {
+		return
+	}
+	select {
+	case s.bundleReads <- struct{}{}:
+		defer func() { <-s.bundleReads }()
+	case <-r.Context().Done():
 		return
 	}
 	var body []byte
@@ -111,6 +124,12 @@ func (s *Server) artifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		// Deleted since the scope read (artifact delete after the offer
+		// ended): no longer the instance's.
+		s.problem(w, http.StatusNotFound, "not-found", "No artifact "+clip(ref)+" for this instance.", "")
+		return
+	}
 	var fi os.FileInfo
 	if err == nil {
 		defer f.Close()

@@ -72,8 +72,10 @@ func parseHello(body json.RawMessage) (helloBody, error) {
 	if err := json.Unmarshal(body, &h); err != nil {
 		return h, errors.New("hello body does not match HelloBody")
 	}
+	// revision and delivery are read by helloDelivery, which never
+	// refuses the link over them.
 	if h.InstanceID == nil || h.Name == nil || h.Labels == nil || h.Version == nil || h.Commit == nil ||
-		h.Capabilities == nil || h.Revision == nil || h.Delivery == nil {
+		h.Capabilities == nil {
 		return h, errors.New("hello body lacks a required key")
 	}
 	return h, nil
@@ -101,11 +103,11 @@ func parseStatus(body json.RawMessage) (time.Time, json.RawMessage, error) {
 // stamp formats a C3 Timestamp: RFC 3339, UTC, milliseconds.
 func stamp(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
 
-// Capabilities are what this control plane serves, announced in
+// capabilities are what this control plane serves, announced in
 // hello_ack: config (delivery). Not yet events, labels or api, so a
 // daemon uses none of those (C10 "A sender uses only types the peer
-// announced").
-var Capabilities = []string{"config"}
+// announced"). A function, so that no caller can change the list.
+func capabilities() []string { return []string{"config"} }
 
 // helloAck is HelloAckBody. The event cursor is null until there is an
 // event store.

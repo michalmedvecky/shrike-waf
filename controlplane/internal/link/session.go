@@ -39,15 +39,11 @@ type session struct {
 	pending *store.LinkStatus // the newest status, not yet written
 
 	// Delivery (delivery.go). config is set by hello: the daemon
-	// announced the config capability. dmu serialises offers with
-	// results; the fields below it are what the daemon reported and the
-	// outstanding offer, and gen counts their changes.
-	config    bool
-	dmu       sync.Mutex
-	offer     *offer
-	delivered string
-	revision  *int64
-	gen       uint64
+	// announced the config capability. offerID is the outstanding
+	// offer's envelope id ("" none); the store holds the rest.
+	config  bool
+	omu     sync.Mutex
+	offerID string
 
 	// Inbound limits, used by the read loop only.
 	answers    float64
@@ -235,15 +231,16 @@ func (s *session) hello(env envelope) bool {
 	}
 	revision, delivered, err := helloDelivery(h)
 	if err != nil {
-		s.close(CodeProtocol, err.Error())
-		return false
+		s.h.log.Warn("link: hello revision or delivery malformed, read as null: the desired bundle is offered over it",
+			"instance", s.peer.InstanceID, "error", err)
 	}
-	for _, c := range *h.Capabilities {
+	caps := *h.Capabilities
+	if len(caps) > maxItems {
+		caps = caps[:maxItems]
+	}
+	for i, c := range caps {
 		s.config = s.config || c == "config"
-	}
-	s.revision = revision
-	if delivered != nil {
-		s.delivered = delivered.Digest
+		caps[i] = clip(c)
 	}
 	s.name = clip(*h.Name)
 	labels := *h.Labels
@@ -260,7 +257,7 @@ func (s *session) hello(env envelope) bool {
 	defer cancel()
 	opened, err := s.h.st.LinkOpened(ctx, store.LinkOpen{InstanceID: s.peer.InstanceID, LinkID: s.id,
 		SecretHash: s.peer.SecretHash, Source: s.peer.Source, Version: *h.Version, Commit: *h.Commit, Labels: labels, At: now,
-		Revision: revision, Delivered: delivered})
+		Revision: revision, Delivered: delivered, Capabilities: caps})
 	switch {
 	case errors.Is(err, store.ErrNotFound):
 		// Not recorded: the instance was revoked or re-enrolled (4001) or
@@ -288,12 +285,11 @@ func (s *session) hello(env envelope) bool {
 	s.helloDone.Store(true)
 	s.h.log.Info("link up", "instance", s.peer.InstanceID, "source", s.peer.Source, "name", s.name,
 		"version", clip(*h.Version))
-	s.reply(env, "hello_ack", helloAck{InstanceID: s.peer.InstanceID, Capabilities: Capabilities,
+	s.reply(env, "hello_ack", helloAck{InstanceID: s.peer.InstanceID, Capabilities: capabilities(),
 		EventsCursor: nil, Time: stamp(now)})
 	if old != nil {
 		go s.h.supersede(old, s)
 	}
-	s.deliverNow()
 	return true
 }
 
@@ -309,9 +305,9 @@ func (s *session) status(env envelope, now time.Time) {
 		s.reply(env, "error", errorBody{Code: errBadRequest, Message: err.Error()})
 		return
 	}
-	s.statusRevision(status)
+	rev, hasRev := statusRevision(status)
 	st := &store.LinkStatus{InstanceID: s.peer.InstanceID, LinkID: s.id, Status: status,
-		ClockOffset: daemonTime.Sub(now), At: now}
+		ClockOffset: daemonTime.Sub(now), At: now, Revision: rev, HasRevision: hasRev}
 	s.mu.Lock()
 	s.pending = st
 	s.mu.Unlock()

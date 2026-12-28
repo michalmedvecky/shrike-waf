@@ -5,10 +5,11 @@
 //	shrike-cp token create [--uses N] [--expires 24h] [--instance ID] [--output json]
 //	shrike-cp token list [--output json]
 //	shrike-cp token revoke ID
-//	shrike-cp instance list [--output json]
+//	shrike-cp instance list [--sync VALUE] [--selector k=v,...] [--output json]
 //	shrike-cp instance revoke ID
 //	shrike-cp instance show ID [--output json]
-//	shrike-cp instance redeliver ID
+//	shrike-cp instance redeliver ID|--all|--selector k=v,...
+//	shrike-cp delivery pause|resume
 //	shrike-cp instance clear-conflict ID
 //	shrike-cp configset put NAME -f FILE|DIR|- [--selector k=v,...|--all] [--output json]
 //	shrike-cp configset list [--output json]
@@ -31,9 +32,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -53,10 +56,12 @@ var usages = map[string]string{
 	"token create":            "shrike-cp token create [--uses N] [--expires 24h] [--instance ID] [--output json] [--config PATH]",
 	"token list":              "shrike-cp token list [--output json] [--config PATH]",
 	"token revoke":            "shrike-cp token revoke ID [--config PATH]",
-	"instance list":           "shrike-cp instance list [--output json] [--config PATH]",
+	"instance list":           "shrike-cp instance list [--sync VALUE] [--selector key=value,...] [--output json] [--config PATH]",
 	"instance revoke":         "shrike-cp instance revoke ID [--config PATH]",
 	"instance show":           "shrike-cp instance show ID [--output json] [--config PATH]",
-	"instance redeliver":      "shrike-cp instance redeliver ID [--config PATH]",
+	"instance redeliver":      "shrike-cp instance redeliver ID|--all|--selector key=value,... [--config PATH]",
+	"delivery pause":          "shrike-cp delivery pause [--config PATH]",
+	"delivery resume":         "shrike-cp delivery resume [--config PATH]",
 	"instance clear-conflict": "shrike-cp instance clear-conflict ID [--config PATH]",
 	"configset put":           "shrike-cp configset put NAME -f FILE|DIR|- [--selector key=value,...|--all] [--output json] [--config PATH]",
 	"configset list":          "shrike-cp configset list [--output json] [--config PATH]",
@@ -69,7 +74,7 @@ var usages = map[string]string{
 
 var order = []string{"serve", "token create", "token list", "token revoke", "instance list", "instance revoke",
 	"instance show", "instance redeliver", "instance clear-conflict", "configset put", "configset list", "configset show", "configset delete",
-	"artifact put", "artifact list", "artifact delete"}
+	"artifact put", "artifact list", "artifact delete", "delivery pause", "delivery resume"}
 
 // usageError is a wrong invocation: exit code 2, the problem and the
 // usage of the command (every command when cmd is unknown).
@@ -160,7 +165,14 @@ func (c *cmd) value(name, help string, set func(string) error) {
 func (c *cmd) json() bool { return c.output != nil && *c.output == "json" }
 
 // parse parses flags (also after positional arguments) and the config.
+// A positional name in brackets ("[the instance ID]") is optional.
 func (c *cmd) parse(args []string, positional ...string) ([]string, error) {
+	required := 0
+	for _, p := range positional {
+		if !strings.HasPrefix(p, "[") {
+			required++
+		}
+	}
 	var rest []string
 	for {
 		if err := c.fs.Parse(args); err != nil {
@@ -173,7 +185,7 @@ func (c *cmd) parse(args []string, positional ...string) ([]string, error) {
 		rest, args = append(rest, args[0]), args[1:]
 	}
 	switch {
-	case len(rest) < len(positional):
+	case len(rest) < required:
 		return nil, usageErr(c.name, "missing %s", positional[len(rest)])
 	case len(rest) > len(positional):
 		return nil, usageErr(c.name, "unexpected argument %q", rest[len(positional)])
@@ -224,6 +236,10 @@ func run(args []string, out io.Writer) error {
 		return instanceShow(args[2:], out)
 	case verb == "instance redeliver":
 		return instanceRedeliver(args[2:], out)
+	case verb == "delivery pause":
+		return deliveryPause(args[2:], out, true)
+	case verb == "delivery resume":
+		return deliveryPause(args[2:], out, false)
 	case verb == "instance clear-conflict":
 		return clearConflict(args[2:], out)
 	case verb == "configset put":
@@ -453,25 +469,65 @@ func tokenList(args []string, out io.Writer) error {
 }
 
 func instanceList(args []string, out io.Writer) error {
-	c, st, _, err := open("instance list", true, args)
+	c := newCmd("instance list", true)
+	var only *store.Sync
+	c.value("sync", "only instances with this sync verdict", func(v string) error {
+		if !slices.Contains(store.Syncs, store.Sync(v)) {
+			names := make([]string, len(store.Syncs))
+			for i, s := range store.Syncs {
+				names[i] = string(s)
+			}
+			return fmt.Errorf("%q is not one of %s", v, strings.Join(names, ", "))
+		}
+		s := store.Sync(v)
+		only = &s
+		return nil
+	})
+	var sel *delivery.Selector
+	c.value("selector", "only instances whose labels match key=value,...", func(v string) error {
+		s, err := delivery.ParseSelector(v)
+		if err == nil && s.Empty() {
+			err = errors.New("give at least one key=value")
+		}
+		sel = &s
+		return err
+	})
+	if _, err := c.parse(args); err != nil {
+		return err
+	}
+	st, err := c.openStore()
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	instances, err := st.Instances(context.Background())
+	ctx := context.Background()
+	all, err := st.Instances(ctx)
+	if err != nil {
+		return err
+	}
+	paused, err := st.DeliveryPaused(ctx)
 	if err != nil {
 		return err
 	}
 	now := time.Now()
+	var instances []store.Instance
+	syncs := map[string]store.Sync{}
+	for _, in := range all {
+		v := syncOf(in, paused, now)
+		if (only == nil || v == *only) && (sel == nil || sel.Matches(in.Labels)) {
+			instances = append(instances, in)
+			syncs[in.ID] = v
+		}
+	}
 	if c.json() {
 		list := []map[string]any{}
 		for _, in := range instances {
-			list = append(list, instanceJSON(in, now))
+			list = append(list, instanceJSON(in, paused, now))
 		}
 		return printJSON(out, list)
 	}
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tLINK\tLAST CONTACT\tVERSION\tSOURCE\tDESIRED\tDELIVERED\tRESULT\tLABELS")
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tLINK\tLAST CONTACT\tVERSION\tSOURCE\tDESIRED\tSYNC\tDELIVERED\tRESULT\tLABELS")
 	var conflicts, clocks []store.Instance
 	for _, in := range instances {
 		state, linked, source := "active", "offline", in.LastSource
@@ -492,8 +548,9 @@ func instanceList(args []string, out io.Writer) error {
 		if in.RevokedAt == nil && in.ClockOffset != nil && in.ClockOffset.Abs() > maxClockOffset {
 			clocks = append(clocks, in)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, linked, contact, dash(in.Version),
-			dash(source), desiredText(in.Desired), deliveredText(in.Delivery), resultText(in.Delivery, now), labelsText(in.Labels))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, linked, contact,
+			dash(in.Version), dash(source), desiredText(in.Desired), syncs[in.ID], deliveredText(in.Delivery),
+			resultText(in.Delivery, now), labelsText(in.Labels))
 	}
 	if err := tw.Flush(); err != nil {
 		return err
@@ -507,6 +564,7 @@ func instanceList(args []string, out io.Writer) error {
 			in.ID, stamp(c.At), dash(c.Names[0]), dash(c.Sources[0]), dash(c.Names[1]), dash(c.Sources[1]), in.ID)
 	}
 	printDeliveryNotes(out, instances)
+	printSyncSummary(out, instances, syncs, paused)
 	for _, in := range clocks {
 		dir, off := "ahead of", *in.ClockOffset
 		if off < 0 {
@@ -516,6 +574,34 @@ func instanceList(args []string, out io.Writer) error {
 			"check time synchronisation (NTP) on both hosts.\n", in.Name, in.ID, off.Seconds(), dir)
 	}
 	return nil
+}
+
+// printSyncSummary is the footer of instance list: how many instances
+// have each sync verdict and each desired bundle, and the pause.
+func printSyncSummary(out io.Writer, instances []store.Instance, syncs map[string]store.Sync, paused *time.Time) {
+	if len(instances) == 0 {
+		return
+	}
+	bySync, byDesired := map[store.Sync]int{}, map[string]int{}
+	for _, in := range instances {
+		bySync[syncs[in.ID]]++
+		byDesired[desiredText(in.Desired)]++
+	}
+	var parts []string
+	for _, v := range store.Syncs {
+		if n := bySync[v]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, v))
+		}
+	}
+	fmt.Fprintf(out, "\nsync: %s\n", strings.Join(parts, ", "))
+	parts = parts[:0]
+	for _, d := range slices.Sorted(maps.Keys(byDesired)) {
+		parts = append(parts, fmt.Sprintf("%d %s", byDesired[d], d))
+	}
+	fmt.Fprintf(out, "desired: %s\n", strings.Join(parts, ", "))
+	if paused != nil {
+		fmt.Fprintf(out, "delivery paused since %s: no new offers; resume with shrike-cp delivery resume\n", stamp(*paused))
+	}
 }
 
 // maxClockOffset: instance list notes a larger clock offset. TLS and

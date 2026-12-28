@@ -311,16 +311,38 @@ func (s *SQLite) CredentialHash(ctx context.Context, instanceID string) ([]byte,
 
 // Instances implements Store.
 func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
+	return s.instances(ctx, "", nil)
+}
+
+// Instance implements Store.
+func (s *SQLite) Instance(ctx context.Context, id string) (Instance, error) {
+	list, err := s.instances(ctx, "WHERE i.id = ?", id)
+	if err != nil {
+		return Instance{}, err
+	}
+	if len(list) == 0 {
+		return Instance{}, ErrNotFound
+	}
+	return list[0], nil
+}
+
+// instances reads the instances that where (a WHERE clause over i, or
+// "") selects, oldest first.
+func (s *SQLite) instances(ctx context.Context, where string, arg any) ([]Instance, error) {
+	var args []any
+	if arg != nil {
+		args = append(args, arg)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT i.id, i.name, i.labels, i.version, i.build_commit,
 		i.created_at, i.enrolled_at, i.revoked_at,
 		COALESCE((SELECT u.source FROM token_uses u WHERE u.instance_id = i.id
 			ORDER BY u.used_at DESC LIMIT 1), ''),
 		i.link_opened_at, COALESCE(i.link_source, ''), i.last_contact_at, i.last_status_at, i.clock_offset_ms,
 		i.conflict_at, COALESCE(i.conflict_source_a, ''), COALESCE(i.conflict_source_b, ''),
-		COALESCE(i.conflict_name_a, ''), COALESCE(i.conflict_name_b, ''),
+		COALESCE(i.conflict_name_a, ''), COALESCE(i.conflict_name_b, ''), i.link_capabilities,
 		d.state, d.digest, d.size_bytes, d.config_sets, d.overlaps, `+deliveryCols+`
 		FROM instances i LEFT JOIN instance_bundles d ON d.instance_id = i.id
-		LEFT JOIN instance_delivery e ON e.instance_id = i.id ORDER BY i.created_at, i.id`)
+		LEFT JOIN instance_delivery e ON e.instance_id = i.id `+where+` ORDER BY i.created_at, i.id`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -335,14 +357,20 @@ func (s *SQLite) Instances(ctx context.Context) ([]Instance, error) {
 		var dState, dDigest, dSets, dOverlaps sql.NullString
 		var dSize sql.NullInt64
 		var e deliveryRow
+		var caps sql.NullString
 		if err := rows.Scan(append([]any{&in.ID, &in.Name, &labels, &in.Version, &in.Commit,
 			&created, &enrolled, &revoked, &in.LastSource,
 			&opened, &in.LinkSource, &contact, &status, &offset, &conflict, &sources[0], &sources[1],
-			&names[0], &names[1], &dState, &dDigest, &dSize, &dSets, &dOverlaps}, e.dest()...)...); err != nil {
+			&names[0], &names[1], &caps, &dState, &dDigest, &dSize, &dSets, &dOverlaps}, e.dest()...)...); err != nil {
 			return nil, err
 		}
 		if in.Delivery, err = e.delivery(); err != nil {
 			return nil, fmt.Errorf("instance %s: %w", in.ID, err)
+		}
+		if caps.Valid {
+			if err := json.Unmarshal([]byte(caps.String), &in.Capabilities); err != nil {
+				return nil, fmt.Errorf("instance %s: capabilities: %w", in.ID, err)
+			}
 		}
 		d, err := scanDesired(dState, dDigest, dSize, dSets, dOverlaps)
 		if err != nil {

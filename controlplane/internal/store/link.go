@@ -113,9 +113,14 @@ func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) (LinkOpenResult, er
 	return out, err
 }
 
-// helloDelivery records hello's revision and delivery and forgets the
-// outstanding offer of an earlier link.
+// helloDelivery records hello's capabilities, revision and delivery and
+// forgets the outstanding offer of an earlier link. A bundle that this
+// leaves unused is dropped at the next LinkFlush.
 func (s *SQLite) helloDelivery(ctx context.Context, tx *sql.Tx, o LinkOpen) error {
+	caps, _ := json.Marshal(nonNilStrings(o.Capabilities))
+	if _, err := tx.ExecContext(ctx, "UPDATE instances SET link_capabilities = ? WHERE id = ?", string(caps), o.InstanceID); err != nil {
+		return err
+	}
 	if err := ensureDelivery(ctx, tx, o.InstanceID); err != nil {
 		return err
 	}
@@ -129,15 +134,20 @@ func (s *SQLite) helloDelivery(ctx context.Context, tx *sql.Tx, o LinkOpen) erro
 		digest, sets, o.Revision, o.InstanceID); err != nil {
 		return err
 	}
-	return dropUnusedBundles(ctx, tx)
+	return nil
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
 }
 
 // LinkFlush implements LinkStore. Statuses first, so that a link's last
-// status is kept when the same flush records its end.
+// status is kept when the same flush records its end. It also drops the
+// bundles no longer used (once per tick, see dropUnusedBundles).
 func (s *SQLite) LinkFlush(ctx context.Context, f LinkFlush) error {
-	if len(f.Statuses)+len(f.Contacts)+len(f.Closed) == 0 {
-		return nil
-	}
 	return s.tx(ctx, func(tx *sql.Tx) error {
 		run := func(query string, n int, args func(i int) []any) error {
 			if n == 0 {
@@ -163,6 +173,20 @@ func (s *SQLite) LinkFlush(ctx context.Context, f LinkFlush) error {
 		if err != nil {
 			return err
 		}
+		var revs []LinkStatus
+		for _, st := range f.Statuses {
+			if st.HasRevision {
+				revs = append(revs, st)
+			}
+		}
+		err = run(`UPDATE instance_delivery SET revision = ? WHERE instance_id = ?
+			AND EXISTS (SELECT 1 FROM instances WHERE id = ? AND link_id = ?)`, len(revs), func(i int) []any {
+			st := revs[i]
+			return []any{st.Revision, st.InstanceID, st.InstanceID, st.LinkID}
+		})
+		if err != nil {
+			return err
+		}
 		err = run(`UPDATE instances SET last_contact_at = MAX(COALESCE(last_contact_at, 0), ?)
 			WHERE id = ? AND link_id = ?`, len(f.Contacts), func(i int) []any {
 			c := f.Contacts[i]
@@ -177,7 +201,7 @@ func (s *SQLite) LinkFlush(ctx context.Context, f LinkFlush) error {
 				c := f.Closed[i]
 				return []any{ms(c.At), c.InstanceID, c.LinkID}
 			})
-		if err != nil || len(f.Closed) == 0 {
+		if err != nil {
 			return err
 		}
 		// A link break abandons its offer (C10 rule 5).

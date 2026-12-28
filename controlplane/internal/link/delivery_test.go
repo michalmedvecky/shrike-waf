@@ -4,49 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
-	"time"
-
-	"github.com/michalmedvecky/shrike-waf/controlplane/internal/delivery"
-	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
 )
-
-func TestWantOffer(t *testing.T) {
-	now := time.Now()
-	r := func(n int64) *int64 { return &n }
-	ready := store.Desired{State: delivery.StateReady, Digest: "X"}
-	st := func(d store.Desired, del store.Delivery) store.DeliveryState {
-		return store.DeliveryState{Desired: d, Delivery: del}
-	}
-	for name, c := range map[string]struct {
-		st        store.DeliveryState
-		out       *offer
-		delivered string
-		revision  *int64
-		want      bool
-	}{
-		"differs":                       {st(ready, store.Delivery{}), nil, "D", r(3), true},
-		"held already":                  {st(ready, store.Delivery{}), nil, "X", r(3), false},
-		"none":                          {st(store.Desired{State: delivery.StateNone}, store.Delivery{}), nil, "", nil, false},
-		"overlap":                       {st(store.Desired{State: delivery.StateOverlap}, store.Delivery{}), nil, "", nil, false},
-		"too large":                     {st(store.Desired{State: delivery.StateTooLarge}, store.Delivery{}), nil, "", nil, false},
-		"outstanding same":              {st(ready, store.Delivery{}), &offer{digest: "X"}, "D", r(3), false},
-		"outstanding other: supersede":  {st(ready, store.Delivery{}), &offer{digest: "Y"}, "D", r(3), true},
-		"back to delivered: supersede":  {st(ready, store.Delivery{}), &offer{digest: "Y"}, "X", r(3), true},
-		"rejected at this revision":     {st(ready, store.Delivery{Rejected: &store.Rejection{Digest: "X", Revision: r(3)}}), nil, "D", r(3), false},
-		"rejected at another revision":  {st(ready, store.Delivery{Rejected: &store.Rejection{Digest: "X", Revision: r(2)}}), nil, "D", r(3), true},
-		"rejected at none, still none":  {st(ready, store.Delivery{Rejected: &store.Rejection{Digest: "X"}}), nil, "", nil, false},
-		"rejected at none, now one":     {st(ready, store.Delivery{Rejected: &store.Rejection{Digest: "X"}}), nil, "", r(1), true},
-		"rejected another digest":       {st(ready, store.Delivery{Rejected: &store.Rejection{Digest: "Y", Revision: r(3)}}), nil, "D", r(3), true},
-		"failed, backoff running":       {st(ready, store.Delivery{Failed: &store.Failure{Digest: "X", RetryAt: now.Add(time.Second)}}), nil, "D", r(3), false},
-		"failed, backoff over":          {st(ready, store.Delivery{Failed: &store.Failure{Digest: "X", RetryAt: now}}), nil, "D", r(3), true},
-		"failed another digest":         {st(ready, store.Delivery{Failed: &store.Failure{Digest: "Y", RetryAt: now.Add(time.Hour)}}), nil, "D", r(3), true},
-		"outstanding, desired rejected": {st(ready, store.Delivery{Rejected: &store.Rejection{Digest: "X", Revision: r(3)}}), &offer{digest: "Y"}, "D", r(3), false},
-	} {
-		if got := wantOffer(c.st, c.out, c.delivered, c.revision, now); got != c.want {
-			t.Errorf("%s: %v", name, got)
-		}
-	}
-}
 
 func TestParseResult(t *testing.T) {
 	r, err := parseResult(json.RawMessage(`{"outcome":"activated","revision":10,"replaced":[{"kind":"Site","name":"default"}],"x":1}`))
@@ -83,9 +41,32 @@ func TestHelloDelivery(t *testing.T) {
 	if rev, del, err = helloDelivery(helloBody{Revision: json.RawMessage(`null`), Delivery: json.RawMessage(`null`)}); err != nil || rev != nil || del != nil {
 		t.Fatalf("nulls: %v %v %v", rev, del, err)
 	}
-	for _, bad := range []string{`{"digest":"sha256:x","config_sets":[]}`, `{"digest":"` + d + `"}`, `[]`, `"x"`} {
-		if _, _, err := helloDelivery(helloBody{Revision: json.RawMessage(`1`), Delivery: json.RawMessage(bad)}); err == nil {
-			t.Errorf("%s accepted", bad)
+	// Malformed or missing: read as null, with an error to log; the
+	// other field still counts.
+	for _, bad := range []string{`{"digest":"sha256:x","config_sets":[]}`, `{"digest":"` + d + `"}`, `[]`, `"x"`, ``} {
+		rev, del, err := helloDelivery(helloBody{Revision: json.RawMessage(`1`), Delivery: json.RawMessage(bad)})
+		if err == nil || del != nil || rev == nil || *rev != 1 {
+			t.Errorf("%q: %v %v %v", bad, rev, del, err)
 		}
+	}
+	rev, del, err = helloDelivery(helloBody{Revision: json.RawMessage(`"x"`),
+		Delivery: json.RawMessage(`{"digest":"` + d + `","config_sets":[]}`)})
+	if err == nil || rev != nil || del == nil {
+		t.Errorf("bad revision: %v %v %v", rev, del, err)
+	}
+	// At most 100 config sets are kept.
+	sets := strings.Repeat(`{"name":"s","version":1},`, 150)
+	_, del, _ = helloDelivery(helloBody{Revision: json.RawMessage(`1`),
+		Delivery: json.RawMessage(`{"digest":"` + d + `","config_sets":[` + strings.TrimSuffix(sets, ",") + `]}`)})
+	if len(del.ConfigSets) != maxItems {
+		t.Errorf("config sets kept: %d", len(del.ConfigSets))
+	}
+}
+
+func TestParseResultCapsReplaced(t *testing.T) {
+	items := strings.TrimSuffix(strings.Repeat(`{"kind":"Site","name":"a"},`, 150), ",")
+	r, err := parseResult(json.RawMessage(`{"outcome":"activated","revision":1,"replaced":[` + items + `]}`))
+	if err != nil || len(r.replaced) != maxItems {
+		t.Fatalf("%d %v", len(r.replaced), err)
 	}
 }

@@ -69,6 +69,14 @@ func (f *linkFixture) putSet(name, yaml, sel, id string) store.Desired {
 	return f.instance(id).Desired
 }
 
+// redeliver asks for the instance's desired bundle to be offered again.
+func (f *linkFixture) redeliver(id string) {
+	f.t.Helper()
+	if err := f.st.Redeliver(context.Background(), []string{id}, time.Now()); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func siteYAML(site string) string {
 	return "kind: Policy\nname: p\nengines: []\n---\nkind: Site\nname: " + site + "\npolicy: p\n"
 }
@@ -202,10 +210,13 @@ func TestDeliveryOfferFetchAndActivate(t *testing.T) {
 		t.Fatalf("after activated: %+v", in.Delivery)
 	}
 	d.quiet(150 * time.Millisecond) // nothing more to offer
-	// The delivered bundle stays fetchable; a new link that reports it
-	// gets no offer.
-	if resp, _ := f.get(cred, "/v1/link/bundles/"+want.Digest, nil); resp.StatusCode != 200 {
+	// The delivered bundle is no longer fetchable (C10 rule 2: offers
+	// only); a new link that reports it gets no offer.
+	if resp, _ := f.get(cred, "/v1/link/bundles/"+want.Digest, nil); resp.StatusCode != 404 {
 		t.Fatalf("delivered bundle: %d", resp.StatusCode)
+	}
+	if resp, _ := f.get(cred, "/v1/link/artifacts/"+ref, nil); resp.StatusCode != 404 {
+		t.Fatalf("delivered bundle's artifact: %d", resp.StatusCode)
 	}
 	d.conn.Close(1000, "")
 	d = f.connect(id, cred)
@@ -257,9 +268,7 @@ func TestDeliveryChangeSupersedeAndReoffers(t *testing.T) {
 	d.result(b, "rejected", 4, nil)
 	d.quiet(150 * time.Millisecond)
 	// Operator action: redeliver.
-	if held, err := f.st.Redeliver(context.Background(), id); err != nil || !held {
-		t.Fatalf("redeliver %v %v", held, err)
-	}
+	f.redeliver(id)
 	b = d.offer(bDigest)
 	// Failed: backoff of a minute, persisted.
 	d.result(b, "failed", 4, map[string]any{"errors": []any{map[string]any{"path": "", "message": "disk full"}}})
@@ -269,7 +278,7 @@ func TestDeliveryChangeSupersedeAndReoffers(t *testing.T) {
 		t.Fatalf("failed %+v", fl)
 	}
 	// An unknown outcome reads as failed.
-	f.st.Redeliver(context.Background(), id)
+	f.redeliver(id)
 	b = d.offer(bDigest)
 	// (A value of a later release: not valid for this schema, so sent raw.)
 	raw, _ := json.Marshal(map[string]any{"type": "config_result", "id": ulid.New(time.Now()), "reply_to": b["id"],
@@ -280,7 +289,7 @@ func TestDeliveryChangeSupersedeAndReoffers(t *testing.T) {
 		return fl != nil && fl.Count == 1 && f.instance(id).Delivery.LastResult.Outcome == "failed"
 	})
 	// An error answering the offer ends it as failed too.
-	f.st.Redeliver(context.Background(), id)
+	f.redeliver(id)
 	b = d.offer(bDigest)
 	d.answer(b["id"].(string), "error", map[string]any{"code": "internal", "message": "boom"})
 	eventually(t, "error counted", func() bool {
@@ -288,7 +297,7 @@ func TestDeliveryChangeSupersedeAndReoffers(t *testing.T) {
 		return lr.Outcome == "failed" && strings.Contains(string(lr.Errors), "boom")
 	})
 	// Unchanged counts as delivered.
-	f.st.Redeliver(context.Background(), id)
+	f.redeliver(id)
 	b = d.offer(bDigest)
 	d.result(b, "unchanged", 4, nil)
 	eventually(t, "unchanged delivered", func() bool {

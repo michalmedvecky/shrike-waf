@@ -29,6 +29,8 @@ type Server struct {
 	fails *limiter
 	links *link.Hub
 	arts  *delivery.Artifacts
+	// bundleReads is the semaphore of bundle fetches (maxBundleReads).
+	bundleReads chan struct{}
 	// authLog limits the error lines of failed credential reads.
 	authLog authLog
 	// onShutdown runs when ServeTLS starts shutting down (OnShutdown).
@@ -51,7 +53,8 @@ func New(st Store, arts *delivery.Artifacts, log *slog.Logger) *Server {
 }
 
 func newServer(st Store, arts *delivery.Artifacts, log *slog.Logger, opt link.Options) *Server {
-	s := &Server{store: st, arts: arts, log: log, now: time.Now, fails: newLimiter(), links: link.New(st, log, opt)}
+	s := &Server{store: st, arts: arts, log: log, now: time.Now, fails: newLimiter(), links: link.New(st, log, opt),
+		bundleReads: make(chan struct{}, maxBundleReads)}
 	s.OnShutdown(s.links.Shutdown)
 	return s
 }

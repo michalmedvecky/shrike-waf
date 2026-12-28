@@ -44,6 +44,25 @@ type linkFixture struct {
 	mu   sync.Mutex
 	open []*websocket.Conn // dropped at cleanup, so Shutdown does not wait on them
 	skew atomic.Int64      // added to the server's clock
+	logs *logBuffer        // the server's log, info and above
+}
+
+// logBuffer is a log destination safe for concurrent writes.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newLinkFixture(t testing.TB, opt link.Options) *linkFixture {
@@ -58,8 +77,9 @@ func newLinkFixtureOver(t testing.TB, opt link.Options, wrap func(*store.SQLite)
 	if wrap != nil {
 		st = wrap(f.st)
 	}
-	f.srv = newServer(st, f.arts, slog.New(slog.NewTextHandler(io.Discard, nil)), opt)
-	lf := &linkFixture{fixture: f}
+	logs := &logBuffer{}
+	f.srv = newServer(st, f.arts, slog.New(slog.NewTextHandler(logs, nil)), opt)
+	lf := &linkFixture{fixture: f, logs: logs}
 	f.srv.now = func() time.Time { return time.Now().Add(time.Duration(lf.skew.Load())) }
 	hs := httptest.NewServer(f.srv.Handler())
 	lf.http, lf.url = hs, "ws"+strings.TrimPrefix(hs.URL, "http")+"/v1/link"
@@ -644,7 +664,7 @@ func TestLinkUnknownTypeAndBadMessages(t *testing.T) {
 		d := f.connect(id, cred)
 		d.t = t
 		b := d.helloBody()
-		delete(b, "delivery")
+		delete(b, "name") // identity: 4003 (a malformed delivery is not, TestDeliveryMalformedHelloDelivery)
 		raw, _ := json.Marshal(map[string]any{"type": "hello", "id": ulid.New(time.Now()), "body": b})
 		d.sendRaw(raw)
 		d.closedWith(link.CodeProtocol)

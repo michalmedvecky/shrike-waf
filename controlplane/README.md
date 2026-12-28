@@ -40,10 +40,10 @@ shrike-cp serve [--config /etc/shrike-cp/shrike-cp.yaml]
 shrike-cp token create [--uses 1] [--expires 24h] [--instance ID] [--output json]
 shrike-cp token list [--output json]
 shrike-cp token revoke ID
-shrike-cp instance list [--output json]
+shrike-cp instance list [--sync VALUE] [--selector key=value,...] [--output json]
 shrike-cp instance revoke ID
 shrike-cp instance show ID [--output json]
-shrike-cp instance redeliver ID
+shrike-cp instance redeliver ID|--all|--selector key=value,...
 shrike-cp instance clear-conflict ID
 shrike-cp configset put NAME -f FILE|DIR|- [--selector key=value,...|--all] [--output json]
 shrike-cp configset list [--output json]
@@ -52,6 +52,7 @@ shrike-cp configset delete NAME [--keep-delivered]
 shrike-cp artifact put FILE|- [--name NAME] [--output json]
 shrike-cp artifact list [--output json]
 shrike-cp artifact delete REF
+shrike-cp delivery pause|resume
 ```
 
 `token create` prints the token once, with the enrolment snippet to run on
@@ -130,13 +131,20 @@ bundles"](../dev-docs/control-plane.md#config-sets-and-bundles) and
 [decision 0020](../dev-docs/decisions/0020-config-set-model.md).
 
 **Delivery.** While an instance is linked, `serve` offers it its desired
-bundle right after the link comes up and within 10 s of any change made
-with the CLI; the daemon fetches it and answers. `instance list` shows
-the desired and the delivered digest and the last outcome; `instance
-show ID` shows the last result's errors and what holds the next offer
-back. A bundle the instance rejected is not offered again until its
-revision changes (a local change there) or `instance redeliver ID`; a
-failed one is retried after 1 min, doubling up to 1 h. Details:
+bundle within 10 s of the link coming up and of any change made with
+the CLI, at most 64 instances at a time (the rest follow as results come
+in); the daemon fetches it and answers. `instance list` shows each
+instance's sync verdict (`in_sync`, `pending`, `held_rejected`,
+`held_failed`, `paused`, `offline`, ...) with a count per verdict, and
+filters with `--sync` and `--selector`; `instance show ID` starts with
+the verdict, why, and what to do. A bundle the instance rejected is not
+offered again until its revision changes (a local change there) or
+`instance redeliver`; a failed one, or one without an answer within
+15 min (plus 1 s per MiB), is retried after about 1 min, doubling up to
+1 h. `delivery pause` stops new offers (outstanding ones finish);
+`delivery resume` lets them go. For a canary, give a few hosts a label
+such as `ring=canary` and change a set selecting them first; to roll
+back, put the previous set files again (keep them in git). Details:
 [dev-docs/control-plane.md, "Delivery over the
 link"](../dev-docs/control-plane.md#delivery-over-the-link).
 
