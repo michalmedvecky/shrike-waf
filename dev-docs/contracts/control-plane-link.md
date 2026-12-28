@@ -192,8 +192,10 @@ enum values with the fallback the schema names, and answer an unknown
 | `api_request` | CP | `api_response` or `error` | A tunnelled admin API call |
 | `error` | either | | A request that cannot be served |
 
-Capabilities in v1: `config`, `events`, `labels`, `api`; a v1 daemon
-announces all four. A sender uses only types the peer announced; unknown
+Capabilities in v1: `config`, `events`, `labels`, `api`; a daemon
+announces those it implements (all four once it has them; the daemon is
+built in steps, issue #241, and versioning rule 1 puts behaviour behind a
+capability). A sender uses only types the peer announced; unknown
 capabilities are ignored.
 
 **Order and liveness.** `hello` comes first; anything else, or no
