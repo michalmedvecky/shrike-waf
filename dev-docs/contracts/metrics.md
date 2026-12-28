@@ -95,7 +95,7 @@ No label value comes from the control plane's text.
 | Metric | Type | Labels | Meaning |
 | --- | --- | --- | --- |
 | `shrike_control_plane_connected` | gauge | none | 1 while the link is up (after `hello_ack`), else 0. |
-| `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `egress_blocked`, `tls`, `proxy`, `rejected`, `unsupported_link_version`, `control_plane_error`, `rate_limited`, `protocol` | Link attempts (TCP connect to `hello_ack`), by outcome; every value is exposed from the start. A 3xx and a `400`, `403` or `405` on the upgrade are `protocol`; `401`, and a `4001` or `4009` close before `hello_ack`, are `rejected`; a `1001` close before `hello_ack` is `control_plane_error`. Enrolment requests are not counted. |
+| `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `egress_blocked`, `tls`, `proxy`, `rejected`, `unsupported_link_version`, `control_plane_error`, `rate_limited`, `protocol` | Link attempts (TCP connect to `hello_ack`), by outcome; every value is exposed from the start. A 3xx and a `400`, `403` or `405` on the upgrade are `protocol`; `401`, and a `4001` or `4009` close before `hello_ack`, are `rejected`; a `1001` close before `hello_ack` is `control_plane_error`; a `4002` close before `hello_ack` (a newer link of this instance won the race) is `ok`. Enrolment requests are not counted. |
 | `shrike_control_plane_last_contact_timestamp_seconds` | gauge | none | Unix time of the last frame received from the control plane (pongs included); 0 before the first. |
 
 ## ML engine (`engine-ml`, W12, team 2)

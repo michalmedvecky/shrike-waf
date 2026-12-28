@@ -335,7 +335,7 @@ the product owner and the architect.
     `events_pending` is `0`. The rest of C10's planned C3 changes come
     with delivery. `last_error.code` also lists `state_dir_permissions`
     (`state_dir/control-plane` unusable; the link stays off and the
-    daemon serves), added with part A and pending team 3's approval.
+    daemon serves), added with part A.
 
 ### For the product owner and the architect
 

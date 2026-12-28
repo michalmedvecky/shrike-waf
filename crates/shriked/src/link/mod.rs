@@ -675,7 +675,10 @@ fn reaction(end: &End) -> (Option<(Code, String)>, Wait, Option<State>, &'static
             None,
             "control_plane_error",
         ),
-        // 1000, 4002 and unknown codes: the usual backoff.
+        // A 4002 before hello_ack lost a race with a newer link of this
+        // instance: credential and transport worked (C8: `ok`).
+        close::SUPERSEDED => (None, Wait::Backoff, None, "ok"),
+        // 1000 and unknown codes: the usual backoff.
         _ => (None, Wait::Backoff, None, "network"),
     }
 }

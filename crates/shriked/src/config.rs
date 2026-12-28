@@ -172,11 +172,24 @@ impl fmt::Display for ProxyUrl {
     }
 }
 
+/// `s` with any user name and password before the host replaced by `***`,
+/// so that an error never echoes a password.
+fn mask_userinfo(s: &str) -> String {
+    let start = s.find("://").map_or(0, |i| i + 3);
+    let end = s[start..]
+        .find(['/', '?', '#'])
+        .map_or(s.len(), |i| start + i);
+    match s[start..end].rfind('@') {
+        Some(at) => format!("{}***{}", &s[..start], &s[start + at..]),
+        None => s.to_owned(),
+    }
+}
+
 /// Splits `<scheme>://host[:port]` into the lowercased host and the port.
 /// The host is a DNS name (letters, digits, `.` and `-`), an IPv4 literal
 /// or a bracketed IPv6 literal.
 fn parse_origin(s: &str, scheme: &str, example: &str) -> Result<(String, Option<u16>), String> {
-    let shown = crate::parse_error::show_value(s, true);
+    let shown = crate::parse_error::show_value(&mask_userinfo(s), true);
     let bad = |why: &str| format!("{shown} {why}; write it as {example}");
     let prefix = format!("{scheme}://");
     let rest = match s.get(..prefix.len()) {
@@ -1053,5 +1066,19 @@ events:
             let e = parse(text).unwrap_err();
             assert!(e.0.contains(want), "{text:?}: {e}");
         }
+    }
+
+    /// An error never echoes a password given in a url (team 4, #242).
+    #[test]
+    fn errors_mask_the_userinfo_of_a_url() {
+        for text in [
+            "control_plane: {url: 'https://user:s3cret@cp.example'}\n",
+            "control_plane: {url: 'https://cp.example', proxy: 'http://u:s3cret@proxy:3128'}\n",
+        ] {
+            let e = parse(text).unwrap_err().0;
+            assert!(!e.contains("s3cret") && e.contains("***@"), "{text:?}: {e}");
+        }
+        assert_eq!(mask_userinfo("https://a:b@h:1/p@x"), "https://***@h:1/p@x");
+        assert_eq!(mask_userinfo("https://h"), "https://h");
     }
 }

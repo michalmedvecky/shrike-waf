@@ -416,7 +416,7 @@ messages say what failed, where and what to do):
 | --- | --- | --- |
 | `token_file_missing` | No credential and no token file | write the token file (snippet), restart |
 | `token_file_permissions` | Token file readable by others, or unreadable | the `chown shrike:shrike` and `chmod 0600` named, restart |
-| `state_dir_permissions` | `state_dir/control-plane` cannot be created or set to 0700 (owned by another user, or not a directory); the link stays off (`enrol_failed`) and the daemon serves. Added with issue #241 part A, pending team 3 approval | the `chown shrike:shrike` and `chmod 0700` named (or remove a non-directory), restart |
+| `state_dir_permissions` | `state_dir/control-plane` cannot be created or set to 0700 (owned by another user, or not a directory); the link stays off (`enrol_failed`) and the daemon serves. Added with issue #241 part A | the `chown shrike:shrike` and `chmod 0700` named (or remove a non-directory), restart |
 | `token_invalid`, `token_expired`, `token_used` | `enrolment-rejected` `reason` | create a new token, write it, restart |
 | `secret_mismatch` | The control plane's best guess (rule 7): a retry sent another secret because the state directory was reset during enrolment, or the token was spent by another instance with the same name | create a new token, write it, restart |
 | `rate_limited` | `429` on enrolment, or on the upgrade after `401` from this source address | none; retried after `Retry-After` |
