@@ -359,7 +359,7 @@ pub fn revisions(
                     field(&v, "cause")
                 );
                 if let Some(src) = v["source_revision"].as_u64() {
-                    text.push_str(&format!(" (to revision {src})"));
+                    text.push_str(&source_note(v["cause"].as_str(), src));
                 }
                 text.push('\n');
                 let changes = changes_text(v["changes"].as_array().map_or(&[], Vec::as_slice));
@@ -395,10 +395,32 @@ pub fn revisions(
     }
 }
 
+/// What `source_revision` means depends on the cause: the revision rolled
+/// back to, or the revision repaired at start (some of its resources were
+/// left out, so protection may be partial).
+fn source_note(cause: Option<&str>, src: u64) -> String {
+    match cause {
+        Some("start_repair") => {
+            format!(
+                " (repaired revision {src}: resources that no longer validate were left out; see shrikectl revisions show {src})"
+            )
+        }
+        _ => format!(" (to revision {src})"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::redact::document;
+
+    #[test]
+    fn source_note_names_a_repair_and_a_rollback() {
+        assert_eq!(source_note(Some("rollback"), 3), " (to revision 3)");
+        let note = source_note(Some("start_repair"), 7);
+        assert!(note.contains("repaired revision 7"), "{note}");
+        assert!(note.contains("left out"), "{note}");
+    }
 
     #[test]
     fn a_revision_snapshot_is_redacted_per_resource() {
