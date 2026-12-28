@@ -437,8 +437,9 @@ it, so replacements never overlap.
 Spans change nothing engines or models see, so adding them does not raise
 `NORMALISER_VERSION`. The golden vectors gain a `span` key per field
 ([`testdata/normaliser/README.md`](../../testdata/normaliser/README.md));
-the Rust test checks it, and the Python test ignores it until the bindings
-expose spans, which they do not until the training pipeline needs them.
+the Rust test checks it, and the Python test checks it through
+`shrike_core.spans` (added for the field-aware input's probe sets,
+`dev-docs/ml/field-aware-input.md`, "Renaming rule").
 Spans are built for every request, on the request path: W7a re-runs
 `cargo bench -p shrike-core --bench normaliser` and reports the
 difference.
@@ -516,6 +517,7 @@ shrike_core.decode("query", b"a+b%2527")  # b"a b'"
 | --- | --- |
 | `normalise(method, target, headers, body=b"", body_state="none")` | `method`, `target`, `body`: bytes. `headers`: a sequence of `(name, value)` bytes pairs in received order. `body_state`: `"none"`, `"complete"` or `"truncated"`; the body is ignored for `"none"`. Returns `(fields, partial_parse)`: a list of `(kind, name, raw, decoded)` tuples, `kind` a str from `LOCATION_KINDS`, the rest bytes; and a bool. The interpreter lock is released while the request is normalised. |
 | `decode(kind, value)` | `kind`: a str from `LOCATION_KINDS`; `value`: bytes. Returns bytes. |
+| `spans(method, target, headers, body=b"", body_state="none")` | The same arguments as `normalise`. Returns one tuple per field, in the order of `normalise`'s fields: `(source, header_index, raw_start, raw_end, value_start, value_end)` ([Raw spans](#raw-spans)). `source` is `"target"`, `"header"` or `"body"`; `header_index` an int for a header (its index in `headers`, skipped headers counted), else `None`; `raw_start:raw_end` the field's raw range in that source (`NormalisedView::span(i).raw`); `value_start:value_end` set only for `json_name` and `multipart_filename`, else `None`. `normalise` is unchanged. |
 | `NORMALISER_VERSION` | int, equal to the Rust constant. |
 | `LOCATION_KINDS` | tuple of the kind names in id order: `LOCATION_KINDS[i]` has id `i` (`LocationKind::as_u8`), the id the model's location tokens use. `LOCATION_KINDS.index(kind)` gives a field's id. |
 | `MAX_FIELDS`, `MAX_JSON_DEPTH` | ints. |

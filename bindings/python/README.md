@@ -19,6 +19,10 @@ for kind, name, raw, decoded in fields:
     # one list of 257 token ids per window. The newest prefilter version
     # (PREFILTER_VERSION) unless prefilter_version= names another one.
     sequences = shrike_core.tokens(kind, decoded)
+
+# Where each field's raw bytes are (C5 "Raw spans"), same arguments as
+# normalise: (source, header_index, raw_start, raw_end, value_start, value_end).
+spans = shrike_core.spans(b"GET", b"/search?q=1", [(b"User-Agent", b"curl/8")])
 ```
 
 ## Build and install
