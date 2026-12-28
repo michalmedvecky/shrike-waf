@@ -355,9 +355,10 @@ at that moment (that link is then closed with `1001` too). The database is close
 
 ### Memory and store load
 
-**Store load does not grow with messages.** `hello` is the only write
-per event (at most one per link opened, and the daemon backs off between
-links). Each link keeps its newest `status` in memory (last wins); every
+**Store load does not grow with messages.** `hello` and
+`config_result` are the only writes per message (at most one per link
+opened, the daemon backing off between links; one per offer, at most 64
+outstanding fleet-wide, "Delivery over the link"). Each link keeps its newest `status` in memory (last wins); every
 10 s the re-check writes, in one transaction, the newest status of each
 link that sent one, the last contact of every open link and the end of
 every link that closed since the last tick. With 4096 instances that is
@@ -427,14 +428,9 @@ What the control plane side does that a daemon (team 1) sees:
   credential, after 10 rejected from one source address; honour
   `Retry-After`. A valid credential never gets it.
 - **HTTP/1.1 only**: the control plane offers no `h2`.
-- **Delivery** ("Delivery over the link"): `hello_ack` announces
-  `config` only, and a `config_offer` may follow it at once, or any
-  time later while linked. A daemon that does not announce `config`
-  gets no offer. Fetches are scoped to the outstanding offer and the
-  delivered bundle reported in `hello`: once a newer offer replaces one,
-  the old one's bundle and artifacts may answer `404`; the newer offer
-  is already on its way. Answer each offer once; a `superseded` answer
-  of a replaced offer is ignored.
+- **Delivery** ("Delivery over the link", "For daemon implementers:
+  delivery"): `hello_ack` announces `config` only; a daemon that does
+  not announce `config` gets no offer.
 - **The source address** the control plane records and shows (`SOURCE`,
   conflict records, rate limits) is the TCP peer. Behind a
   TLS-terminating load balancer that is the balancer's address for every
@@ -789,57 +785,115 @@ first five):
 
 C10 "Configuration delivery" rules 1 to 7 are the rules; this is how
 the control plane side keeps them and what it chose where C10 is silent.
-Code: `internal/link/delivery.go` (decisions, offers, results),
-`internal/server/bulk.go` (fetches), `internal/store/delivery.go` and
-migration 0004 (table `instance_delivery`).
+Code: `internal/link/delivery.go` (the tick's offers, results),
+`internal/store/sync.go` (the sync verdict), `internal/server/bulk.go`
+(fetches), `internal/store/delivery.go` and migration 0004 (table
+`instance_delivery`, `delivery_control`, `instances.link_capabilities`).
 
 **Sequence.**
 
 ```text
 daemon  -> CP  hello {capabilities: [config, ...], revision: 3, delivery: {digest: D, config_sets}|null}
 CP      -> daemon  hello_ack {capabilities: [config]}
-CP         read desired + delivery state; desired ready, X != D, not held back -> record offer (X) in the store
+CP         next tick (<= 10 s): read pause + every linked instance's desired and delivery state;
+           verdict pending, X != D, under the cap -> record offer (X) with the tick's others, one transaction
 CP      -> daemon  config_offer {id: A, digest: X, size_bytes, config_sets}
 daemon  -> CP  GET /v1/link/bundles/X; GET /v1/link/artifacts/<ref> (Range: bytes=N- to resume)
 daemon  -> CP  config_result {reply_to: A, outcome, revision, errors?, errors_omitted?, replaced?}
-CP         store the result; activated/unchanged: X is now the delivered bundle
+CP         store the result if A is still the outstanding offer over this link; activated/unchanged: X is delivered
 operator   shrike-cp configset put ...    (another process: only the database changes)
-CP         next re-check tick (<= 10 s): desired is Y -> config_offer {id: B, digest: Y}
+CP         next tick: desired is Y -> config_offer {id: B, digest: Y}   (supersedes A)
 daemon  -> CP  config_result {reply_to: A, outcome: superseded}   (ignored: A is no longer outstanding)
 ```
 
-**When an offer is sent.** Right after `hello_ack`, and at every
-re-check tick (10 s, the same tick that re-reads credentials), each
-linked instance whose daemon announced `config` is checked with one
-query for all of them (`DeliveryStates`). The desired bundle is offered
-when all of these hold:
+**The store is the authority.** Everything delivery knows per instance
+is in `instance_delivery`: the delivered bundle (from `hello`, then each
+`activated` or `unchanged` result), the known revision, the outstanding
+offer (envelope id, link id, digest, config sets, time, deadline), the
+last result, the rejection (digest, revision), the failure backoff
+(digest, count, retry time) and a pending redeliver. A session keeps
+only its outstanding offer's id in memory, to drop an answer to nothing
+without a store read. So a restart, a CLI command and the serving
+process all see one state, and no lock is held across a store or
+network write: the tick reserves an offer in the store, then sets the
+session's id, then sends outside any lock.
 
-1. its state is `ready` (`none`, `conflict` and `too_large` get no
-   offer: the instance keeps what it has);
-2. its digest is not the outstanding offer's, and, with none
-   outstanding, not the digest the daemon holds (`delivery` from
-   `hello`, then each `activated` or `unchanged` result). Digests only,
-   never config set versions: a version counts resource changes, while a
-   selector change keeps it and can still change a bundle;
-3. it was not `rejected` at the daemon's current revision (rule 6). The
-   current revision is the newest of `hello`, the last result and every
-   `status` (its C3 `revision`), so a local change on the instance makes
-   the digest eligible again;
-4. its failure backoff is over (rule 6, "Limits": 1 min after the first
-   `failed`, doubling, at most 1 h).
+**Revision.** The known revision is written by `hello`, by each result
+(when it carries one) and by the newest `status` of each link, in the
+10 s `LinkFlush`. A result clears the pending status's revision, so an
+older status never overwrites the newer revision a result brought.
 
-So a change made with the CLI is offered within 10 s; a change of the
-desired bundle while an offer is outstanding sends a new offer at once
-(one per link at a time: the new one supersedes, rule 5). The decision
-reads the store outside the session's lock; a session whose offer or
-result changed since the read is left to the next tick, so a stale read
-never re-offers what was just rejected.
+**The tick.** Offers are made only by the re-check tick (10 s, the same
+tick that re-reads credentials), never by `hello` directly: one place
+decides, and an offer right after `hello_ack` waits at most one tick.
+Each tick, for the linked instances whose daemon announced `config`:
 
-**Results.** A `config_result` whose `reply_to` is not the outstanding
-offer is ignored (logged at debug), usually the `superseded` answer of a
-replaced offer. One that is, is stored as the instance's last result
-(outcome, the digest offered, `revision`, `errors`, `errors_omitted`,
-`replaced`, time) and ends the offer:
+1. reads the pause and, in one query, every instance's desired bundle
+   and delivery state (`DeliveryPaused`, `DeliveryStates`);
+2. ends each offer past its deadline as `failed` ("Offer timeout");
+3. computes each instance's verdict (`store.SyncOf`, "Sync verdict");
+   an instance is offered when the verdict is `pending` and no offer of
+   the desired digest is outstanding (or a redeliver asks for one);
+4. keeps new offers within the fleet-wide cap of 64 outstanding offers
+   (a superseding offer takes no new place); the rest wait for later
+   ticks, in instance id order;
+5. records all of the tick's offers in one transaction
+   (`RecordOffers`), each only if its link is still the instance's open
+   link, its bundle is still stored and the outstanding offer is still
+   the one read (a result that came in since makes the next tick decide
+   again), then drops unused bundles once;
+6. sends the recorded offers concurrently (a slow peer's write holds up
+   only its own), in goroutines Shutdown waits for;
+7. logs one `info` line when it offered, timed out or held back
+   anything: `delivery tick offered=N superseding=N timed_out=N
+   waiting_for_cap=N outstanding_before=N paused=false`.
+
+**The cap: 64 outstanding offers fleet-wide** (`maxOutstanding`, a
+constant). It bounds what one change costs at once: egress (64 bundles
+of at most 4 MiB and their artifacts in flight), store load (64 results,
+scope reads and credential reads at a time over SQLite's one
+connection) and blast radius (a bad bundle reaches at most 64 instances
+before their results show it). The price: places free at the tick after
+a result, so a change for 4096 instances takes at least 64 ticks, about
+11 minutes, even when every daemon answers at once. Raising it is a
+constant change with these three costs to weigh; it is not a key.
+
+### Sync verdict
+
+One word per instance, computed in one place (`store.SyncOf`) for the
+tick's decision, `instance list` (`SYNC`, `delivery.sync`, the footer,
+`--sync`) and `instance show` (first line, with the reason and the next
+action). Checked in this order:
+
+| Verdict | Meaning | Next action |
+| --- | --- | --- |
+| `none` | No config set selects it | It keeps what it has |
+| `not_possible_overlap` | Its sets define the same kind and name | Fix the sets (the note says which) |
+| `not_possible_too_large` | Its bundle would exceed 4 MiB | Move content into artifacts, or select fewer sets |
+| `in_sync` | It reported the desired digest; no offer outstanding; no redeliver pending | Nothing (even while offline) |
+| `offline` | Not linked | Offered when it links |
+| `unsupported` | Linked, but its daemon did not announce `config` | Upgrade shriked |
+| `pending` | An offer of the desired digest is outstanding, or one goes out at the next tick (or a later one, over the cap) | Wait; an outstanding offer fails at its deadline |
+| `held_rejected` | It rejected the desired digest at its current revision (rule 6) | A revision change, a config set fix, or `instance redeliver` |
+| `held_failed` | The desired digest failed; the backoff runs | Wait for `retry_at`, or `instance redeliver` |
+| `paused` | An offer is due, but delivery is paused | `delivery resume` |
+
+A pending redeliver overrides `in_sync`, an outstanding offer of the
+same digest and both holds, but not the pause. `instance list` and
+`show` compute the verdict with "linked" meaning online (see "The
+link") and the capabilities of the latest `hello`; the tick with its
+open links.
+
+**Results.** A `config_result` whose `reply_to` is not the session's
+outstanding offer is ignored (logged at debug), usually the `superseded`
+answer of a replaced offer. One that is goes to the store, which records
+it only if that offer id over that link is still the instance's
+outstanding offer (`RecordResult ... WHERE instance_id AND offer_id AND
+offer_link_id`); otherwise nothing changes, so a late result from a
+superseded link or a timed-out offer can never overwrite newer state.
+A recorded result is the instance's last result (outcome, the digest
+offered, `revision`, `errors`, `errors_omitted`, `replaced`, time) and
+ends the offer:
 
 | Outcome | Effect |
 | --- | --- |
@@ -851,76 +905,188 @@ replaced offer. One that is, is stored as the instance's last result
 
 The result's `revision` replaces the known revision for every outcome
 (C10 says it is the revision active afterwards). `errors` are kept up to
-100 (more are added to `errors_omitted`), each string cleaned and cut to
-512 bytes by `peertext.Clip` (C10's peer-text limit); unknown fields of
-an error are dropped.
+100 (more are added to `errors_omitted`), `replaced` up to 100, each
+string cleaned and cut to 512 bytes by `peertext.Clip` (C10's peer-text
+limit); unknown fields of an error are dropped.
 
-**Operator action** (rule 6): `shrike-cp instance redeliver ID` forgets
-the rejection and the failure backoff; the serving process offers the
-desired bundle at its next tick. It does not force an offer of a bundle
-the daemon already holds (that would only answer `unchanged`).
+**Backoff** after `failed` (rule 6, "Limits": 1 min after the first,
+doubling, at most 1 h), each wait varied by up to 20 % either way: a
+fleet-wide failure (a broken artifact, a full disk everywhere) would
+otherwise come back as one wave of offers and fetches at every step,
+since all its results land within one tick.
+
+**Offer timeout.** An offer without a result by its deadline, 15 min
+plus 1 s per MiB of the bundle and every artifact it lists (the sizes
+the store holds; a daemon that holds some artifacts is faster), ends as
+`failed` with the one error `no config_result within <wait>`, and so
+backs off like any failure. The daemon is not told: C10 has no
+withdraw, and its late answer no longer matches the outstanding offer.
+Without it, a daemon that lost an offer (a bug, a stuck fetch) would
+leave the instance `pending` for as long as the link lives.
+
+**Withdraw: not done.** When the desired state becomes `none`,
+`overlap` or `too_large`, or the outstanding digest is no longer desired
+and nothing newer can be offered (held, paused), the outstanding offer
+is left to finish rather than abandoned by closing the link with 1000.
+The conservative choice: closing a link drops status and every other
+link function for the reconnect, and a set delete selecting a fleet
+would close up to 64 links at once; the bundle in flight was desired a
+moment ago, passed the control plane's checks and is validated by the
+daemon; its bundle stays stored and fetchable until the offer ends, so
+the fetch does not fail halfway; the verdict shows the outcome, and the
+next desired change offers over it. A withdraw message would be a C10
+change.
+
+**Operator action** (rule 6): `shrike-cp instance redeliver
+ID|--all|--selector k=v` stores `redeliver_at` and forgets the rejection
+and the failure backoff; the next tick offers the desired bundle once
+more, superseding an outstanding offer, even one the instance already
+holds (it answers `unchanged`). The recorded offer clears
+`redeliver_at`. It waits while the instance is offline or delivery is
+paused.
+
+### Brake, canary and rollback
+
+**Pause** (`shrike-cp delivery pause`, `resume`): a stored flag
+(`delivery_control.paused_at`) the tick reads; while it is set the tick
+makes no new offers and supersedes none, while outstanding offers
+finish (their results are recorded, timeouts still apply). Due
+instances show `paused`; `instance list`'s footer and `instance show`
+say since when.
+
+**Canary by labels**, until staged rollout exists (left out, below).
+Two sets with disjoint selectors carry the same resources: `web`
+selects `env=prod,ring=main`, `web-canary` selects
+`env=prod,ring=canary`, and a few hosts carry `ring=canary` in their
+labels (`ring=main` on the rest). A change goes to the canary set first,
+then to the main one:
+
+```sh
+shrike-cp configset put web-canary -f web/
+shrike-cp instance list --selector ring=canary      # wait for in_sync; check the hosts
+shrike-cp configset put web -f web/                  # widen to the rest
+```
+
+Disjoint selectors matter: two sets defining the same kind and name for
+one instance are an overlap and that instance gets nothing new.
+`delivery pause` stops a widening that goes wrong (outstanding offers
+still finish); `instance list --sync held_rejected` shows who refused it.
+
+**Rollback**: keep config set files in git and put the previous version
+again (`configset put NAME -f` the old files); the result is a new
+desired digest equal to the old bundle, offered like any change (C10
+Origins rule 4: the control plane rolls back by offering an earlier
+bundle). Instances that never activated the bad version are `in_sync`
+again at once.
 
 **Fetches** (`GET /v1/link/bundles/<digest>`, `GET
 /v1/link/artifacts/<ref>`, HTTP/1.1 like every request). Refusals in the
 order of `GET /v1/link`: not `GET` `405`, `Origin` `403`, credential
 `503` / `429` / `401` (the same `authorizeInstance` and failure buckets).
-Then the scope (rule 2): an instance gets the bundle of its outstanding
-offer or its delivered bundle, and the artifacts those list; any other
-digest, a malformed one, another instance's bundle or an artifact no
-such bundle lists is `404` `not-found` (never `403`). A bundle is its
-exact stored bytes (`application/json`, `Content-Length`). An artifact
-streams from its file in 1 MiB writes, each with a 60 s write deadline
-(C10 "HTTPS bulk request without progress"), never read whole into
-memory: `200` whole, `206` with `Content-Range: bytes N-last/size` for
-`Range: bytes=N-`, `416` `range-not-satisfiable` (with `Content-Range:
-bytes */size`) when N is at or past the end. Other `Range` forms are
-ignored (the whole artifact, as RFC 9110 allows); C10 allows only
-`bytes=N-`. A store failure is `503` with `Retry-After` 10 s; an
-artifact file missing or of the wrong size is `500` `internal-error`
-and an error log naming the fix (`artifact put` the file again).
+Then the scope (rule 2, openapi `getBundle`): an instance gets the
+bundle of its outstanding offer and the artifacts it lists, nothing
+else. The delivered digest keeps a bundle stored (and its artifacts
+from deletion) but never grants a fetch, so a digest a daemon claims in
+`hello` cannot read another instance's bundle. Any other digest, a
+malformed one, an artifact the offer does not list, or an artifact file
+deleted since the scope read is `404` `not-found` (never `403`). A
+bundle is its exact stored bytes (`application/json`,
+`Content-Length`); at most 16 bundle reads run at once (each holds its
+body, at most 4 MiB, so 64 MiB), more wait. An artifact streams from its
+file in 1 MiB writes, each with a 60 s write deadline (C10 "HTTPS bulk
+request without progress"), never read whole into memory: `200` whole,
+`206` with `Content-Range: bytes N-last/size` for `Range: bytes=N-`,
+`416` `range-not-satisfiable` (with `Content-Range: bytes */size`) when
+N is at or past the end. Other `Range` forms are ignored (the whole
+artifact, as RFC 9110 allows); C10 allows only `bytes=N-`. A store
+failure is `503` with `Retry-After` 10 s; an artifact file of the wrong
+size (or unreadable) is `500` `internal-error` and an error log naming
+the fix (`artifact put` the file again).
 
-**Storage and cleanup.** `instance_delivery` holds, per instance, the
-delivered bundle (digest, config sets), the known revision, the
-outstanding offer (envelope id, link id, digest, time), the last result,
-the rejection (digest, revision) and the failure backoff (digest, count,
-retry time). The offer is written before it is sent, and only if its
-bundle is still stored and the link is still the instance's open link,
-so a config change between the read and the offer never offers a bundle
-that is gone. Bundles are deleted once no instance desires them, has an
-outstanding offer of them or reported them delivered; the offer is
-forgotten by its result, a newer offer, the end of its link (the 10 s
-flush), a conflict, a new `hello` or `serve` starting. An artifact that
-a kept offered or delivered bundle lists cannot be deleted
-(`artifact delete` names the instances), so a fetch in progress never
-loses its artifact. Revoking an instance forgets its offer and delivered
-bundle, so a dead instance never pins artifacts; a re-enrolled one
-reports its delivery again in `hello`.
+**C10 gap** (C10 issue `#TBD-c10`): the openapi for `getBundle` and
+`getArtifact` lists `200`/`206`/`416`, `401` and `404` only. The control
+plane also answers `405`, `403` (`Origin`), `429`, `503` and `500` as
+above, the same refusals as `GET /v1/link`; the contract should list
+them.
+
+**Storage and cleanup.** The offer is written before it is sent, so its
+bundle stays stored while the daemon fetches it. Bundles are deleted
+once no instance desires them, has an outstanding offer of them or
+reported them delivered, by one scan per batch: in `RecordOffers`, in
+each config set change, in each tick's `LinkFlush`, at start; never per
+result or `hello`, so an unused bundle waits at most one tick. The
+offer is forgotten by its result, its deadline, a newer offer, the end
+of its link (the 10 s flush), a conflict, a new `hello` or `serve`
+starting. An artifact that a kept offered or delivered bundle lists
+cannot be deleted (`artifact delete` names the instances). Revoking an
+instance forgets its offer and delivered bundle, so a dead instance
+never pins artifacts; a re-enrolled one reports its delivery again in
+`hello`. `hello`'s capabilities are stored with the link
+(`instances.link_capabilities`, at most 100 kept, each clipped) for the
+verdict and `instance show`; its version already is.
 
 **Cost, measured** (4096 linked instances, 8 bundles, SQLite in WAL
 mode, Go 1.26, amd64, 4 vCPU): the read of a tick,
-`BenchmarkDeliveryStates`, takes about 40 ms; one offer write,
-`BenchmarkRecordOffer`, about 1.3 ms, so a change for the whole fleet
-holds the write lock for about 5 s in total, spread over that tick in
-4096 short transactions (each well inside the 5 s `busy_timeout`).
-Offers of one tick are sent concurrently, so a slow peer does not delay
-the others.
+`BenchmarkDeliveryStates`, takes about 36 ms; one tick's 64 offers in
+one transaction with its bundle cleanup, `BenchmarkRecordOffers64`,
+about 2.7 ms; a whole tick at the cap with everything the store sees
+concurrently, `BenchmarkDeliveryTickConcurrent` (the read, the 64
+offers, then 64 instances each reading its credential, fetching its
+bundle and recording its result, all at once), about 57 ms. So a
+fleet-wide change holds SQLite's one connection for under 0.1 s per
+10 s tick, far inside the 5 s store deadlines. `TestDeliveryFleet`
+(500 links, one `configset put --all`) checks it end to end: every
+instance activated in under half a second at 50 ms ticks, never more
+than 64 offers in flight, no `503` on a fetch or an upgrade, no store
+error logged. (The earlier figure, 4096 separate offer transactions at
+1.3 ms each, is gone with the batch.)
 
 ```sh
-go test -run '^$' -bench 'DeliveryStates|RecordOffer' ./internal/store
+go test -run '^$' -bench 'DeliveryStates|RecordOffers64|DeliveryTickConcurrent' ./internal/store
 ```
 
-**Logs.** `info`: config offered (digest, the digest it supersedes),
-config delivered. `warn`: not delivered (`rejected` or `failed`, with
-the first error and the count), a malformed `config_result`. `debug`:
-an answer to no outstanding offer.
+**Logs.** `info`: the tick summary (above). `warn`: not delivered
+(`rejected`, `failed` or a timeout, with the first error and the count),
+a malformed `config_result`, a malformed `delivery` or `revision` in
+`hello`. `debug`: each offer and each delivered result per instance, an
+answer to no outstanding offer.
+
+### For daemon implementers: delivery
+
+What a daemon (team 1) can count on and should do:
+
+- **An offer can come before the first `status`**: the first tick after
+  `hello_ack` (within 10 s) may offer; do not wait for anything else.
+- **Answer every offer with `config_result`**, also when it fails
+  locally (`failed` with one error), not with an `error` message; an
+  `error` answering an offer is read as `failed`, but loses the
+  revision. A malformed `config_result` is read as `failed` and keeps
+  the known revision.
+- **`429` and `503` on a fetch are transient**: retry within the offer,
+  honouring `Retry-After` (and C10's backoff); only persistent errors
+  (`404`, `401`, repeated `500`, a digest mismatch) end the offer as
+  `failed`. The offer's deadline (15 min plus 1 s per MiB) leaves room
+  for that.
+- **`416` with `Content-Range: bytes */size`** where size equals the
+  bytes already held means the artifact is complete: verify its digest
+  and go on, do not fail.
+- **Scope is the outstanding offer only.** Once a newer offer replaces
+  one, or it times out, the old one's bundle and artifacts answer `404`;
+  the newer offer is already on its way. The bundle a daemon reports in
+  `hello` is never fetchable.
+- **A malformed `delivery` or `revision` in `hello`** is logged and read
+  as null (the desired bundle is offered over it); the link stays up.
+  Only identity fields (`instance_id`, `name`, ...) close it with
+  `4003`.
+- **A `superseded` answer of a replaced offer is ignored**; answer each
+  offer once.
 
 ### Choices (delivery)
 
 Where C10 is silent, the conservative option:
 
-1. **No offer timeout.** An outstanding offer waits for its result for
-   as long as the link lives (a 256 MiB fetch may take long); a newer
-   desired bundle supersedes it, a link break abandons it.
+1. **Offers time out** ("Offer timeout") and are **not withdrawn**
+   ("Withdraw: not done").
 2. **A malformed `config_result`** answering the outstanding offer, or
    an `error` message answering it, ends the offer as `failed` (with
    the reason as its one error), so it is retried with backoff rather
@@ -931,22 +1097,25 @@ Where C10 is silent, the conservative option:
    actions.
 4. **`failed` and `rejected` replace each other** for the same digest;
    success forgets both.
-5. **The backoff has no jitter.** Offers come from the control plane, at
-   most one per tick per instance, so there is no herd to spread.
+5. **The backoff has ±20 % jitter** ("Backoff").
 6. **A daemon's own report wins.** `hello`'s `delivery` replaces what
    the control plane recorded, even an unknown digest (another control
    plane's, or a deleted bundle's): it is then simply different from
-   the desired one and is offered over.
-7. **A result whose store write fails** is still applied in the
-   session's memory and logged at error; the next tick may then offer a
-   just-rejected digest once more.
+   the desired one and is offered over. It never grants a fetch.
+7. **A result whose store write fails** is logged at error and the
+   offer stays outstanding until its deadline; the session does not
+   keep a copy that could disagree with the store.
 8. **No `ETag`** on fetches: C10 lists none, and the digest in the path
    already names the content.
+9. **Offers only from the tick**, not at `hello`: one decision point and
+   the cap kept in one place, for at most 10 s of delay after a link
+   comes up.
 
 **Left out:** staged rollout (every instance gets its desired bundle
-now; stages and hold times can sit on top of the stored desired state
-and the offer decision), and a fleet API for all of this (the CLI
-only, as for tokens and config sets).
+now, within the cap; C10 issue (staged rollout) `#TBD-staged`); labels
+and pause are the manual brake and canary meanwhile ("Brake, canary and
+rollback"). A fleet API for all of this (the CLI only, as for tokens
+and config sets).
 
 ## Running it locally
 
@@ -983,10 +1152,12 @@ documented response.
   `--output json`; its shapes are the CLI's own for now and change to the
   fleet API's when it lands in C3.
 
-- **Staged rollout** (spec 15.5: "can be staged"; optional). Every
-  instance's desired bundle is the merge of its sets now; stages and
-  hold times come when someone needs them, on top of the stored desired
-  state.
+- **Staged rollout** (spec 15.5: "can be staged"; optional; C10 issue
+  (staged rollout) `#TBD-staged`). Every instance's desired bundle is
+  the merge of its sets now, offered within the cap of 64 outstanding;
+  labels, `delivery pause` and rollback by re-put are the manual brake
+  ("Brake, canary and rollback"). Stages and hold times come on top of
+  the stored desired state and the sync verdict.
 - **PostgreSQL.** Spec 15.5 wants it for larger setups; nothing needs it
   yet. The `Store` interface is kept narrow for it.
 - **Events, gateway, label push.** Later changes. They slot in
@@ -1053,39 +1224,60 @@ balancer, the balancer's address). Notes follow the table:
 
 `DESIRED` is the instance's desired delivery: the bundle digest cut to
 `sha256:` and 12 hex digits, `overlap`, `too large`, or `-` when no
-config set selects it. `LABELS` are its labels as `key=value,...` sorted
-by key, cleaned by `peertext.Clip` and cut to 64 bytes (they are peer
-text). `DELIVERED` is the short digest the instance reported holding
-(`-`: none), `RESULT` the outstanding offer (`offered 4s ago`) or the
-last result's outcome and age (`activated 5m ago`). A note after the
+config set selects it. `SYNC` is its sync verdict ("Sync verdict" under
+"Delivery over the link"). `LABELS` are its labels as `key=value,...`
+sorted by key, cleaned by `peertext.Clip` and cut to 64 bytes (they are
+peer text). `DELIVERED` is the short digest the instance reported
+holding (`-`: none), `RESULT` the outstanding offer (`offered 4s ago`) or
+the last result's outcome and age (`activated 5m ago`). A note after the
 table explains each instance in `overlap` (which kinds and names, in
-which sets) or `too large` (its size).
+which sets) or `too large` (its size). A footer counts the listed
+instances per sync verdict and per desired digest (`sync: 480 in_sync,
+20 pending`; `desired: 500 sha256:3f2a9c0d81e2`), and says when delivery
+is paused.
+
+`--sync VALUE` lists only instances with that verdict; `--selector
+key=value,...` only those whose labels match (as a config set selector).
+Both filter the JSON too.
 
 `--output json` adds `online`, `link_source`, `last_contact_at`,
 `last_status_at`, `clock_offset_ms` (the daemon's clock minus the
 control plane's), `conflict` (`{at, sources, names}` or `null`), with
-timestamps rather than ages, and `desired`: `{state, digest,
+timestamps rather than ages, `capabilities` (of the latest `hello`;
+`null` before the first), and `desired`: `{state, digest,
 size_bytes, config_sets, overlaps}` (`state` one of `none`, `ready`,
 `overlap`, `too_large`; `digest` set for `ready` only, `size_bytes` for
 `ready` and `too_large`; `config_sets` the `{name, version}` of every set
 selecting it; `overlaps` `[{kind, name, config_sets}]`). `labels` is the
-object as stored. `delivery` is `{delivered: {digest, config_sets} or
-null, revision, offer: {digest, offered_at} or null, last_result:
-{outcome, digest, revision, errors, errors_omitted, replaced, at} or
-null, rejected: {digest, revision} or null, failed: {digest, count,
-retry_at} or null}` ("Delivery over the link").
+object as stored. `delivery` is `{sync, delivered: {digest, config_sets}
+or null, revision, offer: {digest, offered_at, deadline} or null,
+last_result: {outcome, digest, revision, errors, errors_omitted,
+replaced, at} or null, rejected: {digest, revision} or null, failed:
+{digest, count, retry_at} or null, redeliver_at}` ("Delivery over the
+link").
 
-`instance show ID` prints one instance: state, link, labels, the desired
-bundle with its config set versions, the delivered one with the
-revision, an outstanding offer, the last result with its first 10
-errors (cleaned by `peertext.Clip`; `--output json` has all that were
-kept), and what holds the next offer back (a rejection at a revision, a
-failure backoff), with the command that releases it. `--output json`
-prints the same object as one entry of `instance list --output json`.
+`instance show ID` prints the sync verdict first, with its reason and
+the next action (the command that releases a hold, when the next offer
+goes out, when an outstanding offer fails), then the state, link,
+labels, capabilities, the desired bundle with its config set versions,
+the delivered one with the revision, an outstanding offer with its
+deadline, and the last result with its first 10 errors (cleaned by
+`peertext.Clip`; `--output json` has all that were kept). `--output
+json` prints the same object as one entry of `instance list --output
+json`.
 
-`instance redeliver ID` forgets a rejection and a failure backoff, so
-the desired bundle is offered again within 10 s while the instance is
-linked.
+`instance redeliver ID|--all|--selector key=value,...` asks for the
+desired bundle of one instance, every active instance, or those the
+selector matches, to be offered once more: it forgets a rejection and a
+failure backoff and stores the request, which the next tick picks up
+(superseding an outstanding offer, and even when the instance already
+holds the bundle; it answers `unchanged`). Offers still respect the
+pause and the cap of 64 outstanding.
+
+`delivery pause` stores a pause: from the next tick no new offers go
+out; outstanding ones finish. `delivery resume` ends it. `instance list`
+and `instance show` say so ("Delivery over the link", "Brake, canary
+and rollback").
 
 `instance clear-conflict ID` clears a conflict; the next link of the
 instance is accepted. Its output says to restart shriked on the host
