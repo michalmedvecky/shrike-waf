@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/peertext"
 )
@@ -12,6 +13,10 @@ import (
 // maxHelloText bounds the version and commit stored from a hello (the
 // C10 schema's maxLength, which a receiver does not enforce).
 const maxHelloText = 64
+
+// HelloRecomputeWait bounds the rewrite of the desired bundle in
+// LinkOpened: 2 s of the link hub's 5 s per hello. A variable for tests.
+var HelloRecomputeWait = 2 * time.Second
 
 // LinkChecks implements LinkStore: one query, the ids passed as one JSON
 // array.
@@ -49,6 +54,10 @@ func (s *SQLite) LinkChecks(ctx context.Context, instanceIDs []string) (map[stri
 // if the rewrite fails, the link and the labels are still recorded, the
 // desired bundle stays as it was until the next config set put or delete
 // (which rewrites every instance's), and the result carries the error.
+// The rewrite has its own budget, HelloRecomputeWait, checked between
+// its steps, so that a slow rewrite rolls back only itself and leaves
+// the rest of the caller's deadline for the commit; a single statement
+// that outlasts the caller's deadline still fails the whole hello.
 func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) (LinkOpenResult, error) {
 	var out LinkOpenResult
 	err := s.tx(ctx, func(tx *sql.Tx) error {
@@ -84,7 +93,9 @@ func (s *SQLite) LinkOpened(ctx context.Context, o LinkOpen) (LinkOpenResult, er
 		if _, err := tx.ExecContext(ctx, "SAVEPOINT recompute"); err != nil {
 			return err
 		}
-		changes, err := s.recompute(ctx, tx, []string{o.InstanceID})
+		budget, cancel := context.WithTimeout(ctx, HelloRecomputeWait)
+		defer cancel()
+		changes, err := s.recompute(ctx, tx, []string{o.InstanceID}, budget)
 		if err != nil {
 			out.RecomputeErr = err
 			_, err = tx.ExecContext(ctx, "ROLLBACK TO recompute")

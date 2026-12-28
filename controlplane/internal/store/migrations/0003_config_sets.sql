@@ -65,11 +65,11 @@ CREATE TABLE bundles (
 -- selectors or the instance's labels change. No row: state none.
 CREATE TABLE instance_bundles (
     instance_id TEXT PRIMARY KEY REFERENCES instances (id),
-    state       TEXT NOT NULL CHECK (state IN ('none', 'ready', 'conflict', 'too_large')),
+    state       TEXT NOT NULL CHECK (state IN ('none', 'ready', 'overlap', 'too_large')),
     digest      TEXT REFERENCES bundles (digest),
     size_bytes  INTEGER NOT NULL,      -- ready, too_large: the bundle's size; else 0
     config_sets TEXT NOT NULL,         -- JSON [{name, version}] of the sets selecting it
-    conflicts   TEXT NOT NULL,         -- JSON [{kind, name, config_sets}]; [] unless conflict
+    overlaps    TEXT NOT NULL,         -- JSON [{kind, name, config_sets}]; [] unless overlap
     CHECK ((state = 'ready') = (digest IS NOT NULL))
 ) STRICT;
 

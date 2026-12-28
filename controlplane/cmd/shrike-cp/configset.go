@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -23,10 +24,25 @@ import (
 // errOut is where warnings go (stderr); tests replace it.
 var errOut io.Writer = os.Stderr
 
+// stdin is what - reads (os.Stdin); tests replace it.
+var stdin io.Reader = os.Stdin
+
+// openInput opens a file the operator named. Permission denied gets the
+// fix: the command runs as the service user, which may not read the
+// operator's files, so the file is piped in.
+func openInput(path, pipe string) (*os.File, error) {
+	f, err := os.Open(path)
+	if errors.Is(err, fs.ErrPermission) {
+		return nil, fmt.Errorf("%w: the user running this cannot read it. shrike-cp runs as the service user: "+
+			"pipe the file instead, e.g. %s < %s", err, pipe, path)
+	}
+	return f, err
+}
+
 // configsetPut creates or replaces a config set from resources files.
 func configsetPut(args []string, out io.Writer) error {
 	c := newCmd("configset put", true)
-	file := c.fs.String("f", "", "resources file, or a directory of *.yaml and *.yml files")
+	file := c.fs.String("f", "", "resources file, a directory of *.yaml and *.yml files, or - for stdin")
 	var sel *delivery.Selector
 	c.value("selector", "key=value,... (empty: selects nothing)", func(v string) error {
 		s, err := delivery.ParseSelector(v)
@@ -52,7 +68,7 @@ func configsetPut(args []string, out io.Writer) error {
 	case *all:
 		sel = &delivery.Selector{All: true, Labels: map[string]string{}}
 	}
-	files, err := readResourceFiles(*file)
+	files, err := readResourceFiles(*file, name)
 	if err != nil {
 		return err
 	}
@@ -123,14 +139,14 @@ func blockedError(what string, e *store.BlockedError) error {
 	return errors.New(b.String())
 }
 
-// whyNoBundle says why a desired delivery in conflict or too_large has no
+// whyNoBundle says why a desired delivery in overlap or too_large has no
 // bundle.
 func whyNoBundle(d store.Desired) string {
 	if d.State == delivery.StateTooLarge {
 		return fmt.Sprintf("the bundle would be %d bytes, over the %d MiB limit", d.SizeBytes, delivery.MaxBundle>>20)
 	}
 	var parts []string
-	for _, c := range d.Conflicts {
+	for _, c := range d.Overlaps {
 		parts = append(parts, fmt.Sprintf("%s %q is in config sets %s", c.Kind, c.Name, strings.Join(c.ConfigSets, ", ")))
 	}
 	return strings.Join(parts, "; ")
@@ -182,11 +198,23 @@ func actor() string {
 	return strconv.Itoa(os.Getuid())
 }
 
-// readResourceFiles reads -f: a file, or a directory as the daemon reads
-// resources_dir (every *.yaml and *.yml file directly in it, in name
-// order). At most delivery.MaxSetFile bytes together.
-func readResourceFiles(path string) ([]delivery.File, error) {
+// readResourceFiles reads -f: a file, stdin (-), or a directory as the
+// daemon reads resources_dir (every *.yaml and *.yml file directly in it,
+// in name order). At most delivery.MaxSetFile bytes together. set names
+// the config set, for the hint on permission denied.
+func readResourceFiles(path, set string) ([]delivery.File, error) {
+	if path == "-" {
+		data, err := readLimited(stdin, "stdin")
+		if err != nil {
+			return nil, err
+		}
+		return []delivery.File{{Name: "stdin", Data: data}}, nil
+	}
+	pipe := "sudo -u shrike-cp shrike-cp configset put " + set + " -f -"
 	fi, err := os.Stat(path)
+	if errors.Is(err, fs.ErrPermission) {
+		_, err = openInput(path, pipe)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -213,9 +241,17 @@ func readResourceFiles(path string) ([]delivery.File, error) {
 	var files []delivery.File
 	left := int64(delivery.MaxSetFile)
 	for _, p := range paths {
-		data, err := readLimited(p, left)
+		f, err := openInput(p, pipe)
 		if err != nil {
 			return nil, err
+		}
+		data, err := io.ReadAll(io.LimitReader(f, left+1))
+		f.Close()
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", p, err)
+		}
+		if int64(len(data)) > left {
+			return nil, fmt.Errorf("%s: the resources files are over %d MiB together: nothing changed", p, delivery.MaxSetFile>>20)
 		}
 		left -= int64(len(data))
 		files = append(files, delivery.File{Name: p, Data: data})
@@ -223,19 +259,14 @@ func readResourceFiles(path string) ([]delivery.File, error) {
 	return files, nil
 }
 
-// readLimited reads a file of at most max bytes.
-func readLimited(path string, max int64) ([]byte, error) {
-	f, err := os.Open(path)
+// readLimited reads r, at most delivery.MaxSetFile bytes.
+func readLimited(r io.Reader, name string) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, delivery.MaxSetFile+1))
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s: %w", name, err)
 	}
-	defer f.Close()
-	data, err := io.ReadAll(io.LimitReader(f, max+1))
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(data)) > max {
-		return nil, fmt.Errorf("%s: the resources files are over %d MiB together: nothing changed", path, delivery.MaxSetFile>>20)
+	if len(data) > delivery.MaxSetFile {
+		return nil, fmt.Errorf("%s: the resources are over %d MiB: nothing changed", name, delivery.MaxSetFile>>20)
 	}
 	return data, nil
 }
@@ -293,7 +324,7 @@ func nonNil(s []string) []string {
 
 func desiredJSON(d store.Desired) map[string]any {
 	v := map[string]any{"state": d.State, "digest": nil, "size_bytes": nil, "config_sets": d.ConfigSets,
-		"conflicts": []delivery.Conflict{}}
+		"overlaps": []delivery.Overlap{}}
 	if d.ConfigSets == nil {
 		v["config_sets"] = []delivery.SetVersion{}
 	}
@@ -303,20 +334,20 @@ func desiredJSON(d store.Desired) map[string]any {
 	if d.State == delivery.StateReady || d.State == delivery.StateTooLarge {
 		v["size_bytes"] = d.SizeBytes
 	}
-	if d.Conflicts != nil {
-		v["conflicts"] = d.Conflicts
+	if d.Overlaps != nil {
+		v["overlaps"] = d.Overlaps
 	}
 	return v
 }
 
-// desiredText is the DESIRED column: a short digest, conflict, too large
+// desiredText is the DESIRED column: a short digest, overlap, too large
 // or "-" (no config set selects the instance).
 func desiredText(d store.Desired) string {
 	switch d.State {
 	case delivery.StateReady:
 		return d.Digest[:len("sha256:")+12]
-	case delivery.StateConflict:
-		return "conflict"
+	case delivery.StateOverlap:
+		return "overlap"
 	case delivery.StateTooLarge:
 		return "too large"
 	}
@@ -329,7 +360,7 @@ func printDeliveryNotes(out io.Writer, instances []store.Instance) {
 	for _, in := range instances {
 		d := in.Desired
 		switch d.State {
-		case delivery.StateConflict:
+		case delivery.StateOverlap:
 			fmt.Fprintf(out, "\n%s (%s) gets no new bundle: %s. It keeps its current delivery: remove the resource "+
 				"from all but one config set, or change a selector.\n", in.Name, in.ID, whyNoBundle(d))
 		case delivery.StateTooLarge:
@@ -477,26 +508,46 @@ func configsetDelete(args []string, out io.Writer) error {
 }
 
 func artifactPut(args []string, out io.Writer) error {
-	c, st, rest, err := openRW("artifact put", true, args, "the FILE")
+	c := newCmd("artifact put", true)
+	nameFlag := c.fs.String("name", "", "the file name recorded (default: FILE's base name; required with -)")
+	rest, err := c.parse(args, "the FILE (or - for stdin)")
+	if err != nil {
+		return err
+	}
+	path, name := rest[0], *nameFlag
+	switch {
+	case name == "" && path == "-":
+		return usageErr(c.name, "--name: required when the file is read from stdin (-): the file name to record, e.g. --name model.bin")
+	case name == "":
+		name = filepath.Base(path)
+	case strings.ContainsAny(name, "/\x00") || name == "." || name == "..":
+		return usageErr(c.name, "--name: %q is not a file name (no /)", name)
+	}
+	var in io.Reader = stdin
+	if path != "-" {
+		f, err := openInput(path, "sudo -u shrike-cp shrike-cp artifact put - --name "+filepath.Base(path))
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		in = f
+	} else {
+		path = "stdin"
+	}
+	st, err := c.openStore()
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-	f, err := os.Open(rest[0])
-	if err != nil {
-		return err
-	}
-	defer f.Close()
 	arts, err := delivery.OpenArtifacts(delivery.ArtifactsDir(c.cfg.DatabaseFile))
 	if err != nil {
 		return err
 	}
-	staged, err := arts.Stage(f)
+	staged, err := arts.Stage(in)
 	if err != nil {
-		return fmt.Errorf("%s: %w", rest[0], err)
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	defer staged.Discard()
-	name := filepath.Base(rest[0])
 	created, err := st.PutArtifact(context.Background(), store.Artifact{Ref: staged.Ref, Name: name, SizeBytes: staged.SizeBytes,
 		CreatedAt: time.Now()}, staged.Commit)
 	if err != nil {
@@ -562,7 +613,15 @@ func artifactDelete(args []string, out io.Writer) error {
 	if err != nil {
 		return err
 	}
-	err = st.DeleteArtifact(context.Background(), ref, func() (store.Tomb, error) { return arts.Tombstone(ref) })
+	err = st.DeleteArtifact(context.Background(), ref, func() (store.Tomb, error) {
+		// A plain nil on error: a nil *delivery.Tomb in the interface would
+		// not compare equal to nil.
+		t, err := arts.Tombstone(ref)
+		if err != nil {
+			return nil, err
+		}
+		return t, nil
+	})
 	var inUse *store.ArtifactInUseError
 	switch {
 	case errors.Is(err, store.ErrNotFound):

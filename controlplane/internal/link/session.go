@@ -313,7 +313,7 @@ func (s *session) send(typ string, replyTo *string, body any) {
 func clip(s string) string { return peertext.Clip(s, 64) }
 
 // logDelivery logs what a hello's new labels did to the instance's
-// desired delivery: a hello cannot be refused, so a move to conflict or
+// desired delivery: a hello cannot be refused, so a move to overlap or
 // too_large is a warning, and a failed rewrite of the desired bundle an
 // error (the link stays up).
 func logDelivery(log *slog.Logger, instance string, r store.LinkOpenResult) {
@@ -327,7 +327,7 @@ func logDelivery(log *slog.Logger, instance string, r store.LinkOpenResult) {
 			log.Warn("link: new labels make the instance's bundle too large; it keeps its current delivery",
 				"instance", instance, "size_bytes", d.SizeBytes, "limit", delivery.MaxBundle)
 		}
-		for _, c := range d.Conflicts {
+		for _, c := range d.Overlaps {
 			log.Warn("link: new labels select config sets that define the same resource; the instance keeps its current delivery",
 				"instance", instance, "kind", c.Kind, "name", c.Name, "config_sets", strings.Join(c.ConfigSets, ","))
 		}

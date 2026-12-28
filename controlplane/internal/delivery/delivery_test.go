@@ -108,7 +108,7 @@ deadline_ms: 30
 ---
 {"kind": "EngineConfig", "name": "ml-strict", "engine": "ml",
  "spec": {"model": "sha256:` + refA + `", "nested": [{"x": "builtin:general"}], "threshold": 0.9, "big": 1e3,
-          "huge": 123456789012345678901234567890, "hex": 0x1F, "Unknown-Keys": "the engine checks spec"}}
+          "huge": 123456789012345678901234567890, "Unknown-Keys": "the engine checks spec"}}
 ---
 kind: Exception
 name: health
@@ -142,9 +142,9 @@ func TestParseResources(t *testing.T) {
 	if string(rs[3].JSON) != `{"deadline_ms":30,"kind":"Site","name":"shop","policy":"shop"}` {
 		t.Errorf("canonical: %s", rs[3].JSON)
 	}
-	// Numbers as written; other YAML integer spellings in decimal.
+	// Numbers as written.
 	if !strings.Contains(string(rs[0].JSON), `"big":1e3,`) || !strings.Contains(string(rs[0].JSON), `"threshold":0.9`) ||
-		!strings.Contains(string(rs[0].JSON), `"huge":123456789012345678901234567890,`) || !strings.Contains(string(rs[0].JSON), `"hex":31,`) {
+		!strings.Contains(string(rs[0].JSON), `"huge":123456789012345678901234567890,`) {
 		t.Errorf("numbers: %s", rs[0].JSON)
 	}
 	refs, err := ArtifactRefs(rs)
@@ -161,7 +161,7 @@ func TestParseResources(t *testing.T) {
 {"kind":"Exception","name":"health","site":"shop","configs":["ml-strict"],"match":{"path":{"value":"/health/","kind":"prefix"}},"action":"skip_engine","reason":"sha256:` + refB + `"}`
 	j2 := `{"kind":"Policy","name":"shop","engines":[{"mode":"block","config":"ml-strict"}]}
 ---
-{"kind":"EngineConfig","name":"ml-strict","engine":"ml","spec":{"threshold":0.9,"big":1e3,"nested":[{"x":"builtin:general"}],"model":"sha256:` + refA + `","huge":123456789012345678901234567890,"hex":31,"Unknown-Keys":"the engine checks spec"}}`
+{"kind":"EngineConfig","name":"ml-strict","engine":"ml","spec":{"threshold":0.9,"big":1e3,"nested":[{"x":"builtin:general"}],"model":"sha256:` + refA + `","huge":123456789012345678901234567890,"Unknown-Keys":"the engine checks spec"}}`
 	rs2, err := ParseFiles([]File{{"a.json", []byte(j)}, {"b.json", []byte(j2)}})
 	if err != nil || !bytes.Equal(ResourcesJSON(rs), ResourcesJSON(rs2)) {
 		t.Errorf("JSON input: %v\n%s\n%s", err, ResourcesJSON(rs), ResourcesJSON(rs2))
@@ -192,8 +192,21 @@ func TestParseResourcesRefuses(t *testing.T) {
 		// contain them), with the line of the key.
 		{"kind: Site\nname: a\npolcy: p\n", `resources:3: Site "a": /: additional properties 'polcy' not allowed`},
 		{"kind: Policy\nname: p\nengines:\n  - config: c\n    mode: block\n    mdoe: x\n", `resources:6: Policy "p": /engines/0: additional properties 'mdoe' not allowed`},
-		{"kind: Policy\nname: p\nengines: []\nbody: {max_bytes: 0x10}\n", ""},
-		{"kind: Site\nname: a\npolicy: p\ndeadline_ms: .inf\n", `resources:4: number ".inf" has no JSON form`},
+		// Numbers and booleans the daemon would read otherwise, or not at all.
+		{"kind: Policy\nname: p\nengines: []\nbody: {max_bytes: 0777}\n", `resources:4: integer "0777": write it in decimal`},
+		{"kind: Policy\nname: p\nengines: []\nbody: {max_bytes: 0x1F}\n", `integer "0x1F": write it in decimal`},
+		{"kind: Policy\nname: p\nengines: []\nbody: {max_bytes: 1_000}\n", `integer "1_000": write it in decimal`},
+		{"kind: Policy\nname: p\nengines: []\nbody: {max_bytes: +1}\n", `integer "+1": write it in decimal`},
+		{"kind: Policy\nname: p\nengines: []\nbody: {max_bytes: 1000}\n", ""},
+		{"kind: Policy\nname: p\nengines: []\nblock: {status: 403.0}\n", `resources:4: number "403.0": write an integer`},
+		{"kind: Policy\nname: p\nengines: []\nblock: {status: 4.03e2}\n", `number "4.03e2": write an integer`},
+		{"kind: EngineConfig\nname: e\nengine: ml\nspec: {t: 403.0, l: [1e3]}\n", ""},
+		{"kind: EngineConfig\nname: e\nengine: ml\nspec: {t: 0x10}\n", `integer "0x10": write it in decimal`},
+		{"kind: EngineConfig\nname: e\nengine: ml\nx: {t: 1.5}\nspec: {}\n", `number "1.5": write an integer`},
+		{"kind: Policy\nname: p\nengines: []\nbody: {inspect: True}\n", `resources:4: boolean "True": write true or false`},
+		{"kind: Policy\nname: p\nengines: []\nbody: {inspect: true}\n", ""},
+		{"kind: Site\nname: a\npolicy: p\ndeadline_ms: .inf\n", `resources:4: number ".inf": write an integer`},
+		{"kind: EngineConfig\nname: e\nengine: ml\nspec: {t: .inf}\n", `resources:4: number ".inf" has no JSON form`},
 		{"kind: Site\nname: a\npolicy: p\ndeadline_ms: !!binary aGk=\n", "YAML tag !!binary is not supported"},
 		{"base: &b {kind: Site}\n<<: *b\n", "merge keys"},
 		{"kind: Site\nname: a\npolicy: p\n---\nkind: [\n", "resources: line"},
@@ -405,20 +418,20 @@ func TestBuildIsDeterministic(t *testing.T) {
 	}
 }
 
-func TestBuildConflict(t *testing.T) {
+func TestBuildOverlap(t *testing.T) {
 	sets := []Set{
 		set(t, "b", 1, "env=prod", "kind: Site\nname: default\npolicy: p\n---\nkind: Policy\nname: p\nengines: []\n"),
-		set(t, "a", 1, "env=prod", "kind: Site\nname: default\npolicy: p\n"), // identical content still conflicts
+		set(t, "a", 1, "env=prod", "kind: Site\nname: default\npolicy: p\n"), // identical content still overlaps
 		set(t, "c", 1, "env=prod", "kind: Policy\nname: p\nengines: []\n---\nkind: Site\nname: other\npolicy: p\n"),
 	}
 	r, err := Build(sets, nil)
-	if err != nil || r.State != StateConflict || r.Body != nil || r.Digest != "" {
+	if err != nil || r.State != StateOverlap || r.Body != nil || r.Digest != "" {
 		t.Fatalf("%+v %v", r, err)
 	}
-	if len(r.Conflicts) != 2 ||
-		r.Conflicts[0].Kind != "Policy" || r.Conflicts[0].Name != "p" || strings.Join(r.Conflicts[0].ConfigSets, ",") != "b,c" ||
-		r.Conflicts[1].Kind != "Site" || r.Conflicts[1].Name != "default" || strings.Join(r.Conflicts[1].ConfigSets, ",") != "a,b" {
-		t.Errorf("conflicts: %+v", r.Conflicts)
+	if len(r.Overlaps) != 2 ||
+		r.Overlaps[0].Kind != "Policy" || r.Overlaps[0].Name != "p" || strings.Join(r.Overlaps[0].ConfigSets, ",") != "b,c" ||
+		r.Overlaps[1].Kind != "Site" || r.Overlaps[1].Name != "default" || strings.Join(r.Overlaps[1].ConfigSets, ",") != "a,b" {
+		t.Errorf("overlaps: %+v", r.Overlaps)
 	}
 	if len(r.ConfigSets) != 3 {
 		t.Errorf("config sets: %v", r.ConfigSets)
@@ -550,6 +563,10 @@ func TestArtifacts(t *testing.T) {
 	if _, err := a.Tombstone("../x"); err == nil {
 		t.Error("Tombstone took an invalid ref")
 	}
+	var none *Tomb
+	if none.Restore() != nil || none.Unlink() != nil {
+		t.Error("a nil Tomb is not a no-op")
+	}
 }
 
 func mustPath(t *testing.T, a *Artifacts, ref string) string {
@@ -593,5 +610,19 @@ func TestArtifactsDirectory(t *testing.T) {
 	}
 	if b, _ := os.ReadFile(filepath.Join(dir, hexB)); string(b) != hexB {
 		t.Error("an existing file was overwritten by its tombstone")
+	}
+}
+
+func TestCloseObjectsLeavesConditionsOpen(t *testing.T) {
+	sub := func() map[string]any { return map[string]any{"properties": map[string]any{"a": true}} }
+	doc := map[string]any{"properties": map[string]any{"x": sub()}, "not": sub(), "if": sub(), "then": sub(), "else": sub()}
+	closeObjects(doc)
+	if doc["additionalProperties"] != false || doc["properties"].(map[string]any)["x"].(map[string]any)["additionalProperties"] != false {
+		t.Errorf("objects not closed: %v", doc)
+	}
+	for _, k := range []string{"not", "if", "then", "else"} {
+		if _, set := doc[k].(map[string]any)["additionalProperties"]; set {
+			t.Errorf("%s closed", k)
+		}
 	}
 }

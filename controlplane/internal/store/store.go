@@ -98,7 +98,7 @@ type LinkOpen struct {
 // desired delivery. Neither stops the link.
 type LinkOpenResult struct {
 	// Blocked is set when the new labels moved the instance from ready
-	// or none to conflict or too_large: a hello cannot be refused, so the
+	// or none to overlap or too_large: a hello cannot be refused, so the
 	// caller logs it.
 	Blocked *InstanceDesired
 	// RecomputeErr is set when rewriting the desired bundle failed. The
@@ -222,6 +222,10 @@ type Enrolled struct {
 	Reenrolled bool
 	// Repeated: the same token and secret enrolled before; nothing changed.
 	Repeated bool
+	// Blocked is set when the enrolment's labels moved the instance from
+	// ready or none to overlap or too_large: an enrolment is not refused
+	// for it, so the caller logs it (as a hello's, LinkOpenResult).
+	Blocked *InstanceDesired
 }
 
 // Reasons of a rejected enrolment: the `reason` of C10's problem.

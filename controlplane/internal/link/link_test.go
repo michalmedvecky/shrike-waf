@@ -69,7 +69,7 @@ func TestParseStatus(t *testing.T) {
 	}
 }
 
-// A hello's labels that cause a conflict or a failed rewrite are logged:
+// A hello's labels that cause an overlap or a failed rewrite are logged:
 // the instance, the kind and name, the sets.
 func TestLogDelivery(t *testing.T) {
 	var b bytes.Buffer
@@ -79,7 +79,7 @@ func TestLogDelivery(t *testing.T) {
 		t.Fatalf("nothing to log: %s", b.String())
 	}
 	logDelivery(log, "01ID", store.LinkOpenResult{RecomputeErr: errors.New("boom"), Blocked: &store.InstanceDesired{
-		Desired: store.Desired{State: delivery.StateConflict, Conflicts: []delivery.Conflict{{Kind: "Site", Name: "shop", ConfigSets: []string{"a", "b"}}}}}})
+		Desired: store.Desired{State: delivery.StateOverlap, Overlaps: []delivery.Overlap{{Kind: "Site", Name: "shop", ConfigSets: []string{"a", "b"}}}}}})
 	for _, want := range []string{"level=ERROR", "error=boom", "level=WARN", "instance=01ID", "kind=Site", "name=shop", "config_sets=a,b"} {
 		if !strings.Contains(b.String(), want) {
 			t.Errorf("log lacks %q:\n%s", want, b.String())

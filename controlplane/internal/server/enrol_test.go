@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/creds"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/delivery"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
 )
 
@@ -543,5 +545,32 @@ func TestSourceAddr(t *testing.T) {
 		if got := sourceAddr(&http.Request{RemoteAddr: remote}); got != want {
 			t.Errorf("%s: %s, want %s", remote, got, want)
 		}
+	}
+}
+
+// An enrolment whose labels select config sets that define the same
+// resource succeeds and is logged as a warning.
+func TestEnrolIntoOverlapIsLogged(t *testing.T) {
+	f := newFixture(t)
+	var logs bytes.Buffer
+	f.srv.log = slog.New(slog.NewTextHandler(&logs, nil))
+	ctx := context.Background()
+	rs, err := delivery.ParseResources([]byte("kind: Site\nname: shop\npolicy: shop\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a", "b"} {
+		sel := delivery.Selector{Labels: map[string]string{"env": "prod"}}
+		if _, _, err := f.st.PutConfigSet(ctx, store.ConfigSetPut{Name: name, Selector: &sel, Resources: rs, Now: f.clock}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a := f.post(src, f.token(1, time.Hour, ""), "application/json", body(secret(1), "web-01"))
+	if a.status != 201 {
+		t.Fatalf("got %+v", a)
+	}
+	if out := logs.String(); !strings.Contains(out, "level=WARN") || !strings.Contains(out, "instance="+a.InstanceID) ||
+		!strings.Contains(out, "kind=Site name=shop config_sets=a,b") {
+		t.Errorf("log: %s", out)
 	}
 }

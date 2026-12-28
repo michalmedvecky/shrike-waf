@@ -23,9 +23,10 @@ type SetVersion struct {
 	Version int64  `json:"version"`
 }
 
-// Conflict is one kind and name that more than one config set selecting
-// an instance defines.
-type Conflict struct {
+// Overlap is one kind and name that more than one config set selecting
+// an instance defines (not to be confused with an instance's clone
+// conflict, C10 enrolment rule 12).
+type Overlap struct {
 	Kind       string   `json:"kind"`
 	Name       string   `json:"name"`
 	ConfigSets []string `json:"config_sets"` // sorted
@@ -38,9 +39,9 @@ const (
 	StateNone = "none"
 	// StateReady: Digest and Body are the bundle to offer.
 	StateReady = "ready"
-	// StateConflict: two config sets define the same kind and name. No
+	// StateOverlap: two config sets define the same kind and name. No
 	// bundle; the instance keeps its current delivery.
-	StateConflict = "conflict"
+	StateOverlap = "overlap"
 	// StateTooLarge: the bundle is over MaxBundle. No bundle; the
 	// instance keeps its current delivery.
 	StateTooLarge = "too_large"
@@ -54,7 +55,7 @@ type Result struct {
 	Body       []byte       // StateReady: the bundle's exact bytes
 	Size       int          // StateReady and StateTooLarge: len of the bundle
 	Artifacts  []string     // StateReady: sha256 refs, sorted
-	Conflicts  []Conflict   // StateConflict: sorted by kind, then name
+	Overlaps   []Overlap    // StateOverlap: sorted by kind, then name
 }
 
 // bundle is C10 Bundle; the field order is the order in the bytes.
@@ -93,7 +94,7 @@ func Selected(labels map[string]string, sets []Set) []Set {
 // reference artifacts it does not hold).
 //
 // The bytes depend only on the content: resources sorted by kind, then
-// name (unique once conflicts are excluded), each a canonical JSON object
+// name (unique once overlaps are excluded), each a canonical JSON object
 // (Canonical) under its config set; artifacts sorted by ref; the
 // envelope's keys in the order format, format_version, resources,
 // artifacts; compact, no HTML escaping, no trailing newline. The digest
@@ -130,18 +131,18 @@ func Build(selected []Set, sizes map[string]int64) (Result, error) {
 	for _, r := range all {
 		owners := byKey[r.Kind+"\x00"+r.Name]
 		if len(owners) > 1 {
-			c := Conflict{Kind: r.Kind, Name: r.Name}
+			c := Overlap{Kind: r.Kind, Name: r.Name}
 			for _, o := range owners {
 				c.ConfigSets = append(c.ConfigSets, o.set)
 			}
 			sort.Strings(c.ConfigSets)
-			res.Conflicts = append(res.Conflicts, c)
+			res.Overlaps = append(res.Overlaps, c)
 			continue
 		}
 		b.Resources = append(b.Resources, bundleResource{ConfigSet: owners[0].set, Resource: r.JSON})
 	}
-	if len(res.Conflicts) > 0 {
-		res.State = StateConflict
+	if len(res.Overlaps) > 0 {
+		res.State = StateOverlap
 		return res, nil
 	}
 	refs, err := ArtifactRefs(all)

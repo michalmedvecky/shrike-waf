@@ -153,9 +153,9 @@ func (a *Artifacts) Tombstone(ref string) (*Tomb, error) {
 	return t, syncDir(a.dir)
 }
 
-// Restore puts the file back.
+// Restore puts the file back. A nil Tomb does nothing.
 func (t *Tomb) Restore() error {
-	if t.tmp == "" {
+	if t == nil || t.tmp == "" {
 		return nil
 	}
 	if err := os.Rename(t.tmp, t.file); err != nil {
@@ -164,9 +164,9 @@ func (t *Tomb) Restore() error {
 	return syncDir(t.a.dir)
 }
 
-// Unlink removes the file.
+// Unlink removes the file. A nil Tomb does nothing.
 func (t *Tomb) Unlink() error {
-	if t.tmp == "" {
+	if t == nil || t.tmp == "" {
 		return nil
 	}
 	if err := os.Remove(t.tmp); err != nil {

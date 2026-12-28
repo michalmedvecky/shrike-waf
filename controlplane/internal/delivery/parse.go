@@ -61,8 +61,10 @@ var schemas = sync.OnceValues(func() (map[string]*jsonschema.Schema, error) {
 // `properties` and no `additionalProperties`: C3 says request bodies must
 // not contain unknown keys, and the daemon rejects them in every nested
 // object. Schemas without `properties` (EngineConfig `spec`, whose keys
-// the engine checks) and the contract's partial subschemas, which say
-// `additionalProperties: true`, stay open.
+// the engine checks) stay open. The contents of `not`, `if`, `then` and
+// `else` are left alone: they are conditions on part of an object, and
+// closing them would change what they match (closing a `not` would
+// refuse more, and closing an `if` would accept more).
 func closeObjects(v any) {
 	switch t := v.(type) {
 	case map[string]any:
@@ -71,7 +73,11 @@ func closeObjects(v any) {
 				t["additionalProperties"] = false
 			}
 		}
-		for _, e := range t {
+		for k, e := range t {
+			switch k {
+			case "not", "if", "then", "else":
+				continue
+			}
 			closeObjects(e)
 		}
 	case []any:
@@ -126,7 +132,8 @@ func ParseResources(data []byte) ([]Resource, error) {
 // `kind`), unknown keys refused at any depth outside EngineConfig `spec`;
 // `origin` is dropped (C3: a sent value is ignored; C10: a bundle
 // resource carries none); a kind and name may appear once among all
-// files. Numbers keep the text they were written with (see scalar). The
+// files. Numbers keep the text they were written with, and spellings
+// the daemon would read otherwise are refused (see scalar). The
 // result is sorted by kind, then name. A failure is an *Errors listing
 // every problem found, or a plain error for the size limits.
 func ParseFiles(files []File) ([]Resource, error) {
@@ -202,8 +209,8 @@ func resource(root *yaml.Node, at string, sch map[string]*jsonschema.Schema, err
 		errs.add("%s: not a mapping (a resource has kind, name, ...)", at)
 		return Resource{}, false
 	}
-	c := converter{file: file, errs: errs}
-	v := c.value(root)
+	c := converter{file: file, errs: errs, engineConfig: isEngineConfig(root)}
+	v := c.value(root, true, false)
 	if c.failed {
 		return Resource{}, false
 	}
@@ -262,6 +269,18 @@ func resource(root *yaml.Node, at string, sch map[string]*jsonschema.Schema, err
 	return Resource{Kind: k, Name: name, JSON: j}, true
 }
 
+// isEngineConfig reports whether a document's root mapping has `kind:
+// EngineConfig`.
+func isEngineConfig(root *yaml.Node) bool {
+	for i := 0; i+1 < len(root.Content); i += 2 {
+		k, v := root.Content[i], root.Content[i+1]
+		if k.Value == "kind" && v.Kind == yaml.ScalarNode && v.ShortTag() == "!!str" && v.Value == "EngineConfig" {
+			return true
+		}
+	}
+	return false
+}
+
 // lineOf is the line of the node at a JSON pointer's segments, or of the
 // deepest node on the way that exists.
 func lineOf(n *yaml.Node, path []string) int {
@@ -301,12 +320,14 @@ var jsonNumber = regexp.MustCompile(`^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9
 
 // converter turns a YAML node into the values the validator and
 // Canonical take: map[string]any, []any, string, bool, nil and
-// json.Number.
+// json.Number. engineConfig is set for an EngineConfig document, whose
+// top-level `spec` the engine reads (see scalar).
 type converter struct {
-	file   string
-	errs   *Errors
-	values int
-	failed bool
+	file         string
+	errs         *Errors
+	values       int
+	failed       bool
+	engineConfig bool
 }
 
 func (c *converter) fail(n *yaml.Node, format string, a ...any) any {
@@ -315,7 +336,9 @@ func (c *converter) fail(n *yaml.Node, format string, a ...any) any {
 	return nil
 }
 
-func (c *converter) value(n *yaml.Node) any {
+// value converts n. top is true for the document's root mapping; inSpec
+// for values inside an EngineConfig `spec`.
+func (c *converter) value(n *yaml.Node, top, inSpec bool) any {
 	if c.values++; c.values > maxValues {
 		if c.values == maxValues+1 {
 			return c.fail(n, "over %d values (aliases expanded)", maxValues)
@@ -324,7 +347,7 @@ func (c *converter) value(n *yaml.Node) any {
 	}
 	switch n.Kind {
 	case yaml.AliasNode:
-		return c.value(n.Alias)
+		return c.value(n.Alias, false, inSpec)
 	case yaml.MappingNode:
 		m := make(map[string]any, len(n.Content)/2)
 		for i := 0; i+1 < len(n.Content); i += 2 {
@@ -341,53 +364,55 @@ func (c *converter) value(n *yaml.Node) any {
 				c.fail(k, "key %q given twice", k.Value)
 				continue
 			}
-			m[k.Value] = c.value(n.Content[i+1])
+			m[k.Value] = c.value(n.Content[i+1], false, inSpec || top && c.engineConfig && k.Value == "spec")
 		}
 		return m
 	case yaml.SequenceNode:
 		l := make([]any, len(n.Content))
 		for i, e := range n.Content {
-			l[i] = c.value(e)
+			l[i] = c.value(e, false, inSpec)
 		}
 		return l
 	}
-	return c.scalar(n)
+	return c.scalar(n, inSpec)
 }
 
-// scalar converts a YAML scalar. Numbers pass through as written when
-// their text is a JSON number; other integer spellings YAML accepts
-// (0x1F, 0o17, 1_000, +1) become their decimal value; other floats
-// (.inf, .nan, .5, 1.) are refused, since JSON has no form for the first
-// two and the rest have a plain spelling.
-func (c *converter) scalar(n *yaml.Node) any {
+// scalar converts a YAML scalar so that it means what the daemon reads
+// (serde-saphyr, crates/shriked/src/yaml.rs), or refuses it:
+//
+//   - An integer must be written as a JSON number. Other spellings YAML
+//     accepts (0777, 0x1F, 0o17, 1_000, +1) are refused: the two YAML
+//     versions disagree on 0777 (511 or 777), and one spelling is enough.
+//   - A float spelling (403.0, 4.03e2) is refused outside an EngineConfig
+//     `spec`: every other C3 number is an integer, which the daemon reads
+//     into an integer type that takes no float. Inside `spec` a float
+//     passes through as written when its text is a JSON number; .inf,
+//     .nan, .5 and 1. are refused.
+//   - A boolean must be true or false: YAML also reads True and TRUE as
+//     booleans, and the daemon's documented spellings are only these two.
+func (c *converter) scalar(n *yaml.Node, inSpec bool) any {
 	switch n.ShortTag() {
 	case "!!str", "!!timestamp": // timestamps are strings in C3
 		return n.Value
 	case "!!null":
 		return nil
 	case "!!bool":
-		var b bool
-		if err := n.Decode(&b); err != nil {
-			return c.fail(n, "%v", err)
+		switch n.Value {
+		case "true":
+			return true
+		case "false":
+			return false
 		}
-		return b
+		return c.fail(n, "boolean %s: write true or false (quote it for a string)", nodeText(n))
 	case "!!int":
 		if jsonNumber.MatchString(n.Value) {
 			return json.Number(n.Value)
 		}
-		var v any
-		if err := n.Decode(&v); err == nil {
-			switch i := v.(type) {
-			case int:
-				return json.Number(strconv.Itoa(i))
-			case int64:
-				return json.Number(strconv.FormatInt(i, 10))
-			case uint64:
-				return json.Number(strconv.FormatUint(i, 10))
-			}
-		}
-		return c.fail(n, "integer %s is not representable: write it in decimal", nodeText(n))
+		return c.fail(n, "integer %s: write it in decimal, without a sign, leading zeros or _ (quote it for a string)", nodeText(n))
 	case "!!float":
+		if !inSpec {
+			return c.fail(n, "number %s: write an integer, without a decimal point or exponent (quote it for a string)", nodeText(n))
+		}
 		if jsonNumber.MatchString(n.Value) {
 			return json.Number(n.Value)
 		}

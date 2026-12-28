@@ -267,10 +267,18 @@ authoritative. A change rewrites the instance's desired bundle in that
 transaction, under a savepoint: if the rewrite fails, the link and the
 labels are still recorded, the error is logged, and the old desired
 bundle stays until the next config set put or delete, which rewrites
-every instance's (no mark is kept: that rewrite covers it). New labels
-that put the instance in `conflict` or `too_large` cannot be refused;
-each conflicting kind and name is logged at `warn` with the instance
-and the sets (decision 0020). Labels over 64 KiB as JSON (`store.MaxLabels`, the
+every instance's (no mark is kept: that rewrite covers it). The rewrite
+has its own budget, `store.HelloRecomputeWait` (2 s of the hub's 5 s
+`storeWait` per hello), so that a slow rewrite rolls back only itself
+and leaves time to commit the link. The budget is checked between the
+rewrite's steps (each read, build and write), never handed to a SQL
+statement: SQLite rolls back the whole transaction when a write is
+interrupted, which would undo the link too. So one statement that
+outlasts the 5 s still fails the hello (`1001`). New labels that put
+the instance in `overlap` or `too_large` cannot be refused; each
+overlapping kind and name is logged at `warn` with the instance and the
+sets (decision 0020). An enrolment whose labels do the same is logged
+the same way by the enrolment handler. Labels over 64 KiB as JSON (`store.MaxLabels`, the
 enrolment body limit) keep the stored ones and log a `warn`; the link is
 accepted.
 
@@ -430,7 +438,7 @@ one bundle per instance; the daemon never merges. This section is what
 decides **what** each instance gets. Offering it (`config_offer`,
 `config_result`) and serving it (`GET /v1/link/bundles/<digest>`,
 `GET /v1/link/artifacts/<ref>`) come in the next change. The model, and
-why conflicts are refused: [decision 0020](decisions/0020-config-set-model.md).
+why overlaps are refused: [decision 0020](decisions/0020-config-set-model.md).
 
 **A config set** is one object: a name (C3 `Name`, checked by the store
 too), a selector (`all`, or label equalities) and a list of C3 resources
@@ -469,7 +477,9 @@ resources; see "Unassigned" below). Together the files are at most
   `internal/delivery/c3-resource-schemas.gen.json` (below);
 - **unknown keys are refused at any depth**, as the daemon refuses them
   (C3: request bodies must not contain unknown keys): every schema with
-  `properties` and no `additionalProperties` is closed when loaded.
+  `properties` and no `additionalProperties` is closed when loaded,
+  except inside `not`, `if`, `then` and `else`, which are conditions on
+  part of an object and would match differently if closed.
   EngineConfig `spec` has no `properties` and stays open: engine
   schemas, and references between resources (a Site's policy, an
   Exception's configs), are the daemon's to check at delivery (C10
@@ -483,13 +493,32 @@ offending key (from `yaml.Node`). Non-string keys (`1: x`), duplicate
 keys, merge keys (`<<`) and other YAML tags (`!!binary`) are refused
 with the line; aliases are expanded, at most 2^20 values per resource.
 
-**Numbers pass through as written.** A YAML integer or float whose text
-is a JSON number (`30`, `0.9`, `1e3`, `123456789012345678901234567890`)
-goes into the bundle with exactly that text, so the daemon decides what
-fits a field. Integers YAML spells otherwise (`0x1F`, `0o17`, `1_000`,
-`+1`) become their decimal value; other floats (`.inf`, `.nan`, `.5`)
-are refused, with the line. Strings, booleans, null and YAML timestamps
-(kept as their text) are as written.
+**Numbers and booleans read as the daemon reads them.** The daemon
+reads resources with serde-saphyr (YAML 1.2 Core, `strict_booleans`;
+`crates/shriked/src/yaml.rs`); the control plane parses with
+`go.yaml.in/yaml/v3`, which keeps some YAML 1.1 readings. So a scalar
+the two could read differently is refused, with the line, and never
+converted:
+
+- an integer must be a JSON number (`30`, `-1`,
+  `123456789012345678901234567890`); `0777` (511 in YAML 1.1, 777 in
+  1.2), `0x1F`, `0o17`, `1_000` and `+1` are refused: "write it in
+  decimal";
+- a float spelling (`403.0`, `4.03e2`, `.inf`) is refused outside an
+  EngineConfig `spec`: every other C3 number is an integer and the
+  daemon's integer fields take no float. Inside `spec` a float whose
+  text is a JSON number (`0.9`, `1e3`) passes through with exactly that
+  text, so the engine decides what fits; `.inf`, `.nan`, `.5` and `1.`
+  are refused;
+- a boolean is `true` or `false`; `True` and `TRUE` are refused (the
+  daemon's documented spellings are only these two, though serde-saphyr
+  would also take them). `yes`, `on` and the like are strings in both
+  readers.
+
+Strings, null and YAML timestamps (kept as their text) are as written.
+Duplicate keys are refused by both. The control plane is stricter than
+the daemon on merge keys and unknown tags, which serde-saphyr accepts by
+default.
 
 **The embedded schemas.** `go:embed` cannot reach outside the module, so
 `internal/c3schema/c3gen` extracts the four resource schemas and every
@@ -570,25 +599,27 @@ whose selector selects it:
   NAME -f /dev/null`, which delivers the removal) or to add
   `--keep-delivered` to delete it and leave the resources in place.
 - **Two sets define the same kind and name** (even with identical
-  content): state `conflict`. No new bundle; the instance keeps its
-  current delivery. The conflicts (kind, name, the sets) are stored and
-  shown by `instance list` and `configset show`.
+  content): state `overlap` (not `conflict`, which is an instance's
+  clone conflict). No new bundle; the instance keeps its current
+  delivery. The overlaps (kind, name, the sets) are stored and shown by
+  `instance list` and `configset show`.
 - **Over 4 MiB** (the C10 bundle limit): state `too_large`, same
   treatment, with its size shown.
 - Otherwise state `ready`, with the bundle's bytes and digest.
 
-**A change that would cause `conflict` or `too_large` is refused.** A
+**A change that would cause `overlap` or `too_large` is refused.** A
 config set put or delete that would move any instance from `ready` or
-`none` to `conflict` or `too_large` is rolled back inside its
+`none` to `overlap` or `too_large` is rolled back inside its
 transaction, exits 1 and lists each instance with the kinds and names
 and the sets (or the size), ending in "nothing changed". Only an
 instance's own new labels (enrolment or `hello`) can put it there; those
-cannot be refused, so a hello logs them at `warn` (see "The link").
+cannot be refused, so the enrolment handler and the link log them at
+`warn` (see "The link").
 
 **Bytes and digest.** The same input always gives the same bytes, so the
 same digest: the C10 `Bundle` object with keys in the order `format`
 (`shrike-bundle`), `format_version` (1), `resources`, `artifacts`;
-resources sorted by kind, then name (byte order; unique once conflicts
+resources sorted by kind, then name (byte order; unique once overlaps
 are excluded), each `{"config_set": ..., "resource": ...}` with the
 resource as canonical JSON (object keys sorted by bytes, numbers as
 written, see above, no HTML escaping); artifacts sorted by ref, each
@@ -603,7 +634,7 @@ exact bytes.
 
 **Stored, not computed on demand.** `instance_bundles` holds each
 instance's desired state, digest, size, the `{name, version}` of the
-sets selecting it and its conflicts; `bundles` holds each distinct
+sets selecting it and its overlaps; `bundles` holds each distinct
 bundle once by digest (instances with the same labels share one row),
 with its artifact refs. Every change that can alter a desired bundle
 rewrites it in the same transaction: a config set put or delete
@@ -655,33 +686,43 @@ go test -run '^$' -bench 'RecomputeAll|LinkOpenedLabelChange' -benchtime 20x ./i
 spec 16.2, as tokens do):
 
 ```sh
-shrike-cp configset put NAME -f FILE|DIR [--selector key=value,...|--all] [--output json]
+shrike-cp configset put NAME -f FILE|DIR|- [--selector key=value,...|--all] [--output json]
 shrike-cp configset list [--output json]
 shrike-cp configset show NAME [--output json]
 shrike-cp configset delete NAME [--keep-delivered]
-shrike-cp artifact put FILE [--output json]
+shrike-cp artifact put FILE|- [--name NAME] [--output json]
 shrike-cp artifact list [--output json]
 shrike-cp artifact delete REF
 ```
 
-**Commands that write run as the database's owner.** `token create`,
-`token revoke`, `instance revoke`, `instance clear-conflict`, `configset
-put` and `delete`, `artifact put` and `delete` refuse to run when the
-effective uid is not the owner of `database_file` (or, before it exists,
-of its directory): files they create (SQLite's `-wal` and `-shm`,
-artifacts) would belong to that user, root included, and the service
-could no longer read them. The error says to run as the service user,
-for example `sudo -u shrike-cp shrike-cp configset put ...`. Reading
-commands run as anyone who can read the database.
+**Every command that opens the database runs as its owner.** All
+`token`, `instance`, `configset` and `artifact` commands, reads included,
+refuse to run when the effective uid is not the owner of
+`database_file` (or, before it exists, of its directory): files they
+create (SQLite's `-wal` and `-shm`, which opening a WAL database creates
+even for a read, and artifacts) would belong to that user, root
+included, and the service could no longer use them. The error says to
+run as the service user, for example `sudo -u shrike-cp shrike-cp
+configset list`. Chosen over opening read-only without migrations: a
+read-only open of a WAL database still needs a writable `-shm`, and one
+rule for every command is simpler to explain.
+
+**Input the service user cannot read** is piped in: `configset put NAME
+-f -` reads one resources file from stdin (named `stdin` in errors);
+`artifact put -` reads the artifact from stdin and needs `--name` (the
+file name recorded, otherwise FILE's base name; no `/`). A "permission
+denied" opening `-f` or the artifact FILE says so and gives the piped
+command, for example `sudo -u shrike-cp shrike-cp configset put web -f
+- < web.yaml`.
 
 `configset put` prints the version, whether it changed, how many
 instances the set selects, and a note for each selected instance in
-`conflict` or `too large` (from their labels); warnings (no instance
+`overlap` or `too large` (from their labels); warnings (no instance
 selected, an empty directory) go to stderr. `configset show` lists the
 resources (kind, name), artifacts (ref, name, size) and the selected
 instances with their desired state. `artifact put` prints only the
-`sha256:` ref on stdout, so that `ref=$(shrike-cp artifact put FILE)`
-works; `already held` goes to stderr. `--output json` shapes:
+`sha256:` ref on stdout, so that `ref=$(sudo -u shrike-cp shrike-cp
+artifact put - --name FILE < FILE)` works; `already held` goes to stderr. `--output json` shapes:
 `configset put` and `show` print `{name, version, etag, selector: {all,
 labels}, resource_count, artifacts: [{ref, name, size_bytes}],
 instance_count, created_at, updated_at, resources, instances: [{id,
@@ -696,11 +737,11 @@ the CLI's own until the fleet API lands in C3.
 Where C10 is silent, the conservative option (decision 0020 records the
 first five):
 
-1. **Conflicts refuse, they do not resolve.** C10 says the control plane
+1. **Overlaps refuse, they do not resolve.** C10 says the control plane
    "resolves their conflicts" without a rule. Any order of precedence
    (by name, by a priority) would silently pick a winner; refusing to
    build a new bundle keeps the instance on a configuration that was
-   valid, and the operator sees why. Identical definitions conflict too,
+   valid, and the operator sees why. Identical definitions overlap too,
    because the resource's `config_set` (named by a local `409`) would be
    ambiguous. A change by the operator that would cause one is refused.
 2. **Too large: the same treatment.** C10 gives the 4 MiB limit, not
@@ -840,20 +881,20 @@ balancer, the balancer's address). Notes follow the table:
   check NTP on both hosts.
 
 `DESIRED` is the instance's desired delivery: the bundle digest cut to
-`sha256:` and 12 hex digits, `conflict`, `too large`, or `-` when no
+`sha256:` and 12 hex digits, `overlap`, `too large`, or `-` when no
 config set selects it. `LABELS` are its labels as `key=value,...` sorted
 by key, cleaned by `peertext.Clip` and cut to 64 bytes (they are peer
-text). A note after the table explains each instance in `conflict`
+text). A note after the table explains each instance in `overlap`
 (which kinds and names, in which sets) or `too large` (its size).
 
 `--output json` adds `online`, `link_source`, `last_contact_at`,
 `last_status_at`, `clock_offset_ms` (the daemon's clock minus the
 control plane's), `conflict` (`{at, sources, names}` or `null`), with
 timestamps rather than ages, and `desired`: `{state, digest,
-size_bytes, config_sets, conflicts}` (`state` one of `none`, `ready`,
-`conflict`, `too_large`; `digest` set for `ready` only, `size_bytes` for
+size_bytes, config_sets, overlaps}` (`state` one of `none`, `ready`,
+`overlap`, `too_large`; `digest` set for `ready` only, `size_bytes` for
 `ready` and `too_large`; `config_sets` the `{name, version}` of every set
-selecting it; `conflicts` `[{kind, name, config_sets}]`). `labels` is the
+selecting it; `overlaps` `[{kind, name, config_sets}]`). `labels` is the
 object as stored.
 
 `instance clear-conflict ID` clears a conflict; the next link of the

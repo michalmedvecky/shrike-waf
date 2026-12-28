@@ -28,7 +28,7 @@ type ConfigStore interface {
 	// name (ErrInvalidName); a new set without a selector
 	// (ErrSelectorRequired); a referenced sha256 artifact the store does
 	// not hold (*MissingArtifactsError); an instance that would move
-	// from ready or none to conflict or too_large (*BlockedError).
+	// from ready or none to overlap or too_large (*BlockedError).
 	PutConfigSet(ctx context.Context, p ConfigSetPut) (set ConfigSet, changed bool, err error)
 	// ConfigSets lists the config sets by name.
 	ConfigSets(ctx context.Context) ([]ConfigSet, error)
@@ -115,7 +115,7 @@ type Desired struct {
 	Digest     string // ready
 	SizeBytes  int64  // ready, too_large
 	ConfigSets []delivery.SetVersion
-	Conflicts  []delivery.Conflict
+	Overlaps   []delivery.Overlap
 	Artifacts  []string // DesiredBundle only
 }
 
@@ -146,12 +146,12 @@ type InstanceDesired struct {
 }
 
 // BlockedError: the change would move instances from ready or none to
-// conflict or too_large, so that they would get no new bundle. Nothing
+// overlap or too_large, so that they would get no new bundle. Nothing
 // changed.
 type BlockedError struct{ Instances []InstanceDesired }
 
 func (e *BlockedError) Error() string {
-	return fmt.Sprintf("%d instance(s) would get no new bundle (conflict or too large)", len(e.Instances))
+	return fmt.Sprintf("%d instance(s) would get no new bundle (overlap or too large)", len(e.Instances))
 }
 
 // UnassignError: deleting the set would leave instances selected by no
@@ -293,7 +293,7 @@ func (s *SQLite) PutConfigSet(ctx context.Context, p ConfigSetPut) (ConfigSet, b
 				return err
 			}
 		}
-		changes, err := s.recompute(ctx, tx, nil)
+		changes, err := s.recompute(ctx, tx, nil, nil)
 		if err != nil {
 			return err
 		}
@@ -309,12 +309,12 @@ func (s *SQLite) PutConfigSet(ctx context.Context, p ConfigSetPut) (ConfigSet, b
 	return set, changed, err
 }
 
-// blocked are the changes from ready or none to conflict or too_large.
+// blocked are the changes from ready or none to overlap or too_large.
 func blocked(changes []change) []InstanceDesired {
 	var out []InstanceDesired
 	for _, c := range changes {
 		if (c.old == delivery.StateReady || c.old == delivery.StateNone) &&
-			(c.now.Desired.State == delivery.StateConflict || c.now.Desired.State == delivery.StateTooLarge) {
+			(c.now.Desired.State == delivery.StateOverlap || c.now.Desired.State == delivery.StateTooLarge) {
 			out = append(out, c.now)
 		}
 	}
@@ -404,7 +404,7 @@ func (s *SQLite) DeleteConfigSet(ctx context.Context, d ConfigSetDelete) error {
 		if _, err := tx.ExecContext(ctx, "DELETE FROM config_set_artifacts WHERE config_set = ?", d.Name); err != nil {
 			return err
 		}
-		changes, err := s.recompute(ctx, tx, nil)
+		changes, err := s.recompute(ctx, tx, nil, nil)
 		if err != nil {
 			return err
 		}
@@ -508,8 +508,14 @@ func (s *SQLite) DeleteArtifact(ctx context.Context, ref string, tombstone func(
 		if _, err := tx.ExecContext(ctx, "DELETE FROM artifacts WHERE ref = ?", ref); err != nil {
 			return err
 		}
-		tomb, err = tombstone()
-		return err
+		// Only a tombstone that succeeded is kept: a failed one may be a
+		// typed nil in a non-nil interface.
+		t, err := tombstone()
+		if err != nil {
+			return err
+		}
+		tomb = t
+		return nil
 	})
 	if tomb == nil {
 		return err
@@ -536,18 +542,18 @@ func (s *SQLite) DesiredBundle(ctx context.Context, instanceID string) (Desired,
 		return Desired{}, nil, err
 	}
 	var d Desired
-	var state, digest, sets, conflicts, artifacts sql.NullString
+	var state, digest, sets, overlaps, artifacts sql.NullString
 	var size sql.NullInt64
 	var body []byte
-	err = s.db.QueryRowContext(ctx, `SELECT d.state, d.digest, d.size_bytes, d.config_sets, d.conflicts, b.body, b.artifacts
+	err = s.db.QueryRowContext(ctx, `SELECT d.state, d.digest, d.size_bytes, d.config_sets, d.overlaps, b.body, b.artifacts
 		FROM instance_bundles d LEFT JOIN bundles b ON b.digest = d.digest WHERE d.instance_id = ?`, instanceID).
-		Scan(&state, &digest, &size, &sets, &conflicts, &body, &artifacts)
+		Scan(&state, &digest, &size, &sets, &overlaps, &body, &artifacts)
 	if errors.Is(err, sql.ErrNoRows) {
 		return noneDesired(), nil, nil
 	} else if err != nil {
 		return Desired{}, nil, err
 	}
-	if d, err = scanDesired(state, digest, size, sets, conflicts); err != nil {
+	if d, err = scanDesired(state, digest, size, sets, overlaps); err != nil {
 		return Desired{}, nil, err
 	}
 	if artifacts.Valid {
@@ -564,7 +570,7 @@ func noneDesired() Desired {
 
 // scanDesired reads the instance_bundles columns of a LEFT JOIN (all NULL:
 // no row, state none).
-func scanDesired(state, digest sql.NullString, size sql.NullInt64, sets, conflicts sql.NullString) (Desired, error) {
+func scanDesired(state, digest sql.NullString, size sql.NullInt64, sets, overlaps sql.NullString) (Desired, error) {
 	if !state.Valid {
 		return noneDesired(), nil
 	}
@@ -572,11 +578,11 @@ func scanDesired(state, digest sql.NullString, size sql.NullInt64, sets, conflic
 	if err := json.Unmarshal([]byte(sets.String), &d.ConfigSets); err != nil {
 		return d, err
 	}
-	if err := json.Unmarshal([]byte(conflicts.String), &d.Conflicts); err != nil {
+	if err := json.Unmarshal([]byte(overlaps.String), &d.Overlaps); err != nil {
 		return d, err
 	}
-	if len(d.Conflicts) == 0 {
-		d.Conflicts = nil
+	if len(d.Overlaps) == 0 {
+		d.Overlaps = nil
 	}
 	return d, nil
 }
@@ -601,7 +607,22 @@ type setMeta struct {
 // changed. It reads the sets' selectors first and decodes the resources
 // of only the sets that select one of the instances; instances selected
 // by the same sets share one build.
-func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]change, error) {
+//
+// budget, if not nil, is a softer deadline checked between steps (before
+// each read, build and write), never passed to a statement: SQLite rolls
+// back the whole transaction when a write is interrupted, which would
+// undo what the caller wrote before a savepoint. So a single slow
+// statement is bounded only by ctx.
+func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string, budget context.Context) ([]change, error) {
+	over := func() error {
+		if budget == nil || budget.Err() == nil {
+			return nil
+		}
+		return fmt.Errorf("rewriting the desired bundle: %w", budget.Err())
+	}
+	if err := over(); err != nil {
+		return nil, err
+	}
 	var metas []setMeta
 	err := eachRow(ctx, tx, "SELECT name, version, select_all, selector FROM config_sets WHERE deleted_at IS NULL ORDER BY name", nil,
 		func(rows *sql.Rows) error {
@@ -627,7 +648,7 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]ch
 		old      Desired
 		selected []string
 	}
-	query := `SELECT i.id, i.name, i.labels, d.state, d.digest, d.size_bytes, d.config_sets, d.conflicts
+	query := `SELECT i.id, i.name, i.labels, d.state, d.digest, d.size_bytes, d.config_sets, d.overlaps
 		FROM instances i LEFT JOIN instance_bundles d ON d.instance_id = i.id`
 	var args []any
 	if only != nil {
@@ -636,19 +657,22 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]ch
 	}
 	var instances []inst
 	needed := map[string]bool{}
+	if err := over(); err != nil {
+		return nil, err
+	}
 	err = eachRow(ctx, tx, query, args, func(rows *sql.Rows) error {
 		var in inst
 		var labels string
-		var state, digest, sets, conflicts sql.NullString
+		var state, digest, sets, overlaps sql.NullString
 		var size sql.NullInt64
-		if err := rows.Scan(&in.id, &in.name, &labels, &state, &digest, &size, &sets, &conflicts); err != nil {
+		if err := rows.Scan(&in.id, &in.name, &labels, &state, &digest, &size, &sets, &overlaps); err != nil {
 			return err
 		}
 		if err := json.Unmarshal([]byte(labels), &in.labels); err != nil {
 			return fmt.Errorf("instance %s: labels: %w", in.id, err)
 		}
 		var err error
-		if in.old, err = scanDesired(state, digest, size, sets, conflicts); err != nil {
+		if in.old, err = scanDesired(state, digest, size, sets, overlaps); err != nil {
 			return fmt.Errorf("instance %s: desired bundle: %w", in.id, err)
 		}
 		for _, m := range metas {
@@ -693,6 +717,9 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]ch
 		return nil, err
 	}
 	sizes := map[string]int64{}
+	if err := over(); err != nil {
+		return nil, err
+	}
 	err = eachRow(ctx, tx, `SELECT ref, size_bytes FROM artifacts WHERE ref IN (SELECT ref FROM config_set_artifacts
 		WHERE config_set IN (SELECT value FROM json_each(?)))`, []any{string(namesJSON)}, func(rows *sql.Rows) error {
 		var ref string
@@ -711,9 +738,9 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]ch
 		return nil, err
 	}
 	defer putBundle.Close()
-	putDesired, err := tx.PrepareContext(ctx, `INSERT INTO instance_bundles (instance_id, state, digest, size_bytes, config_sets, conflicts)
+	putDesired, err := tx.PrepareContext(ctx, `INSERT INTO instance_bundles (instance_id, state, digest, size_bytes, config_sets, overlaps)
 		VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (instance_id) DO UPDATE SET state = excluded.state, digest = excluded.digest,
-		size_bytes = excluded.size_bytes, config_sets = excluded.config_sets, conflicts = excluded.conflicts`)
+		size_bytes = excluded.size_bytes, config_sets = excluded.config_sets, overlaps = excluded.overlaps`)
 	if err != nil {
 		return nil, err
 	}
@@ -722,6 +749,9 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]ch
 	built := map[string]delivery.Result{} // by the names of the selecting sets, joined with \x00
 	stored := map[string]bool{}
 	for _, in := range instances {
+		if err := over(); err != nil {
+			return nil, err
+		}
 		key := strings.Join(in.selected, "\x00")
 		res, ok := built[key]
 		if !ok {
@@ -746,14 +776,14 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]ch
 			}
 		}
 		now := Desired{State: res.State, Digest: res.Digest, SizeBytes: int64(res.Size), ConfigSets: res.ConfigSets,
-			Conflicts: res.Conflicts}
-		conflicts := res.Conflicts
-		if conflicts == nil {
-			conflicts = []delivery.Conflict{}
+			Overlaps: res.Overlaps}
+		overlaps := res.Overlaps
+		if overlaps == nil {
+			overlaps = []delivery.Overlap{}
 		}
 		setsJSON, _ := json.Marshal(res.ConfigSets)
-		conflictsJSON, _ := json.Marshal(conflicts)
-		if _, err := putDesired.ExecContext(ctx, in.id, res.State, digest, res.Size, string(setsJSON), string(conflictsJSON)); err != nil {
+		overlapsJSON, _ := json.Marshal(overlaps)
+		if _, err := putDesired.ExecContext(ctx, in.id, res.State, digest, res.Size, string(setsJSON), string(overlapsJSON)); err != nil {
 			return nil, err
 		}
 		if !sameDesired(in.old, now) {
@@ -763,6 +793,9 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string) ([]ch
 			}
 			changes = append(changes, c)
 		}
+	}
+	if err := over(); err != nil {
+		return nil, err
 	}
 	_, err = tx.ExecContext(ctx, `DELETE FROM bundles WHERE digest NOT IN
 		(SELECT digest FROM instance_bundles WHERE digest IS NOT NULL)`)
@@ -774,8 +807,8 @@ func sameDesired(a, b Desired) bool {
 	if a.State != b.State || a.Digest != b.Digest || a.SizeBytes != b.SizeBytes {
 		return false
 	}
-	ja, _ := json.Marshal([]any{a.ConfigSets, a.Conflicts})
-	jb, _ := json.Marshal([]any{b.ConfigSets, b.Conflicts})
+	ja, _ := json.Marshal([]any{a.ConfigSets, a.Overlaps})
+	jb, _ := json.Marshal([]any{b.ConfigSets, b.Overlaps})
 	return string(ja) == string(jb)
 }
 

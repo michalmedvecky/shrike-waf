@@ -42,11 +42,11 @@ shrike-cp token revoke ID
 shrike-cp instance list [--output json]
 shrike-cp instance revoke ID
 shrike-cp instance clear-conflict ID
-shrike-cp configset put NAME -f FILE|DIR [--selector key=value,...|--all] [--output json]
+shrike-cp configset put NAME -f FILE|DIR|- [--selector key=value,...|--all] [--output json]
 shrike-cp configset list [--output json]
 shrike-cp configset show NAME [--output json]
 shrike-cp configset delete NAME [--keep-delivered]
-shrike-cp artifact put FILE [--output json]
+shrike-cp artifact put FILE|- [--name NAME] [--output json]
 shrike-cp artifact list [--output json]
 shrike-cp artifact delete REF
 ```
@@ -61,16 +61,19 @@ last heard from, its version and source, and notes for instances in
 conflict (both hosts by name and address, and the fix) and for clocks
 more than 5 s off. `instance list` also shows each instance's labels (from enrolment,
 replaced by every `hello`) and its desired delivery: a bundle digest,
-`conflict`, `too large`, or `-` when no config set selects it.
+`overlap` (two config sets it selects define the same resource), `too
+large`, or `-` when no config set selects it.
 `instance clear-conflict` clears a conflict once one
 host has been enrolled as a new instance; then restart shriked on the
 other host, which otherwise retries only hourly.
 
 **Config sets.** A config set is a name, a selector and a list of
-resources, delivered to the instances its selector picks:
+resources, delivered to the instances its selector picks. The commands
+run as the service user, which may not read your files, so the examples
+pipe them in (`-` reads stdin):
 
 ```sh
-ref=$(shrike-cp artifact put model.bundle)      # prints only the sha256: ref
+ref=$(sudo -u shrike-cp shrike-cp artifact put - --name model.bundle < model.bundle)  # prints only the sha256: ref
 cat > prod-web.yaml <<END
 kind: EngineConfig
 name: ml-strict
@@ -85,16 +88,20 @@ kind: Site
 name: shop
 policy: shop
 END
-shrike-cp configset put prod-web -f prod-web.yaml --selector env=prod,tier=web
-shrike-cp configset show prod-web                # resources, artifacts, instances it selects
+sudo -u shrike-cp shrike-cp configset put prod-web -f - --selector env=prod,tier=web < prod-web.yaml
+sudo -u shrike-cp shrike-cp configset show prod-web   # resources, artifacts, instances it selects
 ```
 
-`-f` takes a file or a directory, read as the daemon reads
+`-f` takes a file, `-` (stdin), or a directory, read as the daemon reads
 `resources_dir`: `*.yaml` and `*.yml` files in name order, one C3
 resource per YAML document (`---` between them; JSON is YAML), each as it
 would be `PUT` to the local admin API. Every resource is checked against
 the C3 schema, unknown keys included, and every problem is listed with
-its file and line; nothing is stored unless all pass. Engine settings
+its file and line; nothing is stored unless all pass. Numbers and
+booleans must be spelled so that the daemon reads them the same way:
+integers in plain decimal (not `0777`, `0x1F`, `1_000`, `+1`), no
+`403.0` outside an EngineConfig `spec`, booleans `true` or `false`.
+Engine settings
 inside `spec` are checked by the daemon when the bundle is delivered. An
 empty file (`/dev/null`) is an empty set. A new set needs `--selector
 key=value,...` (all pairs must match an instance's labels) or `--all`;
@@ -111,8 +118,9 @@ them. Every change is recorded with the operator's user name; there is
 no history command yet. **Config sets are not confidential between
 instances:** an instance asserts its own labels, so do not put secrets
 for one group into sets other enrolled instances must not see.
-Artifacts live in `artifacts/` beside the database (mode 0700); one
-still referenced cannot be deleted. Details and reasons:
+`artifact put FILE` records FILE's base name; with `-` give it with
+`--name`. Artifacts live in `artifacts/` beside the database (mode
+0700); one still referenced cannot be deleted. Details and reasons:
 [dev-docs/control-plane.md, "Config sets and
 bundles"](../dev-docs/control-plane.md#config-sets-and-bundles) and
 [decision 0020](../dev-docs/decisions/0020-config-set-model.md).
@@ -127,11 +135,13 @@ admin API contract (C3); do not treat them as stable.
 
 **Administration needs a shell on the control plane host.** The
 `token`, `instance`, `configset` and `artifact` commands work directly
-on the local database; there is no remote fleet API yet. Commands that
-write refuse to run as any user but the database file's owner, root
-included, since files they create would be unreadable for the service:
-run them as the service user, for example `sudo -u shrike-cp shrike-cp
-configset put ...`. Who may
+on the local database; there is no remote fleet API yet. They refuse to
+run as any user but the database file's owner, root included, reads
+too: opening the database creates its `-wal` and `-shm` files, and
+files another user creates would be unusable for the service. Run them
+as the service user, for example `sudo -u shrike-cp shrike-cp configset
+list`, and pipe in files that user cannot read (`-f -`, `artifact put -
+--name NAME`); a "permission denied" on an input file says how. Who may
 administer a control plane (roles, single sign-on) is an open
 product-owner question (spec 16.2), and until it is answered only
 someone who can already read the database can issue tokens, revoke

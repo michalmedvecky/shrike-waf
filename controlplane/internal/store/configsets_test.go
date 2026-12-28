@@ -236,6 +236,14 @@ func TestArtifactsAndReferences(t *testing.T) {
 	if list, _ := s.Artifacts(ctx); len(list) != 1 {
 		t.Fatal("row gone after a failed tombstone")
 	}
+	// A failing tombstone that returns a typed nil does not panic.
+	typedNil := func() (Tomb, error) { var t *delivery.Tomb; return t, errors.New("io") }
+	if err := s.DeleteArtifact(ctx, refA, typedNil); err == nil || err.Error() != "io" {
+		t.Fatalf("typed nil tombstone: %v", err)
+	}
+	if list, _ := s.Artifacts(ctx); len(list) != 1 {
+		t.Fatal("row gone after a failed typed nil tombstone")
+	}
 	// A failing commit keeps the row and puts the file back.
 	s.commitHook = func() error { return errors.New("commit failed") }
 	if err := s.DeleteArtifact(ctx, refA, tombstone); err == nil || err.Error() != "commit failed" || *tomb != (fakeTomb{restored: 1}) {
@@ -299,7 +307,7 @@ func TestDesiredBundles(t *testing.T) {
 		t.Fatalf("unknown: %v", err)
 	}
 
-	// web-only set: web-01 gets a merged bundle; a clash is a conflict.
+	// web-only set: web-01 gets a merged bundle; a clash is an overlap.
 	put("web", "tier=web", "kind: Site\nname: blog\npolicy: shop\n")
 	d = desired(t, s)
 	if d["web-01"].State != delivery.StateReady || d["web-01"].Digest == d["db-01"].Digest || len(d["web-01"].ConfigSets) != 2 {
@@ -308,34 +316,34 @@ func TestDesiredBundles(t *testing.T) {
 	if n := bundleCount(t, s); n != 2 {
 		t.Fatalf("bundles: %d", n)
 	}
-	// A put that would move web-01 from ready to conflict is refused.
+	// A put that would move web-01 from ready to overlap is refused.
 	_, _, err = s.PutConfigSet(ctx, ConfigSetPut{Name: "web", Selector: selector(t, "tier=web"),
 		Resources: resources(t, "kind: Site\nname: shop\npolicy: shop\n"), Now: now})
 	var blockedErr *BlockedError
 	if !errors.As(err, &blockedErr) || len(blockedErr.Instances) != 1 || blockedErr.Instances[0].Name != "web-01" ||
-		blockedErr.Instances[0].Desired.State != delivery.StateConflict ||
-		strings.Join(blockedErr.Instances[0].Desired.Conflicts[0].ConfigSets, ",") != "prod,web" {
-		t.Fatalf("conflicting put: %v", err)
+		blockedErr.Instances[0].Desired.State != delivery.StateOverlap ||
+		strings.Join(blockedErr.Instances[0].Desired.Overlaps[0].ConfigSets, ",") != "prod,web" {
+		t.Fatalf("overlapping put: %v", err)
 	}
 	if c, _ := s.ConfigSet(ctx, "web"); c.Version != 1 || desired(t, s)["web-01"].State != delivery.StateReady {
 		t.Fatal("a refused put changed something")
 	}
-	// A hello whose labels cause the conflict cannot be refused: it is
+	// A hello whose labels cause the overlap cannot be refused: it is
 	// reported, and the instance gets no new bundle.
 	put("web", "tier=cache", "kind: Site\nname: shop\npolicy: shop\n")
 	r, err := s.LinkOpened(ctx, LinkOpen{InstanceID: web, LinkID: "0", SecretHash: []byte("sec-web-01"), Version: "1",
 		Labels: map[string]string{"env": "prod", "tier": "cache"}, At: now})
-	if err != nil || r.RecomputeErr != nil || r.Blocked == nil || r.Blocked.Desired.Conflicts[0].Name != "shop" {
-		t.Fatalf("hello into a conflict: %+v %v", r, err)
+	if err != nil || r.RecomputeErr != nil || r.Blocked == nil || r.Blocked.Desired.Overlaps[0].Name != "shop" {
+		t.Fatalf("hello into an overlap: %+v %v", r, err)
 	}
 	d = desired(t, s)
-	if d["web-01"].State != delivery.StateConflict || d["web-01"].Digest != "" || len(d["web-01"].Conflicts) != 1 ||
-		d["web-01"].Conflicts[0].Name != "shop" || strings.Join(d["web-01"].Conflicts[0].ConfigSets, ",") != "prod,web" ||
+	if d["web-01"].State != delivery.StateOverlap || d["web-01"].Digest != "" || len(d["web-01"].Overlaps) != 1 ||
+		d["web-01"].Overlaps[0].Name != "shop" || strings.Join(d["web-01"].Overlaps[0].ConfigSets, ",") != "prod,web" ||
 		d["db-01"].State != delivery.StateReady {
-		t.Fatalf("conflict: %+v", d)
+		t.Fatalf("overlap: %+v", d)
 	}
-	if des, body, _ := s.DesiredBundle(ctx, web); des.State != delivery.StateConflict || body != nil {
-		t.Fatalf("conflict bundle: %+v", des)
+	if des, body, _ := s.DesiredBundle(ctx, web); des.State != delivery.StateOverlap || body != nil {
+		t.Fatalf("overlap bundle: %+v", des)
 	}
 	if n := bundleCount(t, s); n != 1 {
 		t.Fatalf("undesired bundle kept: %d", n)
@@ -609,5 +617,58 @@ func BenchmarkLinkOpenedLabelChange(b *testing.B) {
 		if err != nil || r.RecomputeErr != nil {
 			b.Fatal(err, r.RecomputeErr)
 		}
+	}
+}
+
+// An enrolment whose labels move the instance into an overlap is not
+// refused: the result reports it for the caller to log.
+func TestReenrolmentIntoOverlap(t *testing.T) {
+	s, err := Open(t.TempDir() + "/cp.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, now := context.Background(), time.Now()
+	id := enrolLabelled(t, s, "web-01", map[string]string{"env": "prod"})
+	for name, sel := range map[string]string{"prod": "env=prod", "cache": "tier=cache"} {
+		if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: name, Selector: selector(t, sel), Resources: resources(t, siteShop), Now: now}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tok := []byte("tok-again")
+	if _, err := s.CreateToken(ctx, NewToken{Hash: tok, InstanceID: id, UsesAllowed: 1, CreatedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	e, err := s.Enrol(ctx, Enrolment{TokenHash: tok, SecretHash: []byte("sec-2"), Name: "web-01",
+		Labels: map[string]string{"env": "prod", "tier": "cache"}, Version: "1", Commit: "c", Source: "192.0.2.1", Now: now})
+	if err != nil || !e.Reenrolled || e.Blocked == nil || e.Blocked.ID != id || e.Blocked.Desired.State != delivery.StateOverlap ||
+		len(e.Blocked.Desired.Overlaps) == 0 || strings.Join(e.Blocked.Desired.Overlaps[0].ConfigSets, ",") != "cache,prod" {
+		t.Fatalf("re-enrolment into an overlap: %+v %v", e, err)
+	}
+}
+
+// A hello's rewrite that outlasts its own budget rolls back only itself.
+func TestLinkOpenedRecomputeBudget(t *testing.T) {
+	s, err := Open(t.TempDir() + "/cp.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx, now := context.Background(), time.Now()
+	id := enrolLabelled(t, s, "web-01", map[string]string{"env": "prod"})
+	if _, _, err := s.PutConfigSet(ctx, ConfigSetPut{Name: "web", Selector: selector(t, "tier=web"), Resources: resources(t, siteShop), Now: now}); err != nil {
+		t.Fatal(err)
+	}
+	old := HelloRecomputeWait
+	HelloRecomputeWait = 0
+	defer func() { HelloRecomputeWait = old }()
+	r, err := s.LinkOpened(ctx, LinkOpen{InstanceID: id, LinkID: "1", SecretHash: []byte("sec-web-01"),
+		Labels: map[string]string{"env": "prod", "tier": "web"}, At: now})
+	if err != nil || !errors.Is(r.RecomputeErr, context.DeadlineExceeded) {
+		t.Fatalf("hello: %+v %v", r, err)
+	}
+	list, _ := s.Instances(ctx)
+	if list[0].LinkOpenedAt == nil || list[0].Labels["tier"] != "web" || list[0].Desired.State != delivery.StateNone {
+		t.Fatalf("after a rewrite over its budget: %+v", list[0])
 	}
 }

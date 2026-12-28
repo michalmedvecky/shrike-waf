@@ -8,17 +8,17 @@
 //	shrike-cp instance list [--output json]
 //	shrike-cp instance revoke ID
 //	shrike-cp instance clear-conflict ID
-//	shrike-cp configset put NAME -f FILE|DIR [--selector k=v,...|--all] [--output json]
+//	shrike-cp configset put NAME -f FILE|DIR|- [--selector k=v,...|--all] [--output json]
 //	shrike-cp configset list [--output json]
 //	shrike-cp configset show NAME [--output json]
 //	shrike-cp configset delete NAME [--keep-delivered]
-//	shrike-cp artifact put FILE [--output json]
+//	shrike-cp artifact put FILE|- [--name NAME] [--output json]
 //	shrike-cp artifact list [--output json]
 //	shrike-cp artifact delete REF
 //
 // Every command but serve works directly on the local database: only
 // someone with a shell on the control plane host administers it.
-// Commands that write must run as the database file's owner (checkOwner).
+// Every command must run as the database file's owner (checkOwner).
 package main
 
 import (
@@ -53,11 +53,11 @@ var usages = map[string]string{
 	"instance list":           "shrike-cp instance list [--output json] [--config PATH]",
 	"instance revoke":         "shrike-cp instance revoke ID [--config PATH]",
 	"instance clear-conflict": "shrike-cp instance clear-conflict ID [--config PATH]",
-	"configset put":           "shrike-cp configset put NAME -f FILE|DIR [--selector key=value,...|--all] [--output json] [--config PATH]",
+	"configset put":           "shrike-cp configset put NAME -f FILE|DIR|- [--selector key=value,...|--all] [--output json] [--config PATH]",
 	"configset list":          "shrike-cp configset list [--output json] [--config PATH]",
 	"configset show":          "shrike-cp configset show NAME [--output json] [--config PATH]",
 	"configset delete":        "shrike-cp configset delete NAME [--keep-delivered] [--config PATH]",
-	"artifact put":            "shrike-cp artifact put FILE [--output json] [--config PATH]",
+	"artifact put":            "shrike-cp artifact put FILE|- [--name NAME] [--output json] [--config PATH]",
 	"artifact list":           "shrike-cp artifact list [--output json] [--config PATH]",
 	"artifact delete":         "shrike-cp artifact delete REF [--config PATH]",
 }
@@ -296,20 +296,8 @@ func serve(args []string) error {
 	return nil
 }
 
-// open parses args and opens the store.
+// open parses args and opens the store (openStore).
 func open(name string, output bool, args []string, positional ...string) (*cmd, store.Store, []string, error) {
-	c := newCmd(name, output)
-	rest, err := c.parse(args, positional...)
-	if err != nil {
-		return nil, nil, nil, err
-	}
-	st, err := store.Open(c.cfg.DatabaseFile)
-	return c, st, rest, err
-}
-
-// openRW is open for a command that writes: it must run as the owner of
-// the database (checkOwner).
-func openRW(name string, output bool, args []string, positional ...string) (*cmd, store.Store, []string, error) {
 	c := newCmd(name, output)
 	rest, err := c.parse(args, positional...)
 	if err != nil {
@@ -319,7 +307,9 @@ func openRW(name string, output bool, args []string, positional ...string) (*cmd
 	return c, st, rest, err
 }
 
-// openStore opens the store for a command that writes.
+// openStore opens the store. Every command that opens it, reads
+// included, must run as the owner of the database (checkOwner): opening
+// a WAL database creates its -wal and -shm files.
 func (c *cmd) openStore() (store.Store, error) {
 	if err := checkOwner(c.cfg.DatabaseFile, c.name); err != nil {
 		return nil, err
@@ -559,7 +549,7 @@ func stampOrNil(t *time.Time) any {
 // serving process reads the conflict at each upgrade, so the next link of
 // the instance is accepted.
 func clearConflict(args []string, out io.Writer) error {
-	_, st, rest, err := openRW("instance clear-conflict", false, args, "the instance ID")
+	_, st, rest, err := open("instance clear-conflict", false, args, "the instance ID")
 	if err != nil {
 		return err
 	}
@@ -580,7 +570,7 @@ func clearConflict(args []string, out io.Writer) error {
 }
 
 func revoke(args []string, out io.Writer, kind string, fn func(store.Store, string) error) error {
-	_, st, rest, err := openRW(kind+" revoke", false, args, "the "+kind+" ID")
+	_, st, rest, err := open(kind+" revoke", false, args, "the "+kind+" ID")
 	if err != nil {
 		return err
 	}

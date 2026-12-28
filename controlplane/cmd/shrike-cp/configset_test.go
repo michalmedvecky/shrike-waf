@@ -115,13 +115,13 @@ policy: shop
 		!strings.Contains(out, "selects 0 instance(s)") || !strings.Contains(stderr.String(), "warning: config set empty selects no instance") {
 		t.Fatalf("empty set: %q %q %v", out, stderr.String(), err)
 	}
-	// A put that would put web-01 in conflict is refused (web-02's tier
+	// A put that would put web-01 in an overlap is refused (web-02's tier
 	// label is not exactly "web").
 	web := write("web.yaml", "kind: Site\nname: shop\npolicy: shop\n")
 	_, err = cmd("configset", "put", "web", "-f", web, "--selector", "tier=web")
 	if err == nil || !strings.Contains(err.Error(), "configset put web: refused, nothing changed: 1 instance(s) would get no new bundle") ||
 		!strings.Contains(err.Error(), "web-01 ("+ids["web-01"]+`): Site "shop" is in config sets prod, web`) {
-		t.Fatalf("conflicting put: %v", err)
+		t.Fatalf("overlapping put: %v", err)
 	}
 	if _, err := cmd("configset", "show", "web"); err == nil {
 		t.Fatal("a refused put created the set")
@@ -131,7 +131,7 @@ policy: shop
 		!strings.Contains(stderr.String(), "warning: selector tier=cache matches no instance. Labels in use: env=prod (2), env=dev (1), tier=web (1), tier=web?[2J (1)") {
 		t.Fatalf("no match: %q %v", stderr.String(), err)
 	}
-	// New labels from a hello cannot be refused: web-01 is in conflict.
+	// New labels from a hello cannot be refused: web-01 is in an overlap.
 	st, _ = store.Open(dir + "/db/cp.db")
 	if _, err := st.LinkOpened(ctx, store.LinkOpen{InstanceID: ids["web-01"], LinkID: "1", SecretHash: []byte{0},
 		Labels: map[string]string{"env": "prod", "tier": "cache"}, At: now}); err != nil {
@@ -142,7 +142,7 @@ policy: shop
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"DESIRED", "LABELS", "env=prod,tier=cache", "env=prod,tier=web?[2J", "conflict",
+	for _, want := range []string{"DESIRED", "LABELS", "env=prod,tier=cache", "env=prod,tier=web?[2J", "overlap",
 		"web-01 (", `gets no new bundle: Site "shop" is in config sets prod, web. It keeps its current delivery`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("instance list lacks %q:\n%s", want, out)
@@ -161,7 +161,7 @@ policy: shop
 		byName[in["name"].(string)] = in
 	}
 	w1, w2, d1 := byName["web-01"]["desired"].(map[string]any), byName["web-02"]["desired"].(map[string]any), byName["dev-01"]["desired"].(map[string]any)
-	if w1["state"] != "conflict" || w1["digest"] != nil || len(w1["conflicts"].([]any)) != 1 ||
+	if w1["state"] != "overlap" || w1["digest"] != nil || len(w1["overlaps"].([]any)) != 1 ||
 		w2["state"] != "ready" || !strings.HasPrefix(w2["digest"].(string), "sha256:") || w2["size_bytes"].(float64) < 100 ||
 		d1["state"] != "none" || len(d1["config_sets"].([]any)) != 0 || byName["web-01"]["labels"].(map[string]any)["tier"] != "cache" {
 		t.Errorf("instance list json: %s", out)
@@ -171,7 +171,7 @@ policy: shop
 		t.Fatal(err)
 	}
 	for _, want := range []string{"config set prod, version 1", "selector: env=prod", "resources (3):", "  EngineConfig ml-strict",
-		"artifacts (1):", ref + "  model.bin  11 bytes", "instances (2):", "conflict", w2["digest"].(string)[:19], `Site "shop" is in config sets prod, web`} {
+		"artifacts (1):", ref + "  model.bin  11 bytes", "instances (2):", "overlap", w2["digest"].(string)[:19], `Site "shop" is in config sets prod, web`} {
 		if !strings.Contains(out, want) {
 			t.Errorf("configset show lacks %q:\n%s", want, out)
 		}
@@ -269,23 +269,60 @@ policy: shop
 			t.Errorf("%v: %v, want %q (usage error %v)", tc.args, err, tc.want, tc.usage)
 		}
 	}
+	// - reads stdin: resources for configset put, bytes for artifact put
+	// (which then needs --name).
+	stdin = strings.NewReader("kind: Site\nname: piped\npolicy: p\n")
+	t.Cleanup(func() { stdin = os.Stdin })
+	if out, err := cmd("configset", "put", "piped", "-f", "-", "--selector", "env=dev"); err != nil ||
+		!strings.Contains(out, "config set piped stored: version 1, 1 resource(s)") {
+		t.Fatalf("configset put -f -: %q %v", out, err)
+	}
+	stdin = strings.NewReader("kind: Site\nname: piped\npolicy: p\nextra: 1\n")
+	if _, err := cmd("configset", "put", "piped", "-f", "-"); err == nil || !strings.Contains(err.Error(), "stdin:4: Site") {
+		t.Errorf("configset put -f - with a problem: %v", err)
+	}
+	stdin = strings.NewReader("piped bytes")
+	if _, err := cmd("artifact", "put", "-"); err == nil || !strings.Contains(err.Error(), "--name: required") {
+		t.Errorf("artifact put - without --name: %v", err)
+	}
+	if _, err := cmd("artifact", "put", "-", "--name", "a/b"); err == nil || !strings.Contains(err.Error(), "not a file name") {
+		t.Errorf("artifact put --name a/b: %v", err)
+	}
+	if v := jsonOf(cmd("artifact", "put", "-", "--name", "piped.bin", "--output", "json")); v["name"] != "piped.bin" || v["size_bytes"] != 11.0 {
+		t.Errorf("artifact put -: %v", v)
+	}
+	if os.Geteuid() != 0 { // root reads any file
+		secret := write("secret.yaml", "kind: Site\nname: x\npolicy: p\n")
+		os.Chmod(secret, 0)
+		if _, err := cmd("configset", "put", "piped", "-f", secret); err == nil ||
+			!strings.Contains(err.Error(), "sudo -u shrike-cp shrike-cp configset put piped -f - < "+secret) {
+			t.Errorf("unreadable -f: %v", err)
+		}
+		if _, err := cmd("artifact", "put", secret); err == nil ||
+			!strings.Contains(err.Error(), "sudo -u shrike-cp shrike-cp artifact put - --name secret.yaml < "+secret) {
+			t.Errorf("unreadable artifact: %v", err)
+		}
+	}
+	if _, err := cmd("configset", "delete", "piped", "--keep-delivered"); err != nil {
+		t.Fatal(err)
+	}
+
 	// --all selects every instance, dev-01 included.
 	if out, err := cmd("configset", "put", "all", "-f", write("all.yaml", "kind: Site\nname: x\npolicy: p\n"), "--all"); err != nil ||
 		!strings.Contains(out, "selector --all, selects 3 instance(s)") {
 		t.Fatalf("--all: %q %v", out, err)
 	}
 
-	// Commands that write refuse another user than the database's owner.
+	// Every command that opens the database, reads included (they create
+	// -wal and -shm), refuses another user than the database's owner.
 	geteuid = func() int { return os.Geteuid() + 1 }
 	t.Cleanup(func() { geteuid = os.Geteuid })
 	for _, args := range [][]string{{"configset", "put", "all", "-f", empty}, {"configset", "delete", "all"}, {"artifact", "put", model},
-		{"artifact", "delete", ref}, {"token", "revoke", "x"}, {"instance", "clear-conflict", "x"}} {
+		{"artifact", "delete", ref}, {"token", "revoke", "x"}, {"instance", "clear-conflict", "x"}, {"configset", "list"},
+		{"configset", "show", "all"}, {"artifact", "list"}, {"token", "list"}, {"instance", "list"}} {
 		if _, err := cmd(args...); err == nil || !strings.Contains(err.Error(), "cp.db belongs to ") ||
 			!strings.Contains(err.Error(), "Run as the service user, e.g. sudo -u ") {
 			t.Errorf("%v as another user: %v", args, err)
 		}
-	}
-	if _, err := cmd("configset", "list"); err != nil {
-		t.Errorf("a read as another user: %v", err)
 	}
 }
