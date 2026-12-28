@@ -267,7 +267,10 @@ staged rollout; the daemon only sees offers.
    `state_dir/control-plane/delivery.json` (digest, config sets, owning
    config set per kind and name); after a crash between the two the offer
    returns and answers `unchanged`. At start, delivered resources come
-   from the newest revision.
+   from the newest revision. When a delivered resource is not active (a
+   start left it out, C3 cause `start_repair`), the daemon reports
+   `delivery: null`, so the bundle is offered again and activated or
+   rejected.
 
 ### Origins and clashes
 
