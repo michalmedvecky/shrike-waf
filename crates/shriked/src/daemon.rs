@@ -96,6 +96,7 @@ impl Daemon {
         state_fs::create_dir(&config.state_dir)?;
         let state_dir = config.state_dir.clone();
         let resources_dir = config.resources_dir.clone();
+        let detached = config.control_plane.is_none();
         let Options {
             registry,
             defaults,
@@ -123,7 +124,11 @@ impl Daemon {
             } else {
                 registry.with_artifacts(Arc::new(store))
             };
-            ConfigManager::open(&state_dir, &resources_dir, registry, defaults)
+            let manager = ConfigManager::open(&state_dir, &resources_dir, registry, defaults)?;
+            if detached {
+                detach(&manager, &state_dir)?;
+            }
+            Ok::<_, String>(manager)
         })
         .await
         .map_err(|e| format!("loading the configuration failed: {e}"))??;
@@ -218,6 +223,14 @@ impl Daemon {
             registry,
             options.defaults,
         );
+        if config.control_plane.is_none()
+            && let Ok(n @ 1..) = ConfigManager::delivered_at_start(&config.state_dir)
+        {
+            eprintln!(
+                "shriked: warning: no control_plane block: a start adopts the {n} delivered resources as API resources (revision cause detach) and deletes {}",
+                crate::link::delivery_file(&config.state_dir).display()
+            );
+        }
         match (result, token) {
             (result, None) => result,
             (Ok(_), Some(e)) => Err(vec![e]),
@@ -449,4 +462,29 @@ async fn accept(l: &Listener) -> io::Result<Io> {
         Listener::Unix(l) => l.accept().await.map(|(s, _)| Io::Unix(s)),
         Listener::Tcp(l) => l.accept().await.map(|(s, _)| Io::Tcp(s)),
     }
+}
+
+/// Detach at start without a `control_plane` block (C10 "Unassigned,
+/// unreachable, detached" rule 2): the delivered resources are adopted as
+/// api resources, then `delivery.json` is deleted; the credential stays,
+/// so re-attaching needs no token. A detach that fails to validate is
+/// logged and leaves `delivery.json`, so the next start tries again.
+fn detach(manager: &ConfigManager, state_dir: &Path) -> Result<(), String> {
+    match manager.detach() {
+        Ok(_) => {}
+        Err(crate::manager::WriteError::Internal(m)) => return Err(m),
+        Err(e) => {
+            tracing::error!(error = %e, "no control_plane block, but the delivered resources cannot be adopted; they stay delivered until the next start");
+            return Ok(());
+        }
+    }
+    let file = crate::link::delivery_file(state_dir);
+    match std::fs::remove_file(&file) {
+        Ok(()) => tracing::info!(file = %file.display(), "delivery state deleted (detached)"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(file = %file.display(), error = %e, "cannot delete the delivery state");
+        }
+    }
+    Ok(())
 }
