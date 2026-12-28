@@ -26,7 +26,11 @@ ML engine runtime. Owner: team 2. Specified in section 9 of the
   sniffed as an ORT-format model), pre-packed weights shared by the
   sessions of one bundle.
 
-**Supported bundle formats:** 1.
+**Supported bundle formats:** 1 and 2. Format 2 is the field-aware input
+([field-aware-input.md](../../dev-docs/ml/field-aware-input.md), C6 "Format
+2"; only if arm N1 passes): the model input holds the field's name slot
+(`NameSlot`, `Window::tokens_v2`), and so does the score cache key. A format 1
+bundle loads and scores exactly as before.
 
 ## Scoring path
 

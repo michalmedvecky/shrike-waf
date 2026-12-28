@@ -7,6 +7,13 @@
 //! separated by a leading 0 or 1, under one key drawn at random for every
 //! instance: a client never sees a hash, and cannot craft a value that
 //! collides with a cached benign one.
+//!
+//! In bundle format 2 (the field-aware input,
+//! `dev-docs/ml/field-aware-input.md`) the model's input also holds the
+//! field's name slot, so the key does too ([`ScoreCache::key_v2`]): two
+//! names that share their slot (their last 32 bytes, a header's
+//! lowercased) share an entry, as they share the model input. A format-1
+//! instance keeps [`ScoreCache::key`].
 
 use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
@@ -14,6 +21,7 @@ use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Mutex;
 
 use shrike_core::LocationKind;
+use shrike_core::window::NameSlot;
 
 /// Entries per engine instance (spec 9.1).
 pub const CAPACITY: usize = 65_536;
@@ -170,6 +178,21 @@ impl ScoreCache {
         u128::from(a.finish()) << 64 | u128::from(b.finish())
     }
 
+    /// The key of a field in bundle format 2: its location class, its name
+    /// slot (after the cut and lowercasing) and its decoded bytes.
+    pub fn key_v2(&self, kind: LocationKind, slot: &NameSlot, decoded: &[u8]) -> Key {
+        let mut a = self.hasher.build_hasher();
+        let mut b = self.hasher.build_hasher();
+        0u8.hash(&mut a);
+        1u8.hash(&mut b);
+        for h in [&mut a, &mut b] {
+            kind.as_u8().hash(h);
+            slot.as_bytes().hash(h);
+            decoded.hash(h);
+        }
+        u128::from(a.finish()) << 64 | u128::from(b.finish())
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Lru> {
         self.lru.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -221,6 +244,41 @@ mod tests {
         );
         // Another instance draws other hash keys.
         assert_ne!(a, ScoreCache::new(4).key(LocationKind::Query, b"x"));
+    }
+
+    #[test]
+    fn format_2_keys_hold_the_name_slot() {
+        let c = ScoreCache::new(4);
+        let slot = |kind, name: &[u8]| NameSlot::new(kind, name);
+        let q = LocationKind::Query;
+        let a = c.key_v2(q, &slot(q, b"title"), b"x");
+        assert_eq!(a, c.key_v2(q, &slot(q, b"title"), b"x"));
+        assert_ne!(a, c.key_v2(q, &slot(q, b"cmd"), b"x"));
+        assert_ne!(a, c.key_v2(q, &slot(q, b"title"), b"y"));
+        assert_ne!(
+            a,
+            c.key_v2(
+                LocationKind::Form,
+                &slot(LocationKind::Form, b"title"),
+                b"x"
+            )
+        );
+        // The slot's bytes and the value do not run together.
+        assert_ne!(
+            c.key_v2(q, &slot(q, b"ab"), b"c"),
+            c.key_v2(q, &slot(q, b"a"), b"bc")
+        );
+        // Names with one slot share a key, as they share the model input.
+        let h = LocationKind::Header;
+        assert_eq!(
+            c.key_v2(h, &slot(h, b"X-Token"), b"v"),
+            c.key_v2(h, &slot(h, b"x-token"), b"v")
+        );
+        let long = [b"prefix-".as_slice(), &[b'n'; 32]].concat();
+        assert_eq!(
+            c.key_v2(q, &slot(q, &long), b"v"),
+            c.key_v2(q, &slot(q, &[b'n'; 32]), b"v")
+        );
     }
 
     #[test]

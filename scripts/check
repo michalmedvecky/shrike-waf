@@ -182,7 +182,7 @@ golden() {
     # The same for the model bundle fixtures (testdata/model-bundle/README.md):
     # the model, the valid bundle and every invalid one, from vectors.jsonl.
     python3 -B testdata/model-bundle/generate.py "$tmp/model-bundle" >/dev/null
-    for f in model.onnx cases.json valid invalid; do
+    for f in model.onnx model-format-2.onnx cases.json valid invalid; do
         if ! diff -r "$tmp/model-bundle/$f" "testdata/model-bundle/$f" >/dev/null; then
             echo "testdata/model-bundle/$f differs from generate.py output: run python3 testdata/model-bundle/generate.py" >&2
             exit 1

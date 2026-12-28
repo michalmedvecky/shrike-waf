@@ -8,7 +8,8 @@ use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
 pub use ort::session::builder::PrepackedWeights;
 use ort::value::{TensorElementType, TensorRef, ValueType};
-use shrike_core::window::SEQUENCE_LENGTH;
+
+use crate::bundle::Format;
 
 /// The number of classes the model outputs.
 pub const CLASS_COUNT: usize = 8;
@@ -190,9 +191,10 @@ fn is_tensor(t: &ValueType, elem: TensorElementType, cols: i64) -> bool {
 }
 
 /// Check 14b's input and output rule: exactly one input `tokens` (int64,
-/// `[symbolic, 257]`) and one output `probabilities` (float32,
-/// `[symbolic, 8]`).
-pub fn check_io(session: &Session) -> Result<(), String> {
+/// `[symbolic, 257]` in format 1, `[symbolic, 290]` in format 2) and one
+/// output `probabilities` (float32, `[symbolic, 8]`).
+pub fn check_io(session: &Session, format: Format) -> Result<(), String> {
+    let sequence = format.sequence_length();
     let inputs = session.inputs();
     let outputs = session.outputs();
     if inputs.len() != 1 {
@@ -208,13 +210,12 @@ pub fn check_io(session: &Session) -> Result<(), String> {
         ));
     }
     let (i, o) = (&inputs[0], &outputs[0]);
-    if i.name() != "tokens"
-        || !is_tensor(i.dtype(), TensorElementType::Int64, SEQUENCE_LENGTH as i64)
-    {
+    if i.name() != "tokens" || !is_tensor(i.dtype(), TensorElementType::Int64, sequence as i64) {
         return Err(format!(
-            "the input is {:?}: {}, expected \"tokens\": i64 [?, 257]",
+            "the input is {:?}: {}, expected \"tokens\": i64 [?, {sequence}] (bundle format {})",
             i.name().chars().take(64).collect::<String>(),
-            describe(i.dtype())
+            describe(i.dtype()),
+            format.number()
         ));
     }
     if o.name() != "probabilities"
@@ -229,11 +230,18 @@ pub fn check_io(session: &Session) -> Result<(), String> {
     Ok(())
 }
 
-/// Runs `rows` windows (`tokens` holds `rows * 257` token ids) through the
-/// model and returns `rows * 8` probabilities.
+/// Runs `rows` windows (`tokens` holds `rows` sequences of the bundle
+/// format's length, 257 or 290 token ids) through the model and returns
+/// `rows * 8` probabilities.
 pub fn run(session: &mut Session, tokens: &[i64], rows: usize) -> Result<Vec<f32>, String> {
-    debug_assert_eq!(tokens.len(), rows * SEQUENCE_LENGTH);
-    let input = TensorRef::from_array_view(([rows, SEQUENCE_LENGTH], tokens))
+    if rows == 0 || !tokens.len().is_multiple_of(rows) {
+        return Err(format!(
+            "{} token ids are not {rows} sequences of one length",
+            tokens.len()
+        ));
+    }
+    let sequence = tokens.len() / rows;
+    let input = TensorRef::from_array_view(([rows, sequence], tokens))
         .map_err(|e| format!("building the input tensor failed: {}", bounded(e)))?;
     let outputs = session
         .run(ort::inputs![input])
