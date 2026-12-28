@@ -78,8 +78,12 @@ With `jq`, one line per event:
 
 ```sh
 curl -s -H "Authorization: Bearer $TOKEN" "$API/v1/events?since=1h" \
-  | jq -c '.items[] | {id, method, target, action, reason: .decisions[-1].decision.reason}'
+  | jq -c '.items[] | {id, method, target, action,
+      reason: ([.decisions[] | select(.engine == "ml")] | max_by(.decision.score) | .decision.reason)}'
 ```
+
+`reason` here is the ML engine's: an event has one decision per engine
+and phase, and the [rules engine](rules-engine.md) decides too.
 
 ```text
 {"id":"01MA20V3XRSYNX32P88WAQN9DY","method":"GET","target":"/search?q=%3Cscript%3Ealert(1)%3C/script%3E","action":"allow","reason":"ml.xss"}
@@ -108,6 +112,12 @@ key `""`. `since` defaults to `24h`. The other filters of the list work
 here too.
 `group_by=path` is the quickest way to spot a page that is flagged often,
 which is usually a false positive.
+
+An event counts under one reason: that of its highest-scoring decision.
+When both the ML engine and the [rules engine](rules-engine.md) flag a
+request, the summary and `shrikectl events list` show the `rules.*`
+reason, because a rule match scores 1.0. List the model's detections of
+one class with `reason=` instead, such as `reason=ml.cmdi`.
 
 ## Read one event
 

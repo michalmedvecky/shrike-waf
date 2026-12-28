@@ -1398,8 +1398,10 @@ impl ConfigManager {
                 }
             }
         }
-        // Decision 0019: the structural rules run in mode detect only; a rule
-        // moves to block by its own pull request, not by config.
+        // Decision 0019: the structural rules run in mode detect only. The
+        // check is per engine kind, not per rule: promoting one rule to
+        // block needs the per-rule switch that 0019 rule 6 defers until
+        // then, not just the removal of this check.
         for s in set.values() {
             let Resource::Policy(p) = &s.resource else {
                 continue;

@@ -47,16 +47,17 @@ Mode `off` turns it off. Switching the ML engine to block mode
 
 An install that existed before this engine gets EngineConfig
 `rules-default` at the next start, but its Policy `default` is not
-changed, so the engine does not run there yet. To run it, add it to the
-policy's engine list, keeping your other entries as they are, for example:
+changed, so the engine does not run there yet. To run it, append it to the
+policy's engine list. This reads the policy and writes it back with one
+entry more, so its `body` and `block` settings and the ML engine's mode
+stay as they are:
 
 ```sh
-curl -s -X PUT -H "Authorization: Bearer $TOKEN" $API/v1/policies/default \
-  --json '{"kind": "Policy", "name": "default", "engines": [
-    {"config": "ml-default", "mode": "detect"},
-    {"config": "rules-default", "mode": "detect"}]}'
+curl -s -H "Authorization: Bearer $TOKEN" $API/v1/policies/default \
+  | jq -c '.engines += [{"config": "rules-default", "mode": "detect"}]' \
+  | curl -s -X PUT -H "Authorization: Bearer $TOKEN" $API/v1/policies/default --json @-
 ```
 
-`PUT` replaces the whole policy: read it first with
-`GET $API/v1/policies/default` and keep its `body` and `block` settings
-and the ML engine's mode.
+Expected: `{"changes":[{"kind":"Policy","name":"default","operation":"updated"}],...}`.
+If the policy already lists `rules-default`, the API answers `422`
+(the config appears more than once) and changes nothing.
