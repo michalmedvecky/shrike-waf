@@ -14,7 +14,7 @@ use ort::session::Session;
 use ort::session::builder::PrepackedWeights;
 use shrike_core::ConfigError;
 use shrike_core::prefilter::Prefilter;
-use shrike_core::window::{SEQUENCE_LENGTH, windows};
+use shrike_core::window::{NameSlot, windows};
 
 pub mod json;
 pub mod manifest;
@@ -22,7 +22,7 @@ pub mod onnx;
 pub mod tar;
 pub mod vectors;
 
-pub use manifest::{CLASSES, Manifest, ThresholdPair, Thresholds};
+pub use manifest::{CLASSES, Format, Manifest, ThresholdPair, Thresholds};
 
 use crate::session::{self, CLASS_COUNT};
 
@@ -232,8 +232,8 @@ fn before_runtime(bytes: &[u8]) -> Result<(tar::Entries<'_>, Manifest), BundleEr
 /// fuzzing (`fuzz/fuzz_targets/bundle_precheck.rs`) and tools; the engine
 /// uses [`load`].
 pub fn precheck(bytes: &[u8]) -> Result<(), BundleError> {
-    let (entries, _) = before_runtime(bytes)?;
-    vectors::parse(entries.vectors)?;
+    let (entries, manifest) = before_runtime(bytes)?;
+    vectors::parse(entries.vectors, manifest.format)?;
     Ok(())
 }
 
@@ -251,14 +251,16 @@ pub fn load(bytes: &[u8], sessions: usize) -> Result<Loaded, BundleError> {
     let weights = PrepackedWeights::new();
     let mut built = parallel(sessions.max(1), |_| {
         let s = session::build(model, &weights).map_err(|e| BundleError::new(Code::Model, e))?;
-        session::check_io(&s).map_err(|e| BundleError::new(Code::Model, e))?;
+        session::check_io(&s, manifest.format).map_err(|e| BundleError::new(Code::Model, e))?;
         Ok(s)
     })?;
     // 15.
-    let vectors = vectors::parse(entries.vectors)?;
+    let vectors = vectors::parse(entries.vectors, manifest.format)?;
     // 16.
     let mut slots: Vec<&mut Session> = built.iter_mut().collect();
-    let counts = parallel_mut(&mut slots, |s| golden(s, &vectors, manifest.prefilter))?;
+    let counts = parallel_mut(&mut slots, |s| {
+        golden(s, &vectors, manifest.prefilter, manifest.format)
+    })?;
     let golden_windows = counts.first().copied().unwrap_or(0);
     Ok(Loaded {
         manifest,
@@ -317,14 +319,18 @@ fn parallel_mut<S: Send, T: Send>(
 
 /// Check 16 on one session: the prefilter result (of the bundle's prefilter
 /// version) and the window count of every record, then every probability
-/// within the tolerance. Windows of
+/// within the tolerance. The windows' tokens are built as the engine
+/// builds them for the bundle's format: in format 2 with each record's
+/// name, through [`NameSlot`], the code the engine scores with. Windows of
 /// all records are run in batches of up to 32, records mixed. Returns the
 /// number of windows run.
 pub fn golden(
     session: &mut Session,
     vectors: &[vectors::Vector],
     prefilter: Prefilter,
+    format: Format,
 ) -> Result<usize, BundleError> {
+    let sequence = format.sequence_length();
     let err = |d: String| BundleError::new(Code::Golden, d);
     // (record index, window index) of every window. Tokens are built per
     // batch, so memory stays at one batch whatever the number of records.
@@ -353,16 +359,27 @@ pub fn golden(
     }
     let mut failed: Vec<usize> = Vec::new();
     let mut first: Option<String> = None;
-    let mut toks: Vec<i64> = Vec::with_capacity(GOLDEN_BATCH * SEQUENCE_LENGTH);
+    let mut toks: Vec<i64> = Vec::with_capacity(GOLDEN_BATCH * sequence);
     for chunk in slots.chunks(GOLDEN_BATCH) {
         toks.clear();
         for &(r, w) in chunk {
             let v = &vectors[r];
             if let Some(window) = windows(&v.value).nth(w) {
-                toks.extend(window.tokens(v.kind).iter().map(|&t| i64::from(t)));
+                match format {
+                    Format::V1 => toks.extend(window.tokens(v.kind).iter().map(|&t| i64::from(t))),
+                    Format::V2 => {
+                        let slot = NameSlot::new(v.kind, &v.name);
+                        toks.extend(
+                            window
+                                .tokens_v2(v.kind, &slot)
+                                .iter()
+                                .map(|&t| i64::from(t)),
+                        );
+                    }
+                }
             }
         }
-        debug_assert_eq!(toks.len(), chunk.len() * SEQUENCE_LENGTH);
+        debug_assert_eq!(toks.len(), chunk.len() * sequence);
         let probs = session::run(session, &toks, chunk.len()).map_err(err)?;
         for (row, &(r, w)) in chunk.iter().enumerate() {
             let v = &vectors[r];

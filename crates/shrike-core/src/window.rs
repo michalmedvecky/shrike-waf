@@ -16,6 +16,14 @@
 //! Windowing runs on fields the [prefilter](crate::prefilter) did not
 //! clear; [`windows`] itself does not apply the prefilter.
 //!
+//! **Bundle format 2** (field-aware input, `dev-docs/ml/field-aware-input.md`;
+//! it lands in C6 only if arm N1 passes) uses the same windows and puts the
+//! field's [`NameSlot`] before the value: [`Window::tokens_v2`] gives
+//! [`SEQUENCE_LENGTH_V2`] tokens, the class token, the 32-position name
+//! slot (padding on the left, the name's bytes right-aligned), the
+//! [`SEPARATOR_TOKEN`], then the window's bytes and padding as in format 1.
+//! Format 1 ([`Window::tokens`] and its constants) is unchanged.
+//!
 //! ```
 //! use shrike_core::LocationKind;
 //! use shrike_core::prefilter::prefilter_clears;
@@ -68,6 +76,111 @@ pub const PADDING_TOKEN: u16 = 272;
 /// [`VOCABULARY_SIZE`].
 pub type Sequence = [u16; SEQUENCE_LENGTH];
 
+/// The bundle formats whose token layout this module builds: 1
+/// ([`Window::tokens`]) and 2 ([`Window::tokens_v2`]).
+pub const BUNDLE_FORMATS: [u32; 2] = [1, 2];
+/// Positions of the name slot in a format-2 sequence.
+pub const NAME_SLOT: usize = 32;
+/// The token between the name slot and the value bytes (format 2).
+pub const SEPARATOR_TOKEN: u16 = 273;
+/// The length of a format-2 token sequence: the class token, the name
+/// slot, the separator and [`WINDOW_BYTES`] byte or padding tokens.
+pub const SEQUENCE_LENGTH_V2: usize = 1 + NAME_SLOT + 1 + WINDOW_BYTES;
+/// The number of token ids in format 2: format 1's and the separator.
+pub const VOCABULARY_SIZE_V2: u16 = 274;
+
+/// One format-2 model input: [`SEQUENCE_LENGTH_V2`] token ids, each below
+/// [`VOCABULARY_SIZE_V2`].
+pub type SequenceV2 = [u16; SEQUENCE_LENGTH_V2];
+
+/// The name bytes a format-2 window carries for a field: at most
+/// [`NAME_SLOT`] bytes, built from the field's kind and C5 name by one rule,
+/// so that the engine and the training pipeline (through the Python
+/// bindings) give the same model input.
+///
+/// - `query`, `form`, `cookie`, `multipart`, `multipart_filename` and
+///   `json` (the full path, such as `user.tags[0]`): the name's bytes as
+///   they are.
+/// - `header`: the name with ASCII `A`-`Z` lowercased, nothing else.
+/// - `path`, `body_raw` and the name kinds (`query_name`, `form_name`,
+///   `cookie_name`, `json_name`, `multipart_name`): empty. A name kind's
+///   value already is the name.
+///
+/// A name longer than [`NAME_SLOT`] keeps its **last** [`NAME_SLOT`] bytes,
+/// after lowercasing, cut on bytes (not characters). Bytes need not be
+/// UTF-8.
+///
+/// ```
+/// use shrike_core::LocationKind;
+/// use shrike_core::window::NameSlot;
+///
+/// assert_eq!(NameSlot::new(LocationKind::Header, b"X-Forwarded-For").as_bytes(), b"x-forwarded-for");
+/// assert_eq!(NameSlot::new(LocationKind::QueryName, b"cmd").as_bytes(), b"");
+/// let long = NameSlot::new(LocationKind::Json, b"order.customer.addresses[0].street.line1");
+/// assert_eq!(long.as_bytes(), b"stomer.addresses[0].street.line1");
+/// ```
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct NameSlot {
+    bytes: [u8; NAME_SLOT],
+    len: u8,
+}
+
+impl NameSlot {
+    /// The empty slot (all padding).
+    pub const EMPTY: NameSlot = NameSlot {
+        bytes: [0; NAME_SLOT],
+        len: 0,
+    };
+
+    /// The slot of a field of `kind` named `name` (its C5 name).
+    pub fn new(kind: LocationKind, name: &[u8]) -> NameSlot {
+        use LocationKind as K;
+        let lowercase = match kind {
+            K::Query | K::Form | K::Cookie | K::Multipart | K::MultipartFilename | K::Json => false,
+            K::Header => true,
+            K::Path
+            | K::BodyRaw
+            | K::QueryName
+            | K::FormName
+            | K::CookieName
+            | K::JsonName
+            | K::MultipartName => return NameSlot::EMPTY,
+        };
+        // Lowercasing keeps the length, so cutting after it is cutting
+        // before it.
+        let tail = &name[name.len().saturating_sub(NAME_SLOT)..];
+        let mut slot = NameSlot::EMPTY;
+        for (out, &b) in slot.bytes.iter_mut().zip(tail) {
+            *out = if lowercase { b.to_ascii_lowercase() } else { b };
+        }
+        slot.len = tail.len() as u8;
+        slot
+    }
+
+    /// The slot's bytes (0 to [`NAME_SLOT`]).
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..usize::from(self.len)]
+    }
+
+    /// The slot as its [`NAME_SLOT`] tokens: padding on the left, then the
+    /// bytes, so the name's last byte is next to the separator.
+    pub fn tokens(&self) -> [u16; NAME_SLOT] {
+        let mut out = [PADDING_TOKEN; NAME_SLOT];
+        let bytes = self.as_bytes();
+        for (slot, &b) in out[NAME_SLOT - bytes.len()..].iter_mut().zip(bytes) {
+            *slot = u16::from(b);
+        }
+        out
+    }
+}
+
+/// Prints the length only: names come from requests (spec 6.9).
+impl std::fmt::Debug for NameSlot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NameSlot").field("len", &self.len).finish()
+    }
+}
+
 // The layout is consistent, and every kind has a class token (C6 B3).
 const _: () = {
     assert!(VOCABULARY_SIZE == 256 + LOCATION_CLASS_COUNT + 1);
@@ -75,6 +188,10 @@ const _: () = {
     assert!(LocationKind::ALL.len() <= LOCATION_CLASS_COUNT as usize);
     assert!(WINDOW_HEAD + WINDOW_TAIL == MAX_WINDOWS_PER_FIELD);
     assert!(WINDOW_STRIDE <= WINDOW_BYTES);
+    // Format 2 adds exactly the separator after format 1's tokens.
+    assert!(SEPARATOR_TOKEN == VOCABULARY_SIZE);
+    assert!(VOCABULARY_SIZE_V2 == VOCABULARY_SIZE + 1);
+    assert!(NAME_SLOT <= u8::MAX as usize);
 };
 
 /// The location class token of fields of `kind`: `256 +` the kind's id
@@ -137,6 +254,20 @@ impl<'a> Window<'a> {
         let mut out = [PADDING_TOKEN; SEQUENCE_LENGTH];
         out[0] = location_token(kind);
         for (slot, &byte) in out[1..].iter_mut().zip(self.bytes) {
+            *slot = u16::from(byte);
+        }
+        out
+    }
+
+    /// The window as a format-2 model input for a field of `kind` with
+    /// `name`: the location class token, the name slot's tokens, the
+    /// separator, the bytes as their values, then padding.
+    pub fn tokens_v2(&self, kind: LocationKind, name: &NameSlot) -> SequenceV2 {
+        let mut out = [PADDING_TOKEN; SEQUENCE_LENGTH_V2];
+        out[0] = location_token(kind);
+        out[1..=NAME_SLOT].copy_from_slice(&name.tokens());
+        out[NAME_SLOT + 1] = SEPARATOR_TOKEN;
+        for (slot, &byte) in out[NAME_SLOT + 2..].iter_mut().zip(self.bytes) {
             *slot = u16::from(byte);
         }
         out
@@ -385,6 +516,75 @@ mod tests {
             assert!(t.iter().all(|&tok| tok < VOCABULARY_SIZE));
             let pad = t.iter().filter(|&&tok| tok == PADDING_TOKEN).count();
             assert_eq!(pad, WINDOW_BYTES - w.bytes().len());
+        }
+    }
+
+    #[test]
+    fn name_slot_by_kind() {
+        use LocationKind as K;
+        let name = b"Mixed-Case.Name";
+        for k in LocationKind::ALL {
+            let slot = NameSlot::new(k, name);
+            let want: &[u8] = match k {
+                K::Query | K::Form | K::Cookie | K::Multipart | K::MultipartFilename | K::Json => {
+                    name
+                }
+                K::Header => b"mixed-case.name",
+                _ => b"",
+            };
+            assert_eq!(slot.as_bytes(), want, "{}", k.as_str());
+        }
+        // The last 32 bytes, after lowercasing; bytes, not characters; only
+        // ASCII letters change.
+        let long: Vec<u8> = (0..40u8).map(|i| b'A' + i % 26).collect();
+        let slot = NameSlot::new(LocationKind::Header, &long);
+        assert_eq!(slot.as_bytes(), long[8..].to_ascii_lowercase());
+        let slot = NameSlot::new(LocationKind::Query, &long);
+        assert_eq!(slot.as_bytes(), &long[8..]);
+        let odd = [b'n', 0xff, 0xfe, 0xc3, 0x89];
+        assert_eq!(NameSlot::new(LocationKind::Header, &odd).as_bytes(), &odd);
+        let exact = [b'Q'; NAME_SLOT];
+        assert_eq!(NameSlot::new(LocationKind::Form, &exact).as_bytes(), &exact);
+        assert_eq!(NameSlot::new(LocationKind::Form, b"").as_bytes(), b"");
+        assert_eq!(
+            format!("{:?}", NameSlot::new(LocationKind::Form, b"secret")),
+            "NameSlot { len: 6 }"
+        );
+    }
+
+    #[test]
+    fn tokens_v2_layout() {
+        let w = windows(b"ab").next().unwrap();
+        let t = w.tokens_v2(
+            LocationKind::Query,
+            &NameSlot::new(LocationKind::Query, b"id"),
+        );
+        assert_eq!(t.len(), 290);
+        assert_eq!(t[0], 257);
+        assert!(t[1..31].iter().all(|&tok| tok == PADDING_TOKEN));
+        assert_eq!(&t[31..36], &[105, 100, SEPARATOR_TOKEN, 97, 98]);
+        assert!(t[36..].iter().all(|&tok| tok == PADDING_TOKEN));
+
+        // An empty slot is all padding; a full one has no padding.
+        let t = w.tokens_v2(LocationKind::Path, &NameSlot::EMPTY);
+        assert!(t[1..=NAME_SLOT].iter().all(|&tok| tok == PADDING_TOKEN));
+        let full = NameSlot::new(LocationKind::Cookie, &[0u8; 40]);
+        let t = w.tokens_v2(LocationKind::Cookie, &full);
+        assert!(t[1..=NAME_SLOT].iter().all(|&tok| tok == 0));
+        assert_eq!(t[NAME_SLOT + 1], SEPARATOR_TOKEN);
+
+        // The value part is format 1's after the class token, and every id
+        // is in the format-2 vocabulary.
+        let v = [0xffu8; 1601];
+        for w in windows(&v) {
+            let t1 = w.tokens(LocationKind::BodyRaw);
+            let t2 = w.tokens_v2(
+                LocationKind::BodyRaw,
+                &NameSlot::new(LocationKind::Header, b"\xff"),
+            );
+            assert_eq!(t2[0], t1[0]);
+            assert_eq!(&t2[NAME_SLOT + 2..], &t1[1..]);
+            assert!(t2.iter().all(|&tok| tok < VOCABULARY_SIZE_V2));
         }
     }
 }

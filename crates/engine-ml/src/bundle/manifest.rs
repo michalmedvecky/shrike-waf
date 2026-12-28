@@ -6,18 +6,55 @@
 //! checks accept exactly what the schema accepts, plus the rules it cannot
 //! express (duplicate keys, threshold order, the kind map against the
 //! engine's kinds).
+//!
+//! Format 2 (the field-aware input, `dev-docs/ml/field-aware-input.md`;
+//! in C6 only if arm N1 passes) adds `tokens.separator` and
+//! `tokens.name_slot`: check 5 requires both in format 2 and refuses them
+//! in any other format (the schema's `if`/`then`), and check 10 compares
+//! the token layout of the bundle's format.
 
 use serde_json::{Map, Value};
 use shrike_core::window::{
-    LOCATION_CLASS_BASE, LOCATION_CLASS_COUNT, MAX_WINDOWS_PER_FIELD, PADDING_TOKEN,
-    SEQUENCE_LENGTH, VOCABULARY_SIZE, WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
+    LOCATION_CLASS_BASE, LOCATION_CLASS_COUNT, MAX_WINDOWS_PER_FIELD, NAME_SLOT, PADDING_TOKEN,
+    SEPARATOR_TOKEN, SEQUENCE_LENGTH, SEQUENCE_LENGTH_V2, VOCABULARY_SIZE, VOCABULARY_SIZE_V2,
+    WINDOW_BYTES, WINDOW_HEAD, WINDOW_STRIDE, WINDOW_TAIL,
 };
 use shrike_core::{LocationKind, NORMALISER_VERSION, Prefilter};
 
 use super::{BundleError, Code, json};
 
-/// The bundle formats this engine supports.
-pub const SUPPORTED_FORMATS: [u64; 1] = [1];
+/// The bundle formats this engine supports (`shrike_core`'s
+/// `BUNDLE_FORMATS`).
+pub const SUPPORTED_FORMATS: [u64; 2] = [1, 2];
+
+/// A bundle format: what the model's input is (C6 B4, B7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Format {
+    /// The class token, the value bytes and padding: 257 tokens. Every
+    /// released bundle.
+    V1,
+    /// The class token, the field's name slot, the separator, the value
+    /// bytes and padding: 290 tokens (`dev-docs/ml/field-aware-input.md`).
+    V2,
+}
+
+impl Format {
+    /// The manifest's `format` value.
+    pub const fn number(self) -> u32 {
+        match self {
+            Format::V1 => 1,
+            Format::V2 => 2,
+        }
+    }
+
+    /// Tokens per window: the model input's second dimension.
+    pub const fn sequence_length(self) -> usize {
+        match self {
+            Format::V1 => SEQUENCE_LENGTH,
+            Format::V2 => SEQUENCE_LENGTH_V2,
+        }
+    }
+}
 
 /// The output classes, in output order (spec 9.2).
 pub const CLASSES: [&str; 8] = [
@@ -67,6 +104,8 @@ pub struct Manifest {
     /// The prefilter version the training data was prefiltered with
     /// (`prefilter_version`); the engine applies the same one (C6).
     pub prefilter: Prefilter,
+    /// The bundle format: the model's input.
+    pub format: Format,
 }
 
 type R<T> = Result<T, String>;
@@ -231,19 +270,24 @@ fn shape(v: &Value) -> R<(Thresholds, bool)> {
         true,
     )?;
     let t = object(&m["tokens"], "/tokens")?;
-    keys(
-        t,
-        "/tokens",
-        &[
-            "vocabulary",
-            "sequence",
-            "location_class_base",
-            "location_class_count",
-            "padding",
-            "location_classes",
-        ],
-        true,
-    )?;
+    const TOKENS: [&str; 8] = [
+        "vocabulary",
+        "sequence",
+        "location_class_base",
+        "location_class_count",
+        "padding",
+        "location_classes",
+        "separator",
+        "name_slot",
+    ];
+    // The schema's `if format = 2`: format 2 requires the separator and the
+    // name slot, every other format refuses them.
+    let tokens = if equals(&m["format"], 2) {
+        &TOKENS[..]
+    } else {
+        &TOKENS[..6]
+    };
+    keys(t, "/tokens", tokens, true)?;
     let lc = object(&t["location_classes"], "/tokens/location_classes")?;
     for (name, class) in lc {
         let path = format!(
@@ -379,12 +423,18 @@ pub fn check(bytes: &[u8]) -> Result<Manifest, BundleError> {
 
     // 6.
     let format = &m["format"];
-    if !SUPPORTED_FORMATS.iter().any(|f| equals(format, *f)) {
+    let format = if equals(format, 1) {
+        Format::V1
+    } else if equals(format, 2) {
+        Format::V2
+    } else {
         return Err(BundleError::new(
             Code::Format,
-            format!("bundle format {format} is not supported, this engine supports format 1"),
+            format!(
+                "bundle format {format} is not supported, this engine supports formats {SUPPORTED_FORMATS:?}"
+            ),
         ));
-    }
+    };
     // 7, 8.
     let nv = &m["normaliser_version"];
     if !equals(nv, u64::from(NORMALISER_VERSION)) {
@@ -424,15 +474,27 @@ pub fn check(bytes: &[u8]) -> Result<Manifest, BundleError> {
             ));
         }
     }
-    // 10.
+    // 10: the token layout of the bundle's format.
     let t = &m["tokens"];
-    for (key, want) in [
-        ("vocabulary", VOCABULARY_SIZE),
-        ("sequence", SEQUENCE_LENGTH as u16),
-        ("location_class_base", LOCATION_CLASS_BASE),
-        ("location_class_count", LOCATION_CLASS_COUNT),
-        ("padding", PADDING_TOKEN),
-    ] {
+    let layout: &[(&str, u16)] = match format {
+        Format::V1 => &[
+            ("vocabulary", VOCABULARY_SIZE),
+            ("sequence", SEQUENCE_LENGTH as u16),
+            ("location_class_base", LOCATION_CLASS_BASE),
+            ("location_class_count", LOCATION_CLASS_COUNT),
+            ("padding", PADDING_TOKEN),
+        ],
+        Format::V2 => &[
+            ("vocabulary", VOCABULARY_SIZE_V2),
+            ("sequence", SEQUENCE_LENGTH_V2 as u16),
+            ("location_class_base", LOCATION_CLASS_BASE),
+            ("location_class_count", LOCATION_CLASS_COUNT),
+            ("padding", PADDING_TOKEN),
+            ("separator", SEPARATOR_TOKEN),
+            ("name_slot", NAME_SLOT as u16),
+        ],
+    };
+    for &(key, want) in layout {
         if !equals(&t[key], u64::from(want)) {
             return Err(BundleError::new(
                 Code::Tokens,
@@ -501,6 +563,7 @@ pub fn check(bytes: &[u8]) -> Result<Manifest, BundleError> {
         thresholds,
         gates_passed,
         prefilter,
+        format,
     })
 }
 

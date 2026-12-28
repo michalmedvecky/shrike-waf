@@ -52,6 +52,12 @@ VOCABULARY = 273
 SEQUENCE = 257
 PADDING = 272
 EMBEDDING = 16
+# Bundle format 2, the field-aware input (dev-docs/ml/field-aware-input.md):
+# the name slot and the separator token.
+VOCABULARY_2 = 274
+SEQUENCE_2 = 290
+SEPARATOR = 273
+NAME_SLOT = 32
 
 # --------------------------------------------------------------------------
 # Protobuf wire format (just what an ONNX ModelProto needs).
@@ -178,10 +184,12 @@ def int8_bytes(values):
     return bytes(v & 0xFF for v in values)
 
 
-def embedding():
+def embedding(vocabulary=VOCABULARY):
+    """The embedding rows. Format 2's extra row (the separator) comes last,
+    so the first 273 rows are format 1's."""
     rng = Rng(0x5EED_0001)
     rows = []
-    for t in range(VOCABULARY):
+    for t in range(vocabulary):
         row = [0] * EMBEDDING
         # Dimension 0: 1 for every byte, -1 for padding, 0.5 for class tokens.
         row[0] = -32 if t == PADDING else (16 if t >= 256 else 32)
@@ -227,12 +235,14 @@ def build_model(
     node_domain=None,
     classes=8,
     extra_graph=b"",
+    vocabulary=VOCABULARY,
 ):
-    """The fixture model's bytes; the arguments make the broken variants."""
-    emb = embedding()
+    """The fixture model's bytes; the arguments make the broken variants
+    and the format-2 model (build_model_2)."""
+    emb = embedding(vocabulary)
     w = weights(classes)
     inits = [
-        tensor("emb_q", INT8, [VOCABULARY, EMBEDDING], int8_bytes(emb)),
+        tensor("emb_q", INT8, [vocabulary, EMBEDDING], int8_bytes(emb)),
         tensor("emb_scale", FLOAT, [], struct.pack("<f", 1 / 32)),
         tensor("emb_zp", INT8, [], b"\x00"),
         tensor("w_q", INT8, [2 * EMBEDDING, classes], int8_bytes(w)),
@@ -272,6 +282,12 @@ def build_model(
         fn += f_bytes(9, opset("", 17)) + f_bytes(10, "local")
         model += f_bytes(25, fn)
     return model
+
+
+def build_model_2(**kwargs):
+    """The format-2 fixture model: tokens [batch, 290], 274 embedding rows."""
+    kwargs.setdefault("input_dims", ("batch", SEQUENCE_2))
+    return build_model(vocabulary=VOCABULARY_2, **kwargs)
 
 
 # --------------------------------------------------------------------------
@@ -322,6 +338,15 @@ def manifest_obj():
     }
 
 
+def manifest_obj_2():
+    """The format-2 manifest: format 2 and its token layout."""
+    m = manifest_obj()
+    m["format"] = 2
+    m["tokens"].update(vocabulary=VOCABULARY_2, sequence=SEQUENCE_2, separator=SEPARATOR, name_slot=NAME_SLOT)
+    m["parameters"] = VOCABULARY_2 * EMBEDDING + 2 * EMBEDDING * 8 + 8
+    return m
+
+
 def dump_manifest(obj):
     """The `bundle` stage's canonical form (C6 "Manifest")."""
     return (json.dumps(obj, sort_keys=True, indent=2, separators=(",", ": "), ensure_ascii=True) + "\n").encode()
@@ -358,6 +383,8 @@ Everything: it reacts to one marker byte per class.
 
 Apache-2.0.
 """
+
+MODEL_CARD_2 = MODEL_CARD.replace(b"bundle format 1", b"bundle format 2 (field-aware input)")
 
 # --------------------------------------------------------------------------
 # Tar.
@@ -418,6 +445,16 @@ def read_vectors():
     return (HERE / "vectors.jsonl").read_bytes()
 
 
+def read_vectors_2():
+    return (HERE / "vectors-format-2.jsonl").read_bytes()
+
+
+def parts_2(manifest=None, model=None, vectors=None):
+    """The parts of a format-2 bundle; the vectors default to its own."""
+    return parts(manifest=manifest or manifest_obj_2(), model=model if model is not None else build_model_2(),
+                 vectors=vectors if vectors is not None else read_vectors_2(), card=MODEL_CARD_2)
+
+
 def parts(manifest=None, model=None, vectors=None, card=MODEL_CARD):
     return [
         ("manifest.json", dump_manifest(manifest or manifest_obj()) if not isinstance(manifest, bytes) else manifest),
@@ -442,15 +479,15 @@ def with_vectors(edit_lines):
     return canonical_tar(parts(vectors=edit_lines(lines)))
 
 
-def vector_records():
-    return [json.loads(line) for line in read_vectors().decode().splitlines()]
+def vector_records(data=None):
+    return [json.loads(line) for line in (data or read_vectors()).decode().splitlines()]
 
 
-def small_records(windowed=200):
+def small_records(windowed=200, data=None):
     """The `windowed` shortest records with windows, the cleared ones and
     two with more than one window, in file order: enough to pass check 15,
     and small enough to keep the invalid bundles tiny."""
-    records = vector_records()
+    records = vector_records(data)
     multi = [r["id"] for r in records if len(r["windows"]) > 1][:2]
     short = sorted((len(json.dumps(r)), r["id"]) for r in records if len(r["windows"]) == 1)
     keep = set(multi) | {rid for _, rid in short[: windowed - len(multi)]}
@@ -596,7 +633,7 @@ def cases():
         ("manifest-location-class-range", lambda m: set_path(m, ["tokens", "location_classes", "future"], 16),
          "a location class above 15"),
         # Step 6.
-        ("format-2", lambda m: m.__setitem__("format", 2), "format 2"),
+        ("format-3", lambda m: m.__setitem__("format", 3), "format 3"),
         # Steps 7, 8.
         ("normaliser-version", lambda m: m.__setitem__("normaliser_version", NORMALISER_VERSION - 1),
          "trained with an older normaliser"),
@@ -776,7 +813,68 @@ def cases():
     vec("golden-kind", jsonl(r), "a record whose kind (class token) was changed", "bundle.golden")
     add("golden-prefilter-1-path", "bundle.golden", canonical_tar(parts(vectors=plain_path_vectors())),
         "prefilter version 1 with the golden vectors of valid/prefilter-2.swm: version 1 scores the plain path")
+
+    format_2_cases(add)
     return c
+
+
+def format_2_cases(add):
+    """Bundle format 2 (field-aware input): its manifest rules (checks 5,
+    6 and 10), its model input (14b), its vector schema (15) and the name
+    in the golden check (16)."""
+    def m2(edit):
+        m = manifest_obj_2()
+        edit(m)
+        return m
+
+    add("manifest-format-1-separator", "bundle.manifest",
+        with_manifest(lambda m: m["tokens"].update(separator=SEPARATOR, name_slot=NAME_SLOT)),
+        "format 1 with format 2's tokens.separator and tokens.name_slot")
+    add("manifest-format-2-no-name-slot", "bundle.manifest",
+        canonical_tar(parts_2(manifest=m2(lambda m: del_path(m, ["tokens", "name_slot"])), vectors=STUB_VECTORS)),
+        "format 2 without tokens.name_slot")
+    add("tokens-format-2-separator", "bundle.tokens",
+        canonical_tar(parts_2(manifest=m2(lambda m: set_path(m, ["tokens", "separator"], PADDING)),
+                              vectors=STUB_VECTORS)),
+        "format 2 with separator 272")
+    add("tokens-format-2-layout-1", "bundle.tokens",
+        canonical_tar(parts_2(manifest=m2(lambda m: m["tokens"].update(vocabulary=VOCABULARY, sequence=SEQUENCE)),
+                              vectors=STUB_VECTORS)),
+        "format 2 with format 1's vocabulary and sequence")
+    add("model-format-2-input-257", "bundle.model", canonical_tar(parts_2(model=build_model())),
+        "format 2 with format 1's model (input [batch, 257])")
+    add("model-format-1-input-290", "bundle.model", canonical_tar(parts(model=build_model_2())),
+        "format 1 with format 2's model (input [batch, 290])")
+
+    records = small_records(data=read_vectors_2())
+
+    def vec(name, data, description, code="bundle.vectors"):
+        add(name, code, canonical_tar(parts_2(vectors=data)), description)
+
+    r = [dict(x) for x in records]
+    del r[0]["name_base64"]
+    vec("vectors-format-2-no-name", jsonl(r), "format 2, a record without name_base64")
+    r = [dict(x) for x in records]
+    r[0]["name_base64"] = "not base64!"
+    vec("vectors-format-2-bad-name", jsonl(r), "format 2, name_base64 is not base64")
+    r = [dict(x) for x in records]
+    r[0]["name_base64"] = base64.b64encode(b"n" * 1025).decode()
+    vec("vectors-format-2-name-too-long", jsonl(r), "format 2, a name of 1,025 bytes")
+    add("vectors-format-1-name", "bundle.vectors", canonical_tar(parts(vectors=jsonl(records))),
+        "format 1 with format-2 records (name_base64)")
+    # Check 16 runs each record's name: the two records with one value
+    # under two names, their names swapped.
+    r = [dict(x) for x in records]
+    a = next(k for k, x in enumerate(r) if x["id"].startswith("name-pair-a"))
+    b = next(k for k, x in enumerate(r) if x["id"].startswith("name-pair-b"))
+    r[a]["name_base64"], r[b]["name_base64"] = r[b]["name_base64"], r[a]["name_base64"]
+    vec("golden-format-2-names-swapped", jsonl(r),
+        "format 2, one value under two names whose scores differ, the names swapped", "bundle.golden")
+    r = [dict(x) for x in records]
+    i = next(k for k, x in enumerate(r) if x["id"].startswith("name-header-case"))
+    r[i]["name_base64"] = base64.b64encode(b"X-Forwarded-For;").decode()
+    vec("golden-format-2-name-changed", jsonl(r),
+        "format 2, a header record whose name gained a byte the fixture model reacts to", "bundle.golden")
 
 
 # A plain path: prefilter version 2 clears it (no windows), version 1 scores it.
@@ -802,6 +900,8 @@ def write(out):
     (out / "model.onnx").write_bytes(model)
     (out / "valid" / "tiny.swm").write_bytes(canonical_tar(parts(vectors=read_vectors())))
     (out / "valid" / "prefilter-2.swm").write_bytes(prefilter_2_bundle())
+    (out / "model-format-2.onnx").write_bytes(build_model_2())
+    (out / "valid" / "format-2.swm").write_bytes(canonical_tar(parts_2()))
     index = {}
     for name, (code, data, description) in sorted(cases().items()):
         (out / "invalid" / (name + ".swm")).write_bytes(data)
@@ -813,7 +913,8 @@ def main():
     out = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else HERE
     out.mkdir(parents=True, exist_ok=True)
     write(out)
-    print(f"wrote model.onnx, valid/tiny.swm, valid/prefilter-2.swm and {len(cases())} invalid bundles to {out}")
+    print(f"wrote model.onnx, model-format-2.onnx, valid/tiny.swm, valid/prefilter-2.swm, valid/format-2.swm"
+          f" and {len(cases())} invalid bundles to {out}")
 
 
 if __name__ == "__main__":

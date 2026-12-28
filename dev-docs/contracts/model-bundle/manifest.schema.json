@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/michalmedvecky/shrike-waf/dev-docs/contracts/model-bundle/manifest.schema.json",
-  "title": "Shrike model bundle manifest, format 1",
+  "title": "Shrike model bundle manifest, formats 1 and 2",
   "description": "Shape of manifest.json in a .swm model bundle (contract C6, dev-docs/contracts/model-bundle.md). The threshold ordering (detect <= block, and no threshold rising from low to high) and equality of location_classes with the engine's location kinds are checked by the engine and the bundle stage in addition to this schema.",
   "type": "object",
   "additionalProperties": false,
@@ -24,8 +24,8 @@
   ],
   "properties": {
     "format": {
-      "description": "Bundle format version.",
-      "const": 1
+      "description": "Bundle format version. Format 2 is the field-aware input (dev-docs/ml/field-aware-input.md): its tokens add separator and name_slot, and its vocabulary and sequence differ (see allOf below).",
+      "enum": [1, 2]
     },
     "name": {
       "description": "The model's name, an RFC 1123 label.",
@@ -65,7 +65,7 @@
       }
     },
     "tokens": {
-      "description": "Token layout; fixed in format 1.",
+      "description": "Token layout; fixed per format.",
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -77,8 +77,10 @@
         "location_classes"
       ],
       "properties": {
-        "vocabulary": {"const": 273},
-        "sequence": {"const": 257},
+        "vocabulary": {"enum": [273, 274]},
+        "sequence": {"enum": [257, 290]},
+        "separator": {"const": 273},
+        "name_slot": {"const": 32},
         "location_class_base": {"const": 256},
         "location_class_count": {"const": 16},
         "padding": {"const": 272},
@@ -219,6 +221,31 @@
       "maxLength": 256
     }
   },
+  "allOf": [
+    {
+      "if": {"properties": {"format": {"const": 2}}, "required": ["format"]},
+      "then": {
+        "properties": {
+          "tokens": {
+            "required": ["separator", "name_slot"],
+            "properties": {"vocabulary": {"const": 274}, "sequence": {"const": 290}}
+          }
+        }
+      },
+      "else": {
+        "properties": {
+          "tokens": {
+            "properties": {
+              "vocabulary": {"const": 273},
+              "sequence": {"const": 257},
+              "separator": false,
+              "name_slot": false
+            }
+          }
+        }
+      }
+    }
+  ],
   "$defs": {
     "fraction": {"type": "number", "minimum": 0, "maximum": 1},
     "count": {"type": "integer", "minimum": 0},

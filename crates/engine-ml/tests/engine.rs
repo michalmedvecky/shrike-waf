@@ -27,6 +27,8 @@ use shrike_core::{
 const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 /// `valid/prefilter-2.swm`: the fixture model with prefilter version 2.
 const PREFILTER_2_DIGEST: &str = "3333333333333333333333333333333333333333333333333333333333333333";
+/// `valid/format-2.swm`: the fixture model with the field-aware input.
+const FORMAT_2_DIGEST: &str = "4444444444444444444444444444444444444444444444444444444444444444";
 
 fn fixture(rel: &str) -> Vec<u8> {
     std::fs::read(
@@ -178,6 +180,10 @@ fn env() -> Env {
     files.insert(
         PREFILTER_2_DIGEST.to_owned(),
         Arc::from(fixture("valid/prefilter-2.swm")),
+    );
+    files.insert(
+        FORMAT_2_DIGEST.to_owned(),
+        Arc::from(fixture("valid/format-2.swm")),
     );
     let metrics = Arc::new(Recorder::default());
     Env {
@@ -514,6 +520,54 @@ async fn cache_scores_repeated_values_once() {
     let e2 = build(&env, json!({}));
     inspect(&e2, &t).await;
     assert_eq!(fields(&env.metrics, "scored"), 5);
+}
+
+/// Bundle format 2 (field-aware input): the field's name is part of the
+/// model input and of the cache key. The fixture model reacts to `;` (its
+/// cmdi marker), so a benign value under a name with `;` scores high.
+#[tokio::test]
+async fn format_2_scores_each_value_with_its_name() {
+    let env2 = env();
+    let e = build(&env2, json!({"model": format!("sha256:{FORMAT_2_DIGEST}")}));
+    let t = tx(
+        &[("title", b"list all items"), ("run;cmd", b"list all items")],
+        &[],
+    );
+    // The query values' findings: (name, class).
+    let values = |d: &Decision| -> Vec<(Vec<u8>, String)> {
+        d.findings
+            .iter()
+            .filter(|f| f.field().kind() == LocationKind::Query)
+            .map(|f| (f.field().name().to_vec(), f.class().to_owned()))
+            .collect()
+    };
+    let d = inspect(&e, &t).await;
+    // One value under two names: two keys, both scored, only the second
+    // is a finding. (The name `run;cmd` is also a `query_name` field.)
+    assert_eq!(
+        fields(&env2.metrics, "scored"),
+        4,
+        "path, title, run;cmd and its query_name"
+    );
+    assert_eq!(fields(&env2.metrics, "cached"), 0);
+    assert_eq!(values(&d), [(b"run;cmd".to_vec(), "cmdi".to_owned())]);
+    // Repeated, all come from the cache, with the same decision.
+    assert_eq!(inspect(&e, &t).await, d);
+    assert_eq!(fields(&env2.metrics, "scored"), 4);
+    assert_eq!(fields(&env2.metrics, "cached"), 4);
+    // Header names share a slot whatever their case (C5 lowercases them).
+    let h = |n: &str| tx(&[], &[(n, "same value here")]);
+    inspect(&e, &h("X-Note")).await;
+    assert_eq!(fields(&env2.metrics, "scored"), 5, "path is cached");
+    inspect(&e, &h("x-note")).await;
+    assert_eq!(fields(&env2.metrics, "scored"), 5);
+    inspect(&e, &h("X-Other")).await;
+    assert_eq!(fields(&env2.metrics, "scored"), 6);
+    // In format 1 the value is benign under either name: format 1 never
+    // sees names.
+    let env1 = env();
+    let e1 = build(&env1, json!({}));
+    assert_eq!(values(&inspect(&e1, &t).await), []);
 }
 
 #[tokio::test]
