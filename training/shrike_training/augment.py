@@ -47,7 +47,7 @@ import random
 
 import shrike_core
 
-from . import attackfield, bodies, dedup, records, split, windows
+from . import attackfield, bodies, dedup, names, records, split, windows
 from .extract import extracted
 from .ingest import refusal
 from .placement import PLACEMENTS, canonical, place
@@ -198,7 +198,7 @@ def _train_records(work, raw, listed, rep, table, blocked_keys, blocked_payloads
             # The same payload is a validation or test attack elsewhere.
             rep["dropped_originals_payload_overlap"] += 1
             continue
-        rec["fields"], rec["windows"] = table.fields(windows.fields_of_record(rec))
+        rec["fields"], rec["windows"] = table.fields(windows.fields_of_record(rec), rec)
         rep["copied"] += 1
         train_payloads.update(attack_payloads(rec))
         yield rec
@@ -330,6 +330,8 @@ def run(manifest, work):
     ing = read_stage(work, "ingest", manifest)
     windows.check_versions(sp, "split")
     prefilter = windows.recorded_prefilter_version(sp)
+    fmt = windows.recorded_bundle_format(sp)
+    pool = names.read(work / "extract" / names.FILE_NAME) if fmt != 1 else None
     raw = _raw_values(work, ing["report"]["sources"])
     eval_keys, eval_payloads = _split_sets(work, ("validation", "test"))
 
@@ -337,7 +339,7 @@ def run(manifest, work):
     report = {
         "seed": SEED,
         "line": sp["report"]["line"],
-        "shrike_core": windows.versions(prefilter),
+        "shrike_core": windows.versions(prefilter, fmt),
         "placements": list(PLACEMENTS),
         "training_transforms": {t.name: t.describe() for t in TRAINING},
         "evasion_transforms": {t.name: t.describe() for t in EVASION},
@@ -348,7 +350,7 @@ def run(manifest, work):
     rep = _counter() | {"copied": 0, "dropped_originals_payload_overlap": 0, "not_varied_requests": 0,
                         "not_placeable": 0, "decodes_to_plain": {}, "in_files": {}}
     path = out / "train.jsonl.gz"
-    with windows.TokenTable(windows.table_path(path), prefilter) as table:
+    with windows.TokenTable(windows.table_path(path), prefilter, fmt, pool) as table:
         rep["records"] = records.write_jsonl_gz(
             path, _train_records(work, raw, listed, rep, table, eval_keys, eval_payloads, train_payloads))
     rep["windows"] = table.stats
@@ -358,7 +360,7 @@ def run(manifest, work):
     val_keys, val_payloads = _split_sets(work, ("validation",))
     rep = _counter() | {"attacks": 0, "not_varied_requests": 0, "not_placeable": 0}
     path = out / "test-evasion.jsonl.gz"
-    with windows.TokenTable(windows.table_path(path), prefilter) as table:
+    with windows.TokenTable(windows.table_path(path), prefilter, fmt) as table:
         rep["records"] = records.write_jsonl_gz(
             path, _evasion_records(work, raw, rep, table, train_keys | val_keys, train_payloads | val_payloads))
     rep["windows"] = table.stats
@@ -366,7 +368,9 @@ def run(manifest, work):
     rep = report["body_probes"] = {}
     records.write_jsonl_gz(out / bodies.PROBE_FILE, _body_probes(work, listed, train_payloads, rep))
 
-    errors = check_files(manifest, work, sp["report"]["line"])
+    if pool is not None:
+        report["name_pool_sha256"] = sp["report"]["name_pool_sha256"]
+    errors = check_files(manifest, work, sp["report"]["line"], windows.layout(fmt)["sequence_length"])
     if errors:
         raise StageError("augment check failed, augment/stage.json not written:\n" + "\n".join(errors))
     inputs = {"split/stage.json": sha256_file(work / "split" / "stage.json"),
@@ -379,7 +383,8 @@ def check(manifest, work):
     """Errors in a finished augment stage (its stage.json and the split's verified first)."""
     doc = read_stage(work, "augment", manifest)
     read_stage(work, "split", manifest)
-    return check_files(manifest, work, doc["report"]["line"])
+    return check_files(manifest, work, doc["report"]["line"],
+                       windows.layout(windows.recorded_bundle_format(doc))["sequence_length"])
 
 
 def _attack_values(work, name, requests=False):
@@ -412,7 +417,7 @@ def _provenance(rec, originals, allowed, list_name, where):
     return errors
 
 
-def check_files(manifest, work, line):
+def check_files(manifest, work, line, width=None):
     """Errors in augment/ against split/: spec 10.4, provenance and the two transform lists."""
     errors = list(check_lists())
     training = {t.name for t in TRAINING} | {"plain"}
@@ -473,5 +478,5 @@ def check_files(manifest, work, line):
         if rec["probe"]["twin"] == "attack" and payload_hash(bodies.probe_payload(rec)) in train_payloads:
             errors.append(f"body-probes: the payload of {rec['id']} occurs in train")
     for name in OUTPUTS:
-        errors.extend(windows.check_file(d / f"{name}.jsonl.gz"))
+        errors.extend(windows.check_file(d / f"{name}.jsonl.gz", width=width))
     return errors

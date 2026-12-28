@@ -205,31 +205,34 @@ def ensemble(args, manifest):
     import onnx
     import shrike_core
 
-    from shrike_training import bundlecheck, export, windows
+    from shrike_training import bundlecheck, export, names, windows
 
     bases = args.bases
     for b in bases:
         read_stage(b, "export", manifest)
     new_work(bases[0], args.out, copy=("train",))
+    sp = read_stage(args.out, "split", manifest)
+    lay = M.layout(sp["report"]["shrike_core"]["tokens"])
+    fmt = windows.recorded_bundle_format(sp)  # format 2: the field-aware input (dev-docs/ml/field-aware-input.md)
+    pool = names.read(args.out / "extract" / names.FILE_NAME) if fmt != 1 else None
     q = [onnx.load(str(b / "export" / "model.onnx")) for b in bases]
     f = [onnx.load(str(b / "export" / "model-float.onnx")) for b in bases]
     quant_bytes = merge(q, onnx).SerializeToString()
     float_bytes = merge(f, onnx).SerializeToString()
     bundlecheck.check_model_proto(quant_bytes)
-    bundlecheck.check_session_io(quant_bytes)
+    bundlecheck.check_session_io(quant_bytes, fmt)
     if len(quant_bytes) > bundlecheck.MAX_FILE_BYTES[1]:
         raise SystemExit(f"model.onnx is {len(quant_bytes)} bytes, C6 allows {bundlecheck.MAX_FILE_BYTES[1]}")
-    params = [M.count_parameters(train.load_weights(b)) for b in bases]
-    sp = read_stage(args.out, "split", manifest)
+    params = [M.count_parameters(train.load_weights(b, lay)) for b in bases]
     kinds = list(shrike_core.LOCATION_KINDS)
     values = export._synthetic_values(kinds) + export._real_values(args.out, manifest, sp["report"]["line"])
     prefilter = windows.recorded_prefilter_version(sp)
-    vectors = export.golden_vectors(quant_bytes, values, kinds, prefilter)
-    errors = export.coverage_errors(vectors, kinds, prefilter)
+    vectors = export.golden_vectors(quant_bytes, values, kinds, prefilter, fmt, pool)
+    errors = export.coverage_errors(vectors, kinds, prefilter) + (export.name_errors(vectors) if fmt != 1 else [])
     if errors:
         raise SystemExit("the golden vectors do not cover what C6 requires:\n" + "\n".join(errors))
     vectors_bytes = export.dump_vectors(vectors)
-    local = export.verify(quant_bytes, vectors_bytes, prefilter)
+    local = export.verify(quant_bytes, vectors_bytes, prefilter, fmt)
     if not local["passed"]:
         raise SystemExit(f"the golden check fails on this machine: {local['error']}")
     # The ensemble's own quantisation loss, measured as export measures it (spec 10.2): evaluate reads it.
@@ -252,6 +255,8 @@ def ensemble(args, manifest):
               "parameters": sum(params), "model_bytes": len(quant_bytes),
               "single_model_bytes": len(single), "golden_check": local, "line": sp["report"]["line"],
               "vectors": {"records": len(vectors)}, "quantisation": quant}
+    if fmt != 1:
+        report["bundle_format"] = fmt
     if sum(params) > M.MAX_PARAMETERS:
         raise SystemExit(f"the ensemble has {sum(params)} parameters, spec 9.2 allows {M.MAX_PARAMETERS}")
     inputs = {"train/stage.json": sha256_file(args.out / "train" / "stage.json"),

@@ -227,19 +227,22 @@ def build(manifest, work, name, version, thresholds, evaluation, commit, card=No
     line = check_line(manifest, sp)
     core = sp["report"]["shrike_core"]
     kinds = core["tokens"]["location_kinds"]
+    tokens = {"vocabulary": core["tokens"]["vocabulary_size"], "sequence": core["tokens"]["sequence_length"],
+              "location_class_base": core["tokens"]["location_class_base"],
+              "location_class_count": core["tokens"]["location_class_count"],
+              "padding": core["tokens"]["padding_token"]}
+    if core.get("bundle_format", FORMAT) != FORMAT:  # format 2 (dev-docs/ml/field-aware-input.md)
+        tokens.update(separator=core["tokens"]["separator_token"], name_slot=core["tokens"]["name_slot"])
+    tokens["location_classes"] = {k: i for i, k in enumerate(kinds)}
     m = {
-        "format": FORMAT,
+        "format": core.get("bundle_format", FORMAT),
         "name": name,
         "version": version,
         "line": line,
         "normaliser_version": core["normaliser_version"],
         "prefilter_version": core["prefilter_version"],
         "window": core["window"],
-        "tokens": {"vocabulary": core["tokens"]["vocabulary_size"], "sequence": core["tokens"]["sequence_length"],
-                   "location_class_base": core["tokens"]["location_class_base"],
-                   "location_class_count": core["tokens"]["location_class_count"],
-                   "padding": core["tokens"]["padding_token"],
-                   "location_classes": {k: i for i, k in enumerate(kinds)}},
+        "tokens": tokens,
         "classes": list(data.CLASSES),
         "thresholds": thresholds,
         "evaluation": evaluation,

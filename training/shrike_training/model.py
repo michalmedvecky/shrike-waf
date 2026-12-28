@@ -30,10 +30,13 @@ the golden vectors need (C6, "Both architectures").
 
 import numpy as np
 
-# Contract C6 "Tokens" and spec 9.2.
+# Contract C6 "Tokens" and spec 9.2: the format 1 layout. A bundle format 2
+# run (dev-docs/ml/field-aware-input.md) passes its own layout, read from the
+# stage reports (`layout`): 290 tokens, vocabulary 274, the same padding.
 VOCABULARY = 273
 SEQUENCE = 257
 PADDING = 272
+FORMAT_1 = {"vocabulary": VOCABULARY, "sequence": SEQUENCE, "padding": PADDING}
 CLASSES = ("benign", "sqli", "xss", "cmdi", "traversal", "ssti", "xxe", "other_attack")
 # Spec 9.2 baseline.
 EMBEDDING = 64
@@ -51,15 +54,27 @@ BN_EPS = 1e-5
 MASK_PENALTY = 1e4
 
 
-def config():
-    """The architecture's hyperparameters, recorded with every checkpoint."""
-    return {"vocabulary": VOCABULARY, "sequence": SEQUENCE, "padding": PADDING, "classes": list(CLASSES),
-            "embedding": EMBEDDING, "channels": CHANNELS, "kernel": KERNEL, "dilations": list(DILATIONS),
-            "hidden": HIDDEN}
+def layout(stage_tokens):
+    """The model's token layout from a stage report's `shrike_core.tokens` (windows.versions)."""
+    return {"vocabulary": stage_tokens["vocabulary_size"], "sequence": stage_tokens["sequence_length"],
+            "padding": stage_tokens["padding_token"]}
 
 
-def torch_model():
-    """A new PyTorch model (torch is imported here only: the other stages do not need it)."""
+def config(lay=None):
+    """The architecture's hyperparameters, recorded with every checkpoint; `lay` the token layout (format 1)."""
+    lay = lay or FORMAT_1
+    return {"vocabulary": lay["vocabulary"], "sequence": lay["sequence"], "padding": lay["padding"],
+            "classes": list(CLASSES), "embedding": EMBEDDING, "channels": CHANNELS, "kernel": KERNEL,
+            "dilations": list(DILATIONS), "hidden": HIDDEN}
+
+
+def torch_model(lay=None):
+    """A new PyTorch model (torch is imported here only: the other stages do not need it).
+
+    `lay`: the token layout (default format 1). Only the embedding's rows and the padding token depend on it:
+    the convolutions and pooling work on any length."""
+    lay = lay or FORMAT_1
+    vocabulary, padding = lay["vocabulary"], lay["padding"]
     import torch
     from torch import nn
 
@@ -102,14 +117,14 @@ def torch_model():
     class Model(nn.Module):
         def __init__(self):
             super().__init__()
-            self.embedding = nn.Embedding(VOCABULARY, EMBEDDING)
+            self.embedding = nn.Embedding(vocabulary, EMBEDDING)
             self.project = nn.Conv1d(EMBEDDING, CHANNELS, 1)
             self.blocks = nn.ModuleList(Block(d) for d in DILATIONS)
             self.hidden = nn.Linear(2 * CHANNELS, HIDDEN)
             self.out = nn.Linear(HIDDEN, len(CLASSES))
 
         def logits(self, tokens):
-            mask = (tokens != PADDING).unsqueeze(1).to(torch.float32)  # [B, 1, L]
+            mask = (tokens != padding).unsqueeze(1).to(torch.float32)  # [B, 1, L]
             x = _pointwise(self.project, self.embedding(tokens).transpose(1, 2))  # [B, C, L]
             for b in self.blocks:
                 x = b(x)
@@ -168,8 +183,12 @@ def quantise(w, axis):
     return q, scale
 
 
-def onnx_model(weights, quantised):
-    """The ModelProto of the folded weights; int8 QDQ weights when quantised."""
+def onnx_model(weights, quantised, lay=None):
+    """The ModelProto of the folded weights; int8 QDQ weights when quantised; `lay` the token layout."""
+    lay = lay or FORMAT_1
+    if weights["embedding"].shape[0] != lay["vocabulary"]:
+        raise ValueError(f"the embedding has {weights['embedding'].shape[0]} rows, the layout has a vocabulary "
+                         f"of {lay['vocabulary']}")
     import onnx
     from onnx import TensorProto, helper, numpy_helper
 
@@ -196,7 +215,7 @@ def onnx_model(weights, quantised):
         return output
 
     # Padding mask [B, 1, L], float.
-    pad = const("padding_token", np.array(PADDING, np.int64))
+    pad = const("padding_token", np.array(lay["padding"], np.int64))
     m = node("Equal", ["tokens", pad], "is_padding")
     m = node("Not", [m], "not_padding")
     m = node("Cast", [m], "mask_flat", to=TensorProto.FLOAT)
@@ -234,7 +253,7 @@ def onnx_model(weights, quantised):
 
     graph = helper.make_graph(
         nodes, "shrike-tier1",
-        [helper.make_tensor_value_info("tokens", TensorProto.INT64, ["batch", SEQUENCE])],
+        [helper.make_tensor_value_info("tokens", TensorProto.INT64, ["batch", lay["sequence"]])],
         [helper.make_tensor_value_info("probabilities", TensorProto.FLOAT, ["batch", len(CLASSES)])],
         inits)
     model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", OPSET)], producer_name="shrike-training")

@@ -16,6 +16,20 @@ one set of rows, as it costs one score in the engine's cache. Each field
 of a record holds `windows: [start, count]`, its rows in the table;
 `count == 0` means the prefilter cleared the field (it is never scored),
 and `start` is then 0.
+
+**Bundle format 2** (field-aware input, dev-docs/ml/field-aware-input.md):
+a run chooses its bundle format at `extract` (`--bundle-format`, default 1),
+and every later stage reads it from the stage report before it, as the
+prefilter version. Format 1 is unchanged: its rows, reports and files are
+byte for byte what they were. In format 2 a row is 290 ids: the class
+token, the 32-byte name slot, the separator and the value window, from
+`shrike_core.tokens(kind, decoded, prefilter, name=..., format=2)`; the
+slot itself is `shrike_core.name_slot(kind, name)`, the engine's
+`NameSlot`. Rows are shared per distinct (kind, name slot, decoded value),
+which is the engine's cache key in format 2. A bare payload-list record
+(one field with an empty name) gets a name only in the token table, drawn
+from the run's name pool (`names.py`), and only in tables given a pool:
+train and validation, never test.
 """
 
 import array
@@ -26,7 +40,7 @@ import zlib
 
 import shrike_core
 
-from . import records
+from . import names, records
 from .stage import StageError, sha256_file
 
 SUFFIX = ".tokens.gz"
@@ -55,22 +69,56 @@ def prefilter_version(version=None):
     return version
 
 
+FORMATS = (1, 2)
+
+
+def bundle_format(fmt=None):
+    """The bundle format a run uses: `fmt`, or 1 (contract C6 "format"; 2 is the field-aware input).
+
+    Format 2 needs a shrike_core module that has it (`BUNDLE_FORMATS`).
+    """
+    if fmt is None:
+        return 1
+    if fmt not in FORMATS:
+        raise StageError(f"bundle format {fmt} is not one of {', '.join(map(str, FORMATS))}")
+    if fmt != 1 and fmt not in getattr(shrike_core, "BUNDLE_FORMATS", (1,)):
+        raise StageError(f"this shrike_core module has no bundle format {fmt}; build one that has it")
+    return fmt
+
+
+def recorded_bundle_format(doc):
+    """The bundle format a stage report's `shrike_core` records (1 when it records none)."""
+    recorded = doc["report"].get("shrike_core") or {}
+    return bundle_format(recorded.get("bundle_format", 1))
+
+
+def layout(fmt=1):
+    """The token layout of a bundle format: sequence length, vocabulary, padding (and separator, name slot)."""
+    s = shrike_core
+    if bundle_format(fmt) == 1:
+        return {"sequence_length": s.SEQUENCE_LENGTH, "vocabulary_size": s.VOCABULARY_SIZE,
+                "padding_token": s.PADDING_TOKEN}
+    return {"sequence_length": s.SEQUENCE_LENGTH_V2, "vocabulary_size": s.VOCABULARY_SIZE_V2,
+            "padding_token": s.PADDING_TOKEN, "separator_token": s.SEPARATOR_TOKEN, "name_slot": s.NAME_SLOT}
+
+
 def recorded_prefilter_version(doc):
     """The prefilter version a stage report's `shrike_core` records."""
     recorded = doc["report"].get("shrike_core") or {}
     return prefilter_version(recorded.get("prefilter_version"))
 
 
-def versions(prefilter=None):
+def versions(prefilter=None, fmt=1):
     """What the token rows depend on; recorded in each stage report as `shrike_core`.
 
-    `prefilter` is the run's prefilter version (default: the newest).
-    Besides the versions and constants, the hash of the module file itself:
-    a behaviour change that forgot to raise a version still shows up as
-    another module.
+    `prefilter` is the run's prefilter version (default: the newest), `fmt`
+    its bundle format. Besides the versions and constants, the hash of the
+    module file itself: a behaviour change that forgot to raise a version
+    still shows up as another module. Format 1 gives exactly the keys it
+    always gave; format 2 adds `bundle_format` and its token layout.
     """
     s = shrike_core
-    return {
+    out = {
         "normaliser_version": s.NORMALISER_VERSION,
         "prefilter_version": prefilter_version(prefilter),
         "window": {"bytes": s.WINDOW_BYTES, "stride": s.WINDOW_STRIDE, "max_per_field": s.MAX_WINDOWS_PER_FIELD,
@@ -80,6 +128,12 @@ def versions(prefilter=None):
                    "padding_token": s.PADDING_TOKEN, "location_kinds": list(s.LOCATION_KINDS)},
         "module_sha256": sha256_file(s.__file__),
     }
+    if bundle_format(fmt) != 1:
+        out["bundle_format"] = fmt
+        lay = layout(fmt)
+        out["tokens"].update(sequence_length=lay["sequence_length"], vocabulary_size=lay["vocabulary_size"],
+                             separator_token=lay["separator_token"], name_slot=lay["name_slot"])
+    return out
 
 
 def check_versions(doc, stage):
@@ -90,7 +144,7 @@ def check_versions(doc, stage):
     token layout, or module build would mix two inputs in one data set.
     """
     recorded = doc["report"].get("shrike_core")
-    current = versions(recorded_prefilter_version(doc))
+    current = versions(recorded_prefilter_version(doc), recorded_bundle_format(doc))
     if recorded != current:
         what = _brief(recorded) + ", this module is " + _brief(current)
         if recorded and {k: v for k, v in recorded.items() if k != "module_sha256"} == \
@@ -102,7 +156,8 @@ def check_versions(doc, stage):
 def _brief(v):
     if not v:
         return "of unknown version"
-    return f"normaliser {v['normaliser_version']} prefilter {v['prefilter_version']}"
+    return (f"normaliser {v['normaliser_version']} prefilter {v['prefilter_version']}"
+            f" format {v.get('bundle_format', 1)}")
 
 
 def starts(length):
@@ -148,15 +203,23 @@ class TokenTable:
     included, needs about 0.9 GB while it is written.
     """
 
-    def __init__(self, path, prefilter):
+    def __init__(self, path, prefilter, fmt=1, pool=None):
+        """`fmt`: the run's bundle format. `pool`: the run's name pool (names.read), for a format 2 table whose
+        bare payload-list records get a drawn name (train and validation); None for every other table."""
         self.path = path
         self.prefilter = prefilter_version(prefilter)
+        self.format = bundle_format(fmt)
+        if pool is not None and self.format == 1:
+            raise ValueError("a name pool is for format 2 tables only")
+        self.pool = pool
         self._raw = open(path, "wb")
         self._gz = gzip.GzipFile(fileobj=self._raw, mode="wb", mtime=0, filename="", compresslevel=_COMPRESSLEVEL)
         self._index = {}
         self.rows = 0
         self.stats = dict.fromkeys(("fields", "fields_cleared", "windows", "records_over_budget"), 0)
         self.stats["max_windows_per_record"] = 0
+        if self.pool is not None:
+            self.stats["named_bare_records"] = 0
 
     def __enter__(self):
         return self
@@ -171,12 +234,23 @@ class TokenTable:
         self._raw.close()
         self.stats["table_rows"] = self.rows
 
-    def add(self, kind, decoded):
-        """[start, count]: the rows of the field's windows, written on first use."""
-        key = int.from_bytes(hashlib.blake2b(kind.encode() + b"\0" + decoded, digest_size=16).digest(), "little")
+    def add(self, kind, decoded, name=b""):
+        """[start, count]: the rows of the field's windows, written on first use.
+
+        In format 2 `name` is the field's name for the slot; rows are shared per (kind, slot, value), the
+        slot after truncation and lowercasing (`shrike_core.name_slot`). Format 1 ignores it."""
+        if self.format == 1:
+            ident = kind.encode() + b"\0" + decoded
+        else:
+            slot = shrike_core.name_slot(kind, name)
+            ident = kind.encode() + b"\0" + len(slot).to_bytes(1, "little") + slot + decoded
+        key = int.from_bytes(hashlib.blake2b(ident, digest_size=16).digest(), "little")
         ref = self._index.get(key)
         if ref is None:
-            seqs = shrike_core.tokens(kind, decoded, self.prefilter)
+            if self.format == 1:
+                seqs = shrike_core.tokens(kind, decoded, self.prefilter)
+            else:
+                seqs = shrike_core.tokens(kind, decoded, self.prefilter, name=name, format=self.format)
             ref = (self.rows << 8 | len(seqs)) if seqs else 0
             if seqs:
                 a = array.array("H")
@@ -189,11 +263,17 @@ class TokenTable:
             self._index[key] = ref
         return [ref >> 8, ref & 0xFF]
 
-    def fields(self, fields):
-        """(field entries of a record, total windows); fields are (kind, name, decoded)."""
+    def fields(self, fields, rec=None):
+        """(field entries of a record, total windows); fields are (kind, name, decoded).
+
+        `rec`: the record the fields belong to, for the name of a bare payload-list record in a table with a
+        name pool (its `id`, `payload_fields` and `augment`). The entries always keep the field's own name."""
         entries, total = [], 0
+        drawn = names.bare_name(rec, fields, self.pool) if self.pool is not None and rec is not None else None
+        if drawn is not None:
+            self.stats["named_bare_records"] += 1
         for kind, name, decoded in fields:
-            start, count = self.add(kind, decoded)
+            start, count = self.add(kind, decoded, drawn if drawn is not None else name)
             e = records.put_bytes(records.put_bytes({"kind": kind}, "name", name), "decoded", decoded)
             e["windows"] = [start, count]
             entries.append(e)
@@ -212,13 +292,13 @@ def fields_of_record(rec):
     return [(f["kind"], records.get_bytes(f, "name"), records.get_bytes(f, "decoded")) for f in rec["fields"]]
 
 
-def read_table(path):
-    """All token ids of a table, flat, as array('H'); row r is [r*257, (r+1)*257).
+def read_table(path, width=None):
+    """All token ids of a table, flat, as array('H'); row r is [r*width, (r+1)*width) (default 257, format 1).
 
     Holds the whole table in memory: for training batches. check_file
     streams instead.
     """
-    width = shrike_core.SEQUENCE_LENGTH
+    width = width or shrike_core.SEQUENCE_LENGTH
     a = array.array("H")
     with gzip.open(path, "rb") as f:
         while chunk := f.read(width * 2 * 4096):
@@ -232,16 +312,16 @@ def read_table(path):
     return a
 
 
-def rows(table, ref):
+def rows(table, ref, width=None):
     """The token sequences of a field, from read_table's array and its [start, count]."""
-    width = shrike_core.SEQUENCE_LENGTH
+    width = width or shrike_core.SEQUENCE_LENGTH
     start, count = ref
     return [table[(start + i) * width:(start + i + 1) * width].tolist() for i in range(count)]
 
 
-def first_tokens(path):
+def first_tokens(path, width=None):
     """The first token id of every row of a table, streamed: 2 bytes per row in memory."""
-    width = shrike_core.SEQUENCE_LENGTH
+    width = width or shrike_core.SEQUENCE_LENGTH
     row = width * 2
     first = array.array("H")
     with gzip.open(path, "rb") as f:
@@ -256,7 +336,7 @@ def first_tokens(path):
     return first
 
 
-def check_file(records_path, limit=20):
+def check_file(records_path, limit=20, width=None):
     """Errors in the window references of a records file and its token table.
 
     Every field's rows must lie inside the table and start with the class
@@ -268,7 +348,7 @@ def check_file(records_path, limit=20):
     """
     name = records_path.name
     try:
-        first = first_tokens(table_path(records_path))
+        first = first_tokens(table_path(records_path), width)
     except (OSError, EOFError, zlib.error, StageError) as e:
         return [f"{name}: token table unreadable: {e}"]
     errors = []
