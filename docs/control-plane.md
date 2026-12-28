@@ -42,15 +42,14 @@ in its own guide (`controlplane/README.md` until then).
       unless one exists (then edit it by hand).
    4. Restarts the daemon, which enrols and connects.
    5. Waits for the link. If your `shrikectl` does not have `--wait` yet
-      (it says `unexpected argument`), use this instead; it needs `jq`:
+      (it says `unexpected argument`), use this instead:
 
       ```sh
       for i in $(seq 60); do
-        s=$(sudo shrikectl --output json status | jq -r .control_plane.state)
-        [ "$s" = connected ] && break
+        sudo shrikectl --output json status | grep -q '"state": *"connected"' && break
         sleep 1
       done
-      sudo shrikectl --output json status | jq .control_plane
+      sudo shrikectl --output json status | grep -o '"state": *"[a-z_]*"'
       ```
 
    Every line is safe to run twice. The token is in your shell history;
@@ -62,10 +61,13 @@ in its own guide (`controlplane/README.md` until then).
 ## Check the link
 
 ```sh
-sudo shrikectl --output json status | jq .control_plane
+sudo shrikectl --output json status | grep -o '"state": *"[a-z_]*"'
+sudo shrikectl --output json status | grep -o '"code": *"[a-z_]*"'
 ```
 
-`state` is `connected` when the link is up. `enrolling` and `connecting`
+The first line prints the link's `state`, the second the code of its
+last error, if any (the full answer, with the error's `message`, is
+`sudo shrikectl --output json status`). `state` is `connected` when the link is up. `enrolling` and `connecting`
 are transient: the daemon retries on its own. `enrol_failed`,
 `credential_rejected`, `unsupported_link_version` and `conflict` need you.
 `last_error` keeps the most recent failure: its `code` and `message` say
@@ -78,11 +80,13 @@ what failed and what to do. The common ones:
 | `token_invalid`, `token_expired`, `token_used`, `secret_mismatch` | Create a new token, write it with line 2, restart. |
 | `tls` | Fix the clock, `ca_file` or `url` (the message says which). |
 | `network`, `proxy` | Check the route, the firewall or the proxy; the daemon retries. |
-| `conflict` | Two hosts use one credential (a cloned disk). Enrol the copy with a new token. |
+| `credential_rejected` | The control plane no longer accepts this daemon's credential (the instance was revoked or deleted). Re-enrol: on the control plane, `sudo -u shrike-cp shrike-cp token create --instance ID` (the ID from `shrike-cp instance list`; without `--instance` it becomes a new instance), write the token with line 2, restart. |
+| `unsupported_link_version` | The control plane is older than the daemon. Upgrade the control plane; the daemon keeps serving meanwhile. |
+| `state_dir_permissions` | `/var/lib/shrike/control-plane` belongs to another user or is not a directory. `sudo chown shrike:shrike /var/lib/shrike/control-plane && sudo chmod 0700 /var/lib/shrike/control-plane` (the message names the path), restart. |
+| `conflict` | Two hosts use one credential (a cloned disk or a restored backup). Enrol one of them as a new instance (`shrike-cp token create`, then the attach lines on that host); then on the control plane `sudo -u shrike-cp shrike-cp instance clear-conflict ID` and `sudo systemctl restart shriked` on the other host. `shrike-cp instance list` shows both hosts and the ID. |
 
-Every code is listed in the link contract's
-[`last_error.code` table](../dev-docs/contracts/control-plane-link.md#reconnect-logs-metrics-and-status).
-The daemon's log: `sudo journalctl -u shriked`.
+"Restart" is `sudo systemctl restart shriked`. The daemon's log:
+`sudo journalctl -u shriked`.
 
 ## Options
 
@@ -97,8 +101,9 @@ control_plane:
 ```
 
 - **`ca_file`**: when the control plane's certificate is not from a CA the
-  system trusts. Without it the system CA store is used. TLS cannot be
-  turned off.
+  system trusts, or when a TLS-inspecting proxy or firewall on the way
+  re-signs the connection (then give its CA). Without it the system CA
+  store is used. TLS cannot be turned off.
 - **`proxy`**: an HTTP proxy that allows `CONNECT` to the control plane's
   port. TLS stays end to end; the proxy needs no authentication (none is
   supported). `HTTPS_PROXY` and similar variables are not read.
@@ -120,6 +125,27 @@ Then `sudo systemctl daemon-reload && sudo systemctl restart shriked`. If
 the link reports `egress_blocked`, an address is missing. An edited
 drop-in is yours: purging the package keeps it.
 
+## While attached
+
+Resources the control plane delivered are read-only on the host: a local
+write to one (`shrikectl apply`, a `put` or `delete` through the API) is
+refused with `409` and a message that it is read-only. Change them on the control
+plane. Local resources of other names stay writable.
+
+## Sizing and backups
+
+The daemon's state is in `/var/lib/shrike`: the kept revisions (the last
+50), the artifacts (model bundles) they use, and the event store. Plan
+disk for the artifacts of the kept revisions plus the events; see the
+artifacts' share with `sudo du -sh /var/lib/shrike/artifacts`.
+
+A backup of `/var/lib/shrike` holds the daemon's control plane
+credential: keep it as secret as the host. A copy restored on another
+host is a clone of this instance, and the control plane reports a
+`conflict` once both connect. Before starting the copy elsewhere, enrol it
+as a new instance: write a new token (from `shrike-cp token create`) with
+line 2 of the attach lines, then start it.
+
 ## Detach
 
 To run the daemon on its own again, delete the `control_plane` block from
@@ -138,8 +164,13 @@ and restart: no new token is needed, and the next delivery takes over the
 resources of its names again. To close the outbound filter too, delete the
 drop-in and run `sudo systemctl daemon-reload && sudo systemctl restart shriked`.
 
-`sudo shriked --check` says what the next start will do, the detach
-included.
+`sudo -u shrike shriked --check` says what the next start will do: with
+delivered resources and no block, it prints a warning line naming how
+many resources the start adopts (the check still passes).
+
+If the daemon will not attach again, also revoke the instance on the
+control plane: `sudo -u shrike-cp shrike-cp instance revoke ID` (the ID
+from `shrike-cp instance list`).
 
 ## Decommission
 
