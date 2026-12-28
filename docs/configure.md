@@ -235,7 +235,8 @@ longer validate after an upgrade, or their engine cannot be built
 ([Troubleshoot](troubleshoot.md#resources-left-out-at-start)). It
 restores everything created through the API, exceptions included: rolling
 back to a revision older than an exception removes that exception. It does
-not touch resources defined in files.
+not touch resources defined in files or delivered by a control plane
+([Roll back](control-plane.md#roll-back)).
 
 ## Change resources through files
 
@@ -284,6 +285,10 @@ Use one way per resource. If a file and the API define a resource with the
 same name, the file takes its place and the daemon logs an error (an `info`
 line when it is one of the default resources). The API version is kept and
 comes back when the file goes and you reload.
+
+Resources can also come from a control plane (`"origin":"control_plane"`).
+They are read-only here too: see
+[Attach a daemon to a control plane](control-plane.md#while-attached).
 
 ## The daemon settings: `shriked.yaml`
 

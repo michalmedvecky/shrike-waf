@@ -41,16 +41,10 @@ in its own guide (`controlplane/README.md` until then).
    3. Adds the `control_plane` block to `/etc/shrike/shriked.yaml`,
       unless one exists (then edit it by hand).
    4. Restarts the daemon, which enrols and connects.
-   5. Waits for the link. If your `shrikectl` does not have `--wait` yet
-      (it says `unexpected argument`), use this instead:
-
-      ```sh
-      for i in $(seq 60); do
-        sudo shrikectl --output json status | grep -q '"state": *"connected"' && break
-        sleep 1
-      done
-      sudo shrikectl --output json status | grep -o '"state": *"[a-z_]*"'
-      ```
+   5. Waits up to 60 seconds for the link, then prints the status (see
+      [Check the link](#check-the-link)). It exits `0` once the link is
+      `connected`, health is `ok` and every engine is `ready`, and `1`
+      otherwise.
 
    Every line is safe to run twice. The token is in your shell history;
    it expires and has a limited number of uses.
@@ -61,17 +55,37 @@ in its own guide (`controlplane/README.md` until then).
 ## Check the link
 
 ```sh
-sudo shrikectl --output json status | grep -o '"state": *"[a-z_]*"'
-sudo shrikectl --output json status | grep -o '"code": *"[a-z_]*"'
+sudo shrikectl status
 ```
 
-The first line prints the link's `state`, the second the code of its
-last error, if any (the full answer, with the error's `message`, is
-`sudo shrikectl --output json status`). `state` is `connected` when the link is up. `enrolling` and `connecting`
-are transient: the daemon retries on its own. `enrol_failed`,
-`credential_rejected`, `unsupported_link_version` and `conflict` need you.
-`last_error` keeps the most recent failure: its `code` and `message` say
-what failed and what to do. The common ones:
+Expected, when the link is up (the digest is shortened here; the real one
+has 64 hex digits):
+
+```text
+shriked 0.1.0 on web-01, up 3d 4h, revision 12
+connectors   4 (unix)
+engines      ml-default (ml): ready
+control plane https://cp.example: connected, last contact 12s ago
+  pending    0 events
+  delivery   sha256:9f2c<...> (prod-web v4)
+```
+
+No `control plane` line means the host has no `control_plane` block.
+`delivery none` means the control plane has not delivered a
+configuration yet. The link state does not change the exit code of a
+plain `status`.
+
+`status --wait 60s` waits for the link and exits `1` if it is
+not `connected` in time, with an error line that names the control plane
+link, its state and the last error. Any other error line from `--wait`
+is about health or an engine: see [Troubleshoot](troubleshoot.md).
+
+The state, after the url, is what holds now. `enrolling` and
+`connecting` are transient: the daemon retries on its own.
+`enrol_failed`, `credential_rejected`, `unsupported_link_version` and
+`conflict` need you. A `last error` line shows the most recent failure
+and stays until a newer one, also while `connected`. Its code and
+message say what failed and, where they can, the exact command:
 
 | `last_error.code` | Fix |
 | --- | --- |
@@ -79,7 +93,11 @@ what failed and what to do. The common ones:
 | `token_file_missing`, `token_file_permissions` | Write the token file again with line 2, restart. |
 | `token_invalid`, `token_expired`, `token_used`, `secret_mismatch` | Create a new token, write it with line 2, restart. |
 | `tls` | Fix the clock, `ca_file` or `url` (the message says which). |
-| `network`, `proxy` | Check the route, the firewall or the proxy; the daemon retries. |
+| `network` | Check the route and the firewall to the control plane; the daemon retries. |
+| `proxy` | The proxy refused or failed `CONNECT`. Allow `CONNECT` to the control plane's host and port on the proxy. |
+| `protocol` | An unexpected answer. For `400` on the connection upgrade the message names the likely cause: a proxy in front of the control plane that drops the WebSocket upgrade headers or speaks only HTTP/2 to it. Fix that proxy. Otherwise report a bug. |
+| `rate_limited` | Nothing: the control plane asked the daemon to slow down after failed attempts, and it retries. Fix any earlier error first. |
+| `control_plane_error` | Nothing on the host: the control plane, or a proxy in front of it, answered with a server error. The daemon retries. Check the control plane. |
 | `credential_rejected` | The control plane no longer accepts this daemon's credential (the instance was revoked or deleted). Re-enrol: on the control plane, `sudo -u shrike-cp shrike-cp token create --instance ID` (the ID from `shrike-cp instance list`; without `--instance` it becomes a new instance), write the token with line 2, restart. |
 | `unsupported_link_version` | The control plane is older than the daemon. Upgrade the control plane; the daemon keeps serving meanwhile. |
 | `state_dir_permissions` | `/var/lib/shrike/control-plane` belongs to another user or is not a directory. `sudo chown shrike:shrike /var/lib/shrike/control-plane && sudo chmod 0700 /var/lib/shrike/control-plane` (the message names the path), restart. |
@@ -131,10 +149,83 @@ drop-in is yours: purging the package keeps it.
 
 ## While attached
 
-Resources the control plane delivered are read-only on the host: a local
-write to one (`shrikectl apply`, a `put` or `delete` through the API) is
-refused with `409` and a message that it is read-only. Change them on the control
-plane. Local resources of other names stay writable.
+### Recognise a delivered resource
+
+`list` shows where each resource comes from in the ORIGIN column. A
+delivered resource names its config set:
+
+```sh
+sudo shrikectl policies list
+```
+
+```text
+NAME  ORIGIN                    ENGINES
+edge  control_plane (prod-web)  ml-default block
+shop  api                       ml-default detect
+```
+
+The other origins are `api` (created through the API, including the
+default resources) and `file` (from `/etc/shrike/resources/`). `show`
+names the config set and the control plane above the YAML:
+
+```text
+$ sudo shrikectl policies show edge
+# origin: control_plane
+# config set prod-web of the control plane https://cp.example: change it there
+kind: Policy
+name: edge
+...
+```
+
+Each delivery is one revision with cause `delivery`
+(`sudo shrikectl revisions list --limit 10`).
+
+### Change a delivered resource
+
+Change it on the control plane, in the config set the resource names.
+The host takes the new version with the next delivery.
+
+A local change (`shrikectl apply`, `delete` or `policies set-mode`, or
+`PUT`, `PATCH`, `DELETE` and `/v1/apply` through the API) is refused with `409` and
+changes nothing:
+
+```json
+{"control_plane":{"config_set":"prod-web","url":"https://cp.example"},"detail":"Site \"default\" is managed by the control plane https://cp.example (config set prod-web): change it there","status":409,"title":"The resource is read-only through the API","type":"urn:shrike:problem:read-only"}
+```
+
+Local resources of other names stay writable.
+
+### When names clash
+
+Names are unique per kind. When two sources define the same name:
+
+| Sources | What happens |
+| --- | --- |
+| Control plane and API | The delivered resource takes the place of the API one. The API resource is kept and comes back when the control plane stops defining the name, but not after a [detach](#detach). The revision lists the change as `replaced`. This is how a config set can define Site `default`. |
+| Control plane and file | Refused both ways. A delivery that names a file resource is rejected, naming the file; the host keeps its configuration. A reload that brings a file resource under a delivered name fails, naming the file and the config set; at start the daemon keeps its last revision and logs the same error. Remove the resource from the file or from the config set. |
+| File and API | The file wins, as in [Configure](configure.md#change-resources-through-files). |
+
+A delivery is rejected too if it removes a resource that a local one
+still uses (for example a Policy that an API Site references). The
+rejection names the local resource. Change or delete it first.
+
+### Roll back
+
+A local rollback restores API resources only. It does not touch
+delivered or file resources. An API resource from the target revision
+whose name the control plane (or a file) defines now stays replaced, and
+`shrikectl` lists it under `skipped`:
+
+```text
+$ sudo shrikectl revisions rollback 2
+no change; revision 4 stays active
+skipped, defined by a file or the control plane now:
+  Policy shop
+```
+
+No `skipped` lines means nothing was held back. The daemon log has one
+`info` line for each skipped name. To roll back delivered resources,
+deliver an earlier version from the control plane.
 
 ## Sizing and backups
 
@@ -149,6 +240,20 @@ host is a clone of this instance, and the control plane reports a
 `conflict` once both connect. Before starting the copy elsewhere, enrol it
 as a new instance: write a new token (from `shrike-cp token create`) with
 line 2 of the attach lines, then start it.
+
+## Upgrade and downgrade
+
+Upgrade `shrikectl` with `shriked` or before it. The `shrike` package
+installs both, so this matters only for a `shrikectl` you run from
+another place.
+
+Do not downgrade `shriked` to a version without the control plane link
+once a host has had delivered resources. An older `shriked` does not
+start on a state directory (`/var/lib/shrike`) that holds delivered
+resources or a revision with cause `delivery` or `detach`: it reads them
+as corrupt. Detaching first does not help, because those revisions stay
+among the last 50. A version from before the link also refuses to start
+with a `control_plane` block in `/etc/shrike/shriked.yaml`.
 
 ## Detach
 
