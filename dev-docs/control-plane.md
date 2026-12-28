@@ -8,10 +8,10 @@ with decision [0012](decisions/0012-control-plane-link-transport.md).
 
 So far `shrike-cp` creates enrolment tokens, enrols instances and serves
 the WebSocket link (`GET /v1/link`: hello, status, liveness, supersede,
-conflict). It holds config sets and artifacts and knows the bundle each
-instance should get ("Config sets and bundles"); offering and serving
-bundles over the link, event upload and the gateway follow in later
-changes.
+conflict). It holds config sets and artifacts, knows the bundle each
+instance should get ("Config sets and bundles") and delivers it over the
+link ("Delivery over the link"); event upload and the gateway follow in
+later changes.
 
 ## Packages
 
@@ -19,8 +19,8 @@ changes.
 cmd/shrike-cp/     command line: serve, token, instance
 internal/config/   shrike-cp.yaml
 internal/store/    Store interface, SQLite, migrations/NNNN_*.sql (embedded)
-internal/server/   HTTPS: POST /v1/enrol, rate limit, authenticate, the refusals of GET /v1/link
-internal/link/     the WebSocket link: Hub (one link per instance), session (messages, liveness)
+internal/server/   HTTPS: POST /v1/enrol, rate limit, authenticate, the refusals of GET /v1/link, bundle and artifact fetches
+internal/link/     the WebSocket link: Hub (one link per instance), session (messages, liveness), delivery (offers, results)
 internal/delivery/ config set files and their C3 check, selectors, bundle building, the artifact directory
 internal/c3schema/ extracts the C3 resource schemas delivery embeds (c3gen, go generate)
 internal/creds/    token and credential formats, SHA-256, constant-time check
@@ -138,7 +138,8 @@ stored, only their SHA-256. Migration 0002 adds the link state to
 `clock_offset_ms`) and the conflict (`conflict_at`, `conflict_source_a`,
 `conflict_source_b`, `conflict_name_a`, `conflict_name_b`). Migration
 0003 adds config sets, artifacts and desired bundles (see "Config sets
-and bundles"). The last
+and bundles"); 0004 the delivery state of each instance (see "Delivery
+over the link"). The last
 status has no reader yet beyond `instance list --output json`'s
 `last_status_at` and `clock_offset_ms`; a command showing it comes with
 a need for it.
@@ -253,13 +254,14 @@ ignored.
 | `hello` | Required keys present and `instance_id` the credential's, else `4003`. Recorded (the open link, its source, the hello's `version` and `commit`, cleaned by `peertext.Clip` and cut to 64 bytes on a rune boundary), then the link registers (superseding the previous one) and `hello_ack` is sent. A newer link recorded meanwhile: `4002`. Not recorded for an instance revoked, re-enrolled (its credential no longer the one the link authenticated with) or marked in conflict since the upgrade: `4001` or `4009` (the store write is conditional, then the instance is read again to pick the code). The store failing: `1001` |
 | A second `hello` | `4003` |
 | `status` | `time` (RFC 3339) and `status` (an object) present and the body at most 64 KiB, else `error` `bad_request`; kept in memory as the link's newest status (the C3 `Status` as sent, not validated further), with the clock offset, and written at the next tick |
-| `config_result`, `event_label_ack`, `api_response`, `error` | Answers: nothing is outstanding yet, so ignored (never answered) |
+| `config_result`, `error` | Answer to the outstanding `config_offer` (matched by `reply_to`): see "Delivery over the link". Anything else ignored. Never answered |
+| `event_label_ack`, `api_response` | Answers: nothing is outstanding yet, so ignored (never answered) |
 | Any other `type` | `error` `unsupported`, or `error` `busy` over its bucket |
 
-`hello_ack` carries `capabilities: []`: this control plane serves none
-of `config`, `events`, `labels` or `api` yet, and a daemon uses only what
-the peer announced, so it uploads no events to an endpoint that does not
-exist. `events_cursor` is `null` (no event store yet). The hello's `name`
+`hello_ack` carries `capabilities: ["config"]`: this control plane
+serves delivery, none of `events`, `labels` or `api` yet, and a daemon
+uses only what the peer announced, so it uploads no events to an
+endpoint that does not exist. `events_cursor` is `null` (no event store yet). The hello's `name`
 is kept in memory for a conflict record. The hello's `labels` replace the
 stored ones (enrolment's or an earlier hello's) in the same write that
 records the link: the daemon's `shriked.yaml` owns them, so hello is
@@ -425,6 +427,14 @@ What the control plane side does that a daemon (team 1) sees:
   credential, after 10 rejected from one source address; honour
   `Retry-After`. A valid credential never gets it.
 - **HTTP/1.1 only**: the control plane offers no `h2`.
+- **Delivery** ("Delivery over the link"): `hello_ack` announces
+  `config` only, and a `config_offer` may follow it at once, or any
+  time later while linked. A daemon that does not announce `config`
+  gets no offer. Fetches are scoped to the outstanding offer and the
+  delivered bundle reported in `hello`: once a newer offer replaces one,
+  the old one's bundle and artifacts may answer `404`; the newer offer
+  is already on its way. Answer each offer once; a `superseded` answer
+  of a replaced offer is ignored.
 - **The source address** the control plane records and shows (`SOURCE`,
   conflict records, rate limits) is the TCP peer. Behind a
   TLS-terminating load balancer that is the balancer's address for every
@@ -435,10 +445,9 @@ What the control plane side does that a daemon (team 1) sees:
 
 C10 "Configuration delivery": the control plane merges config sets into
 one bundle per instance; the daemon never merges. This section is what
-decides **what** each instance gets. Offering it (`config_offer`,
-`config_result`) and serving it (`GET /v1/link/bundles/<digest>`,
-`GET /v1/link/artifacts/<ref>`) come in the next change. The model, and
-why overlaps are refused: [decision 0020](decisions/0020-config-set-model.md).
+decides **what** each instance gets; "Delivery over the link" says how
+it gets there. The model, and why overlaps are refused:
+[decision 0020](decisions/0020-config-set-model.md).
 
 **A config set** is one object: a name (C3 `Name`, checked by the store
 too), a selector (`all`, or label equalities) and a list of C3 resources
@@ -639,14 +648,13 @@ bundle once by digest (instances with the same labels share one row),
 with its artifact refs. Every change that can alter a desired bundle
 rewrites it in the same transaction: a config set put or delete
 (every instance), an enrolment or a hello with other labels (that
-instance). Bundles no instance desires are deleted at once. Reasons:
-the next change needs, at `hello` and in the 10 s re-check, the desired
-digest of an instance with one indexed read, and the bytes and artifact
-refs of a digest scoped to that instance (`Store.DesiredBundle`), which
-a stored row gives without rebuilding; writes that change bundles are
-rare (an operator's command, a hello with new labels), while reads come
-with every link. The next change will keep offered bundles too, so that
-a fetch in progress survives a config change.
+instance). Bundles no instance desires, has an offer of, or reported
+delivered are deleted at once (see "Delivery over the link"). Reasons:
+delivery needs, at `hello` and in the 10 s re-check, the desired digest
+of every linked instance in one query, and the bytes and artifact refs
+of a digest scoped to that instance, which a stored row gives without
+rebuilding; writes that change bundles are rare (an operator's command,
+a hello with new labels), while reads come with every link.
 
 A rewrite reads the sets' selectors first and decodes the resources of
 only the sets that select one of the instances concerned, so a hello
@@ -777,6 +785,169 @@ first five):
     `database_file`, which is already one, so moving the database moves
     both and backups take one directory.
 
+## Delivery over the link
+
+C10 "Configuration delivery" rules 1 to 7 are the rules; this is how
+the control plane side keeps them and what it chose where C10 is silent.
+Code: `internal/link/delivery.go` (decisions, offers, results),
+`internal/server/bulk.go` (fetches), `internal/store/delivery.go` and
+migration 0004 (table `instance_delivery`).
+
+**Sequence.**
+
+```text
+daemon  -> CP  hello {capabilities: [config, ...], revision: 3, delivery: {digest: D, config_sets}|null}
+CP      -> daemon  hello_ack {capabilities: [config]}
+CP         read desired + delivery state; desired ready, X != D, not held back -> record offer (X) in the store
+CP      -> daemon  config_offer {id: A, digest: X, size_bytes, config_sets}
+daemon  -> CP  GET /v1/link/bundles/X; GET /v1/link/artifacts/<ref> (Range: bytes=N- to resume)
+daemon  -> CP  config_result {reply_to: A, outcome, revision, errors?, errors_omitted?, replaced?}
+CP         store the result; activated/unchanged: X is now the delivered bundle
+operator   shrike-cp configset put ...    (another process: only the database changes)
+CP         next re-check tick (<= 10 s): desired is Y -> config_offer {id: B, digest: Y}
+daemon  -> CP  config_result {reply_to: A, outcome: superseded}   (ignored: A is no longer outstanding)
+```
+
+**When an offer is sent.** Right after `hello_ack`, and at every
+re-check tick (10 s, the same tick that re-reads credentials), each
+linked instance whose daemon announced `config` is checked with one
+query for all of them (`DeliveryStates`). The desired bundle is offered
+when all of these hold:
+
+1. its state is `ready` (`none`, `conflict` and `too_large` get no
+   offer: the instance keeps what it has);
+2. its digest is not the outstanding offer's, and, with none
+   outstanding, not the digest the daemon holds (`delivery` from
+   `hello`, then each `activated` or `unchanged` result). Digests only,
+   never config set versions: a version counts resource changes, while a
+   selector change keeps it and can still change a bundle;
+3. it was not `rejected` at the daemon's current revision (rule 6). The
+   current revision is the newest of `hello`, the last result and every
+   `status` (its C3 `revision`), so a local change on the instance makes
+   the digest eligible again;
+4. its failure backoff is over (rule 6, "Limits": 1 min after the first
+   `failed`, doubling, at most 1 h).
+
+So a change made with the CLI is offered within 10 s; a change of the
+desired bundle while an offer is outstanding sends a new offer at once
+(one per link at a time: the new one supersedes, rule 5). The decision
+reads the store outside the session's lock; a session whose offer or
+result changed since the read is left to the next tick, so a stale read
+never re-offers what was just rejected.
+
+**Results.** A `config_result` whose `reply_to` is not the outstanding
+offer is ignored (logged at debug), usually the `superseded` answer of a
+replaced offer. One that is, is stored as the instance's last result
+(outcome, the digest offered, `revision`, `errors`, `errors_omitted`,
+`replaced`, time) and ends the offer:
+
+| Outcome | Effect |
+| --- | --- |
+| `activated`, `unchanged` | The digest becomes the delivered bundle (with the offer's config sets); a rejection or failure of it is forgotten |
+| `rejected` | Not offered again until the revision differs from the result's, or `shrike-cp instance redeliver` |
+| `failed` | Offered again after the backoff; the count of failures in a row of that digest, and when to retry, are stored, so a restart keeps the backoff |
+| `superseded` (answering the outstanding offer) | The offer ends; the next tick decides again |
+| unknown | Read as `failed` (rule 4) |
+
+The result's `revision` replaces the known revision for every outcome
+(C10 says it is the revision active afterwards). `errors` are kept up to
+100 (more are added to `errors_omitted`), each string cleaned and cut to
+512 bytes by `peertext.Clip` (C10's peer-text limit); unknown fields of
+an error are dropped.
+
+**Operator action** (rule 6): `shrike-cp instance redeliver ID` forgets
+the rejection and the failure backoff; the serving process offers the
+desired bundle at its next tick. It does not force an offer of a bundle
+the daemon already holds (that would only answer `unchanged`).
+
+**Fetches** (`GET /v1/link/bundles/<digest>`, `GET
+/v1/link/artifacts/<ref>`, HTTP/1.1 like every request). Refusals in the
+order of `GET /v1/link`: not `GET` `405`, `Origin` `403`, credential
+`503` / `429` / `401` (the same `authorizeInstance` and failure buckets).
+Then the scope (rule 2): an instance gets the bundle of its outstanding
+offer or its delivered bundle, and the artifacts those list; any other
+digest, a malformed one, another instance's bundle or an artifact no
+such bundle lists is `404` `not-found` (never `403`). A bundle is its
+exact stored bytes (`application/json`, `Content-Length`). An artifact
+streams from its file in 1 MiB writes, each with a 60 s write deadline
+(C10 "HTTPS bulk request without progress"), never read whole into
+memory: `200` whole, `206` with `Content-Range: bytes N-last/size` for
+`Range: bytes=N-`, `416` `range-not-satisfiable` (with `Content-Range:
+bytes */size`) when N is at or past the end. Other `Range` forms are
+ignored (the whole artifact, as RFC 9110 allows); C10 allows only
+`bytes=N-`. A store failure is `503` with `Retry-After` 10 s; an
+artifact file missing or of the wrong size is `500` `internal-error`
+and an error log naming the fix (`artifact put` the file again).
+
+**Storage and cleanup.** `instance_delivery` holds, per instance, the
+delivered bundle (digest, config sets), the known revision, the
+outstanding offer (envelope id, link id, digest, time), the last result,
+the rejection (digest, revision) and the failure backoff (digest, count,
+retry time). The offer is written before it is sent, and only if its
+bundle is still stored and the link is still the instance's open link,
+so a config change between the read and the offer never offers a bundle
+that is gone. Bundles are deleted once no instance desires them, has an
+outstanding offer of them or reported them delivered; the offer is
+forgotten by its result, a newer offer, the end of its link (the 10 s
+flush), a conflict, a new `hello` or `serve` starting. An artifact that
+a kept offered or delivered bundle lists cannot be deleted
+(`artifact delete` names the instances), so a fetch in progress never
+loses its artifact. Revoking an instance forgets its offer and delivered
+bundle, so a dead instance never pins artifacts; a re-enrolled one
+reports its delivery again in `hello`.
+
+**Cost, measured** (4096 linked instances, 8 bundles, SQLite in WAL
+mode, Go 1.26, amd64, 4 vCPU): the read of a tick,
+`BenchmarkDeliveryStates`, takes about 40 ms; one offer write,
+`BenchmarkRecordOffer`, about 1.3 ms, so a change for the whole fleet
+holds the write lock for about 5 s in total, spread over that tick in
+4096 short transactions (each well inside the 5 s `busy_timeout`).
+Offers of one tick are sent concurrently, so a slow peer does not delay
+the others.
+
+```sh
+go test -run '^$' -bench 'DeliveryStates|RecordOffer' ./internal/store
+```
+
+**Logs.** `info`: config offered (digest, the digest it supersedes),
+config delivered. `warn`: not delivered (`rejected` or `failed`, with
+the first error and the count), a malformed `config_result`. `debug`:
+an answer to no outstanding offer.
+
+### Choices (delivery)
+
+Where C10 is silent, the conservative option:
+
+1. **No offer timeout.** An outstanding offer waits for its result for
+   as long as the link lives (a 256 MiB fetch may take long); a newer
+   desired bundle supersedes it, a link break abandons it.
+2. **A malformed `config_result`** answering the outstanding offer, or
+   an `error` message answering it, ends the offer as `failed` (with
+   the reason as its one error), so it is retried with backoff rather
+   than left outstanding. An answer type is still never answered.
+3. **One rejection remembered per instance**: the last rejected digest.
+   An operator who alternates between two rejected bundles at one
+   revision gets each offered again once; cheap and bounded by operator
+   actions.
+4. **`failed` and `rejected` replace each other** for the same digest;
+   success forgets both.
+5. **The backoff has no jitter.** Offers come from the control plane, at
+   most one per tick per instance, so there is no herd to spread.
+6. **A daemon's own report wins.** `hello`'s `delivery` replaces what
+   the control plane recorded, even an unknown digest (another control
+   plane's, or a deleted bundle's): it is then simply different from
+   the desired one and is offered over.
+7. **A result whose store write fails** is still applied in the
+   session's memory and logged at error; the next tick may then offer a
+   just-rejected digest once more.
+8. **No `ETag`** on fetches: C10 lists none, and the digest in the path
+   already names the content.
+
+**Left out:** staged rollout (every instance gets its desired bundle
+now; stages and hold times can sit on top of the stored desired state
+and the offer decision), and a fleet API for all of this (the CLI
+only, as for tokens and config sets).
+
 ## Running it locally
 
 ```sh
@@ -818,12 +989,12 @@ documented response.
   state.
 - **PostgreSQL.** Spec 15.5 wants it for larger setups; nothing needs it
   yet. The `Store` interface is kept narrow for it.
-- **Offering bundles, events, gateway, label push.** Later changes. They slot in
+- **Events, gateway, label push.** Later changes. They slot in
   as message types in `session.handle`, sent with `session.send`, and as
   capabilities announced in `hello_ack` once served. Answers are matched
-  by `reply_to` against outstanding requests; they are bounded by the
-  requests the control plane sends, so they will bypass the answer
-  bucket (they count toward the flood limit).
+  by `reply_to` against outstanding requests, as `config_result` is;
+  they are bounded by the requests the control plane sends, so they
+  bypass the answer bucket (they count toward the flood limit).
 - **Metrics and a health endpoint.** Not on this listener yet. The only
   listener is the public one the instances reach, and putting `/metrics`
   there unauthenticated would show the fleet to anyone who can reach the
@@ -884,8 +1055,11 @@ balancer, the balancer's address). Notes follow the table:
 `sha256:` and 12 hex digits, `overlap`, `too large`, or `-` when no
 config set selects it. `LABELS` are its labels as `key=value,...` sorted
 by key, cleaned by `peertext.Clip` and cut to 64 bytes (they are peer
-text). A note after the table explains each instance in `overlap`
-(which kinds and names, in which sets) or `too large` (its size).
+text). `DELIVERED` is the short digest the instance reported holding
+(`-`: none), `RESULT` the outstanding offer (`offered 4s ago`) or the
+last result's outcome and age (`activated 5m ago`). A note after the
+table explains each instance in `overlap` (which kinds and names, in
+which sets) or `too large` (its size).
 
 `--output json` adds `online`, `link_source`, `last_contact_at`,
 `last_status_at`, `clock_offset_ms` (the daemon's clock minus the
@@ -895,7 +1069,23 @@ size_bytes, config_sets, overlaps}` (`state` one of `none`, `ready`,
 `overlap`, `too_large`; `digest` set for `ready` only, `size_bytes` for
 `ready` and `too_large`; `config_sets` the `{name, version}` of every set
 selecting it; `overlaps` `[{kind, name, config_sets}]`). `labels` is the
-object as stored.
+object as stored. `delivery` is `{delivered: {digest, config_sets} or
+null, revision, offer: {digest, offered_at} or null, last_result:
+{outcome, digest, revision, errors, errors_omitted, replaced, at} or
+null, rejected: {digest, revision} or null, failed: {digest, count,
+retry_at} or null}` ("Delivery over the link").
+
+`instance show ID` prints one instance: state, link, labels, the desired
+bundle with its config set versions, the delivered one with the
+revision, an outstanding offer, the last result with its first 10
+errors (cleaned by `peertext.Clip`; `--output json` has all that were
+kept), and what holds the next offer back (a rejection at a revision, a
+failure backoff), with the command that releases it. `--output json`
+prints the same object as one entry of `instance list --output json`.
+
+`instance redeliver ID` forgets a rejection and a failure backoff, so
+the desired bundle is offered again within 10 s while the instance is
+linked.
 
 `instance clear-conflict ID` clears a conflict; the next link of the
 instance is accepted. Its output says to restart shriked on the host

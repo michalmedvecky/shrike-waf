@@ -7,6 +7,8 @@
 //	shrike-cp token revoke ID
 //	shrike-cp instance list [--output json]
 //	shrike-cp instance revoke ID
+//	shrike-cp instance show ID [--output json]
+//	shrike-cp instance redeliver ID
 //	shrike-cp instance clear-conflict ID
 //	shrike-cp configset put NAME -f FILE|DIR|- [--selector k=v,...|--all] [--output json]
 //	shrike-cp configset list [--output json]
@@ -53,6 +55,8 @@ var usages = map[string]string{
 	"token revoke":            "shrike-cp token revoke ID [--config PATH]",
 	"instance list":           "shrike-cp instance list [--output json] [--config PATH]",
 	"instance revoke":         "shrike-cp instance revoke ID [--config PATH]",
+	"instance show":           "shrike-cp instance show ID [--output json] [--config PATH]",
+	"instance redeliver":      "shrike-cp instance redeliver ID [--config PATH]",
 	"instance clear-conflict": "shrike-cp instance clear-conflict ID [--config PATH]",
 	"configset put":           "shrike-cp configset put NAME -f FILE|DIR|- [--selector key=value,...|--all] [--output json] [--config PATH]",
 	"configset list":          "shrike-cp configset list [--output json] [--config PATH]",
@@ -64,7 +68,7 @@ var usages = map[string]string{
 }
 
 var order = []string{"serve", "token create", "token list", "token revoke", "instance list", "instance revoke",
-	"instance clear-conflict", "configset put", "configset list", "configset show", "configset delete",
+	"instance show", "instance redeliver", "instance clear-conflict", "configset put", "configset list", "configset show", "configset delete",
 	"artifact put", "artifact list", "artifact delete"}
 
 // usageError is a wrong invocation: exit code 2, the problem and the
@@ -216,6 +220,10 @@ func run(args []string, out io.Writer) error {
 		return revoke(args[2:], out, "instance", func(s store.Store, id string) error {
 			return s.RevokeInstance(context.Background(), id, time.Now())
 		})
+	case verb == "instance show":
+		return instanceShow(args[2:], out)
+	case verb == "instance redeliver":
+		return instanceRedeliver(args[2:], out)
 	case verb == "instance clear-conflict":
 		return clearConflict(args[2:], out)
 	case verb == "configset put":
@@ -458,28 +466,12 @@ func instanceList(args []string, out io.Writer) error {
 	if c.json() {
 		list := []map[string]any{}
 		for _, in := range instances {
-			v := map[string]any{"id": in.ID, "name": in.Name, "labels": in.Labels, "version": in.Version,
-				"commit": in.Commit, "created_at": stamp(in.CreatedAt), "enrolled_at": stamp(in.EnrolledAt),
-				"revoked_at": stampOrNil(in.RevokedAt), "last_source": in.LastSource,
-				"online": in.Online(now), "link_source": nil, "last_contact_at": stampOrNil(in.LastContactAt),
-				"last_status_at": stampOrNil(in.LastStatusAt), "clock_offset_ms": nil, "conflict": nil,
-				"desired": desiredJSON(in.Desired)}
-			if in.Online(now) {
-				v["link_source"] = in.LinkSource
-			}
-			if in.ClockOffset != nil {
-				v["clock_offset_ms"] = in.ClockOffset.Milliseconds()
-			}
-			if in.Conflict != nil {
-				v["conflict"] = map[string]any{"at": stamp(in.Conflict.At), "sources": in.Conflict.Sources[:],
-					"names": in.Conflict.Names[:]}
-			}
-			list = append(list, v)
+			list = append(list, instanceJSON(in, now))
 		}
 		return printJSON(out, list)
 	}
 	tw := tabwriter.NewWriter(out, 0, 4, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tLINK\tLAST CONTACT\tVERSION\tSOURCE\tDESIRED\tLABELS")
+	fmt.Fprintln(tw, "ID\tNAME\tSTATE\tLINK\tLAST CONTACT\tVERSION\tSOURCE\tDESIRED\tDELIVERED\tRESULT\tLABELS")
 	var conflicts, clocks []store.Instance
 	for _, in := range instances {
 		state, linked, source := "active", "offline", in.LastSource
@@ -500,8 +492,8 @@ func instanceList(args []string, out io.Writer) error {
 		if in.RevokedAt == nil && in.ClockOffset != nil && in.ClockOffset.Abs() > maxClockOffset {
 			clocks = append(clocks, in)
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, linked, contact, dash(in.Version),
-			dash(source), desiredText(in.Desired), labelsText(in.Labels))
+		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", in.ID, in.Name, state, linked, contact, dash(in.Version),
+			dash(source), desiredText(in.Desired), deliveredText(in.Delivery), resultText(in.Delivery, now), labelsText(in.Labels))
 	}
 	if err := tw.Flush(); err != nil {
 		return err

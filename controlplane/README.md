@@ -11,8 +11,8 @@ progress) and what other Go code needs from the admin API contract (C3,
 | `cmd/shrike-cp/` | The `shrike-cp` binary: `serve` and the administration commands. |
 | `internal/config/` | `shrike-cp.yaml`. |
 | `internal/store/` | The database: the `Store` interface, SQLite, embedded migrations. |
-| `internal/server/` | The HTTPS link endpoints of C10 (`POST /v1/enrol`, the refusals of `GET /v1/link`) and the instance credential check. |
-| `internal/link/` | The WebSocket link: one link per instance, hello, status, liveness, supersede and conflict. |
+| `internal/server/` | The HTTPS link endpoints of C10 (`POST /v1/enrol`, the refusals of `GET /v1/link`, bundle and artifact fetches) and the instance credential check. |
+| `internal/link/` | The WebSocket link: one link per instance, hello, status, liveness, supersede and conflict, config offers and results. |
 | `internal/delivery/` | Config set files and their check against the C3 schemas, label selectors, bundle building, the artifact directory. |
 | `internal/c3schema/` | Extracts the C3 resource schemas `internal/delivery` embeds (`go generate ./internal/delivery`). |
 | `internal/creds/` | Formats and hashes of enrolment tokens and instance credentials. |
@@ -30,9 +30,10 @@ chosen: [decision 0010](../dev-docs/decisions/0010-admin-api-clients.md).
 `dev-docs/contracts/control-plane-link.md`): it creates enrolment tokens,
 answers `POST /v1/enrol` over HTTPS, and serves the WebSocket link
 `GET /v1/link` (hello, status, liveness, one link per instance, the
-`conflict` of cloned instances). It holds config sets and artifacts and
-works out the bundle each instance should get; offering bundles over the
-link, event upload and the gateway come in later changes.
+`conflict` of cloned instances). It holds config sets and artifacts,
+works out the bundle each instance should get and delivers it over the
+link (`config_offer`, `config_result`, bundle and artifact fetches);
+event upload and the gateway come in later changes.
 
 ```sh
 shrike-cp serve [--config /etc/shrike-cp/shrike-cp.yaml]
@@ -41,6 +42,8 @@ shrike-cp token list [--output json]
 shrike-cp token revoke ID
 shrike-cp instance list [--output json]
 shrike-cp instance revoke ID
+shrike-cp instance show ID [--output json]
+shrike-cp instance redeliver ID
 shrike-cp instance clear-conflict ID
 shrike-cp configset put NAME -f FILE|DIR|- [--selector key=value,...|--all] [--output json]
 shrike-cp configset list [--output json]
@@ -120,10 +123,22 @@ instances:** an instance asserts its own labels, so do not put secrets
 for one group into sets other enrolled instances must not see.
 `artifact put FILE` records FILE's base name; with `-` give it with
 `--name`. Artifacts live in `artifacts/` beside the database (mode
-0700); one still referenced cannot be deleted. Details and reasons:
+0700); one still referenced by a config set, or by a bundle an instance
+was offered or holds, cannot be deleted. Details and reasons:
 [dev-docs/control-plane.md, "Config sets and
 bundles"](../dev-docs/control-plane.md#config-sets-and-bundles) and
 [decision 0020](../dev-docs/decisions/0020-config-set-model.md).
+
+**Delivery.** While an instance is linked, `serve` offers it its desired
+bundle right after the link comes up and within 10 s of any change made
+with the CLI; the daemon fetches it and answers. `instance list` shows
+the desired and the delivered digest and the last outcome; `instance
+show ID` shows the last result's errors and what holds the next offer
+back. A bundle the instance rejected is not offered again until its
+revision changes (a local change there) or `instance redeliver ID`; a
+failed one is retried after 1 min, doubling up to 1 h. Details:
+[dev-docs/control-plane.md, "Delivery over the
+link"](../dev-docs/control-plane.md#delivery-over-the-link).
 
 One `serve` process per database: `serve` locks `<database_file>.lock`
 and a second one exits saying so. The other commands run beside it.
