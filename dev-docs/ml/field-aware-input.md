@@ -1,8 +1,10 @@
 # Design note: field-aware model input
 
-Status: **draft, revision 5.** It addresses the reviews on PR #250
-(issuecomment-8155739646, issuecomment-8156077884 and
-issuecomment-8156427115) and the lead's direction on each. Revision 4
+Status: **revision 6.** It addresses the reviews on PR #250
+(issuecomment-8155739646, issuecomment-8156077884,
+issuecomment-8156427115 and issuecomment-8156994779) and the lead's
+direction on each. Revision 6 adds the Python span binding to the C5 table
+and says what happens to a target with no name field. Revision 4
 changed criterion 1b, before any run (see "Criterion 1b" below). Revision 5
 makes the renaming rule exact ("Renaming rule"), sets probe set 2 to the 688
 requests that rule can rename, uses one per-run floor (6.6 pp) for 1b and
@@ -210,6 +212,7 @@ share their last 32 bytes share one entry, correctly.
 | Python `tokens(kind, value, prefilter_version=...)` | lists of 257 ids | adds keyword arguments `name=b""` and `format=1`. With `format=2` it returns lists of 290 ids. The default is unchanged. |
 | Python constants | as Rust | as Rust, plus `name_slot(kind, name) -> bytes` for tests |
 | `testdata/windowing` | format 1 vectors | adds format-2 vectors covering every row of the name table |
+| Python raw spans | none: "the Python test ignores it until the bindings expose spans" (C5 "Raw spans") | adds `spans(method, target, headers, body=b"", body_state="none")`, with the same arguments as `normalise`. It returns one tuple per field, in the same order as `normalise`'s fields: `(source, header_index, raw_start, raw_end, value_start, value_end)`. `source` is `"target"`, `"header"` or `"body"`; `header_index` is an int for a header, else `None`; the raw range is `NormalisedView::span(i)`'s `raw`; the value range is set only for `json_name` and `multipart_filename`, else `None`. `normalise` is unchanged. The Python golden-vector test then checks the `span` key. **Owner: team 1.** The probes' renaming rule needs it; the engine does not. |
 
 The names above are proposals. Team 1 owns `shrike-core` and may prefer
 others; the behaviour is what this note fixes.
@@ -416,6 +419,16 @@ original normalisation. No search and no second parse.
    Only the target occurrence is renamed. Another occurrence of the same
    name stays as it is: a repeated key (`cmd=;id&cmd=x`), or the same JSON
    key at another path.
+
+   **A field with no name field is not a target.** An example is a string
+   in a top-level JSON array, whose C5 path is `[0]`: with the `[n]`
+   removed the path is empty, and no `json_name` matches. It is counted and
+   reported, like the 13 above:
+   - in probe set 2, a request with no target left is not in the probe
+     set. There are none among the 688 (`rn250d.py`);
+   - in probe set 1, such a field is not eligible. The sample takes the
+     next field in sha256 order instead, and the number skipped is
+     reported.
 2. **Name field of a target.**
    - `query`, `form`, `multipart`: the field just before the value, of
      kind `query_name`, `form_name` or `multipart_name` (C5 order: a name,
@@ -424,12 +437,13 @@ original normalisation. No search and no second parse.
      any trailing `[n]` removed. That is the key whose value holds the
      string. For `a.b[2]` it is the key `b`, at path `a.b`.
 3. **Bytes replaced:** exactly the `raw` span of that name field (C5
-   "Raw spans"), and nothing else:
+   "Raw spans", read through the Python binding `spans` in the C5 table
+   above), and nothing else:
    - query: in the target, the raw parameter name between `?` or `&` and
      `=` (or the end of the pair), percent-encoding included;
    - form: the same, in the body;
-   - JSON: the key as written, escapes included, without its quotes. If
-     C5 quoted the key in the path (it holds `.`, `[`, `]`, `"` or `\`),
+   - JSON: the key as written, escapes included, without its quotes.
+     If C5 quoted the key in the path (it holds `.`, `[`, `]`, `"` or `\`),
      the new path has the plain form;
    - multipart: the raw `name` parameter of the part's
      `Content-Disposition`. Quotes around it, if any, stay.
@@ -582,6 +596,7 @@ suspicious under a name that attacks use in training.
   - `name_base64` in golden vectors;
   - the cache key;
   - `NameSlot` and `tokens_v2`, and the binding arguments.
+  - the Python `spans` binding, which the probes need before N1 runs.
 
   Is this acceptable, or does team 1 want other names or another shape for
   the API?
