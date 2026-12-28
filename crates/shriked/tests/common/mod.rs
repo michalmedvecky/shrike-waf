@@ -108,6 +108,7 @@ impl TestDaemon {
             defaults: Vec::new(),
             sink: recorder.clone(),
             limits: test_limits(),
+            ..Options::default()
         };
         let daemon = Daemon::start(&config, options).await.unwrap();
         TestDaemon {

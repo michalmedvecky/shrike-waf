@@ -93,6 +93,7 @@ impl Env {
                 .collect(),
             sink: events.sink(),
             limits: common::test_limits(),
+            ..Options::default()
         };
         let daemon = Daemon::start(&config, options).await.unwrap();
         let server = api::start_with(&config, &daemon, Some(events.clone()), builtin)
@@ -1160,6 +1161,7 @@ async fn tls_is_refused_until_supported() {
         defaults: Vec::new(),
         sink: Arc::new(shriked::NoEvents),
         limits: common::test_limits(),
+        ..Options::default()
     };
     let daemon = Daemon::start(&config, options).await.unwrap();
     let e = api::start(&config, &daemon, None).await.unwrap_err();

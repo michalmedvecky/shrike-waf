@@ -22,6 +22,7 @@ stats.rs       counters and per-site metric series
 site_notices.rs log lines for site names without a Site of their own
 connections.rs open connector connections, for the API status
 api.rs         the admin API backend (shrike-api) over the parts above
+link/          the control plane link (C10): credential, transport, session
 config.rs      shriked.yaml
 parse_error.rs key path, value and rule of a YAML or JSON parse error
 log.rs         JSON log lines and the panic hook
@@ -274,6 +275,112 @@ stops the start: it is never silently replaced.
     write any change (the newest revision then has another cause) or move
     that revision file out of the way.
 
+## The control plane link (C10)
+
+With a `control_plane` block, `Daemon::open` starts `link::Link`: a thread
+`shriked-link` with its own current-thread runtime, like the observer.
+TLS, JSON, the state file writes and the status it sends all run there;
+the request path never reads link state, and nothing the link does can
+block or fail a verdict (`tests/link.rs` serves verdicts in every failure
+case). Without the block nothing starts and nothing goes outbound. The
+link is built in pieces, issue #241: this is part A, without
+configuration delivery, events, labels or the gateway, so `hello`
+announces **no capabilities** and the control plane offers nothing; any
+`config_offer`, `event_label` or `api_request` gets `error`
+`unsupported`.
+
+```
+link/mod.rs         thread, start decision, enrolment loop, link loop, close-code reactions
+link/credential.rs  token file, credential.json, the start decision (rules 3 to 13)
+link/transport.rs   TCP, CONNECT proxy, TLS 1.3, POST /v1/enrol, the WebSocket upgrade
+link/session.rs     hello/hello_ack, ping, silence, status, error unsupported, close
+link/backoff.rs     full jitter, wide windows, hourly
+link/status.rs      Status.control_plane, last_error codes, C8 metrics, peer text
+```
+
+**Start.** `Link::start` reads `state_dir/control-plane/credential.json`
+and the token file and decides (`credential::decide`, C10 enrolment rule
+5): link with the active credential when it is for the configured
+origin (host lowercased, port defaulting to 443) and the token file is
+absent or holds the token it was enrolled with; otherwise enrol. No
+credential and no token, or a token file refused (`token_file_missing`,
+`token_file_permissions`, `token_invalid` for an empty or over-512-byte
+file), is `enrol_failed` at once, which waits for a restart. A refused
+token file next to a usable credential is reported in `last_error` and
+the link goes on. The first attempt waits 0 to 1 s.
+
+**State files.** `state_dir/control-plane/` is set to 0700 at every
+start; `credential.json` is written 0600 through `credential.json.tmp`,
+`fsync`, rename and a directory `fsync`. Before `POST /v1/enrol` the new
+secret is written as `pending` `{url, secret, token_sha256}`; a retry
+(lost answer, `5xx`, `429`, restart) with the same token and origin sends
+the same secret. Only a `201` makes it the active credential (`url`,
+`instance_id`, `secret`, `token_sha256`, `enrolled_at`) and clears
+`pending`. A file that does not parse, or has the wrong shape (half an
+active credential, a secret that is not 43 base64url characters), is
+logged at `error`, renamed `credential.json.corrupt` and read as absent.
+`delivery.json` comes with delivery (part B).
+
+**Transport.** rustls with the `ring` provider (rustls marks it
+deprecated for lacking post-quantum key exchange; aws-lc-rs is not
+allowed by `deny.toml`), TLS 1.3 only, ALPN `http/1.1` only, roots from
+`ca_file` alone or from the system store (`rustls-native-certs`, loaded
+at each attempt). Note: `rustls-native-certs` honours `SSL_CERT_FILE`
+and `SSL_CERT_DIR` when set, the one exception to "no environment
+variables" below; systemd does not set them. The proxy gets `CONNECT
+host:port` with the control plane's name unresolved. The upgrade uses
+`tokio-tungstenite` over that TLS stream: bearer credential,
+`Sec-WebSocket-Protocol: shrike-link.1`, no `Origin`, no extensions, 2
+MiB per frame and message (over it: close `1009`). Redirects are never
+followed. Each step (connect, proxy, TLS, upgrade, each HTTPS request)
+has the 10 s limit.
+
+**Session.** `hello` first, `hello_ack` within 10 s or close `4003`.
+Then a ping every 15 s; any frame (pongs included) counts as contact,
+and 45 s without one drops the socket (`1006`, `last_error` `network`).
+`status` carries the C3 `Status` with `control_plane`; it is built every
+5 s on the link thread and sent when it changed, or after 60 s. "Changed"
+ignores `connectors[].streams_in_flight` and
+`control_plane.last_contact_at`, which change all the time. Messages are
+written one at a time from the session loop, so the outbound queue is one
+message (far below C10's 8 MiB) and a `status` is always the newest; a
+write that makes no progress for the silence limit drops the link. A
+close frame from the control plane is answered (the library queues the
+answer; the session reads on, at most 5 s, to flush it). On stop the
+daemon closes with `1001`, bounded by the same 5 s, before the
+connectors stop.
+
+**States and errors** are C10's tables. `last_error` keeps the newest
+error until another replaces it, also while `connected`. Closes that are
+not errors (`1000`, `1001`, `4002`, unknown codes) leave it unchanged and
+only log. `credential_rejected`, `unsupported_link_version` and
+`conflict` stay until a link comes up or another such state replaces
+them; a transient failure in between does not clear them, and `429` never
+changes the state. Peer text (`detail`, close reasons, `error.message`)
+is cut to 512 bytes (close reasons 123) with control and format
+characters replaced by `?`, as the control plane's `peertext.Clip` does.
+The token and the secret are never logged; `Token` and `Active` print
+without them.
+
+**Backoff.** Before attempt `n` a random wait up to `min(60 s, 2^n s)`;
+after a control plane `1001` or a `503` on the upgrade, `Retry-After`
+plus 0 to 30 s; after `429` (and an enrolment `5xx` with `Retry-After`),
+`Retry-After` plus the usual step; after `401`, `4001`, `426` or `4009`,
+one hour. A link that stayed up for 60 s resets `n`. `Retry-After` is
+read in seconds only and capped at an hour.
+
+**Metrics** (C8): `shrike_control_plane_connected`,
+`shrike_control_plane_connects_total{result}` (every result value is
+exposed from the start; an attempt is TCP to `hello_ack`, so enrolment
+requests are not counted) and
+`shrike_control_plane_last_contact_timestamp_seconds`, only with the
+block.
+
+Tests: unit tests in each file; `tests/link.rs` runs a stub control
+plane (rcgen test CA as `ca_file`) through enrolment, link, status and
+every failure case of C10 principle 1 that part A can hit;
+`tests/e2e/control-plane.sh` runs the real `shrike-cp`.
+
 ## Seams for later work packages
 
 | Work package | Seam | Today |
@@ -304,7 +411,8 @@ itself:
   start when another process listens on the socket, and replaces a stale
   socket file;
 - reads no environment variables except `NOTIFY_SOCKET` (systemd
-  readiness). It sends `READY=1`, `RELOADING=1` around a `SIGHUP`,
+  readiness), and, only with a `control_plane` block and no `ca_file`,
+  `SSL_CERT_FILE` and `SSL_CERT_DIR` through `rustls-native-certs`. It sends `READY=1`, `RELOADING=1` around a `SIGHUP`,
   `STOPPING=1`, and after every reload that is not a dry run (`SIGHUP` or
   `POST /v1/reload`, through `ConfigManager::on_reload`) a `STATUS=`:
   `reload rejected: <first error>` when the reload was refused, empty
@@ -364,8 +472,9 @@ The in-process tests start it with `api::start_with`.
 Start and stop order (`main.rs`): the configuration file, then the event
 store (`Events::start`), then `Daemon::open` (resources and engines, no
 listener yet), then the admin API, then `Daemon::listen` (the connector
-listeners), then `READY=1`. The stop order is the reverse: the connectors
-with their drain (`Daemon::stop`), the admin API, and the event store last,
+listeners), then `READY=1`; the control plane link, if configured, starts
+at the end of `Daemon::open`. The stop order is the reverse: the link
+(close `1001`), the connectors with their drain (`Daemon::stop`), the admin API, and the event store last,
 through `spawn_blocking` because `Events::shutdown` waits for the writer
 thread (at most 5 s). A start failure stops what already started, in the
 same order. Library users and tests call `Daemon::start`, which is `open`
