@@ -19,5 +19,7 @@ Written and maintained by the teams (see [AGENTS.md](../AGENTS.md)).
   itself is `labs/benign/`).
 - `models/`: reports of real training runs, one per model (team 2; the
   pipeline is `training/`).
+- `ml/`: design notes of team 2 that need other teams' review before any
+  run.
 
 Each team may add its own folder, for example `dev-docs/daemon/`.
