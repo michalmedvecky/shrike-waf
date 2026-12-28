@@ -843,7 +843,7 @@ fn render_label(id: &str, label: &str, r: &LabelResult) -> String {
         LabelResultExceptionOutcome::NotRequested => {}
     }
     for c in &r.changes {
-        if c.kind == ResourceKind::Exception && c.operation.to_string() == "deleted" {
+        if c.kind == ResourceKind::Exception && c.operation == "deleted" {
             t.push_str(&format!("exception {would}removed: {}\n", c.name.as_str()));
         }
     }

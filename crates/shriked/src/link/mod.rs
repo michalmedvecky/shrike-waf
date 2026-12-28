@@ -1,6 +1,6 @@
-//! The link to a control plane (contract C10), daemon side, without
-//! configuration delivery yet: enrolment, the WebSocket link with `hello`,
-//! liveness, `status` and the reconnect rules.
+//! The link to a control plane (contract C10), daemon side: enrolment, the
+//! WebSocket link with `hello`, liveness, `status`, the reconnect rules and
+//! configuration delivery (`delivery`).
 //!
 //! It runs on its own thread with its own current-thread runtime, like the
 //! observer (`dev-docs/daemon.md`): TLS, JSON and file writes happen there,
@@ -10,6 +10,7 @@
 
 mod backoff;
 mod credential;
+mod delivery;
 mod session;
 pub mod status;
 mod transport;
@@ -81,6 +82,11 @@ pub struct Timings {
     pub hourly: Duration,
     /// How long a close handshake may take.
     pub close_wait: Duration,
+    /// An HTTPS bulk request without progress.
+    pub no_progress: Duration,
+    /// Free space left on the artifact store's file system after a fetch,
+    /// in bytes.
+    pub free_space_min: u64,
 }
 
 impl Default for Timings {
@@ -98,6 +104,8 @@ impl Default for Timings {
             base: Duration::from_secs(1),
             hourly: Duration::from_secs(3600),
             close_wait: Duration::from_secs(5),
+            no_progress: Duration::from_secs(60),
+            free_space_min: 1 << 30,
         }
     }
 }
@@ -108,6 +116,12 @@ pub struct Sources {
     pub revision: Box<dyn Fn() -> u64 + Send + Sync>,
     /// The C3 `Status` without `control_plane`, which the link adds.
     pub status: Box<dyn Fn() -> Value + Send + Sync>,
+    /// The configuration manager, which activates deliveries.
+    pub manager: Arc<crate::manager::ConfigManager>,
+    /// The artifact store, which fetched artifacts go to.
+    pub artifacts: Arc<shrike_api::artifacts::Artifacts>,
+    /// Its uploads directory (`state_dir/artifacts`).
+    pub artifacts_dir: PathBuf,
 }
 
 /// Everything the link thread uses.
@@ -121,6 +135,11 @@ pub(crate) struct Context {
     sources: Sources,
     /// The instance id of the active credential, once known.
     instance_id: std::sync::Mutex<Option<String>>,
+    manager: Arc<crate::manager::ConfigManager>,
+    artifacts: Arc<shrike_api::artifacts::Artifacts>,
+    artifacts_dir: PathBuf,
+    /// The active delivery (`delivery.json`).
+    delivery: delivery::Held,
 }
 
 impl Context {
@@ -129,6 +148,26 @@ impl Context {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
+    }
+
+    /// Reads `delivery.json` for the active credential: reset when its
+    /// url or instance id changed (enrolment rule 11). A delivery whose
+    /// resources are not all active (a start repair left some out, #170)
+    /// is reported as null, so that the control plane offers it again; the
+    /// file stays until the next delivery replaces it.
+    fn load_delivery(&self, instance_id: &str) {
+        let state = delivery::load(&self.store, &self.endpoint.url.to_string(), instance_id)
+            .filter(|s| {
+                let complete = s.complete(&self.manager.delivered());
+                if !complete {
+                    tracing::warn!(
+                        digest = s.digest.as_str(),
+                        "delivered resources were left out at start; the delivery is reported as none, so that the control plane offers it again"
+                    );
+                }
+                complete
+            });
+        self.delivery.set(state);
     }
 
     fn set_instance_id(&self, id: &str) {
@@ -147,7 +186,7 @@ impl Context {
             "commit": crate::api::COMMIT,
             "capabilities": session::CAPABILITIES,
             "revision": if revision == 0 { Value::Null } else { revision.into() },
-            "delivery": null,
+            "delivery": self.delivery.get().map_or(Value::Null, |d| d.to_json()),
         })
     }
 
@@ -224,6 +263,21 @@ impl Link {
         if let Plan::Fail(code, message) = &plan {
             enrol_failed(&shared, *code, message.clone());
         }
+        let Sources {
+            revision,
+            status,
+            manager,
+            artifacts,
+            artifacts_dir,
+        } = sources;
+        let sources = Sources {
+            revision,
+            status,
+            manager: Arc::clone(&manager),
+            artifacts: Arc::clone(&artifacts),
+            artifacts_dir: artifacts_dir.clone(),
+        };
+        let known_id = id.clone();
         let ctx = Context {
             endpoint: Endpoint {
                 url: config.url.clone(),
@@ -237,7 +291,16 @@ impl Link {
             instance: instance.clone(),
             sources,
             instance_id: std::sync::Mutex::new(id),
+            manager,
+            artifacts,
+            artifacts_dir,
+            delivery: delivery::Held::new(Arc::clone(&shared)),
         };
+        if let Some(id) = &known_id
+            && !matches!(plan, Plan::Fail(..))
+        {
+            ctx.load_delivery(id);
+        }
         let (stop, stop_rx) = watch::channel(false);
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_io()
@@ -406,6 +469,7 @@ async fn run(
             None => return,
         },
     };
+    ctx.load_delivery(&active.instance_id);
     link(&ctx, &active, &mut backoff, &mut down, &mut stop).await;
 }
 
@@ -712,7 +776,7 @@ async fn link(
                 f.wait
             }
             Ok(ws) => {
-                let end = session::run(ws, ctx, stop.clone()).await;
+                let end = session::run(ws, ctx, &bearer, stop.clone()).await;
                 if end.shutdown {
                     return;
                 }

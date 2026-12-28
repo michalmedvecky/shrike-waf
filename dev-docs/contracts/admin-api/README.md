@@ -331,11 +331,31 @@ the product owner and the architect.
     daemon adds (typify makes an `enum` closed); the Go client's string
     types are open as long as `Valid()` is not called. The daemon sends
     the same object in the link's `status` message. Until configuration
-    delivery and event upload land, `delivery` is `null` and
-    `events_pending` is `0`. The rest of C10's planned C3 changes come
-    with delivery. `last_error.code` also lists `state_dir_permissions`
+    event upload lands, `events_pending` is `0`; `delivery` is filled in
+    since 1.6.0 (point 27). `last_error.code` also lists `state_dir_permissions`
     (`state_dir/control-plane` unusable; the link stays off and the
     daemon serves), added with part A.
+27. **Configuration delivery (C10, issue #241 part B, 1.6.0, additive).**
+    The rest of C10's planned C3 changes. `Origin` gains `control_plane`
+    (delivered resources, read-only through the API), which also carry
+    `control_plane` `{url, config_set}` beside `origin` on `GET` (sent
+    back, it is ignored like `origin`). A local write to a delivered
+    resource or name is `409 read-only` with the extension `control_plane`
+    and the fixed detail `<Kind> "<name>" is managed by the control plane
+    <url> (config set <name>): change it there`. Revision `cause` gains
+    `delivery` and `detach` (`detach` is written only once C10 part C
+    lands; listed now so that the enum changes once). `changes[]` items
+    gain operation `replaced` with `origin`, the origin now active: a file
+    or delivery takes an api-origin resource's place, or the api-origin
+    resource is active again. This applies to file resources too, which
+    showed `updated` before (C10 "Origins and clashes" rule 2). The
+    rollback result is `RollbackResult`: `WriteResult` and `skipped`, the
+    api-origin resources of the target revision that a file or delivery
+    keeps shadowed. `Origin`, `cause` and `operation` become open enums
+    (plain strings with their values in the description), as C10's
+    "Planned changes" asks of the clients, so that a client generated
+    from this version decodes what a newer daemon sends. **Team 3 to
+    approve** (C10 owner); team 4 for the clients.
 
 ### For the product owner and the architect
 

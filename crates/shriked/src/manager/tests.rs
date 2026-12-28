@@ -755,7 +755,7 @@ fn a_file_shadows_a_default_which_comes_back_when_the_file_goes() {
     assert_eq!(mode_of(&m, "default"), "block");
     assert_eq!(
         names(&m.get_revision(2).unwrap().changes),
-        ["Updated Policy default"]
+        ["Replaced Policy default"]
     );
     // The shadowed default survives a restart and comes back on reload.
     drop(m);
@@ -763,7 +763,7 @@ fn a_file_shadows_a_default_which_comes_back_when_the_file_goes() {
     assert_eq!(m.revision(), 2);
     std::fs::remove_file(env.files.join("p.yaml")).unwrap();
     let r = m.reload(false).unwrap();
-    assert_eq!(names(&r.changes), ["Updated Policy default"]);
+    assert_eq!(names(&r.changes), ["Replaced Policy default"]);
     assert_eq!(origin_of(&m, Kind::Policy, "default"), Some(json!("api")));
     assert_eq!(mode_of(&m, "default"), "detect");
 }
@@ -819,7 +819,7 @@ fn a_file_shadows_an_api_resource_which_comes_back_when_the_file_goes() {
     assert_eq!(m.revision(), 3);
     std::fs::remove_file(env.files.join("s.yaml")).unwrap();
     let r = m.reload(false).unwrap();
-    assert_eq!(names(&r.changes), ["Updated Site shop"]);
+    assert_eq!(names(&r.changes), ["Replaced Site shop"]);
     assert_eq!(deadline(&m, "shop"), Some((json!("api"), json!(40))));
     assert!(m.get(Kind::Site, "shop").unwrap().1.is_none());
     assert!(rev_file(&env, 4).get("internal").unwrap()["shadowed"].is_null());
@@ -838,7 +838,7 @@ fn a_file_removed_while_the_daemon_is_down_brings_the_api_resource_back() {
     assert_eq!(m.revision(), 4);
     assert_eq!(
         names(&m.get_revision(4).unwrap().changes),
-        ["Updated Site shop"]
+        ["Replaced Site shop"]
     );
     assert_eq!(deadline(&m, "shop"), Some((json!("api"), json!(40))));
 }
@@ -894,7 +894,7 @@ fn dry_runs_write_nothing() {
     };
     let before = count();
     let r = m.reload(true).unwrap();
-    assert_eq!(names(&r.changes), ["Updated Site shop"]);
+    assert_eq!(names(&r.changes), ["Replaced Site shop"]);
     assert_eq!(r.revision, 2);
     m.rollback(1, true).unwrap();
     m.delete(Kind::Site, "default", true).unwrap();
@@ -1604,7 +1604,7 @@ fn a_start_reports_the_api_resource_a_file_resource_left_out_shadowed() {
         let api = api_resources(&snapshot);
         let files = read_files(&env.files).unwrap();
         let ((_, _, dropped), from_files) = m
-            .repair_start(snapshot, &api, Some(files), &HashMap::new())
+            .repair_start(snapshot, &api, &[], Some(files), &HashMap::new())
             .unwrap();
         assert!(from_files);
         let got: Vec<String> = dropped.iter().flat_map(Dropped::lines).collect();

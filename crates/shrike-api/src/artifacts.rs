@@ -359,7 +359,10 @@ impl Artifacts {
         }
     }
 
-    /// Removes temporary upload files left by a crash.
+    /// Removes temporary files (uploads, delivery fetches) left by a
+    /// crash. Call it once at start, before anything can create one: the
+    /// daemon does so before the admin API and the control plane link
+    /// start.
     pub fn clean_temp(&self) {
         if let Ok(entries) = fs::read_dir(&self.uploads) {
             for e in entries.flatten() {

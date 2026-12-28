@@ -62,27 +62,6 @@ func (e BodyState) Valid() bool {
 	}
 }
 
-// Defines values for ChangeOperation.
-const (
-	ChangeOperationCreated ChangeOperation = "created"
-	ChangeOperationDeleted ChangeOperation = "deleted"
-	ChangeOperationUpdated ChangeOperation = "updated"
-)
-
-// Valid indicates whether the value is a known member of the ChangeOperation enum.
-func (e ChangeOperation) Valid() bool {
-	switch e {
-	case ChangeOperationCreated:
-		return true
-	case ChangeOperationDeleted:
-		return true
-	case ChangeOperationUpdated:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for ConnectorKind.
 const (
 	Tcp  ConnectorKind = "tcp"
@@ -289,22 +268,22 @@ func (e Label) Valid() bool {
 
 // Defines values for LabelResultExceptionOutcome.
 const (
-	LabelResultExceptionOutcomeCreated          LabelResultExceptionOutcome = "created"
-	LabelResultExceptionOutcomeNoFindings       LabelResultExceptionOutcome = "no_findings"
-	LabelResultExceptionOutcomeNotRequested     LabelResultExceptionOutcome = "not_requested"
-	LabelResultExceptionOutcomePathNotMatchable LabelResultExceptionOutcome = "path_not_matchable"
+	Created          LabelResultExceptionOutcome = "created"
+	NoFindings       LabelResultExceptionOutcome = "no_findings"
+	NotRequested     LabelResultExceptionOutcome = "not_requested"
+	PathNotMatchable LabelResultExceptionOutcome = "path_not_matchable"
 )
 
 // Valid indicates whether the value is a known member of the LabelResultExceptionOutcome enum.
 func (e LabelResultExceptionOutcome) Valid() bool {
 	switch e {
-	case LabelResultExceptionOutcomeCreated:
+	case Created:
 		return true
-	case LabelResultExceptionOutcomeNoFindings:
+	case NoFindings:
 		return true
-	case LabelResultExceptionOutcomeNotRequested:
+	case NotRequested:
 		return true
-	case LabelResultExceptionOutcomePathNotMatchable:
+	case PathNotMatchable:
 		return true
 	default:
 		return false
@@ -386,24 +365,6 @@ func (e Mode) Valid() bool {
 	}
 }
 
-// Defines values for Origin.
-const (
-	Api  Origin = "api"
-	File Origin = "file"
-)
-
-// Valid indicates whether the value is a known member of the Origin enum.
-func (e Origin) Valid() bool {
-	switch e {
-	case Api:
-		return true
-	case File:
-		return true
-	default:
-		return false
-	}
-}
-
 // Defines values for PathMatchKind.
 const (
 	Exact   PathMatchKind = "exact"
@@ -476,72 +437,6 @@ func (e ResourceKind) Valid() bool {
 	case ResourceKindPolicy:
 		return true
 	case ResourceKindSite:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for RevisionCause.
-const (
-	RevisionCauseApply       RevisionCause = "apply"
-	RevisionCauseLabel       RevisionCause = "label"
-	RevisionCauseReload      RevisionCause = "reload"
-	RevisionCauseRollback    RevisionCause = "rollback"
-	RevisionCauseStart       RevisionCause = "start"
-	RevisionCauseStartRepair RevisionCause = "start_repair"
-	RevisionCauseWrite       RevisionCause = "write"
-)
-
-// Valid indicates whether the value is a known member of the RevisionCause enum.
-func (e RevisionCause) Valid() bool {
-	switch e {
-	case RevisionCauseApply:
-		return true
-	case RevisionCauseLabel:
-		return true
-	case RevisionCauseReload:
-		return true
-	case RevisionCauseRollback:
-		return true
-	case RevisionCauseStart:
-		return true
-	case RevisionCauseStartRepair:
-		return true
-	case RevisionCauseWrite:
-		return true
-	default:
-		return false
-	}
-}
-
-// Defines values for RevisionSummaryCause.
-const (
-	RevisionSummaryCauseApply       RevisionSummaryCause = "apply"
-	RevisionSummaryCauseLabel       RevisionSummaryCause = "label"
-	RevisionSummaryCauseReload      RevisionSummaryCause = "reload"
-	RevisionSummaryCauseRollback    RevisionSummaryCause = "rollback"
-	RevisionSummaryCauseStart       RevisionSummaryCause = "start"
-	RevisionSummaryCauseStartRepair RevisionSummaryCause = "start_repair"
-	RevisionSummaryCauseWrite       RevisionSummaryCause = "write"
-)
-
-// Valid indicates whether the value is a known member of the RevisionSummaryCause enum.
-func (e RevisionSummaryCause) Valid() bool {
-	switch e {
-	case RevisionSummaryCauseApply:
-		return true
-	case RevisionSummaryCauseLabel:
-		return true
-	case RevisionSummaryCauseReload:
-		return true
-	case RevisionSummaryCauseRollback:
-		return true
-	case RevisionSummaryCauseStart:
-		return true
-	case RevisionSummaryCauseStartRepair:
-		return true
-	case RevisionSummaryCauseWrite:
 		return true
 	default:
 		return false
@@ -878,12 +773,23 @@ type Change struct {
 	// Name An RFC 1123 label, used for resource and site names.
 	//
 	// Examples: default
-	Name      Name            `json:"name"`
-	Operation ChangeOperation `json:"operation"`
-}
+	Name Name `json:"name"`
 
-// ChangeOperation defines model for Change.Operation.
-type ChangeOperation string
+	// Operation `created`, `updated`, `deleted`, or `replaced`: a resource of
+	// another origin took its place (a file or delivery now defines a
+	// name an api-origin resource holds, which is kept; or the
+	// api-origin resource is active again), with `origin` the origin
+	// now active. An open enum: clients accept values not listed here.
+	//
+	//
+	// Examples: updated
+	Operation string `json:"operation"`
+
+	// Origin `replaced` only: the origin of the resource now active.
+	//
+	// Examples: api
+	Origin *Origin `json:"origin,omitempty"`
+}
 
 // Connector One connector connection.
 type Connector struct {
@@ -980,6 +886,21 @@ type ControlPlaneLink struct {
 	Url string `json:"url"`
 }
 
+// ControlPlaneSource Delivered resources only (origin `control_plane`): the control plane
+// and the config set that define it (C10 "Origins and clashes"). Read
+// only; a value sent by a client is ignored.
+type ControlPlaneSource struct {
+	// ConfigSet An RFC 1123 label, used for resource and site names.
+	//
+	// Examples: default
+	ConfigSet Name `json:"config_set"`
+
+	// Url `control_plane.url` of the daemon.
+	//
+	// Examples: https://cp.example
+	Url string `json:"url"`
+}
+
 // Decision One engine's decision for one phase (spec 3.4), as the core types serialize it.
 type Decision struct {
 	Findings []Finding `json:"findings"`
@@ -1027,6 +948,11 @@ type Engine struct {
 
 // EngineConfig Engine-specific settings, validated against the engine's schema.
 type EngineConfig struct {
+	// ControlPlane Delivered resources only (origin `control_plane`): the control plane
+	// and the config set that define it (C10 "Origins and clashes"). Read
+	// only; a value sent by a client is ignored.
+	ControlPlane *ControlPlaneSource `json:"control_plane,omitempty"`
+
 	// Engine An engine kind, such as `ml` or `noop`. At most 62 characters, so that a reason `<kind>.<code>` fits in 64.
 	//
 	// Examples: ml
@@ -1039,11 +965,15 @@ type EngineConfig struct {
 	Name Name `json:"name"`
 
 	// Origin Where a resource comes from: `file` (loaded from `resources_dir`,
-	// read-only through the API) or `api` (created through the API, or one
+	// read-only through the API), `api` (created through the API, or one
 	// of the three defaults, which the daemon creates once, in the first
 	// revision whose start can build them, unless a resource of that name
-	// exists). Read only; a value sent by a client is ignored. Milestone
-	// M5 adds a third value for resources delivered by the control plane.
+	// exists) or `control_plane` (delivered by the control plane, C10;
+	// read-only through the API). Read only; a value sent by a client is
+	// ignored. An open enum: clients accept values not listed here.
+	//
+	//
+	// Examples: api
 	Origin *Origin `json:"origin,omitempty"`
 
 	// Spec Settings for the engine, validated against
@@ -1404,8 +1334,13 @@ type Exception struct {
 	Action ExceptionAction `json:"action"`
 
 	// Configs Names of the EngineConfigs the exception applies to.
-	Configs []Name        `json:"configs"`
-	Kind    ExceptionKind `json:"kind"`
+	Configs []Name `json:"configs"`
+
+	// ControlPlane Delivered resources only (origin `control_plane`): the control plane
+	// and the config set that define it (C10 "Origins and clashes"). Read
+	// only; a value sent by a client is ignored.
+	ControlPlane *ControlPlaneSource `json:"control_plane,omitempty"`
+	Kind         ExceptionKind       `json:"kind"`
 
 	// Match Which requests (and fields) an exception matches. All given
 	// conditions must hold; at least one is required. `path` compares the
@@ -1418,11 +1353,15 @@ type Exception struct {
 	Name Name `json:"name"`
 
 	// Origin Where a resource comes from: `file` (loaded from `resources_dir`,
-	// read-only through the API) or `api` (created through the API, or one
+	// read-only through the API), `api` (created through the API, or one
 	// of the three defaults, which the daemon creates once, in the first
 	// revision whose start can build them, unless a resource of that name
-	// exists). Read only; a value sent by a client is ignored. Milestone
-	// M5 adds a third value for resources delivered by the control plane.
+	// exists) or `control_plane` (delivered by the control plane, C10;
+	// read-only through the API). Read only; a value sent by a client is
+	// ignored. An open enum: clients accept values not listed here.
+	//
+	//
+	// Examples: api
 	Origin *Origin `json:"origin,omitempty"`
 
 	// Reason Why the exception exists, for people. At most 1024 bytes of UTF-8.
@@ -1632,12 +1571,15 @@ type Name = string
 type NextCursor = string
 
 // Origin Where a resource comes from: `file` (loaded from `resources_dir`,
-// read-only through the API) or `api` (created through the API, or one
+// read-only through the API), `api` (created through the API, or one
 // of the three defaults, which the daemon creates once, in the first
 // revision whose start can build them, unless a resource of that name
-// exists). Read only; a value sent by a client is ignored. Milestone
-// M5 adds a third value for resources delivered by the control plane.
-type Origin string
+// exists) or `control_plane` (delivered by the control plane, C10;
+// read-only through the API). Read only; a value sent by a client is
+// ignored. An open enum: clients accept values not listed here.
+//
+// Examples: api
+type Origin = string
 
 // PathMatch Matches the normalised `path` field (spec 3.2): the decoded path the
 // engines see, never the raw target. `exact` compares the whole path,
@@ -1667,6 +1609,11 @@ type Policy struct {
 	// Body Request body inspection.
 	Body *PolicyBody `json:"body,omitempty"`
 
+	// ControlPlane Delivered resources only (origin `control_plane`): the control plane
+	// and the config set that define it (C10 "Origins and clashes"). Read
+	// only; a value sent by a client is ignored.
+	ControlPlane *ControlPlaneSource `json:"control_plane,omitempty"`
+
 	// Engines Engine entries in the order they run. Each `config` appears at most once. May be empty.
 	Engines []PolicyEngine `json:"engines"`
 	Kind    PolicyKind     `json:"kind"`
@@ -1677,11 +1624,15 @@ type Policy struct {
 	Name Name `json:"name"`
 
 	// Origin Where a resource comes from: `file` (loaded from `resources_dir`,
-	// read-only through the API) or `api` (created through the API, or one
+	// read-only through the API), `api` (created through the API, or one
 	// of the three defaults, which the daemon creates once, in the first
 	// revision whose start can build them, unless a resource of that name
-	// exists). Read only; a value sent by a client is ignored. Milestone
-	// M5 adds a third value for resources delivered by the control plane.
+	// exists) or `control_plane` (delivered by the control plane, C10;
+	// read-only through the API). Read only; a value sent by a client is
+	// ignored. An open enum: clients accept values not listed here.
+	//
+	//
+	// Examples: api
 	Origin *Origin `json:"origin,omitempty"`
 }
 
@@ -1750,7 +1701,9 @@ type PolicyList struct {
 // | `urn:shrike:problem:internal-error` | 500 | Internal error |
 // | `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |
 type Problem struct {
-	Detail string `json:"detail"`
+	// ControlPlane `read-only` for a delivered resource: the control plane and config set that define it; `detail` is `<Kind> "<name>" is managed by the control plane <url> (config set <name>): change it there`.
+	ControlPlane *ControlPlaneSource `json:"control_plane,omitempty"`
+	Detail       string              `json:"detail"`
 
 	// Errors `validation-failed`: every failing path.
 	Errors *[]ValidationError `json:"errors,omitempty"`
@@ -1800,11 +1753,18 @@ type Revision struct {
 	// Cause What created it: `start` (the configuration loaded at start
 	// differed from the last revision), `reload`, `write` (`PUT`,
 	// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
-	// `label` (exceptions created by labelling) or `start_repair`
+	// `label` (exceptions created by labelling), `start_repair`
 	// (at start, the resources of the newest revision that no longer
 	// validate or whose engine could not be built, and those that
-	// depend on them, were left out; `source_revision` keeps them).
-	Cause RevisionCause `json:"cause"`
+	// depend on them, were left out; `source_revision` keeps them),
+	// `delivery` (a bundle delivered by the control plane, C10) or
+	// `detach` (at start without a `control_plane` block, the
+	// delivered resources adopted as api-origin resources, C10). An
+	// open enum: clients accept values not listed here.
+	//
+	//
+	// Examples: write
+	Cause string `json:"cause"`
 
 	// Changes What changed against the previous revision.
 	Changes []Change `json:"changes"`
@@ -1826,15 +1786,6 @@ type Revision struct {
 	Time Timestamp `json:"time"`
 }
 
-// RevisionCause What created it: `start` (the configuration loaded at start
-// differed from the last revision), `reload`, `write` (`PUT`,
-// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
-// `label` (exceptions created by labelling) or `start_repair`
-// (at start, the resources of the newest revision that no longer
-// validate or whose engine could not be built, and those that
-// depend on them, were left out; `source_revision` keeps them).
-type RevisionCause string
-
 // RevisionList A page of revisions, without snapshots.
 type RevisionList struct {
 	Items []RevisionSummary `json:"items"`
@@ -1855,11 +1806,18 @@ type RevisionSummary struct {
 	// Cause What created it: `start` (the configuration loaded at start
 	// differed from the last revision), `reload`, `write` (`PUT`,
 	// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
-	// `label` (exceptions created by labelling) or `start_repair`
+	// `label` (exceptions created by labelling), `start_repair`
 	// (at start, the resources of the newest revision that no longer
 	// validate or whose engine could not be built, and those that
-	// depend on them, were left out; `source_revision` keeps them).
-	Cause RevisionSummaryCause `json:"cause"`
+	// depend on them, were left out; `source_revision` keeps them),
+	// `delivery` (a bundle delivered by the control plane, C10) or
+	// `detach` (at start without a `control_plane` block, the
+	// delivered resources adopted as api-origin resources, C10). An
+	// open enum: clients accept values not listed here.
+	//
+	//
+	// Examples: write
+	Cause string `json:"cause"`
 
 	// Changes What changed against the previous revision.
 	Changes []Change `json:"changes"`
@@ -1878,14 +1836,22 @@ type RevisionSummary struct {
 	Time Timestamp `json:"time"`
 }
 
-// RevisionSummaryCause What created it: `start` (the configuration loaded at start
-// differed from the last revision), `reload`, `write` (`PUT`,
-// `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
-// `label` (exceptions created by labelling) or `start_repair`
-// (at start, the resources of the newest revision that no longer
-// validate or whose engine could not be built, and those that
-// depend on them, were left out; `source_revision` keeps them).
-type RevisionSummaryCause string
+// RollbackResult A `WriteResult`, and the api-origin resources of the target revision
+// that stay shadowed because a file or delivery defines their names
+// now (C10 "Origins and clashes" rule 4).
+type RollbackResult struct {
+	// Changes The resources that changed (or would change, for a dry run), in no particular order.
+	Changes []Change `json:"changes"`
+
+	// DryRun True when nothing was activated because `dry_run=true` was given (accepted by every write).
+	DryRun bool `json:"dry_run"`
+
+	// Revision A revision number. Revisions count up from 1 and are never reused.
+	//
+	// Examples: 7
+	Revision RevisionNumber `json:"revision"`
+	Skipped  []Referrer     `json:"skipped"`
+}
 
 // Score A score from 0 to 1; higher means more likely an attack.
 //
@@ -1894,6 +1860,11 @@ type Score = float32
 
 // Site Binds a connector's site name to a policy.
 type Site struct {
+	// ControlPlane Delivered resources only (origin `control_plane`): the control plane
+	// and the config set that define it (C10 "Origins and clashes"). Read
+	// only; a value sent by a client is ignored.
+	ControlPlane *ControlPlaneSource `json:"control_plane,omitempty"`
+
 	// DeadlineMs Time from receipt of the headers after which the daemon stops waiting for engines. Daemon limit 1 to 1000.
 	DeadlineMs *int `json:"deadline_ms,omitempty"`
 
@@ -1907,11 +1878,15 @@ type Site struct {
 	Name Name `json:"name"`
 
 	// Origin Where a resource comes from: `file` (loaded from `resources_dir`,
-	// read-only through the API) or `api` (created through the API, or one
+	// read-only through the API), `api` (created through the API, or one
 	// of the three defaults, which the daemon creates once, in the first
 	// revision whose start can build them, unless a resource of that name
-	// exists). Read only; a value sent by a client is ignored. Milestone
-	// M5 adds a third value for resources delivered by the control plane.
+	// exists) or `control_plane` (delivered by the control plane, C10;
+	// read-only through the API). Read only; a value sent by a client is
+	// ignored. An open enum: clients accept values not listed here.
+	//
+	//
+	// Examples: api
 	Origin *Origin `json:"origin,omitempty"`
 
 	// Policy Name of the Policy this site uses.
@@ -10838,7 +10813,7 @@ type RollbackRevisionResponse struct {
 	Body         []byte
 	HTTPResponse *http.Response
 	// JSON200 the response for an HTTP 200 `application/json` response
-	JSON200 *WriteResult
+	JSON200 *RollbackResult
 	// ApplicationproblemJSON400 the response for an HTTP 400 `application/problem+json` response
 	ApplicationproblemJSON400 *BadRequest
 	// ApplicationproblemJSON401 the response for an HTTP 401 `application/problem+json` response
@@ -10860,7 +10835,7 @@ type RollbackRevisionResponse struct {
 }
 
 // GetJSON200 returns the response for an HTTP 200 `application/json` response
-func (r RollbackRevisionResponse) GetJSON200() *WriteResult {
+func (r RollbackRevisionResponse) GetJSON200() *RollbackResult {
 	return r.JSON200
 }
 
@@ -15243,7 +15218,7 @@ func ParseRollbackRevisionResponse(rsp *http.Response) (*RollbackRevisionRespons
 
 	switch {
 	case strings.Contains(rsp.Header.Get("Content-Type"), "json") && rsp.StatusCode == 200:
-		var dest WriteResult
+		var dest RollbackResult
 		if err := runtime.JSONUnmarshal(bodyBytes, &dest); err != nil {
 			return nil, err
 		}

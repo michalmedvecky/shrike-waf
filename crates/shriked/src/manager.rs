@@ -33,7 +33,7 @@ use shrike_core::pipeline::{self, DEFAULT_SITE, EngineEntry, Sites};
 use crate::config::read_limited;
 use crate::log::format_time;
 use crate::registry::Registry;
-use crate::resource::{self, EngineConfig, Kind, Origin, Resource};
+use crate::resource::{self, CpSource, EngineConfig, Kind, Origin, Resource};
 use crate::revision::{Cause, Change, Internal, Name, Operation, Record, Revision, RevisionStore};
 use crate::yaml;
 
@@ -79,7 +79,8 @@ impl fmt::Display for ValidationError {
 pub enum WriteError {
     /// The change set is invalid (C3 `422 validation-failed`).
     Invalid(Vec<ValidationError>),
-    /// The resource comes from a file (C3 `409 read-only`).
+    /// The resource comes from a file or the control plane (C3 `409
+    /// read-only`).
     ReadOnly {
         /// Its kind.
         kind: Kind,
@@ -87,6 +88,8 @@ pub enum WriteError {
         name: String,
         /// The file it is defined in, when known.
         file: Option<PathBuf>,
+        /// For a delivered resource, where it comes from (C10).
+        control_plane: Option<CpSource>,
     },
     /// No such resource (C3 `404`).
     NotFound {
@@ -128,7 +131,15 @@ impl fmt::Display for WriteError {
                 }
                 Ok(())
             }
-            WriteError::ReadOnly { kind, name, file } => {
+            WriteError::ReadOnly {
+                kind,
+                name,
+                control_plane: Some(cp),
+                ..
+            } => f.write_str(&read_only_detail(*kind, name, cp)),
+            WriteError::ReadOnly {
+                kind, name, file, ..
+            } => {
                 write!(f, "{kind} {name:?} is read-only through the API")?;
                 if let Some(file) = file {
                     write!(f, ": it is defined in {}", file.display())?;
@@ -158,6 +169,15 @@ impl fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
+/// The fixed detail of a local write to a delivered resource (C10 "Origins
+/// and clashes" rule 1).
+pub fn read_only_detail(kind: Kind, name: &str, cp: &CpSource) -> String {
+    format!(
+        "{kind} {name:?} is managed by the control plane {} (config set {}): change it there",
+        cp.url, cp.config_set
+    )
+}
+
 /// The result of every write (C3 `WriteResult`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WriteResult {
@@ -167,6 +187,9 @@ pub struct WriteResult {
     pub dry_run: bool,
     /// What changed (or would change).
     pub changes: Vec<Change>,
+    /// Rollback only: the api resources of the target revision that stay
+    /// shadowed, because a file or delivery defines their names now.
+    pub skipped: Vec<(Kind, String)>,
 }
 
 /// A resource in a set, with where it came from.
@@ -176,10 +199,17 @@ struct Stored {
     origin: Origin,
     /// File and line of a file-origin resource read from disk.
     source: Option<(PathBuf, usize)>,
-    /// For a file-origin resource, the api-origin resource of the same kind
-    /// and name that it shadows. It is active again once no file defines
-    /// that name (#60 R5). Revisions keep it in their internal state.
+    /// For a delivered resource, the control plane and config set.
+    cp: Option<CpSource>,
+    /// For a file-origin or delivered resource, the api-origin resource of
+    /// the same kind and name that it shadows. It is active again once no
+    /// file or delivery defines that name (#60 R5, C10). Revisions keep it
+    /// in their internal state.
     hides: Option<Box<Stored>>,
+    /// For a file-origin resource, the delivered resource of the same kind
+    /// and name: a clash, which makes the set invalid (C10 "Origins and
+    /// clashes" rule 3).
+    clash: Option<Box<Stored>>,
 }
 
 impl Stored {
@@ -188,9 +218,49 @@ impl Stored {
             resource,
             origin: Origin::Api,
             source: None,
+            cp: None,
             hides: None,
+            clash: None,
         }
     }
+
+    /// A delivered resource.
+    fn delivered(resource: Resource, cp: CpSource) -> Stored {
+        Stored {
+            origin: Origin::ControlPlane,
+            cp: Some(cp),
+            ..Stored::api(resource)
+        }
+    }
+
+    /// The API form, with `control_plane` for a delivered resource.
+    fn to_json(&self) -> Value {
+        self.resource.to_json_with(self.origin, self.cp.as_ref())
+    }
+
+    /// Read-only through the API: a file or delivered resource.
+    fn read_only(&self) -> Option<WriteError> {
+        match self.origin {
+            Origin::Api => None,
+            _ => Some(WriteError::ReadOnly {
+                kind: self.resource.kind(),
+                name: self.resource.name().to_owned(),
+                file: self.source.as_ref().map(|(f, _)| f.clone()),
+                control_plane: self.cp.clone(),
+            }),
+        }
+    }
+}
+
+/// What [`ConfigManager::deliver`] did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Delivered {
+    /// The write; `revision` is the active revision afterwards.
+    pub result: WriteResult,
+    /// Whether a revision was activated (else nothing changed).
+    pub activated: bool,
+    /// The api resources the delivered resources shadow now.
+    pub replaced: Vec<(Kind, String)>,
 }
 
 /// What [`ConfigManager::label`] did.
@@ -331,20 +401,27 @@ impl ConfigManager {
         };
         let repaired_base = base != latest;
         let api = snapshot.as_ref().map(api_resources).unwrap_or_default();
+        // C10: at start, delivered resources come from the revision the
+        // start works from.
+        let delivered = snapshot
+            .as_ref()
+            .map(delivered_resources)
+            .unwrap_or_default();
         let result = match files.clone() {
             // Unreadable files: keep the newest revision as it is.
             None if snapshot.is_some() => Err(WriteError::Invalid(Vec::new())),
             files => {
                 let files = files.unwrap_or_default();
-                let seeds = mgr.seeds(&mut inner, &api, &files).unwrap_or_default();
+                let defined: Vec<Stored> = api.iter().chain(&delivered).cloned().collect();
+                let seeds = mgr.seeds(&mut inner, &defined, &files).unwrap_or_default();
                 let keys: Vec<Key> = seeds.iter().map(|s| key_of(&s.resource)).collect();
                 let all = api.iter().chain(&seeds).cloned().collect();
-                let set = mgr.merge(all, files.clone());
+                let set = mgr.merge(all, delivered.clone(), files.clone());
                 let mut result = mgr.commit(&mut inner, set, Cause::Start, None, &keys, false);
                 if let Err(WriteError::Invalid(errors)) = &result
                     && !seeds.is_empty()
                 {
-                    let set = mgr.merge(api.clone(), files);
+                    let set = mgr.merge(api.clone(), delivered.clone(), files);
                     let without = mgr.commit(&mut inner, set, Cause::Start, None, &[], false);
                     if without.is_ok() {
                         tracing::warn!(
@@ -411,7 +488,8 @@ impl ConfigManager {
                             // cannot be built now, #170): leave out what
                             // fails and what depends on it.
                             Err(invalid) => {
-                                match mgr.repair_start(set, &api, files, &inner.engines) {
+                                match mgr.repair_start(set, &api, &delivered, files, &inner.engines)
+                                {
                                     Ok(((set, engines, dropped), from_files)) => {
                                         if !from_files && !errors.is_empty() {
                                             tracing::error!(
@@ -458,7 +536,7 @@ impl ConfigManager {
                         };
                         tracing::error!(errors, "configuration rejected at start; {next}");
                         let keys: Vec<Key> = seeds.iter().map(|s| key_of(&s.resource)).collect();
-                        let set = mgr.merge(seeds, Vec::new());
+                        let set = mgr.merge(seeds, Vec::new(), Vec::new());
                         if let Err(e) =
                             mgr.commit(&mut inner, set, Cause::Start, None, &keys, false)
                         {
@@ -508,6 +586,10 @@ impl ConfigManager {
             None => None,
         };
         let api = snapshot.as_ref().map(api_resources).unwrap_or_default();
+        let delivered = snapshot
+            .as_ref()
+            .map(delivered_resources)
+            .unwrap_or_default();
         let seeded = latest.as_ref().map(seeded_of).unwrap_or_default();
         let mgr = ConfigManager {
             inner: Mutex::new(Inner {
@@ -524,11 +606,12 @@ impl ConfigManager {
             on_reload: OnceLock::new(),
         };
         let mut inner = mgr.lock();
-        let has_default_site = api
+        let defined: Vec<Stored> = api.iter().chain(&delivered).cloned().collect();
+        let has_default_site = defined
             .iter()
             .chain(&files)
             .any(|s| key_of(&s.resource) == (Kind::Site, DEFAULT_SITE.to_owned()));
-        let seeds = match mgr.seeds(&mut inner, &api, &files) {
+        let seeds = match mgr.seeds(&mut inner, &defined, &files) {
             Ok(seeds) => seeds,
             Err(errors) => {
                 if let Some(e) = errors.first()
@@ -540,11 +623,11 @@ impl ConfigManager {
             }
         };
         let all = api.iter().chain(&seeds).cloned().collect();
-        let set = mgr.merge(all, files.clone());
+        let set = mgr.merge(all, delivered.clone(), files.clone());
         let errors = match mgr.build(&set, &inner.engines) {
             Ok(_) => return Ok(set.len()),
             Err(errors) if !seeds.is_empty() => {
-                let set = mgr.merge(api.clone(), files.clone());
+                let set = mgr.merge(api.clone(), delivered.clone(), files.clone());
                 match mgr.build(&set, &inner.engines) {
                     Ok(_) => {
                         if let Some(e) = errors.first() {
@@ -571,7 +654,7 @@ impl ConfigManager {
             return Err(lines(errors));
         }
         let Ok(((set, _, dropped), _)) =
-            mgr.repair_start(snapshot, &api, Some(files), &inner.engines)
+            mgr.repair_start(snapshot, &api, &delivered, Some(files), &inner.engines)
         else {
             return Err(lines(errors));
         };
@@ -702,25 +785,33 @@ impl ConfigManager {
             };
             // Per resource: its errors, and whether all came from building
             // its engine (possibly transient).
-            let mut invalid: BTreeMap<Key, (Vec<ValidationError>, bool)> = BTreeMap::new();
+            let mut invalid: BTreeMap<Key, (Vec<ValidationError>, bool, Origin)> = BTreeMap::new();
             for (i, e) in errors.iter().enumerate() {
                 let (Some(kind), Some(name)) = (e.kind, &e.name) else {
                     return Err(errors);
                 };
                 let key = (kind, name.clone());
-                if set.get(&key).map(|s| s.origin) != Some(Origin::Api) {
+                // Files keep their own rule; api and delivered resources
+                // are left out.
+                let Some(origin) = set
+                    .get(&key)
+                    .map(|s| s.origin)
+                    .filter(|o| *o != Origin::File)
+                else {
                     return Err(errors);
-                }
-                let entry = invalid.entry(key).or_insert_with(|| (Vec::new(), true));
+                };
+                let entry = invalid
+                    .entry(key)
+                    .or_insert_with(|| (Vec::new(), true, origin));
                 entry.0.push(e.clone());
                 entry.1 &= unbuilt.contains(&i);
             }
             let mut gone = Vec::new();
-            for (key, (errors, transient)) in invalid {
+            for (key, (errors, transient, origin)) in invalid {
                 set.remove(&key);
                 dropped.push(Dropped {
                     key: key.clone(),
-                    origin: Origin::Api,
+                    origin,
                     reason: if transient {
                         Reason::Unbuilt(errors)
                     } else {
@@ -746,6 +837,7 @@ impl ConfigManager {
         &self,
         snapshot: Set,
         api: &[Stored],
+        delivered: &[Stored],
         files: Option<Vec<Stored>>,
         cache: &HashMap<String, Built>,
     ) -> Result<(Repaired, bool), Vec<ValidationError>> {
@@ -753,18 +845,19 @@ impl ConfigManager {
         if let Some(files) = files {
             let gone: BTreeSet<Key> = dropped
                 .iter()
-                .filter(|d| d.origin == Origin::Api && !matches!(d.reason, Reason::Shadowed))
+                .filter(|d| d.origin != Origin::File && !matches!(d.reason, Reason::Shadowed))
                 .map(|d| d.key.clone())
                 .collect();
-            let api = api
-                .iter()
-                .filter(|s| !gone.contains(&key_of(&s.resource)))
-                .cloned()
-                .collect();
-            let mut set = self.merge(api, files);
+            let keep = |list: &[Stored]| -> Vec<Stored> {
+                list.iter()
+                    .filter(|s| !gone.contains(&key_of(&s.resource)))
+                    .cloned()
+                    .collect()
+            };
+            let mut set = self.merge(keep(api), keep(delivered), files);
             let mut left_out: Vec<Dropped> = dropped
                 .iter()
-                .filter(|d| gone.contains(&d.key) && d.origin == Origin::Api)
+                .filter(|d| gone.contains(&d.key) && d.origin != Origin::File)
                 .cloned()
                 .collect();
             let missing: Vec<Key> = gone
@@ -818,7 +911,11 @@ impl ConfigManager {
                 if let Some(r) = self.heal(&mut inner, &files, dry_run) {
                     return r;
                 }
-                let set = self.merge(api_resources(&inner.set), files);
+                let set = self.merge(
+                    api_resources(&inner.set),
+                    delivered_resources(&inner.set),
+                    files,
+                );
                 self.commit(&mut inner, set, Cause::Reload, None, &[], dry_run)
             });
         // Under the lock, so that concurrent reloads report in order.
@@ -843,11 +940,11 @@ impl ConfigManager {
             return None;
         }
         let revision = base.public.revision;
-        let api = match snapshot_set(base) {
-            Ok(set) => api_resources(&set),
+        let (api, delivered) = match snapshot_set(base) {
+            Ok(set) => (api_resources(&set), delivered_resources(&set)),
             Err(m) => return Some(Err(WriteError::Internal(m))),
         };
-        let set = self.merge(api, files.to_vec());
+        let set = self.merge(api, delivered, files.to_vec());
         match self.commit(inner, set, Cause::Reload, None, &[], dry_run) {
             Err(WriteError::Invalid(errors)) => {
                 tracing::warn!(
@@ -902,8 +999,7 @@ impl ConfigManager {
     ) -> Result<WriteResult, WriteError> {
         let key = (resource.kind(), resource.name().to_owned());
         self.write(vec![resource], Cause::Write, dry_run, false, |set| {
-            check(set.get(&key).map(|s| s.resource.to_json(s.origin)))
-                .map_err(WriteError::PreconditionFailed)
+            check(set.get(&key).map(Stored::to_json)).map_err(WriteError::PreconditionFailed)
         })
     }
 
@@ -944,14 +1040,8 @@ impl ConfigManager {
                     line: None,
                 });
             }
-            if let Some(s) = set.get(&key)
-                && s.origin == Origin::File
-            {
-                return Err(WriteError::ReadOnly {
-                    kind: key.0,
-                    name: key.1,
-                    file: s.source.as_ref().map(|(f, _)| f.clone()),
-                });
+            if let Some(e) = set.get(&key).and_then(Stored::read_only) {
+                return Err(e);
             }
             keys.push(key.clone());
             set.insert(key, Stored::api(resource));
@@ -1082,13 +1172,9 @@ impl ConfigManager {
                 name: name.into(),
             });
         };
-        check(stored.resource.to_json(stored.origin)).map_err(WriteError::PreconditionFailed)?;
-        if stored.origin == Origin::File {
-            return Err(WriteError::ReadOnly {
-                kind,
-                name: name.into(),
-                file: stored.source.as_ref().map(|(f, _)| f.clone()),
-            });
+        check(stored.to_json()).map_err(WriteError::PreconditionFailed)?;
+        if let Some(e) = stored.read_only() {
+            return Err(e);
         }
         let referrers: Vec<(Kind, String)> = inner
             .set
@@ -1114,9 +1200,11 @@ impl ConfigManager {
     }
 
     /// Activates the api-origin resources of revision `n`, active and
-    /// shadowed, as a new revision; file-origin resources stay as they are
-    /// now and shadow those of their names. The seeded defaults stay
-    /// recorded, so a default the rollback removes is not seeded again.
+    /// shadowed, as a new revision; file-origin and delivered resources
+    /// stay as they are now and shadow those of their names, which are
+    /// listed in `skipped` and logged at `info` (C10 "Origins and clashes"
+    /// rule 4). The seeded defaults stay recorded, so a default the
+    /// rollback removes is not seeded again.
     pub fn rollback(&self, n: u64, dry_run: bool) -> Result<WriteResult, WriteError> {
         let mut inner = self.lock();
         let rec = inner
@@ -1128,8 +1216,8 @@ impl ConfigManager {
             .snapshot()
             .map_err(WriteError::Internal)?
             .into_iter()
-            .filter(|(_, o)| *o == Origin::Api)
-            .map(|(resource, _)| Stored::api(resource))
+            .filter(|(_, o, _)| *o == Origin::Api)
+            .map(|(resource, _, _)| Stored::api(resource))
             .collect();
         api.extend(
             rec.internal
@@ -1138,17 +1226,140 @@ impl ConfigManager {
                 .into_iter()
                 .map(Stored::api),
         );
-        let files = inner
-            .set
-            .values()
-            .filter(|s| s.origin == Origin::File)
-            .map(|s| Stored {
-                hides: None,
-                ..s.clone()
-            })
+        let targets: Vec<Key> = api.iter().map(|s| key_of(&s.resource)).collect();
+        let set = self.merge(
+            api,
+            delivered_resources(&inner.set),
+            file_resources(&inner.set),
+        );
+        let skipped: Vec<Key> = targets
+            .into_iter()
+            .filter(|k| set.get(k).is_some_and(|s| s.origin != Origin::Api))
             .collect();
-        let set = self.merge(api, files);
-        self.commit(&mut inner, set, Cause::Rollback, Some(n), &[], dry_run)
+        let mut result = self.commit(&mut inner, set, Cause::Rollback, Some(n), &[], dry_run)?;
+        if !dry_run {
+            for (kind, name) in &skipped {
+                let by =
+                    inner
+                        .set
+                        .get(&(*kind, name.clone()))
+                        .map_or("a file", |s| match s.origin {
+                            Origin::ControlPlane => "the control plane",
+                            _ => "a file",
+                        });
+                tracing::info!(
+                    kind = kind.as_str(),
+                    name = name.as_str(),
+                    revision = n,
+                    "rollback: the API resource stays shadowed, because {by} defines its name now"
+                );
+            }
+        }
+        result.skipped = skipped;
+        Ok(result)
+    }
+
+    /// Activates a bundle delivered by the control plane (C10
+    /// "Configuration delivery" rule 3): `resources` replace every
+    /// delivered resource as one change set, validated with the file and
+    /// api resources, activated as one revision with cause `delivery`. A
+    /// delivered name shadows an api resource (Origins rule 2); one that a
+    /// file defines is rejected (rule 3). Validation paths point into the
+    /// bundle (`/resources/<i>/resource/...`); a failure in a resource
+    /// outside the bundle (one that references a resource the delivery
+    /// removes, rule 5) has an empty path and names the resource.
+    ///
+    /// `after` runs under the configuration lock once the revision is
+    /// active or nothing changed (it writes `delivery.json`, so that no
+    /// later delivery's state can come before this one's); its error is
+    /// logged, the revision stays.
+    pub fn deliver(
+        &self,
+        resources: Vec<(Resource, CpSource)>,
+        after: impl FnOnce(&Delivered) -> Result<(), String>,
+    ) -> Result<Delivered, WriteError> {
+        let mut inner = self.lock();
+        let mut keys: Vec<Key> = Vec::with_capacity(resources.len());
+        let mut dup = Vec::new();
+        let mut delivered = Vec::with_capacity(resources.len());
+        for (i, (resource, cp)) in resources.into_iter().enumerate() {
+            let key = key_of(&resource);
+            if keys.contains(&key) {
+                dup.push(ValidationError {
+                    kind: Some(key.0),
+                    name: Some(key.1.clone()),
+                    path: format!("/resources/{i}/resource"),
+                    message: "the same kind and name appear twice in the bundle".into(),
+                    file: None,
+                    line: None,
+                });
+            }
+            keys.push(key);
+            delivered.push(Stored::delivered(resource, cp));
+        }
+        if !dup.is_empty() {
+            return Err(WriteError::Invalid(dup));
+        }
+        let before = inner.revision;
+        let set = self.merge(
+            api_resources(&inner.set),
+            delivered,
+            file_resources(&inner.set),
+        );
+        let result = match self.commit(&mut inner, set, Cause::Delivery, None, &[], false) {
+            Ok(r) => r,
+            Err(WriteError::Invalid(mut errors)) => {
+                for e in &mut errors {
+                    let at = match (e.kind, &e.name) {
+                        (Some(kind), Some(name)) => {
+                            keys.iter().position(|k| k.0 == kind && k.1 == *name)
+                        }
+                        _ => None,
+                    };
+                    match at {
+                        Some(i) => e.path = format!("/resources/{i}/resource{}", e.path),
+                        None => {
+                            if !e.path.is_empty() {
+                                e.message = format!("{}: {}", e.path, e.message);
+                            }
+                            e.message = format!("not in the bundle: {}", e.message);
+                            e.path = String::new();
+                        }
+                    }
+                }
+                return Err(WriteError::Invalid(errors));
+            }
+            Err(e) => return Err(e),
+        };
+        let replaced: Vec<Key> = inner
+            .set
+            .iter()
+            .filter(|(_, s)| s.origin == Origin::ControlPlane && s.hides.is_some())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for c in &result.changes {
+            if c.operation == Operation::Replaced {
+                let to = if c.origin == Some(Origin::Api) {
+                    "the API resource is active again: no delivery defines its name now"
+                } else {
+                    "a delivered resource takes the place of the API resource, which is kept and comes back when no delivery defines its name"
+                };
+                tracing::info!(kind = c.kind.as_str(), name = c.name.as_str(), "{to}");
+            }
+        }
+        let done = Delivered {
+            activated: result.revision != before,
+            result,
+            replaced,
+        };
+        if let Err(e) = after(&done) {
+            tracing::error!(
+                error = e.as_str(),
+                revision = done.result.revision,
+                "delivery activated, but its state could not be recorded; the control plane offers it again and gets unchanged"
+            );
+        }
+        Ok(done)
     }
 
     /// The engine instances of the active configuration that a policy
@@ -1177,6 +1388,16 @@ impl ConfigManager {
             .collect()
     }
 
+    /// The kinds and names of the active delivered resources.
+    pub fn delivered(&self) -> Vec<(Kind, String)> {
+        self.lock()
+            .set
+            .iter()
+            .filter(|(_, s)| s.origin == Origin::ControlPlane)
+            .map(|(k, _)| k.clone())
+            .collect()
+    }
+
     /// The kept revisions, newest first.
     pub fn revisions(&self) -> Vec<Revision> {
         self.lock().revisions.list().cloned().collect()
@@ -1194,34 +1415,47 @@ impl ConfigManager {
             .set
             .values()
             .filter(|s| s.resource.kind() == kind)
-            .map(|s| {
-                (
-                    s.resource.to_json(s.origin),
-                    s.source.as_ref().map(|(f, _)| f.clone()),
-                )
-            })
+            .map(|s| (s.to_json(), s.source.as_ref().map(|(f, _)| f.clone())))
             .collect()
     }
 
     /// One active resource in its API form.
     pub fn get(&self, kind: Kind, name: &str) -> Option<(Value, Option<PathBuf>)> {
-        self.lock().set.get(&(kind, name.to_owned())).map(|s| {
-            (
-                s.resource.to_json(s.origin),
-                s.source.as_ref().map(|(f, _)| f.clone()),
-            )
-        })
+        self.lock()
+            .set
+            .get(&(kind, name.to_owned()))
+            .map(|s| (s.to_json(), s.source.as_ref().map(|(f, _)| f.clone())))
     }
 
-    /// Joins api-origin and file-origin resources. Names are unique per
-    /// kind across origins; on a clash the file wins (spec 6.3 rule 2) and
-    /// shadows the api-origin resource, which is kept (#60 R5). Shadowing
-    /// a built-in default is the way to customise it in a file, so that
-    /// logs `info`; any other clash logs `error`.
-    fn merge(&self, api: Vec<Stored>, files: Vec<Stored>) -> Set {
+    /// Joins api-origin, delivered and file-origin resources. Names are
+    /// unique per kind across origins. A delivered or file resource
+    /// shadows the api-origin resource of its name, which is kept (#60 R5,
+    /// C10 "Origins and clashes" rule 2): for a file that is spec 6.3 rule
+    /// 2; shadowing a built-in default is the way to customise it in a
+    /// file, so that logs `info`, any other file clash logs `error` (a
+    /// delivery logs when it activates, [`deliver`](Self::deliver)). A
+    /// file resource with a delivered name is a clash (rule 3): it is
+    /// marked, and [`build`](Self::build) rejects the set.
+    fn merge(&self, api: Vec<Stored>, delivered: Vec<Stored>, files: Vec<Stored>) -> Set {
         let mut set: Set = api.into_iter().map(|s| (key_of(&s.resource), s)).collect();
+        for mut d in delivered {
+            let key = key_of(&d.resource);
+            d.hides = set.remove(&key).map(Box::new);
+            d.clash = None;
+            set.insert(key, d);
+        }
         for mut f in files {
             let key = key_of(&f.resource);
+            if set
+                .get(&key)
+                .is_some_and(|s| s.origin == Origin::ControlPlane)
+                && let Some(mut d) = set.remove(&key)
+            {
+                f.hides = d.hides.take();
+                f.clash = Some(Box::new(d));
+                set.insert(key, f);
+                continue;
+            }
             if let Some(api) = set.remove(&key) {
                 let file = f
                     .source
@@ -1277,6 +1511,7 @@ impl ConfigManager {
                 revision: current,
                 dry_run,
                 changes,
+                skipped: Vec::new(),
             });
         }
         let mut seeded = inner.seeded.clone();
@@ -1294,6 +1529,7 @@ impl ConfigManager {
                 revision: inner.revision,
                 dry_run,
                 changes,
+                skipped: Vec::new(),
             });
         }
         let number = inner
@@ -1307,7 +1543,7 @@ impl ConfigManager {
                 cause,
                 source_revision,
                 changes: changes.clone(),
-                resources: set.values().map(|s| s.resource.to_json(s.origin)).collect(),
+                resources: set.values().map(Stored::to_json).collect(),
             },
             internal: Internal {
                 shadowed: shadowed.iter().map(|r| r.to_json(Origin::Api)).collect(),
@@ -1338,6 +1574,7 @@ impl ConfigManager {
             revision: number,
             dry_run,
             changes,
+            skipped: Vec::new(),
         })
     }
 
@@ -1384,6 +1621,21 @@ impl ConfigManager {
                 line: line.or(s.source.as_ref().map(|(_, l)| *l)),
             };
         for s in set.values() {
+            if let Some(cp) = s.clash.as_ref().and_then(|d| d.cp.as_ref()) {
+                let file = s
+                    .source
+                    .as_ref()
+                    .map_or_else(|| "a file".to_owned(), |(f, _)| f.display().to_string());
+                errors.push(err(
+                    s,
+                    String::new(),
+                    format!(
+                        "defined both in {file} and by the control plane {} (config set {}); a resource file and the control plane cannot define the same name: remove it from one of them",
+                        cp.url, cp.config_set
+                    ),
+                    None,
+                ));
+            }
             for issue in s.resource.validate() {
                 errors.push(err(s, issue.path, issue.message, issue.line));
             }
@@ -1585,6 +1837,8 @@ fn cause_name(c: Cause) -> &'static str {
         Cause::Rollback => "rollback",
         Cause::Label => "label",
         Cause::StartRepair => "start_repair",
+        Cause::Delivery => "delivery",
+        Cause::Detach => "detach",
     }
 }
 
@@ -1702,7 +1956,9 @@ fn log_dropped(dropped: &[Dropped], revision: u64, set: &Set) {
     for d in dropped {
         let (kind, name) = (d.key.0.as_str(), d.key.1.as_str());
         let mut kept = format!("revision {revision} keeps it (GET /v1/revisions/{revision})");
-        if d.key.0 == Kind::Site && d.origin == Origin::Api && !matches!(d.reason, Reason::Shadowed)
+        if d.key.0 == Kind::Site
+            && d.origin != Origin::File
+            && !matches!(d.reason, Reason::Shadowed)
         {
             kept = format!("{to_default}; {kept}");
         }
@@ -1721,7 +1977,7 @@ fn log_dropped(dropped: &[Dropped], revision: u64, set: &Set) {
                 revision,
                 "resource left out at start: its engine could not be built; retried at the next start or reload; {kept}"
             ),
-            (Reason::Needs((k, n)), Origin::Api) => tracing::error!(
+            (Reason::Needs((k, n)), Origin::Api | Origin::ControlPlane) => tracing::error!(
                 kind,
                 name,
                 needs = format!("{k} {n:?}"),
@@ -1767,9 +2023,10 @@ fn snapshot_set(rec: &Record) -> Result<Set, String> {
         .snapshot()
         .map_err(|e| format!("revision {n}: {e}"))?
         .into_iter()
-        .map(|(resource, origin)| {
+        .map(|(resource, origin, cp)| {
             let stored = Stored {
                 origin,
+                cp,
                 ..Stored::api(resource)
             };
             (key_of(&stored.resource), stored)
@@ -1781,7 +2038,7 @@ fn snapshot_set(rec: &Record) -> Result<Set, String> {
         .map_err(|e| format!("revision {n}: {e}"))?
     {
         match set.get_mut(&key_of(&resource)) {
-            Some(f) if f.origin == Origin::File => f.hides = Some(Box::new(Stored::api(resource))),
+            Some(f) if f.origin != Origin::Api => f.hides = Some(Box::new(Stored::api(resource))),
             // Not written by this daemon.
             _ => tracing::warn!(
                 revision = n,
@@ -1813,25 +2070,49 @@ fn mark_unshadowed(old: &Set, new: &Set, errors: &mut [ValidationError]) {
         };
         let key = (kind, name.clone());
         if let (Some(o), Some(n)) = (old.get(&key), new.get(&key))
-            && o.origin == Origin::File
+            && o.origin != Origin::Api
             && n.origin == Origin::Api
         {
-            let file = o
-                .source
-                .as_ref()
-                .map_or_else(|| "a file".to_owned(), |(f, _)| f.display().to_string());
+            let file = match &o.cp {
+                Some(cp) => format!("the control plane {}", cp.url),
+                None => o
+                    .source
+                    .as_ref()
+                    .map_or_else(|| "a file".to_owned(), |(f, _)| f.display().to_string()),
+            };
             e.message = format!("API resource shadowed by {file} until now: {}", e.message);
         }
     }
 }
 
 /// The api-origin resources of `set`: the active ones and the ones that
-/// file resources shadow.
+/// file or delivered resources shadow.
 fn api_resources(set: &Set) -> Vec<Stored> {
     set.values()
         .filter_map(|s| match s.origin {
             Origin::Api => Some(s.clone()),
-            Origin::File => s.hides.as_deref().cloned(),
+            Origin::File | Origin::ControlPlane => s.hides.as_deref().cloned(),
+        })
+        .collect()
+}
+
+/// The delivered resources of `set`, without what they shadow.
+fn delivered_resources(set: &Set) -> Vec<Stored> {
+    of_origin(set, Origin::ControlPlane)
+}
+
+/// The file-origin resources of `set`, without what they shadow.
+fn file_resources(set: &Set) -> Vec<Stored> {
+    of_origin(set, Origin::File)
+}
+
+fn of_origin(set: &Set, origin: Origin) -> Vec<Stored> {
+    set.values()
+        .filter(|s| s.origin == origin)
+        .map(|s| Stored {
+            hides: None,
+            clash: None,
+            ..s.clone()
         })
         .collect()
 }
@@ -1875,19 +2156,24 @@ fn warn_without_default(set: &Set) {
     }
 }
 
-/// What changed from `old` to `new`, by kind then name.
+/// What changed from `old` to `new`, by kind then name. A resource of
+/// another origin taking the place of one is `replaced`, with the new
+/// origin (C10 "Origins and clashes" rule 2); a delivered resource whose
+/// config set or control plane changed is `updated`.
 fn diff(old: &Set, new: &Set) -> Vec<Change> {
     let mut changes = Vec::new();
     for (key, n) in new {
-        let operation = match old.get(key) {
-            None => Operation::Created,
-            Some(o) if o.resource != n.resource || o.origin != n.origin => Operation::Updated,
+        let (operation, origin) = match old.get(key) {
+            None => (Operation::Created, None),
+            Some(o) if o.origin != n.origin => (Operation::Replaced, Some(n.origin)),
+            Some(o) if o.resource != n.resource || o.cp != n.cp => (Operation::Updated, None),
             Some(_) => continue,
         };
         changes.push(Change {
             kind: key.0,
             name: key.1.clone(),
             operation,
+            origin,
         });
     }
     for key in old.keys() {
@@ -1896,6 +2182,7 @@ fn diff(old: &Set, new: &Set) -> Vec<Change> {
                 kind: key.0,
                 name: key.1.clone(),
                 operation: Operation::Deleted,
+                origin: None,
             });
         }
     }
@@ -1969,10 +2256,9 @@ fn read_files(dir: &Path) -> Result<Vec<Stored>, Vec<ValidationError>> {
                         continue;
                     }
                     out.push(Stored {
-                        resource,
                         origin: Origin::File,
                         source: Some((path.clone(), doc.first_line)),
-                        hides: None,
+                        ..Stored::api(resource)
                     });
                 }
                 Err(issue) => errors.push(ValidationError {

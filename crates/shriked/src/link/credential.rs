@@ -455,11 +455,23 @@ impl Store {
         }
     }
 
-    /// Writes `credential.json` atomically. A leftover temporary file is
-    /// removed first, so the new one is always created with mode 0600.
+    /// Writes `credential.json` atomically.
     pub fn save(&self, file: &CredentialFile) -> Result<(), String> {
-        let path = self.path();
-        let tmp = self.dir.join("credential.json.tmp");
+        let json = serde_json::to_vec_pretty(file).map_err(|e| e.to_string())?;
+        self.write("credential.json", &json)
+    }
+
+    /// The path of `name` in the directory.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// Writes `name` atomically: an `fsync`ed temporary file, mode 0600,
+    /// renamed. A leftover temporary file is removed first, so the new one
+    /// is always created with mode 0600.
+    pub fn write(&self, name: &str, json: &[u8]) -> Result<(), String> {
+        let path = self.dir.join(name);
+        let tmp = self.dir.join(format!("{name}.tmp"));
         let write = || -> std::io::Result<()> {
             match fs::remove_file(&tmp) {
                 Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
@@ -470,8 +482,7 @@ impl Store {
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp)?;
-            let json = serde_json::to_vec_pretty(file).map_err(std::io::Error::other)?;
-            f.write_all(&json)?;
+            f.write_all(json)?;
             f.sync_all()?;
             fs::rename(&tmp, &path)?;
             fs::File::open(&self.dir)?.sync_all()

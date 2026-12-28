@@ -1,10 +1,34 @@
 {
- "$comment": "Generated from dev-docs/contracts/admin-api/openapi.yaml by internal/c3schema/c3gen (go generate ./internal/delivery): the schemas EngineConfig, EngineKind, Exception, ExceptionMatch, FailMode, FieldRef, LocationKind, Mode, Name, Origin, PathMatch, Policy, PolicyBlock, PolicyBody, PolicyEngine, Site, Ulid. Do not edit.",
+ "$comment": "Generated from dev-docs/contracts/admin-api/openapi.yaml by internal/c3schema/c3gen (go generate ./internal/delivery): the schemas ControlPlaneSource, EngineConfig, EngineKind, Exception, ExceptionMatch, FailMode, FieldRef, LocationKind, Mode, Name, Origin, PathMatch, Policy, PolicyBlock, PolicyBody, PolicyEngine, Site, Ulid. Do not edit.",
  "components": {
   "schemas": {
+   "ControlPlaneSource": {
+    "description": "Delivered resources only (origin `control_plane`): the control plane\nand the config set that define it (C10 \"Origins and clashes\"). Read\nonly; a value sent by a client is ignored.\n",
+    "properties": {
+     "config_set": {
+      "$ref": "#/components/schemas/Name"
+     },
+     "url": {
+      "description": "`control_plane.url` of the daemon.",
+      "examples": [
+       "https://cp.example"
+      ],
+      "type": "string"
+     }
+    },
+    "readOnly": true,
+    "required": [
+     "url",
+     "config_set"
+    ],
+    "type": "object"
+   },
    "EngineConfig": {
     "description": "Engine-specific settings, validated against the engine's schema.",
     "properties": {
+     "control_plane": {
+      "$ref": "#/components/schemas/ControlPlaneSource"
+     },
      "engine": {
       "$ref": "#/components/schemas/EngineKind"
      },
@@ -101,6 +125,9 @@
       "minItems": 1,
       "type": "array",
       "uniqueItems": true
+     },
+     "control_plane": {
+      "$ref": "#/components/schemas/ControlPlaneSource"
      },
      "kind": {
       "const": "Exception",
@@ -251,9 +278,8 @@
     "type": "string"
    },
    "Origin": {
-    "description": "Where a resource comes from: `file` (loaded from `resources_dir`,\nread-only through the API) or `api` (created through the API, or one\nof the three defaults, which the daemon creates once, in the first\nrevision whose start can build them, unless a resource of that name\nexists). Read only; a value sent by a client is ignored. Milestone\nM5 adds a third value for resources delivered by the control plane.\n",
-    "enum": [
-     "file",
+    "description": "Where a resource comes from: `file` (loaded from `resources_dir`,\nread-only through the API), `api` (created through the API, or one\nof the three defaults, which the daemon creates once, in the first\nrevision whose start can build them, unless a resource of that name\nexists) or `control_plane` (delivered by the control plane, C10;\nread-only through the API). Read only; a value sent by a client is\nignored. An open enum: clients accept values not listed here.\n",
+    "examples": [
      "api"
     ],
     "readOnly": true,
@@ -291,6 +317,9 @@
      },
      "body": {
       "$ref": "#/components/schemas/PolicyBody"
+     },
+     "control_plane": {
+      "$ref": "#/components/schemas/ControlPlaneSource"
      },
      "engines": {
       "description": "Engine entries in the order they run. Each `config` appears at most once. May be empty.",
@@ -368,6 +397,9 @@
    "Site": {
     "description": "Binds a connector's site name to a policy.",
     "properties": {
+     "control_plane": {
+      "$ref": "#/components/schemas/ControlPlaneSource"
+     },
      "deadline_ms": {
       "default": 20,
       "description": "Time from receipt of the headers after which the daemon stops waiting for engines. Daemon limit 1 to 1000.",

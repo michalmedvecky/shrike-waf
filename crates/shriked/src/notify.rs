@@ -81,6 +81,7 @@ mod tests {
             revision: 2,
             dry_run: false,
             changes: Vec::new(),
+            skipped: Vec::new(),
         });
         assert_eq!(reload_status(&ok), "STATUS=");
         let error = |message: &str| ValidationError {

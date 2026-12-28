@@ -24,8 +24,8 @@ mod server;
 
 pub use auth::{check_token_file, load_or_create_token};
 pub use backend::{
-    Backend, Change, Engine, Kind, LabelChange, LabelWritten, Operation, Precondition, Stored,
-    ValidationError, WriteError, WriteResult,
+    Backend, Change, Engine, Kind, LabelChange, LabelWritten, Operation, Precondition, Referrer,
+    Stored, ValidationError, WriteError, WriteResult,
 };
 pub use handlers::MAX_JSON_BYTES;
 pub use server::{Auth, Config, Server, serve};

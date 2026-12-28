@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Shrike admin API
-  version: 1.5.0
+  version: 1.6.0
   summary: Local admin API of shriked, also served through the control plane gateway.
   license:
     name: Apache-2.0
@@ -64,10 +64,13 @@ info:
 
     Four resource kinds (`Site`, `Policy`, `EngineConfig`, `Exception`) use
     the same schema here as in YAML files under `resources_dir`. Each
-    response includes the read-only `origin`: `file` or `api`. File-origin
-    resources cannot be changed through the API (`409`, naming the file).
-    A client may send `origin` back unchanged; the server ignores it, so a
-    `GET` body can be edited and sent with `PUT`.
+    response includes the read-only `origin`: `file`, `api` or
+    `control_plane` (delivered by the control plane, C10). File-origin
+    resources cannot be changed through the API (`409`, naming the file),
+    nor can delivered ones (`409` naming the control plane and config set,
+    which a delivered resource also carries as `control_plane`). A client
+    may send `origin` and `control_plane` back unchanged; the server
+    ignores them, so a `GET` body can be edited and sent with `PUT`.
 
     The three default resources of spec 6.3 (EngineConfig `ml-default`,
     Policy `default`, Site `default`) are api-origin, from a copy built
@@ -79,12 +82,16 @@ info:
     So a fresh install can switch the engine to block with one `PATCH` and
     roll back to revision 1.
 
-    A file resource with the kind and name of an api-origin resource takes
-    its place while the file defines it; the api-origin resource is kept
-    and is active again once no file defines that name. Meanwhile a `PUT`
-    or `DELETE` of that name addresses the file resource and is refused
-    with `409` naming the file. A rollback restores the shadowed resources of the target
-    revision.
+    A file or delivered resource with the kind and name of an api-origin
+    resource takes its place while the file or delivery defines it; the
+    api-origin resource is kept and is active again once nothing else
+    defines that name (a `replaced` change, with the origin now active).
+    Meanwhile a `PUT` or `DELETE` of that name addresses the file or
+    delivered resource and is refused with `409`. A file and a delivery
+    cannot define the same name: a reload or start that would is rejected.
+    A rollback restores the shadowed resources of the target revision;
+    those whose names a file or delivery defines now stay shadowed and
+    are listed in its `skipped`.
 
     Request bodies must not contain unknown keys: the server rejects them
     with `422` (`validation-failed`), naming the key. Response schemas are
@@ -1267,12 +1274,13 @@ paths:
           content:
             application/json:
               schema:
-                $ref: '#/components/schemas/WriteResult'
+                $ref: '#/components/schemas/RollbackResult'
               example:
                 revision: 8
                 dry_run: false
                 changes:
                   - {kind: Policy, name: default, operation: updated}
+                skipped: []
         '400':
           $ref: '#/components/responses/BadRequest'
         '401':
@@ -2233,7 +2241,9 @@ components:
       description: |
         `urn:shrike:problem:read-only`: the target is managed outside the API
         and cannot be changed through it: a resource loaded from a file under
-        `resources_dir` (`file` names the file) or a packaged artifact.
+        `resources_dir` (`file` names the file), a resource delivered by the
+        control plane (`control_plane` names it and the config set) or a
+        packaged artifact.
       content:
         application/problem+json:
           schema:
@@ -2498,14 +2508,30 @@ components:
     Origin:
       description: |
         Where a resource comes from: `file` (loaded from `resources_dir`,
-        read-only through the API) or `api` (created through the API, or one
+        read-only through the API), `api` (created through the API, or one
         of the three defaults, which the daemon creates once, in the first
         revision whose start can build them, unless a resource of that name
-        exists). Read only; a value sent by a client is ignored. Milestone
-        M5 adds a third value for resources delivered by the control plane.
+        exists) or `control_plane` (delivered by the control plane, C10;
+        read-only through the API). Read only; a value sent by a client is
+        ignored. An open enum: clients accept values not listed here.
       type: string
-      enum: [file, api]
+      examples: [api]
       readOnly: true
+    ControlPlaneSource:
+      description: |
+        Delivered resources only (origin `control_plane`): the control plane
+        and the config set that define it (C10 "Origins and clashes"). Read
+        only; a value sent by a client is ignored.
+      type: object
+      required: [url, config_set]
+      readOnly: true
+      properties:
+        url:
+          description: '`control_plane.url` of the daemon.'
+          type: string
+          examples: ['https://cp.example']
+        config_set:
+          $ref: '#/components/schemas/Name'
     Mode:
       description: How a policy applies an engine (spec 3.5).
       type: string
@@ -2556,6 +2582,8 @@ components:
           $ref: '#/components/schemas/Name'
         origin:
           $ref: '#/components/schemas/Origin'
+        control_plane:
+          $ref: '#/components/schemas/ControlPlaneSource'
         policy:
           description: Name of the Policy this site uses.
           $ref: '#/components/schemas/Name'
@@ -2581,6 +2609,8 @@ components:
           $ref: '#/components/schemas/Name'
         origin:
           $ref: '#/components/schemas/Origin'
+        control_plane:
+          $ref: '#/components/schemas/ControlPlaneSource'
         body:
           $ref: '#/components/schemas/PolicyBody'
         block:
@@ -2636,6 +2666,8 @@ components:
           $ref: '#/components/schemas/Name'
         origin:
           $ref: '#/components/schemas/Origin'
+        control_plane:
+          $ref: '#/components/schemas/ControlPlaneSource'
         engine:
           $ref: '#/components/schemas/EngineKind'
         spec:
@@ -2665,6 +2697,8 @@ components:
           $ref: '#/components/schemas/Name'
         origin:
           $ref: '#/components/schemas/Origin'
+        control_plane:
+          $ref: '#/components/schemas/ControlPlaneSource'
         site:
           description: Name of the Site the exception applies to.
           $ref: '#/components/schemas/Name'
@@ -2938,8 +2972,31 @@ components:
         name:
           $ref: '#/components/schemas/Name'
         operation:
+          description: |
+            `created`, `updated`, `deleted`, or `replaced`: a resource of
+            another origin took its place (a file or delivery now defines a
+            name an api-origin resource holds, which is kept; or the
+            api-origin resource is active again), with `origin` the origin
+            now active. An open enum: clients accept values not listed here.
           type: string
-          enum: [created, updated, deleted]
+          examples: [updated]
+        origin:
+          description: '`replaced` only: the origin of the resource now active.'
+          $ref: '#/components/schemas/Origin'
+    RollbackResult:
+      description: |
+        A `WriteResult`, and the api-origin resources of the target revision
+        that stay shadowed because a file or delivery defines their names
+        now (C10 "Origins and clashes" rule 4).
+      allOf:
+        - $ref: '#/components/schemas/WriteResult'
+        - type: object
+          required: [skipped]
+          properties:
+            skipped:
+              type: array
+              items:
+                $ref: '#/components/schemas/Referrer'
     ApplyRequest:
       description: A change set of resources of any kind.
       type: object
@@ -3202,12 +3259,16 @@ components:
             What created it: `start` (the configuration loaded at start
             differed from the last revision), `reload`, `write` (`PUT`,
             `PATCH` or `DELETE` of one resource), `apply`, `rollback`,
-            `label` (exceptions created by labelling) or `start_repair`
+            `label` (exceptions created by labelling), `start_repair`
             (at start, the resources of the newest revision that no longer
             validate or whose engine could not be built, and those that
-            depend on them, were left out; `source_revision` keeps them).
+            depend on them, were left out; `source_revision` keeps them),
+            `delivery` (a bundle delivered by the control plane, C10) or
+            `detach` (at start without a `control_plane` block, the
+            delivered resources adopted as api-origin resources, C10). An
+            open enum: clients accept values not listed here.
           type: string
-          enum: [start, reload, write, apply, rollback, label, start_repair]
+          examples: [write]
         source_revision:
           description: For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`.
           anyOf:
@@ -3814,6 +3875,9 @@ components:
         file:
           description: '`read-only`: the file under `resources_dir` that defines the resource, when there is one.'
           type: string
+        control_plane:
+          description: '`read-only` for a delivered resource: the control plane and config set that define it; `detail` is `<Kind> "<name>" is managed by the control plane <url> (config set <name>): change it there`.'
+          $ref: '#/components/schemas/ControlPlaneSource'
         referrers:
           description: '`in-use`: the resources that reference the target.'
           type: array

@@ -84,10 +84,45 @@ pub enum Origin {
     File,
     /// Created through the API, or one of the seeded defaults.
     Api,
+    /// Delivered by the control plane (C10); read-only through the API.
+    ControlPlane,
+}
+
+impl Origin {
+    /// The wire name.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Origin::File => "file",
+            Origin::Api => "api",
+            Origin::ControlPlane => "control_plane",
+        }
+    }
+
+    /// The origin named `s`.
+    pub fn parse(s: &str) -> Option<Origin> {
+        match s {
+            "file" => Some(Origin::File),
+            "api" => Some(Origin::Api),
+            "control_plane" => Some(Origin::ControlPlane),
+            _ => None,
+        }
+    }
+}
+
+/// Where a delivered resource comes from (C3 `control_plane` beside
+/// `origin`): the control plane's url and the config set that defines it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CpSource {
+    /// `control_plane.url`.
+    pub url: String,
+    /// The config set.
+    pub config_set: String,
 }
 
 /// A key a resource accepts and ignores: `kind` (already used to pick the
-/// type) and `origin` (read-only; a client may send it back unchanged).
+/// type), `origin` and `control_plane` (read-only; a client may send them
+/// back unchanged, and a bundle's `origin` is ignored, C10).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Ignored;
 
@@ -125,6 +160,8 @@ pub struct Site {
     kind: Ignored,
     #[serde(default, skip_serializing)]
     origin: Ignored,
+    #[serde(default, skip_serializing)]
+    control_plane: Ignored,
     /// The site name.
     pub name: String,
     /// The Policy it uses.
@@ -193,6 +230,8 @@ pub struct Policy {
     kind: Ignored,
     #[serde(default, skip_serializing)]
     origin: Ignored,
+    #[serde(default, skip_serializing)]
+    control_plane: Ignored,
     /// The policy name.
     pub name: String,
     /// Body inspection.
@@ -213,6 +252,8 @@ pub struct EngineConfig {
     kind: Ignored,
     #[serde(default, skip_serializing)]
     origin: Ignored,
+    #[serde(default, skip_serializing)]
+    control_plane: Ignored,
     /// The config name.
     pub name: String,
     /// The engine kind.
@@ -277,6 +318,8 @@ pub struct Exception {
     kind: Ignored,
     #[serde(default, skip_serializing)]
     origin: Ignored,
+    #[serde(default, skip_serializing)]
+    control_plane: Ignored,
     /// The exception name.
     pub name: String,
     /// The Site it applies to.
@@ -415,6 +458,12 @@ impl Resource {
 
     /// The stored form with `kind` and `origin`, as the API shows it.
     pub fn to_json(&self, origin: Origin) -> Value {
+        self.to_json_with(origin, None)
+    }
+
+    /// [`to_json`](Self::to_json), with `control_plane` beside `origin`
+    /// for a delivered resource.
+    pub fn to_json_with(&self, origin: Origin, cp: Option<&CpSource>) -> Value {
         let body = match self {
             Resource::Site(r) => serde_json::to_value(r),
             Resource::Policy(r) => serde_json::to_value(r),
@@ -427,14 +476,13 @@ impl Resource {
             _ => Map::new(),
         };
         map.insert("kind".into(), self.kind().as_str().into());
-        map.insert(
-            "origin".into(),
-            match origin {
-                Origin::File => "file",
-                Origin::Api => "api",
-            }
-            .into(),
-        );
+        map.insert("origin".into(), origin.as_str().into());
+        if let Some(cp) = cp {
+            map.insert(
+                "control_plane".into(),
+                serde_json::json!({"url": cp.url, "config_set": cp.config_set}),
+            );
+        }
         Value::Object(map)
     }
 

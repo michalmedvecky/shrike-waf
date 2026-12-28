@@ -376,9 +376,20 @@ pub fn revisions(
             Ok(())
         }
         RevisionsCommand::Rollback { revision, write } => {
+            // The rollback result is a WriteResult with `skipped` (C3
+            // 1.6.0); the raw body keeps `skipped` for `--output json`.
             let send = |dry: bool| {
                 api.call(|c| {
                     c.rollback_revision(*revision, &RollbackRevisionParams { dry_run: Some(dry) })
+                })
+                .map(|b| crate::api::Body {
+                    value: shrike_admin_client::types::WriteResult {
+                        changes: b.value.changes,
+                        dry_run: b.value.dry_run,
+                        revision: b.value.revision,
+                    },
+                    raw: b.raw,
+                    etag: b.etag,
                 })
             };
             let plan = Plan {

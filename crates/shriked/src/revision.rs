@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::resource::{Kind, Origin, Resource};
+use crate::resource::{CpSource, Kind, Origin, Resource};
 use crate::state_fs;
 
 /// How many revisions are kept.
@@ -43,6 +43,11 @@ pub enum Cause {
     /// depends on them were left out (#170). `source_revision` is the
     /// revision repaired, which keeps them.
     StartRepair,
+    /// A bundle delivered by the control plane (C10).
+    Delivery,
+    /// At start without a `control_plane` block, the delivered resources
+    /// adopted as api resources (C10 "Detach"; not written yet).
+    Detach,
 }
 
 /// What a write did to one resource (C3 `Change.operation`).
@@ -55,6 +60,9 @@ pub enum Operation {
     Updated,
     /// The resource is gone.
     Deleted,
+    /// A resource of another origin took its place (a file or delivery
+    /// shadows an api resource, or the api resource is back).
+    Replaced,
 }
 
 /// One changed resource (C3 `Change`).
@@ -66,6 +74,9 @@ pub struct Change {
     pub name: String,
     /// What happened.
     pub operation: Operation,
+    /// For `replaced`, the origin of the resource now active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
 /// A revision with its snapshot (C3 `Revision`).
@@ -87,24 +98,41 @@ pub struct Revision {
 }
 
 impl Revision {
-    /// The snapshot's resources with their origins.
-    pub fn snapshot(&self) -> Result<Vec<(Resource, Origin)>, String> {
+    /// The snapshot's resources with their origins and, for delivered
+    /// ones, where they come from.
+    pub fn snapshot(&self) -> Result<Vec<Snap>, String> {
         self.resources
             .iter()
             .enumerate()
             .map(|(i, v)| {
-                let origin = match v.get("origin").and_then(Value::as_str) {
-                    Some("file") => Origin::File,
-                    Some("api") => Origin::Api,
-                    _ => return Err(format!("resources/{i}: missing or unknown origin")),
+                let Some(origin) = v
+                    .get("origin")
+                    .and_then(Value::as_str)
+                    .and_then(Origin::parse)
+                else {
+                    return Err(format!("resources/{i}: missing or unknown origin"));
+                };
+                let cp = match (origin, v.get("control_plane")) {
+                    (Origin::ControlPlane, Some(cp)) => Some(
+                        serde_json::from_value::<CpSource>(cp.clone())
+                            .map_err(|e| format!("resources/{i}/control_plane: {e}"))?,
+                    ),
+                    (Origin::ControlPlane, None) => {
+                        return Err(format!("resources/{i}: control_plane missing"));
+                    }
+                    _ => None,
                 };
                 Resource::from_json(v.clone())
-                    .map(|r| (r, origin))
+                    .map(|r| (r, origin, cp))
                     .map_err(|e| format!("resources/{i}{}: {}", e.path, e.message))
             })
             .collect()
     }
 }
+
+/// One resource of a snapshot: the resource, its origin and, for a
+/// delivered one, where it comes from.
+pub type Snap = (Resource, Origin, Option<CpSource>);
 
 /// What a revision file keeps besides the C3 `Revision`; never served by
 /// the API. Both fields are absent from files written before they existed,
@@ -112,9 +140,9 @@ impl Revision {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Internal {
-    /// The api-origin resources that file resources shadow (#60 R5), in
-    /// their API form with origin `api`. They are active again once no
-    /// file defines their name.
+    /// The api-origin resources that file or delivered resources shadow
+    /// (#60 R5, C10), in their API form with origin `api`. They are active
+    /// again once no file or delivery defines their name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shadowed: Vec<Value>,
     /// The built-in defaults ever seeded (#63 M4): never seeded again.

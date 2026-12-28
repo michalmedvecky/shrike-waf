@@ -109,13 +109,11 @@ pub async fn serve(
             config.artifacts_dir.clone(),
             config.builtin_artifacts_dir.clone(),
         );
-        tokio::task::spawn_blocking(move || {
-            let a = Artifacts::open(&up, &builtin)?;
-            a.clean_temp();
-            Ok::<_, String>(a)
-        })
-        .await
-        .map_err(|e| format!("opening the artifact store failed: {e}"))??
+        // Temporary files left by a crash are removed by the daemon at
+        // start, before anything can write new ones (`Artifacts::clean_temp`).
+        tokio::task::spawn_blocking(move || Artifacts::open(&up, &builtin))
+            .await
+            .map_err(|e| format!("opening the artifact store failed: {e}"))??
     };
     let listener = TcpListener::bind(config.listen)
         .await

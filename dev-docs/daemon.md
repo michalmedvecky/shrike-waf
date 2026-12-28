@@ -283,17 +283,17 @@ TLS, JSON, the state file writes and the status it sends all run there;
 the request path never reads link state, and nothing the link does can
 block or fail a verdict (`tests/link.rs` serves verdicts in every failure
 case). Without the block nothing starts and nothing goes outbound. The
-link is built in pieces, issue #241: this is part A, without
-configuration delivery, events, labels or the gateway, so `hello`
-announces **no capabilities** and the control plane offers nothing; any
-`config_offer`, `event_label` or `api_request` gets `error`
-`unsupported`.
+link is built in pieces, issue #241: parts A (the link) and B
+(configuration delivery) are in, so `hello` announces the capability
+`config` only; `event_label` and `api_request` get `error`
+`unsupported` until events, labels and the gateway come.
 
 ```
 link/mod.rs         thread, start decision, enrolment loop, link loop, close-code reactions
 link/credential.rs  token file, credential.json, the start decision (rules 3 to 13)
 link/transport.rs   TCP, CONNECT proxy, TLS 1.3, POST /v1/enrol, the WebSocket upgrade
-link/session.rs     hello/hello_ack, ping, silence, status, error unsupported, close
+link/session.rs     hello/hello_ack, ping, silence, status, offers one at a time, error unsupported, close
+link/delivery.rs    config_offer: fetches, bundle parsing, activation, delivery.json, config_result
 link/backoff.rs     full jitter, wide windows, hourly
 link/status.rs      Status.control_plane, last_error codes, C8 metrics, peer text
 ```
@@ -326,7 +326,7 @@ the same secret. Only a `201` makes it the active credential (`url`,
 `pending`. A file that does not parse, or has the wrong shape (half an
 active credential, a secret that is not 43 base64url characters), is
 logged at `error`, renamed `credential.json.corrupt` and read as absent.
-`delivery.json` comes with delivery (part B).
+`delivery.json` is written the same way (below).
 
 **Transport.** rustls with the `ring` provider (rustls marks it
 deprecated for lacking post-quantum key exchange; aws-lc-rs is not
@@ -390,9 +390,145 @@ read in seconds only and capped at an hour.
 **Metrics** (C8): `shrike_control_plane_connected`,
 `shrike_control_plane_connects_total{result}` (every result value is
 exposed from the start; an attempt is TCP to `hello_ack`, so enrolment
-requests are not counted) and
-`shrike_control_plane_last_contact_timestamp_seconds`, only with the
-block.
+requests are not counted),
+`shrike_control_plane_last_contact_timestamp_seconds` and
+`shrike_control_plane_deliveries_total{outcome}` (offers answered; an
+offer abandoned by a link break is not counted), only with the block.
+
+### Configuration delivery (C10 part B)
+
+**Offers.** The session runs one offer at a time as a future polled in
+its own `select!` loop, so pings, `status` and reads go on while it
+fetches. A new offer drops the running one (its fetch stops, its
+temporary file goes) and answers it `superseded`, except while the
+running one activates: then the new one waits and starts when the
+activation is answered (a third offer supersedes the waiting one;
+`superseded` logs at `warn`). A link break drops the running offer
+without an answer; the control plane offers again and the daemon
+answers `unchanged` if it had activated. An activation already running
+when the link drops finishes on the blocking pool and still records its
+delivery, on disk and in memory (`delivery::Held`, set in the `after`
+closure of `deliver`), so the next `hello` reports it. An offer whose
+digest equals the active delivery's is `unchanged` at once, but only
+while every resource the delivery owns is active (see "State at
+start"). A malformed `config_offer` (no `sha256:` digest, bad
+`config_sets`) is answered `config_result` `failed` with the active
+revision, like any offer, not with an `error`. While an activation
+runs, the `status` tick is skipped: building the status takes the
+configuration lock the activation holds, which would stop pings and
+reads on the link thread for as long as engines build (an activation
+abandoned by a link break still holds it until it ends, so the next
+link's first `status` waits for it).
+
+**Fetches** (`delivery.rs`), each over a new connection through the same
+`transport::open` (TLS, proxy, `ca_file`) with the bearer credential, no
+redirects, the head within the 10 s limit, each body chunk within the
+no-progress limit (60 s; `Timings::no_progress`). The bundle is read
+into memory up to 4 MiB (a larger `Content-Length` or body is `failed`)
+and SHA-256 checked. Then, for the artifacts not in
+`state_dir/artifacts/<hex>` yet: free space (`statvfs`, the one `unsafe`
+call, with `libc`) must stay at least 1 GiB (`Timings::free_space_min`)
+after all their `size_bytes`, else `failed` naming bytes needed and
+free; each is streamed to `.upload-<random>.tmp` (the admin API's
+`Artifacts::temp_file`) with SHA-256 computed as it is written, synced,
+verified and renamed (`Artifacts::commit`). Retries within the offer
+(#239): `429` and `503` wait `Retry-After` (capped at 60 s; 10 in a row
+end the offer); another `5xx` waits 2, 4 and 8 s (or its `Retry-After`)
+and the fourth ends the offer, since only a repeated `500` is
+persistent; a dropped connection, and a stall past the no-progress
+limit, resumes with `Range: bytes=<held>-` (3 in a row without a byte of
+progress end it); a `200` to a range
+restarts from 0; a `416` with `Content-Range: bytes */<size>` equal to
+the bytes held is complete and verified, any other `416` restarts from
+0. `404`, `401`, `3xx`, other `4xx`, a digest mismatch, more bytes than
+`size_bytes` and a write error (`ENOSPC`/`EDQUOT` say "disk full") are
+`failed`. A guard removes the temporary file whenever the fetch does not
+finish (also when the offer future is dropped). `Daemon::open` removes
+any `.upload-*.tmp` a crash left (uploads and fetches) once, before the
+admin API and the link start, so no fetch started at boot is deleted.
+
+**Activation.** The parsed bundle (problems are `rejected`, with JSON
+Pointers into it; `origin` in a resource is ignored, and so is
+`control_plane`, as in API bodies) goes to `ConfigManager::deliver` on
+the blocking pool: the delivered resources (origin `control_plane`,
+each with `CpSource {url, config_set}`) replace every delivered one as
+one change set merged with the current api and file resources, built and
+activated as one revision with cause `delivery`. Errors in a bundle
+resource get the path `/resources/<i>/resource/...`; an error in a
+resource outside the bundle (an api or file resource that references
+one the delivery removes, Origins rule 5) has an empty path, names the
+resource in `kind`/`name` and says "not in the bundle". `deliver` writes
+`delivery.json` (`url`, `instance_id`, `digest`, `config_sets`, the
+owning config set per kind and name) through the credential store's
+atomic write **under the configuration lock, after the revision**, so a
+later delivery's state can never come before this one's. A crash between
+the two leaves the revision without `delivery.json`: the next `hello`
+says `delivery: null`, the control plane offers the bundle again, and
+activating it changes nothing, which answers `unchanged` and writes the
+file. Nothing changed (also when only artifacts were fetched) is
+`unchanged`; a revision is `activated`, with `replaced` listing every api
+resource a delivered one shadows afterwards. `revision` in every answer
+is the revision active after the offer (`null` for none).
+
+**State at start.** `delivery.json` is read at `Link::start` (for
+`Status.control_plane.delivery` before the link is up) and again once
+the credential is known (after an enrolment): one written for another
+`url` or instance id is deleted (C10 enrolment rule 11); the delivered
+resources stay in the revision until the next delivery replaces them. A
+corrupt file counts as none. The delivered resources themselves come
+from the revision the start works from (the newest, or the one a
+`start_repair` repaired), like the api ones; without a `control_plane`
+block they stay too (detach is part C). When a start repair (#170) left
+out a resource `delivery.json` says the delivery owns, the delivery is
+not what runs: it is reported as `null` (in `hello` and `Status`, logged
+at `warn`) while the file stays, so the control plane offers the bundle
+again, and the `unchanged` shortcut does not apply; the offer is fetched
+(a missing artifact again) and activated, or `rejected` if it still does
+not build.
+
+**Origins and clashes** (`manager.rs`, C10 rules 1 to 6). `Stored`
+carries `cp` for a delivered resource, `hides` for the api resource a
+file **or** delivered resource shadows (kept in the revision's
+`internal.shadowed`, as for files) and `clash` for a file resource whose
+name a delivery defines. `merge(api, delivered, files)` is the one join:
+delivered resources shadow api ones; a file resource on a delivered name
+is kept with `clash`, and `build` reports it as an error on the file
+resource (file and line), so a delivery is `rejected` naming the file
+and a reload is rejected. At start the clash is an error about a file
+resource, which the #170 repair never resolves by leaving out an api or
+delivered resource ("files keep their own rule"): the start keeps the
+newest revision active as it is and logs the error, like any invalid
+resource file; fixing the file and reloading clears it. The repair can
+leave out a delivered resource that no longer builds, as it does for
+api ones (`start_repair`; see "State at start" for how the delivery is then reported
+as none so that it is re-offered). `diff` reports an origin change as `replaced` with the new
+`origin` (files shadowing api resources now show `replaced` too, rule
+2); a delivered resource whose config set or url changed is `updated`.
+Local `PUT`, `PATCH`, apply and `DELETE` of a delivered name are
+`WriteError::ReadOnly` with `control_plane`, which the API turns into
+`409 read-only` with the extension and the fixed detail. A rollback
+merges the target's api resources with the current delivered and file
+resources; target api resources that end up shadowed are its `skipped`
+(logged at `info`). The no-Site-`default` warning runs after every
+commit, deliveries included.
+
+Tests: `link/delivery.rs` (bundle parsing and paths, results, the
+free-space call), `manager/tests.rs` (`replaced` for files), and
+`tests/delivery.rs`, a stub control plane that offers bundles and serves
+the fetches with faults: activated with `replaced`, the 409, rollback
+`skipped`, `unchanged` without a fetch, restart, the crash between the
+revision and `delivery.json`, the reset on a new instance id or url,
+rejected with paths and with a referrer outside the bundle, file against
+delivery both ways (reload and start), failed for `404`, digest, size,
+repeated `500`, repeated stalls, free space and a malformed offer,
+`503`/`429`/`502` retries, stall and drop `Range` resumes and `416`
+complete, supersede and the queued offer during an activation (a gated
+test engine), a link break abandoning a fetch and one during an
+activation, and an `ml` EngineConfig referencing a delivered model
+bundle that a start repair leaves out once the artifact is gone and the
+re-offer brings back, while verdicts are served.
+`tests/e2e/control-plane.sh` delivers a config set from the real
+`shrike-cp` and sees an invalid one reported `rejected` there.
 
 Tests: unit tests in each file; `tests/link.rs` runs a stub control
 plane (rcgen test CA as `ca_file`) through enrolment, link, status and

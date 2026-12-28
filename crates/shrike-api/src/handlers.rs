@@ -110,7 +110,24 @@ pub(crate) fn write_error(e: WriteError) -> Problem {
                 serde_json::to_value(&errors).unwrap_or(Value::Null),
             )
         }
-        WriteError::ReadOnly { kind, name, file } => {
+        WriteError::ReadOnly {
+            kind,
+            name,
+            control_plane: Some((url, config_set)),
+            ..
+        } => Problem::new(
+            ProblemType::ReadOnly,
+            format!(
+                "{kind} {name:?} is managed by the control plane {url} (config set {config_set}): change it there"
+            ),
+        )
+        .with(
+            "control_plane",
+            json!({"url": url, "config_set": config_set}),
+        ),
+        WriteError::ReadOnly {
+            kind, name, file, ..
+        } => {
             let mut p = Problem::new(
                 ProblemType::ReadOnly,
                 match &file {

@@ -51,14 +51,17 @@ noop = ["dep:engine-noop"]
 #   the graph through it) to drive its stream. tungstenite logs the upgrade
 #   request, Authorization included, at trace through the `log` crate: never
 #   add a `log` backend or bridge (`tracing`'s `log` feature, `tracing-log`).
-# - hyper (client, http1), hyper-util, http-body-util: `POST /v1/enrol`;
-#   already in the graph through shrike-api.
+# - hyper (client, http1), hyper-util, http-body-util: `POST /v1/enrol`
+#   and the delivery fetches; already in the graph through shrike-api.
+# - libc: `statvfs` for the free-space check before an artifact fetch (C10
+#   rule 1); std has no call for it. Already in the graph through tokio.
 [dependencies]
 arc-swap = "1.7.1"
 http-body-util = "0.1"
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 hyper = { version = "1", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
+libc = "0.2"
 ring = "0.17.14"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"

@@ -154,6 +154,10 @@ pub const RESULTS: [&str; 10] = [
     "protocol",
 ];
 
+/// The `outcome` values of `shrike_control_plane_deliveries_total`
+/// (`config_result` outcomes), all exposed from the start.
+pub const OUTCOMES: [&str; 5] = ["activated", "unchanged", "rejected", "failed", "superseded"];
+
 /// `last_error`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastError {
@@ -172,6 +176,8 @@ struct Inner {
     instance_id: Option<String>,
     last_contact: Option<SystemTime>,
     connected: bool,
+    /// `Status.control_plane.delivery` (C10 `Delivery`), or null.
+    delivery: Value,
 }
 
 /// The link's state, shared between the link thread (writer) and the
@@ -181,6 +187,7 @@ pub struct Shared {
     url: String,
     inner: Mutex<Inner>,
     connects: [AtomicU64; RESULTS.len()],
+    deliveries: [AtomicU64; OUTCOMES.len()],
     /// Bumped on every change a `status` message should carry.
     version: AtomicU64,
 }
@@ -196,8 +203,10 @@ impl Shared {
                 instance_id,
                 last_contact: None,
                 connected: false,
+                delivery: Value::Null,
             }),
             connects: Default::default(),
+            deliveries: Default::default(),
             version: AtomicU64::new(0),
         }
     }
@@ -257,6 +266,35 @@ impl Shared {
         }
     }
 
+    /// The active delivery (`Delivery`, or null).
+    pub fn delivery(&self) -> Value {
+        self.lock().delivery.clone()
+    }
+
+    /// Sets the active delivery.
+    pub fn set_delivery(&self, delivery: Value) {
+        let mut g = self.lock();
+        if g.delivery != delivery {
+            g.delivery = delivery;
+            self.version.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Counts an answered offer by outcome.
+    pub fn count_delivery(&self, outcome: &str) {
+        if let Some(i) = OUTCOMES.iter().position(|o| *o == outcome) {
+            self.deliveries[i].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Offers answered with `outcome`.
+    pub fn deliveries(&self, outcome: &str) -> u64 {
+        OUTCOMES
+            .iter()
+            .position(|o| *o == outcome)
+            .map_or(0, |i| self.deliveries[i].load(Ordering::Relaxed))
+    }
+
     /// Attempts counted with `result`.
     pub fn connects(&self, result: &str) -> u64 {
         RESULTS
@@ -286,7 +324,7 @@ impl Shared {
             "url": self.url,
             "instance_id": g.instance_id,
             "last_contact_at": g.last_contact.map(log::format_time),
-            "delivery": null,
+            "delivery": g.delivery,
             "events_pending": 0,
         })
     }
@@ -332,6 +370,18 @@ impl Shared {
             &[],
             secs,
         );
+        enc.family(
+            "shrike_control_plane_deliveries_total",
+            "Configuration offers answered, by config_result outcome.",
+            Type::Counter,
+        );
+        for (i, o) in OUTCOMES.iter().enumerate() {
+            enc.sample(
+                "shrike_control_plane_deliveries_total",
+                &[("outcome", o)],
+                self.deliveries[i].load(Ordering::Relaxed) as f64,
+            );
+        }
     }
 }
 

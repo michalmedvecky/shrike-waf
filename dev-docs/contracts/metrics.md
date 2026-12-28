@@ -88,8 +88,8 @@ Label value sets used below:
 ## Control plane link (`shriked`, C10, team 1)
 
 Exposed only when `shriked.yaml` has a `control_plane` block. C10
-("Metrics") is the source; the rest of its table (deliveries, event
-batches, tunnelled calls) is added with the features that produce them.
+("Metrics") is the source; the rest of its table (event batches,
+tunnelled calls) is added with the features that produce them.
 No label value comes from the control plane's text.
 
 | Metric | Type | Labels | Meaning |
@@ -97,6 +97,7 @@ No label value comes from the control plane's text.
 | `shrike_control_plane_connected` | gauge | none | 1 while the link is up (after `hello_ack`), else 0. |
 | `shrike_control_plane_connects_total` | counter | `result`: `ok`, `network`, `egress_blocked`, `tls`, `proxy`, `rejected`, `unsupported_link_version`, `control_plane_error`, `rate_limited`, `protocol` | Link attempts (TCP connect to `hello_ack`), by outcome; every value is exposed from the start. A 3xx and a `400`, `403` or `405` on the upgrade are `protocol`; `401`, and a `4001` or `4009` close before `hello_ack`, are `rejected`; a `1001` close before `hello_ack` is `control_plane_error`; a `4002` close before `hello_ack` (a newer link of this instance won the race) is `ok`. Enrolment requests are not counted. |
 | `shrike_control_plane_last_contact_timestamp_seconds` | gauge | none | Unix time of the last frame received from the control plane (pongs included); 0 before the first. |
+| `shrike_control_plane_deliveries_total` | counter | `outcome`: `activated`, `unchanged`, `rejected`, `failed`, `superseded` | Configuration offers answered, by `config_result` outcome; every value is exposed from the start. An offer abandoned because the link broke is not counted. |
 
 ## ML engine (`engine-ml`, W12, team 2)
 

@@ -475,7 +475,7 @@ async fn every_operation_meets_the_contract() {
     assert_eq!(r.json()["errors"][0]["path"], "/colour", "{}", r.text());
     assert_eq!(
         r.json()["errors"][0]["message"],
-        "unknown key (known keys: kind, origin, name, policy, fail_mode, deadline_ms)",
+        "unknown key (known keys: kind, origin, control_plane, name, policy, fail_mode, deadline_ms)",
         "{}",
         r.text()
     );
