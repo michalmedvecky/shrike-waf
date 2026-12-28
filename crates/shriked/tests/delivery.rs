@@ -79,8 +79,6 @@ enum Fault {
     /// Send the head with the whole length, then this many bytes, then
     /// close.
     DropAfter(usize),
-    /// Send nothing for this long.
-    Stall(Duration),
     /// Send the head and this many bytes, then nothing for this long.
     StallAfter(usize, Duration),
     /// Claim this `Content-Length`, send the body.
@@ -260,17 +258,10 @@ impl Stub {
                 None
             }
         };
-        match fault {
-            Some(Fault::Status(s, retry)) => {
-                let r = retry.map(|r| ("Retry-After", r.to_string()));
-                respond(&mut tls, s, r.as_slice(), br#"{"detail":"stub fault"}"#).await;
-                return;
-            }
-            Some(Fault::Stall(d)) => {
-                tokio::time::sleep(d).await;
-                return;
-            }
-            _ => {}
+        if let Some(Fault::Status(s, retry)) = fault {
+            let r = retry.map(|r| ("Retry-After", r.to_string()));
+            respond(&mut tls, s, r.as_slice(), br#"{"detail":"stub fault"}"#).await;
+            return;
         }
         let Some(body) = body else {
             respond(&mut tls, 404, &[], br#"{"detail":"no such thing"}"#).await;
