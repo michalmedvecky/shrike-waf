@@ -18,7 +18,7 @@ Measured on arm A's test set, 5 seeds, at 0.02% FPR (#202):
 | Shape | Rule's attack hits | Model alone | Model or rule, all classes |
 | --- | ---: | --- | ---: |
 | Open redirect and SSRF in redirect or fetch parameters (R1) | 88, nearly all other_attack | other_attack 59.8% | 90.4% → 90.6% |
-| Server-side script file name in an upload (R2) | 294, 271 of them cmdi | 2.9% of the 238 cmdi script-name uploads | 90.4% → 91.2% |
+| Server-side script file name in an upload (R2) | 294, 271 of them cmdi | 2.9% of the 238 cmdi script-name uploads (4.0% with lab-host `Referer`/`Origin` ignored, as in 0011) | 90.4% → 91.2% |
 | Loader variable as a parameter name (R3) | 67 (66 `LD_DEBUG`, 1 `PHPRC`) | cmdi without commix 39.8% | 90.4% → 90.6% |
 
 - On decision 0015's own sets and seeds, R1 (the recommended variant)
@@ -46,11 +46,14 @@ cheap, explainable, and does not vary by seed.
    - **R3 loader variable:** a query, form or JSON parameter name
      starting with `LD_` or `DYLD_`, or in the fixed 28-name list
      measured on #202.
-     - The list becomes one shared constant, which the engine and the
-       loader-variable part of `labels.PAYLOAD_NAME` both use, so they
-       cannot drift.
-     - `PAYLOAD_NAME`'s argument pattern (`-x`, `--opt`) is not part of
-       R3.
+     - The list is matched in exact case. `labels.PAYLOAD_NAME`, a
+       frozen 0016 rule, is left unchanged: it matches `LD_*` and six
+       names, ignoring case, plus an argument pattern (`-x`, `--opt`)
+       that is not part of R3.
+     - A test checks that R3 matches every loader name that
+       `PAYLOAD_NAME` matches, in its upper-case form.
+     - Any change to `PAYLOAD_NAME` itself goes through 0016 rule 6,
+       and its effect on the counts is reported.
      - `PATH`, `ENV`, `HOME`, `IFS`, `SHELL` and `TERM` stay out as
        ordinary parameter names.
 2. **Detect first, as decision 0015 requires.** Every rule ships in
