@@ -44,6 +44,25 @@ type linkFixture struct {
 	mu   sync.Mutex
 	open []*websocket.Conn // dropped at cleanup, so Shutdown does not wait on them
 	skew atomic.Int64      // added to the server's clock
+	logs *logBuffer        // the server's log, info and above
+}
+
+// logBuffer is a log destination safe for concurrent writes.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newLinkFixture(t testing.TB, opt link.Options) *linkFixture {
@@ -58,8 +77,9 @@ func newLinkFixtureOver(t testing.TB, opt link.Options, wrap func(*store.SQLite)
 	if wrap != nil {
 		st = wrap(f.st)
 	}
-	f.srv = newServer(st, slog.New(slog.NewTextHandler(io.Discard, nil)), opt)
-	lf := &linkFixture{fixture: f}
+	logs := &logBuffer{}
+	f.srv = newServer(st, f.arts, slog.New(slog.NewTextHandler(logs, nil)), opt)
+	lf := &linkFixture{fixture: f, logs: logs}
 	f.srv.now = func() time.Time { return time.Now().Add(time.Duration(lf.skew.Load())) }
 	hs := httptest.NewServer(f.srv.Handler())
 	lf.http, lf.url = hs, "ws"+strings.TrimPrefix(hs.URL, "http")+"/v1/link"
@@ -388,7 +408,8 @@ func TestLinkHelloAckBody(t *testing.T) {
 	d.send("hello", d.helloBody())
 	ack := d.recv()
 	body := ack["body"].(map[string]any)
-	if body["instance_id"] != id || body["events_cursor"] != nil || len(body["capabilities"].([]any)) != 0 {
+	caps := body["capabilities"].([]any)
+	if body["instance_id"] != id || body["events_cursor"] != nil || len(caps) != 1 || caps[0] != "config" {
 		t.Fatalf("hello_ack %v", ack)
 	}
 }
@@ -596,7 +617,9 @@ func TestLinkUnknownTypeAndBadMessages(t *testing.T) {
 		t.Fatalf("bad status: %v", e)
 	}
 	// Answers to nothing are ignored, never answered.
-	d.send("config_result", map[string]any{"outcome": "activated"})
+	// (Malformed too: no reply_to, no revision, so sent raw.)
+	raw, _ = json.Marshal(map[string]any{"type": "config_result", "id": ulid.New(time.Now()), "body": map[string]any{"outcome": "activated"}})
+	d.sendRaw(raw)
 	d.send("telemetry", map[string]any{})
 	if e := d.recv(); e["body"].(map[string]any)["code"] != "unsupported" {
 		t.Fatalf("after an answer: %v", e)
@@ -641,7 +664,7 @@ func TestLinkUnknownTypeAndBadMessages(t *testing.T) {
 		d := f.connect(id, cred)
 		d.t = t
 		b := d.helloBody()
-		delete(b, "delivery")
+		delete(b, "name") // identity: 4003 (a malformed delivery is not, TestDeliveryMalformedHelloDelivery)
 		raw, _ := json.Marshal(map[string]any{"type": "hello", "id": ulid.New(time.Now()), "body": b})
 		d.sendRaw(raw)
 		d.closedWith(link.CodeProtocol)
@@ -1128,6 +1151,8 @@ var linkTitles = map[string]string{
 	"forbidden-origin":          "Cross-origin requests are refused",
 	"bad-request":               "The request is malformed",
 	"slow-down":                 "Send fewer requests",
+	"not-found":                 "The resource does not exist",
+	"range-not-satisfiable":     "The range cannot be served",
 }
 
 // checkProblem validates an upgrade refusal: LinkProblem, its type,

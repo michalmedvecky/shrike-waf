@@ -52,7 +52,8 @@ type ConfigStore interface {
 	// DeleteArtifact forgets an artifact. tombstone, which moves its file
 	// aside, runs inside the transaction; the file is unlinked after the
 	// commit and put back when the transaction fails. ErrNotFound if not
-	// held; an *ArtifactInUseError while a config set references it.
+	// held; an *ArtifactInUseError while a config set references it, or a
+	// bundle offered to or delivered to an instance lists it.
 	DeleteArtifact(ctx context.Context, ref string, tombstone func() (Tomb, error)) error
 	// DesiredBundle is an instance's desired delivery with, when its
 	// state is ready, the bundle's bytes and artifacts. ErrNotFound for
@@ -132,11 +133,18 @@ func (e *MissingArtifactsError) Error() string {
 	return "artifacts not held by the control plane: " + strings.Join(e.Refs, ", ")
 }
 
-// ArtifactInUseError: an artifact is referenced by config sets.
-type ArtifactInUseError struct{ ConfigSets []string }
+// ArtifactInUseError: an artifact is referenced by config sets, or by
+// the offered or delivered bundle of instances (which may still fetch it).
+type ArtifactInUseError struct {
+	ConfigSets []string
+	Instances  []string
+}
 
 func (e *ArtifactInUseError) Error() string {
-	return "used by config sets " + strings.Join(e.ConfigSets, ", ")
+	if len(e.ConfigSets) > 0 {
+		return "used by config sets " + strings.Join(e.ConfigSets, ", ")
+	}
+	return "in the offered or delivered bundle of instances " + strings.Join(e.Instances, ", ")
 }
 
 // InstanceDesired is an instance and its desired delivery.
@@ -505,6 +513,13 @@ func (s *SQLite) DeleteArtifact(ctx context.Context, ref string, tombstone func(
 		if len(sets) > 0 {
 			return &ArtifactInUseError{ConfigSets: sets}
 		}
+		held, err := heldBy(ctx, tx, ref)
+		if err != nil {
+			return err
+		}
+		if len(held) > 0 {
+			return &ArtifactInUseError{Instances: held}
+		}
 		if _, err := tx.ExecContext(ctx, "DELETE FROM artifacts WHERE ref = ?", ref); err != nil {
 			return err
 		}
@@ -797,9 +812,7 @@ func (s *SQLite) recompute(ctx context.Context, tx *sql.Tx, only []string, budge
 	if err := over(); err != nil {
 		return nil, err
 	}
-	_, err = tx.ExecContext(ctx, `DELETE FROM bundles WHERE digest NOT IN
-		(SELECT digest FROM instance_bundles WHERE digest IS NOT NULL)`)
-	return changes, err
+	return changes, dropUnusedBundles(ctx, tx)
 }
 
 // sameDesired compares what recompute writes.

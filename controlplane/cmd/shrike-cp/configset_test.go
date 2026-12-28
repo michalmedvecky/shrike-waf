@@ -318,8 +318,9 @@ policy: shop
 	geteuid = func() int { return os.Geteuid() + 1 }
 	t.Cleanup(func() { geteuid = os.Geteuid })
 	for _, args := range [][]string{{"configset", "put", "all", "-f", empty}, {"configset", "delete", "all"}, {"artifact", "put", model},
-		{"artifact", "delete", ref}, {"token", "revoke", "x"}, {"instance", "clear-conflict", "x"}, {"configset", "list"},
-		{"configset", "show", "all"}, {"artifact", "list"}, {"token", "list"}, {"instance", "list"}} {
+		{"artifact", "delete", ref}, {"token", "revoke", "x"}, {"instance", "clear-conflict", "x"}, {"instance", "redeliver", "x"}, {"delivery", "pause"}, {"delivery", "resume"},
+		{"configset", "list"}, {"configset", "show", "all"}, {"artifact", "list"}, {"token", "list"}, {"instance", "list"},
+		{"instance", "show", "x"}} {
 		if _, err := cmd(args...); err == nil || !strings.Contains(err.Error(), "cp.db belongs to ") ||
 			!strings.Contains(err.Error(), "Run as the service user, e.g. sudo -u ") {
 			t.Errorf("%v as another user: %v", args, err)

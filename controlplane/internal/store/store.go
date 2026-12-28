@@ -25,6 +25,8 @@ type Store interface {
 	Enrol(ctx context.Context, e Enrolment) (Enrolled, error)
 	// Instances lists every instance, oldest first.
 	Instances(ctx context.Context) ([]Instance, error)
+	// Instance is one instance, or ErrNotFound.
+	Instance(ctx context.Context, id string) (Instance, error)
 	// RevokeInstance deletes the instance's credential hash and, in the
 	// same transaction, revokes its unused re-enrolment tokens, so that a
 	// token created before the revoke cannot restore it. Its history
@@ -39,6 +41,7 @@ type Store interface {
 	ClearConflict(ctx context.Context, instanceID string) (bool, error)
 	LinkStore
 	ConfigStore
+	DeliveryStore
 	Close() error
 }
 
@@ -47,9 +50,10 @@ type Store interface {
 // link of the instance has opened. Link ids only grow within a serving
 // process (ResetLinks clears them at start).
 //
-// Hello is the only write per message; the rest of a link's state (last
-// status, last contact, its end) is written by LinkFlush every 10 s, so
-// the store's load does not grow with the messages instances send.
+// Hello and config_result (DeliveryStore) are the only writes per
+// message; the rest of a link's state (last status and its revision,
+// last contact, its end) is written by LinkFlush every 10 s, so the
+// store's load does not grow with the messages instances send.
 type LinkStore interface {
 	// LinkChecks reads, in one query, what open links depend on: per
 	// instance id, the credential hash (nil once revoked) and the
@@ -92,6 +96,13 @@ type LinkOpen struct {
 	Version, Commit    string
 	Labels             map[string]string
 	At                 time.Time
+	// Revision and Delivered are hello's revision and delivery (nil:
+	// none). They replace what the store knew, and the instance's
+	// outstanding offer is forgotten (a new link abandons it, C10 rule 5).
+	Revision  *int64
+	Delivered *Delivered
+	// Capabilities are hello's, stored with the link (instance show).
+	Capabilities []string
 }
 
 // LinkOpenResult is what a hello's new labels did to the instance's
@@ -118,6 +129,11 @@ type LinkStatus struct {
 	Status             []byte // the C3 Status, JSON
 	ClockOffset        time.Duration
 	At                 time.Time
+	// Revision is the status's C3 revision, written as the instance's
+	// known revision when HasRevision (C10 rule 6). The link clears
+	// HasRevision when a config_result came after the status.
+	Revision    *int64
+	HasRevision bool
 }
 
 // LinkContact is a link's last contact.
@@ -195,6 +211,11 @@ type Instance struct {
 	Conflict    *Conflict
 	// Desired is the bundle the control plane would deliver.
 	Desired Desired
+	// Delivery is what it knows of the instance's delivery.
+	Delivery Delivery
+	// Capabilities are those of its latest hello; nil before it first
+	// linked.
+	Capabilities []string
 }
 
 // Online reports whether the instance has an open link at now.

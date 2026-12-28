@@ -6,9 +6,10 @@
 // keeps one link per instance: a new link supersedes the old (4002) once
 // its hello is recorded, and more than 3 supersedes in 10 min that the
 // old link answered mark the instance in conflict (4009). A session per
-// link runs hello, status and liveness. Later message types
-// (config_offer, event_label, api_request) are sent through a session and
-// handled in session.handle.
+// link runs hello, status, liveness and the answers to its offers; the
+// hub's re-check tick makes the config offers (delivery.go). Later
+// message types (event_label, api_request) are sent through a session
+// and handled in session.handle.
 package link
 
 import (
@@ -69,9 +70,11 @@ const (
 	floodWindow = 10 * time.Second
 )
 
-// storeWait bounds each store step of the hub: the hello write and the
-// read that may follow it together (under the daemon's 10 s hello_ack
-// wait), the check after the upgrade, and the two calls of each re-check.
+// storeWait bounds each store step of the hub: the hello write (under
+// the daemon's 10 s hello_ack wait), the check after the upgrade, a
+// config_result write, the re-check's read and its flush, and the
+// delivery part of a tick (its reads, timeouts and RecordOffers
+// together).
 const storeWait = 5 * time.Second
 
 // Options are the hub's timings and limits. Zero values take the
@@ -83,7 +86,8 @@ type Options struct {
 	// is dropped without a close frame (C10: 45 s; the daemon sees 1006).
 	Silence time.Duration
 	// Recheck: how often each open link's credential and conflict are
-	// read again and the links' state written (LinkFlush).
+	// read again, the links' state written (LinkFlush) and config
+	// offers made.
 	Recheck time.Duration
 	// Write bounds sending one message.
 	Write time.Duration
@@ -109,7 +113,13 @@ const (
 )
 
 // Store is what the hub needs from the store.
-type Store = store.LinkStore
+type Store interface {
+	store.LinkStore
+	DeliveryStates(ctx context.Context, instanceIDs []string) (map[string]store.DeliveryState, error)
+	DeliveryPaused(ctx context.Context) (*time.Time, error)
+	RecordOffers(ctx context.Context, offers []store.Offer) ([]bool, error)
+	RecordResult(ctx context.Context, r store.OfferResult) (bool, error)
+}
 
 // Peer is an authenticated upgrade request.
 type Peer struct {
@@ -135,6 +145,9 @@ type Hub struct {
 	fullLogged time.Time
 	closing    bool
 	wg         sync.WaitGroup // one per reservation
+	// tickWG counts the goroutines a tick starts (closes, offer sends);
+	// Shutdown waits for them once the tick loop has ended.
+	tickWG sync.WaitGroup
 
 	loop     sync.Once
 	stop     chan struct{}
@@ -429,7 +442,8 @@ func (h *Hub) tick(now time.Time) (open, ended []*session) {
 // recheck reads every open link's credential and conflict in one query:
 // a revoked or replaced credential closes the link with 4001 (C10
 // enrolment rules 8 and 9), a conflict with 4009. Then it writes the
-// links' state in one transaction.
+// links' state in one transaction, and makes the tick's offers
+// (deliver).
 func (h *Hub) recheck() {
 	open, ended := h.tick(time.Now())
 	ids := make([]string, len(open))
@@ -439,6 +453,7 @@ func (h *Hub) recheck() {
 	ctx, cancel := context.WithTimeout(context.Background(), storeWait)
 	checks, err := h.st.LinkChecks(ctx, ids)
 	cancel()
+	var keep []*session
 	if err != nil {
 		h.log.Error("link: re-checking open links failed", "links", len(open), "error", err)
 	} else {
@@ -447,13 +462,26 @@ func (h *Hub) recheck() {
 			switch {
 			case !ok || !bytes.Equal(c.SecretHash, s.peer.SecretHash):
 				h.log.Info("link closed: credential revoked or replaced", "instance", s.peer.InstanceID)
-				go s.close(CodeRejected, rejectedReason)
+				h.goTracked(func() { s.close(CodeRejected, rejectedReason) })
 			case c.Conflict:
-				go s.close(CodeConflict, conflictReason)
+				h.goTracked(func() { s.close(CodeConflict, conflictReason) })
+			default:
+				keep = append(keep, s)
 			}
 		}
 	}
 	h.flush(open, ended)
+	h.deliver(keep)
+}
+
+// goTracked runs f in a goroutine that Shutdown waits for. Called by the
+// tick loop only, so no Add races Shutdown's Wait.
+func (h *Hub) goTracked(f func()) {
+	h.tickWG.Add(1)
+	go func() {
+		defer h.tickWG.Done()
+		f()
+	}()
 }
 
 // flush writes the newest status of each link that sent one, the last
@@ -508,6 +536,7 @@ func (h *Hub) Shutdown() {
 	h.wg.Wait()
 	h.loop.Do(func() { close(h.loopDone) }) // the loop never started
 	<-h.loopDone
+	h.tickWG.Wait()
 	_, ended := h.tick(time.Now())
 	h.flush(nil, ended)
 }

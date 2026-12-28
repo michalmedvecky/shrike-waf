@@ -30,6 +30,7 @@ type fixture struct {
 	srv   *Server
 	c     *contract
 	clock time.Time
+	arts  *delivery.Artifacts
 }
 
 func newFixture(t testing.TB) *fixture {
@@ -39,8 +40,12 @@ func newFixture(t testing.TB) *fixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { st.Close() })
-	f := &fixture{t: t, st: st, db: db, c: loadContract(t), clock: t0}
-	f.srv = New(st, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	arts, err := delivery.OpenArtifacts(delivery.ArtifactsDir(db))
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &fixture{t: t, st: st, db: db, c: loadContract(t), clock: t0, arts: arts}
+	f.srv = New(st, arts, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	f.srv.now = func() time.Time { return f.clock }
 	return f
 }

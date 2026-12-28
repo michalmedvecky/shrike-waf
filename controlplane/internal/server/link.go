@@ -35,36 +35,8 @@ func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 		s.problem(w, http.StatusBadRequest, "bad-request", msg, "")
 		return
 	}
-	// Credential (401). Repeated 401 from one source turn into 429,
-	// sharing the enrolment's failure buckets (C10 Transport rule 6). Only
-	// an invalid credential is refused that way: a valid one is never
-	// slowed down, so one bad instance behind a NAT or load balancer does
-	// not lock out the others.
-	//
-	// A store failure is neither: 503 with the shutdown Retry-After, no
-	// charge, so a short database failure never makes a fleet treat its
-	// credentials as rejected.
-	source := sourceAddr(r)
-	id, hash, res := s.authenticate(r)
-	if res == authUnavailable {
-		retry := strconv.Itoa(int(link.RetryShutdown.Seconds()))
-		w.Header().Set("Retry-After", retry)
-		s.problem(w, http.StatusServiceUnavailable, "control-plane-unavailable",
-			"the control plane cannot read its database; retry in "+retry+" s", "")
-		return
-	}
-	if res != authValid {
-		if wait := s.fails.wait(source, s.now()); wait > 0 {
-			secs := int((wait + time.Second - 1) / time.Second)
-			w.Header().Set("Retry-After", strconv.Itoa(secs))
-			s.problem(w, http.StatusTooManyRequests, "slow-down",
-				fmt.Sprintf("credential rejected (401) too often from %s: retry in %d s", source, secs), "")
-			return
-		}
-		s.fails.take(source, s.now())
-		s.log.Info("link refused: credential rejected", "source", source)
-		s.problem(w, http.StatusUnauthorized, "unauthorized",
-			"This instance's credential is not valid on this control plane. Enrol the instance again.", "")
+	id, hash, ok := s.authorizeInstance(w, r)
+	if !ok {
 		return
 	}
 	if !hasToken(r.Header, "Sec-WebSocket-Protocol", link.Subprotocol) {
@@ -84,6 +56,51 @@ func (s *Server) link(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release()
 	s.links.Serve(w, r, link.Peer{InstanceID: id, SecretHash: hash, Source: peerAddr(r)})
+}
+
+// authorizeInstance checks the instance credential of a link request
+// and answers the refusal itself when it fails (ok false).
+//
+// Credential (401). Repeated 401 from one source turn into 429, sharing
+// the enrolment's failure buckets (C10 Transport rule 6). Only an
+// invalid credential is refused that way: a valid one is never slowed
+// down, so one bad instance behind a NAT or load balancer does not lock
+// out the others.
+//
+// A store failure is neither: 503 with the shutdown Retry-After, no
+// charge, so a short database failure never makes a fleet treat its
+// credentials as rejected.
+func (s *Server) authorizeInstance(w http.ResponseWriter, r *http.Request) (id string, hash []byte, ok bool) {
+	source := sourceAddr(r)
+	id, hash, res := s.authenticate(r)
+	if res == authUnavailable {
+		s.unavailable(w)
+		return "", nil, false
+	}
+	if res != authValid {
+		if wait := s.fails.wait(source, s.now()); wait > 0 {
+			secs := int((wait + time.Second - 1) / time.Second)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			s.problem(w, http.StatusTooManyRequests, "slow-down",
+				fmt.Sprintf("credential rejected (401) too often from %s: retry in %d s", source, secs), "")
+			return "", nil, false
+		}
+		s.fails.take(source, s.now())
+		s.log.Info("link request refused: credential rejected", "source", source, "path", clip(r.URL.Path))
+		s.problem(w, http.StatusUnauthorized, "unauthorized",
+			"This instance's credential is not valid on this control plane. Enrol the instance again.", "")
+		return "", nil, false
+	}
+	return id, hash, true
+}
+
+// unavailable answers 503 for a store that cannot be read, with the
+// shutdown Retry-After.
+func (s *Server) unavailable(w http.ResponseWriter) {
+	retry := strconv.Itoa(int(link.RetryShutdown.Seconds()))
+	w.Header().Set("Retry-After", retry)
+	s.problem(w, http.StatusServiceUnavailable, "control-plane-unavailable",
+		"the control plane cannot read its database; retry in "+retry+" s", "")
 }
 
 // upgradeProblem says what makes r not a WebSocket upgrade the link
