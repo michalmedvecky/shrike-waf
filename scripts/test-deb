@@ -470,15 +470,23 @@ check_control_plane() {
 
     snippet_rest
     wait_healthy
-    # In a container whose systemd cannot attach the BPF IP filter, the
-    # connect goes out: say so rather than fail (the VM tests check it).
+    # In a container whose systemd cannot attach the BPF IP filter (or
+    # does so without effect), the connect goes out: say so rather than
+    # fail (the VM tests check it). The probe is a unit with the same
+    # filter as shriked's: where the filter works, its connect fails at
+    # once with EPERM ("Operation not permitted").
     if ! wait_cp_code egress_blocked 150; then
-        journalctl -u shriked -b | grep -qi 'firewalling is not supported' ||
-            fail "without the drop-in, control_plane.last_error.code is '$(cp_code)', not egress_blocked"
-        echo "note: this host's systemd has no IP firewalling; egress_blocked not checked"
+        probe="$(systemd-run --quiet --wait --pipe -p IPAddressDeny=any -p IPAddressAllow=localhost \
+            timeout 5 bash -c 'exec 3<>/dev/tcp/192.0.2.1/443' 2>&1)" || true
+        case "$probe" in
+            *"not permitted"*)
+                fail "without the drop-in, control_plane.last_error.code is '$(cp_code)', not egress_blocked" ;;
+            *)
+                echo "note: this host's systemd IP filter has no effect (a unit with IPAddressDeny=any got no EPERM); egress_blocked not checked" ;;
+        esac
     fi
     runuser -u shrike -- shriked --check >/dev/null || fail "shriked --check refuses the control_plane block"
-    echo "without the drop-in: egress_blocked, exposure $score"
+    echo "without the drop-in: $(cp_code), exposure $score"
 
     # The whole snippet, run twice: every line is safe to run again.
     snippet
@@ -487,11 +495,13 @@ check_control_plane() {
     [ "$(stat -c '%U:%G %a' /etc/shrike/enrolment-token)" = "shrike:shrike 600" ] || fail "enrolment-token owner or mode"
     cmp -s "$dropin" "$enabled" || fail "$enabled differs from $dropin"
     wait_healthy
-    wait_cp_code network 250 ||
-        fail "with the drop-in, control_plane.last_error.code is '$(cp_code)', not network within 25 s"
+    # The connect goes out: unroutable (network), or answered by a
+    # TLS-intercepting egress proxy of the test host (tls).
+    wait_cp_code network 250 || [ "$(cp_code)" = tls ] ||
+        fail "with the drop-in, control_plane.last_error.code is '$(cp_code)', not network or tls within 25 s"
     score_cp="$(exposure)"
     awk -v s="$score_cp" 'BEGIN { exit !(s != "" && s <= 2.0) }' || fail "exposure with the drop-in $score_cp is above 2.0"
-    echo "with the drop-in: network (the connect went out), exposure $score_cp"
+    echo "with the drop-in: $(cp_code) (the connect went out), exposure $score_cp"
 
     cp -p "$tmp.yaml" /etc/shrike/shriked.yaml
     rm -f /etc/shrike/enrolment-token
