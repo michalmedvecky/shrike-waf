@@ -1109,8 +1109,45 @@ fn a_list_page_ends_at_the_time_budget_with_a_cursor_at_the_last_row_read() {
 fn a_summary_over_its_time_budget_is_an_error_and_list_still_reads() {
     let dir = TempDir::new("sumbudget");
     let (mut w, s) = open(&dir, 1 << 30);
-    w.insert(&rare_rows(4000, 3)).unwrap();
-    let s = s.with_read_budget(std::time::Duration::from_millis(1));
+    // Header findings, so that the summary calls `shrike_lower_base64` once
+    // per row; the test slows that function down, so the statement is
+    // certain to be running when the budget's interrupt arrives, however
+    // fast the machine is. (A budget alone was not always exceeded on fast
+    // CI runners, and an interrupt before the first step does nothing.)
+    let rows: Vec<Queued> = (0..1000)
+        .map(|i| {
+            let mut q = flagged_row(
+                (i % 256) as u8,
+                Some("203.0.113.1"),
+                vec![(
+                    "ml",
+                    Mode::Detect,
+                    Verdict::Block,
+                    vec![(LocationKind::Header, b"X-Token", "sqli", 0.9)],
+                )],
+                true,
+            );
+            q.time_ms = 10_000 + i * 1000;
+            q.id[..8].copy_from_slice(&(i as u64).to_be_bytes());
+            q
+        })
+        .collect();
+    w.insert(&rows).unwrap();
+    s.summarizer()
+        .create_scalar_function(
+            "shrike_lower_base64",
+            1,
+            rusqlite::functions::FunctionFlags::SQLITE_UTF8,
+            |ctx| {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                ctx.get::<Option<String>>(0)
+            },
+        )
+        .unwrap();
+    // A summary's budget is SUMMARY_SCALE times this, half a second: long
+    // enough that the statement has surely started when the interrupt
+    // arrives, and a tenth of the 5 s the rows take.
+    let s = s.with_read_budget(std::time::Duration::from_millis(100));
     let f = Filter {
         flag: Some("sampled".into()),
         ..Filter::default()
