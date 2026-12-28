@@ -224,62 +224,11 @@ pub mod types {
     pub struct Change {
         pub kind: ResourceKind,
         pub name: Name,
-        pub operation: ChangeOperation,
-    }
-    #[doc = "`ChangeOperation`"]
-    #[derive(
-        :: serde :: Deserialize,
-        :: serde :: Serialize,
-        Clone,
-        Copy,
-        Debug,
-        Eq,
-        Hash,
-        Ord,
-        PartialEq,
-        PartialOrd,
-    )]
-    pub enum ChangeOperation {
-        #[serde(rename = "created")]
-        Created,
-        #[serde(rename = "updated")]
-        Updated,
-        #[serde(rename = "deleted")]
-        Deleted,
-    }
-    impl ::std::fmt::Display for ChangeOperation {
-        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-            match *self {
-                Self::Created => f.write_str("created"),
-                Self::Updated => f.write_str("updated"),
-                Self::Deleted => f.write_str("deleted"),
-            }
-        }
-    }
-    impl ::std::str::FromStr for ChangeOperation {
-        type Err = self::error::ConversionError;
-        fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-            match value {
-                "created" => Ok(Self::Created),
-                "updated" => Ok(Self::Updated),
-                "deleted" => Ok(Self::Deleted),
-                _ => Err("invalid value".into()),
-            }
-        }
-    }
-    impl ::std::convert::TryFrom<&str> for ChangeOperation {
-        type Error = self::error::ConversionError;
-        fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<::std::string::String> for ChangeOperation {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: ::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
+        #[doc = "`created`, `updated`, `deleted`, or `replaced`: a resource of\nanother origin took its place (a file or delivery now defines a\nname an api-origin resource holds, which is kept; or the\napi-origin resource is active again), with `origin` the origin\nnow active. An open enum: clients accept values not listed here.\n"]
+        pub operation: ::std::string::String,
+        #[doc = "`replaced` only: the origin of the resource now active."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub origin: ::std::option::Option<Origin>,
     }
     #[doc = "One connector connection."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -387,6 +336,13 @@ pub mod types {
         #[doc = "`enrolling`, `connecting` (both transient), `connected`, and,\nneeding the operator, `enrol_failed`, `credential_rejected`,\n`unsupported_link_version`, `conflict`. An open enum: clients\naccept values not listed here.\n"]
         pub state: ::std::string::String,
         #[doc = "`control_plane.url` from `shriked.yaml`."]
+        pub url: ::std::string::String,
+    }
+    #[doc = "Delivered resources only (origin `control_plane`): the control plane\nand the config set that define it (C10 \"Origins and clashes\"). Read\nonly; a value sent by a client is ignored.\n"]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct ControlPlaneSource {
+        pub config_set: Name,
+        #[doc = "`control_plane.url` of the daemon."]
         pub url: ::std::string::String,
     }
     #[doc = "One engine's decision for one phase (spec 3.4), as the core types serialize it."]
@@ -595,6 +551,8 @@ pub mod types {
     #[doc = "Engine-specific settings, validated against the engine's schema."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct EngineConfig {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub control_plane: ::std::option::Option<ControlPlaneSource>,
         pub engine: EngineKind,
         pub kind: EngineConfigKind,
         pub name: Name,
@@ -1100,6 +1058,8 @@ pub mod types {
         pub action: ExceptionAction,
         #[doc = "Names of the EngineConfigs the exception applies to."]
         pub configs: ::std::vec::Vec<Name>,
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub control_plane: ::std::option::Option<ControlPlaneSource>,
         pub kind: ExceptionKind,
         #[serde(rename = "match")]
         pub match_: ExceptionMatch,
@@ -2052,12 +2012,11 @@ pub mod types {
             Self(value)
         }
     }
-    #[doc = "Where a resource comes from: `file` (loaded from `resources_dir`,\nread-only through the API) or `api` (created through the API, or one\nof the three defaults, which the daemon creates once, in the first\nrevision whose start can build them, unless a resource of that name\nexists). Read only; a value sent by a client is ignored. Milestone\nM5 adds a third value for resources delivered by the control plane.\n"]
+    #[doc = "Where a resource comes from: `file` (loaded from `resources_dir`,\nread-only through the API), `api` (created through the API, or one\nof the three defaults, which the daemon creates once, in the first\nrevision whose start can build them, unless a resource of that name\nexists) or `control_plane` (delivered by the control plane, C10;\nread-only through the API). Read only; a value sent by a client is\nignored. An open enum: clients accept values not listed here.\n"]
     #[derive(
         :: serde :: Deserialize,
         :: serde :: Serialize,
         Clone,
-        Copy,
         Debug,
         Eq,
         Hash,
@@ -2065,42 +2024,33 @@ pub mod types {
         PartialEq,
         PartialOrd,
     )]
-    pub enum Origin {
-        #[serde(rename = "file")]
-        File,
-        #[serde(rename = "api")]
-        Api,
+    #[serde(transparent)]
+    pub struct Origin(pub ::std::string::String);
+    impl ::std::ops::Deref for Origin {
+        type Target = ::std::string::String;
+        fn deref(&self) -> &::std::string::String {
+            &self.0
+        }
+    }
+    impl ::std::convert::From<Origin> for ::std::string::String {
+        fn from(value: Origin) -> Self {
+            value.0
+        }
+    }
+    impl ::std::convert::From<::std::string::String> for Origin {
+        fn from(value: ::std::string::String) -> Self {
+            Self(value)
+        }
     }
     impl ::std::fmt::Display for Origin {
         fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-            match *self {
-                Self::File => f.write_str("file"),
-                Self::Api => f.write_str("api"),
-            }
+            self.0.fmt(f)
         }
     }
     impl ::std::str::FromStr for Origin {
-        type Err = self::error::ConversionError;
-        fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-            match value {
-                "file" => Ok(Self::File),
-                "api" => Ok(Self::Api),
-                _ => Err("invalid value".into()),
-            }
-        }
-    }
-    impl ::std::convert::TryFrom<&str> for Origin {
-        type Error = self::error::ConversionError;
-        fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<::std::string::String> for Origin {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: ::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
+        type Err = ::std::convert::Infallible;
+        fn from_str(value: &str) -> ::std::result::Result<Self, Self::Err> {
+            Ok(Self(value.to_string()))
         }
     }
     #[doc = "Matches the normalised `path` field (spec 3.2): the decoded path the\nengines see, never the raw target. `exact` compares the whole path,\n`prefix` its beginning, `pattern` the whole path where `*` matches\nany run of characters, `/` included. A path that contains a `.` or\n`..` segment never matches (segments split at `/` and `\\`, each cut\nat its first `;`), so such a request is always inspected (otherwise\n`/health/../admin` or `/health/..;/admin` would match prefix\n`/health/`). `value` is at most 2048 bytes of UTF-8; `maxLength` is\nonly the character upper bound.\n"]
@@ -2279,6 +2229,8 @@ pub mod types {
         pub block: ::std::option::Option<PolicyBlock>,
         #[serde(skip_serializing_if = "::std::option::Option::is_none")]
         pub body: ::std::option::Option<PolicyBody>,
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub control_plane: ::std::option::Option<ControlPlaneSource>,
         #[doc = "Engine entries in the order they run. Each `config` appears at most once. May be empty."]
         pub engines: ::std::vec::Vec<PolicyEngine>,
         pub kind: PolicyKind,
@@ -2380,6 +2332,9 @@ pub mod types {
     #[doc = "Problem details (RFC 9457). `type` is one of the URNs below, `title`\nis fixed per type, `detail` says what failed, where and what to do.\nExtension members appear only with the types that use them. Clients\ntreat an unknown `type` like the generic error of its status code.\n`README.md` also registers client-only types (such as\n`daemon-unreachable`) that clients use for their own failures; a\nserver never sends them.\n\n| type | status | title |\n| --- | --- | --- |\n| `urn:shrike:problem:bad-request` | 400 | The request is malformed |\n| `urn:shrike:problem:unauthorized` | 401 | Authentication is required |\n| `urn:shrike:problem:forbidden-origin` | 403 | Cross-origin requests are refused |\n| `urn:shrike:problem:not-found` | 404 | The resource does not exist |\n| `urn:shrike:problem:method-not-allowed` | 405 | The method is not allowed here |\n| `urn:shrike:problem:read-only` | 409 | The resource is read-only through the API |\n| `urn:shrike:problem:in-use` | 409 | The resource is in use |\n| `urn:shrike:problem:precondition-failed` | 412 | The resource has changed |\n| `urn:shrike:problem:payload-too-large` | 413 | The request body is too large |\n| `urn:shrike:problem:unsupported-media-type` | 415 | The content type is not supported |\n| `urn:shrike:problem:validation-failed` | 422 | The configuration is invalid |\n| `urn:shrike:problem:query-too-broad` | 422 | The query reads too much of the event store |\n| `urn:shrike:problem:rate-limited` | 429 | Too many failed authentication attempts |\n| `urn:shrike:problem:internal-error` | 500 | Internal error |\n| `urn:shrike:problem:unavailable` | 503 | The daemon cannot serve verdicts |\n"]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Problem {
+        #[doc = "`read-only` for a delivered resource: the control plane and config set that define it; `detail` is `<Kind> \"<name>\" is managed by the control plane <url> (config set <name>): change it there`."]
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub control_plane: ::std::option::Option<ControlPlaneSource>,
         pub detail: ::std::string::String,
         #[doc = "`validation-failed`: every failing path."]
         #[serde(default, skip_serializing_if = "::std::vec::Vec::is_empty")]
@@ -2606,8 +2561,8 @@ pub mod types {
     #[doc = "A revision with the full snapshot of its active resources."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Revision {
-        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
-        pub cause: RevisionCause,
+        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling), `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them),\n`delivery` (a bundle delivered by the control plane, C10) or\n`detach` (at start without a `control_plane` block, the\ndelivered resources adopted as api-origin resources, C10). An\nopen enum: clients accept values not listed here.\n"]
+        pub cause: ::std::string::String,
         #[doc = "What changed against the previous revision."]
         pub changes: ::std::vec::Vec<Change>,
         #[doc = "Every resource active in this revision, of both origins, ordered by kind then name."]
@@ -2618,77 +2573,6 @@ pub mod types {
         pub source_revision: ::std::option::Option<RevisionNumber>,
         #[doc = "When the revision was activated."]
         pub time: Timestamp,
-    }
-    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
-    #[derive(
-        :: serde :: Deserialize,
-        :: serde :: Serialize,
-        Clone,
-        Copy,
-        Debug,
-        Eq,
-        Hash,
-        Ord,
-        PartialEq,
-        PartialOrd,
-    )]
-    pub enum RevisionCause {
-        #[serde(rename = "start")]
-        Start,
-        #[serde(rename = "reload")]
-        Reload,
-        #[serde(rename = "write")]
-        Write,
-        #[serde(rename = "apply")]
-        Apply,
-        #[serde(rename = "rollback")]
-        Rollback,
-        #[serde(rename = "label")]
-        Label,
-        #[serde(rename = "start_repair")]
-        StartRepair,
-    }
-    impl ::std::fmt::Display for RevisionCause {
-        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-            match *self {
-                Self::Start => f.write_str("start"),
-                Self::Reload => f.write_str("reload"),
-                Self::Write => f.write_str("write"),
-                Self::Apply => f.write_str("apply"),
-                Self::Rollback => f.write_str("rollback"),
-                Self::Label => f.write_str("label"),
-                Self::StartRepair => f.write_str("start_repair"),
-            }
-        }
-    }
-    impl ::std::str::FromStr for RevisionCause {
-        type Err = self::error::ConversionError;
-        fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-            match value {
-                "start" => Ok(Self::Start),
-                "reload" => Ok(Self::Reload),
-                "write" => Ok(Self::Write),
-                "apply" => Ok(Self::Apply),
-                "rollback" => Ok(Self::Rollback),
-                "label" => Ok(Self::Label),
-                "start_repair" => Ok(Self::StartRepair),
-                _ => Err("invalid value".into()),
-            }
-        }
-    }
-    impl ::std::convert::TryFrom<&str> for RevisionCause {
-        type Error = self::error::ConversionError;
-        fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<::std::string::String> for RevisionCause {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: ::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
     }
     #[doc = "A page of revisions, without snapshots."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -2730,8 +2614,8 @@ pub mod types {
     #[doc = "A revision without its snapshot."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct RevisionSummary {
-        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
-        pub cause: RevisionSummaryCause,
+        #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling), `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them),\n`delivery` (a bundle delivered by the control plane, C10) or\n`detach` (at start without a `control_plane` block, the\ndelivered resources adopted as api-origin resources, C10). An\nopen enum: clients accept values not listed here.\n"]
+        pub cause: ::std::string::String,
         #[doc = "What changed against the previous revision."]
         pub changes: ::std::vec::Vec<Change>,
         pub revision: RevisionNumber,
@@ -2741,76 +2625,15 @@ pub mod types {
         #[doc = "When the revision was activated."]
         pub time: Timestamp,
     }
-    #[doc = "What created it: `start` (the configuration loaded at start\ndiffered from the last revision), `reload`, `write` (`PUT`,\n`PATCH` or `DELETE` of one resource), `apply`, `rollback`,\n`label` (exceptions created by labelling) or `start_repair`\n(at start, the resources of the newest revision that no longer\nvalidate or whose engine could not be built, and those that\ndepend on them, were left out; `source_revision` keeps them).\n"]
-    #[derive(
-        :: serde :: Deserialize,
-        :: serde :: Serialize,
-        Clone,
-        Copy,
-        Debug,
-        Eq,
-        Hash,
-        Ord,
-        PartialEq,
-        PartialOrd,
-    )]
-    pub enum RevisionSummaryCause {
-        #[serde(rename = "start")]
-        Start,
-        #[serde(rename = "reload")]
-        Reload,
-        #[serde(rename = "write")]
-        Write,
-        #[serde(rename = "apply")]
-        Apply,
-        #[serde(rename = "rollback")]
-        Rollback,
-        #[serde(rename = "label")]
-        Label,
-        #[serde(rename = "start_repair")]
-        StartRepair,
-    }
-    impl ::std::fmt::Display for RevisionSummaryCause {
-        fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
-            match *self {
-                Self::Start => f.write_str("start"),
-                Self::Reload => f.write_str("reload"),
-                Self::Write => f.write_str("write"),
-                Self::Apply => f.write_str("apply"),
-                Self::Rollback => f.write_str("rollback"),
-                Self::Label => f.write_str("label"),
-                Self::StartRepair => f.write_str("start_repair"),
-            }
-        }
-    }
-    impl ::std::str::FromStr for RevisionSummaryCause {
-        type Err = self::error::ConversionError;
-        fn from_str(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-            match value {
-                "start" => Ok(Self::Start),
-                "reload" => Ok(Self::Reload),
-                "write" => Ok(Self::Write),
-                "apply" => Ok(Self::Apply),
-                "rollback" => Ok(Self::Rollback),
-                "label" => Ok(Self::Label),
-                "start_repair" => Ok(Self::StartRepair),
-                _ => Err("invalid value".into()),
-            }
-        }
-    }
-    impl ::std::convert::TryFrom<&str> for RevisionSummaryCause {
-        type Error = self::error::ConversionError;
-        fn try_from(value: &str) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
-    }
-    impl ::std::convert::TryFrom<::std::string::String> for RevisionSummaryCause {
-        type Error = self::error::ConversionError;
-        fn try_from(
-            value: ::std::string::String,
-        ) -> ::std::result::Result<Self, self::error::ConversionError> {
-            value.parse()
-        }
+    #[doc = "A `WriteResult`, and the api-origin resources of the target revision\nthat stay shadowed because a file or delivery defines their names\nnow (C10 \"Origins and clashes\" rule 4).\n"]
+    #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
+    pub struct RollbackResult {
+        #[doc = "The resources that changed (or would change, for a dry run), in no particular order."]
+        pub changes: ::std::vec::Vec<Change>,
+        #[doc = "True when nothing was activated because `dry_run=true` was given (accepted by every write)."]
+        pub dry_run: bool,
+        pub revision: RevisionNumber,
+        pub skipped: ::std::vec::Vec<Referrer>,
     }
     #[doc = "A score from 0 to 1; higher means more likely an attack."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
@@ -2846,6 +2669,8 @@ pub mod types {
     #[doc = "Binds a connector's site name to a policy."]
     #[derive(:: serde :: Deserialize, :: serde :: Serialize, Clone, Debug)]
     pub struct Site {
+        #[serde(skip_serializing_if = "::std::option::Option::is_none")]
+        pub control_plane: ::std::option::Option<ControlPlaneSource>,
         #[doc = "Time from receipt of the headers after which the daemon stops waiting for engines. Daemon limit 1 to 1000."]
         #[serde(default = "defaults::default_nzu64::<::std::num::NonZeroU64, 20>")]
         pub deadline_ms: ::std::num::NonZeroU64,
@@ -4140,7 +3965,7 @@ impl<T: crate::Transport> crate::Client<T> {
         &self,
         revision: u64,
         params: &RollbackRevisionParams,
-    ) -> Result<crate::Response<types::WriteResult>, crate::Error> {
+    ) -> Result<crate::Response<types::RollbackResult>, crate::Error> {
         let path = format!("/v1/revisions/{}/rollback", crate::rt::segment(&revision));
         let mut query = crate::rt::Query::default();
         let headers: Vec<(&'static str, String)> = Vec::new();
@@ -4151,7 +3976,7 @@ impl<T: crate::Transport> crate::Client<T> {
             headers,
             None,
             &[200],
-            crate::rt::decode_json::<types::WriteResult>,
+            crate::rt::decode_json::<types::RollbackResult>,
         )
     }
 
@@ -4292,6 +4117,9 @@ pub(crate) fn decode_as(
         "ControlPlaneLink" => {
             serde_json::from_value::<types::ControlPlaneLink>(value.clone()).map(|_| ())
         }
+        "ControlPlaneSource" => {
+            serde_json::from_value::<types::ControlPlaneSource>(value.clone()).map(|_| ())
+        }
         "Decision" => serde_json::from_value::<types::Decision>(value.clone()).map(|_| ()),
         "Digest" => serde_json::from_value::<types::Digest>(value.clone()).map(|_| ()),
         "DurationMs" => serde_json::from_value::<types::DurationMs>(value.clone()).map(|_| ()),
@@ -4361,6 +4189,9 @@ pub(crate) fn decode_as(
         }
         "RevisionSummary" => {
             serde_json::from_value::<types::RevisionSummary>(value.clone()).map(|_| ())
+        }
+        "RollbackResult" => {
+            serde_json::from_value::<types::RollbackResult>(value.clone()).map(|_| ())
         }
         "Score" => serde_json::from_value::<types::Score>(value.clone()).map(|_| ()),
         "Site" => serde_json::from_value::<types::Site>(value.clone()).map(|_| ()),

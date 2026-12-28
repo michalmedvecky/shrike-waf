@@ -4,7 +4,7 @@
 
 > This page is generated from the OpenAPI contract [`dev-docs/contracts/admin-api/openapi.yaml`](../dev-docs/contracts/admin-api/openapi.yaml) by `scripts/generate-api-docs`. Do not edit it by hand: change the contract and regenerate.
 
-API version 1.5.0. Local admin API of shriked, also served through the control plane gateway.
+API version 1.6.0. Local admin API of shriked, also served through the control plane gateway.
 
 - Server: `http://127.0.0.1:7480`: The daemon's default listen address (`api.listen` in `shriked.yaml`).
 - Authentication: HTTP `bearer` (The token from `api.token_file` (generated on first start, 256 bits). Not needed when the daemon runs with `api.auth: none`.)
@@ -85,10 +85,13 @@ and those defeat rebinding. These checks run before authentication.
 
 Four resource kinds (`Site`, `Policy`, `EngineConfig`, `Exception`) use
 the same schema here as in YAML files under `resources_dir`. Each
-response includes the read-only `origin`: `file` or `api`. File-origin
-resources cannot be changed through the API (`409`, naming the file).
-A client may send `origin` back unchanged; the server ignores it, so a
-`GET` body can be edited and sent with `PUT`.
+response includes the read-only `origin`: `file`, `api` or
+`control_plane` (delivered by the control plane, C10). File-origin
+resources cannot be changed through the API (`409`, naming the file),
+nor can delivered ones (`409` naming the control plane and config set,
+which a delivered resource also carries as `control_plane`). A client
+may send `origin` and `control_plane` back unchanged; the server
+ignores them, so a `GET` body can be edited and sent with `PUT`.
 
 The three default resources of spec 6.3 (EngineConfig `ml-default`,
 Policy `default`, Site `default`) are api-origin, from a copy built
@@ -100,12 +103,16 @@ and a `DELETE` or a rollback that removes it is kept across restarts.
 So a fresh install can switch the engine to block with one `PATCH` and
 roll back to revision 1.
 
-A file resource with the kind and name of an api-origin resource takes
-its place while the file defines it; the api-origin resource is kept
-and is active again once no file defines that name. Meanwhile a `PUT`
-or `DELETE` of that name addresses the file resource and is refused
-with `409` naming the file. A rollback restores the shadowed resources of the target
-revision.
+A file or delivered resource with the kind and name of an api-origin
+resource takes its place while the file or delivery defines it; the
+api-origin resource is kept and is active again once nothing else
+defines that name (a `replaced` change, with the origin now active).
+Meanwhile a `PUT` or `DELETE` of that name addresses the file or
+delivered resource and is refused with `409`. A file and a delivery
+cannot define the same name: a reload or start that would is rejected.
+A rollback restores the shadowed resources of the target revision;
+those whose names a file or delivery defines now stay shadowed and
+are listed in its `skipped`.
 
 Request bodies must not contain unknown keys: the server rejects them
 with `422` (`validation-failed`), naming the key. Response schemas are
@@ -1701,7 +1708,7 @@ Responses:
 
 | Status | Description | Body |
 | --- | --- | --- |
-| `200` | The snapshot was activated. | `application/json`: [WriteResult](#schema-writeresult) |
+| `200` | The snapshot was activated. | `application/json`: [RollbackResult](#schema-rollbackresult) |
 | `400` | [BadRequest](#response-badrequest): `bad-request` | `application/problem+json`: [Problem](#schema-problem) |
 | `401` | [Unauthorized](#response-unauthorized): `unauthorized` | `application/problem+json`: [Problem](#schema-problem)<br>header [`WWW-Authenticate`](#header-wwwauthenticate) |
 | `403` | [ForbiddenOrigin](#response-forbiddenorigin): `forbidden-origin` | `application/problem+json`: [Problem](#schema-problem) |
@@ -1722,7 +1729,8 @@ Response example (`200`):
       "name": "default",
       "operation": "updated"
     }
-  ]
+  ],
+  "skipped": []
 }
 ```
 
@@ -2775,7 +2783,9 @@ Example:
 
 `urn:shrike:problem:read-only`: the target is managed outside the API
 and cannot be changed through it: a resource loaded from a file under
-`resources_dir` (`file` names the file) or a packaged artifact.
+`resources_dir` (`file` names the file), a resource delivered by the
+control plane (`control_plane` names it and the config set) or a
+packaged artifact.
 
 Body: `application/problem+json`: [Problem](#schema-problem).
 
@@ -3221,13 +3231,27 @@ Type: string or null.
 ### Origin
 
 Where a resource comes from: `file` (loaded from `resources_dir`,
-read-only through the API) or `api` (created through the API, or one
+read-only through the API), `api` (created through the API, or one
 of the three defaults, which the daemon creates once, in the first
 revision whose start can build them, unless a resource of that name
-exists). Read only; a value sent by a client is ignored. Milestone
-M5 adds a third value for resources delivered by the control plane.
+exists) or `control_plane` (delivered by the control plane, C10;
+read-only through the API). Read only; a value sent by a client is
+ignored. An open enum: clients accept values not listed here.
 
-Type: string, one of `file`, `api`. Read only.
+Type: string. Read only.
+
+<a id="schema-controlplanesource"></a>
+
+### ControlPlaneSource
+
+Delivered resources only (origin `control_plane`): the control plane
+and the config set that define it (C10 "Origins and clashes"). Read
+only; a value sent by a client is ignored.
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `url` | string | yes | `control_plane.url` of the daemon. |
+| `config_set` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
 
 <a id="schema-mode"></a>
 
@@ -3311,7 +3335,8 @@ Binds a connector's site name to a policy.
 | --- | --- | --- | --- |
 | `kind` | `Site` | yes |  |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
+| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API), `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists) or `control_plane` (delivered by the control plane, C10; read-only through the API). Read only; a value sent by a client is ignored. An open enum: clients accept values not listed here. |
+| `control_plane` | [ControlPlaneSource](#schema-controlplanesource) | no |  |
 | `policy` | [Name](#schema-name) | yes | Name of the Policy this site uses. |
 | `fail_mode` | [FailMode](#schema-failmode) | no | `open` allows and `closed` blocks with status 503 when the deadline passes or an engine fails.<br>Default `open`. |
 | `deadline_ms` | integer | no | Time from receipt of the headers after which the daemon stops waiting for engines. Daemon limit 1 to 1000.<br>Default `20`; minimum 1; maximum 1000. |
@@ -3326,7 +3351,8 @@ An ordered list of engine entries and the request handling around them.
 | --- | --- | --- | --- |
 | `kind` | `Policy` | yes |  |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
+| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API), `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists) or `control_plane` (delivered by the control plane, C10; read-only through the API). Read only; a value sent by a client is ignored. An open enum: clients accept values not listed here. |
+| `control_plane` | [ControlPlaneSource](#schema-controlplanesource) | no |  |
 | `body` | [PolicyBody](#schema-policybody) | no |  |
 | `block` | [PolicyBlock](#schema-policyblock) | no |  |
 | `engines` | array of [PolicyEngine](#schema-policyengine) | yes | Engine entries in the order they run. Each `config` appears at most once. May be empty. |
@@ -3373,7 +3399,8 @@ Engine-specific settings, validated against the engine's schema.
 | --- | --- | --- | --- |
 | `kind` | `EngineConfig` | yes |  |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
+| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API), `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists) or `control_plane` (delivered by the control plane, C10; read-only through the API). Read only; a value sent by a client is ignored. An open enum: clients accept values not listed here. |
+| `control_plane` | [ControlPlaneSource](#schema-controlplanesource) | no |  |
 | `engine` | [EngineKind](#schema-enginekind) | yes | An engine kind, such as `ml` or `noop`. At most 62 characters, so that a reason `<kind>.<code>` fits in 64. |
 | `spec` | object | no | Settings for the engine, validated against `GET /v1/engines/{kind}/schema`. Omitted keys take the engine's defaults.<br>Default `{}`. |
 
@@ -3394,7 +3421,8 @@ sending the field, so it is rejected with `422` at `match.field`
 | --- | --- | --- | --- |
 | `kind` | `Exception` | yes |  |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API) or `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists). Read only; a value sent by a client is ignored. Milestone M5 adds a third value for resources delivered by the control plane. |
+| `origin` | [Origin](#schema-origin) | no | Where a resource comes from: `file` (loaded from `resources_dir`, read-only through the API), `api` (created through the API, or one of the three defaults, which the daemon creates once, in the first revision whose start can build them, unless a resource of that name exists) or `control_plane` (delivered by the control plane, C10; read-only through the API). Read only; a value sent by a client is ignored. An open enum: clients accept values not listed here. |
+| `control_plane` | [ControlPlaneSource](#schema-controlplanesource) | no |  |
 | `site` | [Name](#schema-name) | yes | Name of the Site the exception applies to. |
 | `configs` | array of [Name](#schema-name) | yes | Names of the EngineConfigs the exception applies to.<br>Min items 1; unique items. |
 | `match` | [ExceptionMatch](#schema-exceptionmatch) | yes |  |
@@ -3593,7 +3621,22 @@ One resource changed by a write.
 | --- | --- | --- | --- |
 | `kind` | [ResourceKind](#schema-resourcekind) | yes | The kind of a resource. |
 | `name` | [Name](#schema-name) | yes | An RFC 1123 label, used for resource and site names. |
-| `operation` | string, one of `created`, `updated`, `deleted` | yes |  |
+| `operation` | string | yes | `created`, `updated`, `deleted`, or `replaced`: a resource of another origin took its place (a file or delivery now defines a name an api-origin resource holds, which is kept; or the api-origin resource is active again), with `origin` the origin now active. An open enum: clients accept values not listed here. |
+| `origin` | [Origin](#schema-origin) | no | `replaced` only: the origin of the resource now active. |
+
+<a id="schema-rollbackresult"></a>
+
+### RollbackResult
+
+A `WriteResult`, and the api-origin resources of the target revision
+that stay shadowed because a file or delivery defines their names
+now (C10 "Origins and clashes" rule 4).
+
+All fields of [WriteResult](#schema-writeresult), and:
+
+| Field | Type | Required | Description |
+| --- | --- | --- | --- |
+| `skipped` | array of [Referrer](#schema-referrer) | yes |  |
 
 <a id="schema-applyrequest"></a>
 
@@ -3781,7 +3824,7 @@ A revision without its snapshot.
 | --- | --- | --- | --- |
 | `revision` | [RevisionNumber](#schema-revisionnumber) | yes | A revision number. Revisions count up from 1 and are never reused. |
 | `time` | [Timestamp](#schema-timestamp) | yes | When the revision was activated. |
-| `cause` | string, one of `start`, `reload`, `write`, `apply`, `rollback`, `label`, `start_repair` | yes | What created it: `start` (the configuration loaded at start differed from the last revision), `reload`, `write` (`PUT`, `PATCH` or `DELETE` of one resource), `apply`, `rollback`, `label` (exceptions created by labelling) or `start_repair` (at start, the resources of the newest revision that no longer validate or whose engine could not be built, and those that depend on them, were left out; `source_revision` keeps them). |
+| `cause` | string | yes | What created it: `start` (the configuration loaded at start differed from the last revision), `reload`, `write` (`PUT`, `PATCH` or `DELETE` of one resource), `apply`, `rollback`, `label` (exceptions created by labelling), `start_repair` (at start, the resources of the newest revision that no longer validate or whose engine could not be built, and those that depend on them, were left out; `source_revision` keeps them), `delivery` (a bundle delivered by the control plane, C10) or `detach` (at start without a `control_plane` block, the delivered resources adopted as api-origin resources, C10). An open enum: clients accept values not listed here. |
 | `source_revision` | [RevisionNumber](#schema-revisionnumber) or null | yes | For `rollback`, the revision that was rolled back to; for `start_repair`, the revision repaired; otherwise `null`. |
 | `changes` | array of [Change](#schema-change) | yes | What changed against the previous revision. |
 
@@ -4048,6 +4091,7 @@ server never sends them.
 | `instance` | string | no | The request path, when useful. |
 | `errors` | array of [ValidationError](#schema-validationerror) | no | `validation-failed`: every failing path. |
 | `file` | string | no | `read-only`: the file under `resources_dir` that defines the resource, when there is one. |
+| `control_plane` | [ControlPlaneSource](#schema-controlplanesource) | no | `read-only` for a delivered resource: the control plane and config set that define it; `detail` is `<Kind> "<name>" is managed by the control plane <url> (config set <name>): change it there`. |
 | `referrers` | array of [Referrer](#schema-referrer) | no | `in-use`: the resources that reference the target. |
 | `revisions` | array of [RevisionNumber](#schema-revisionnumber) | no | `in-use` on an artifact: the kept revisions that reference it. |
 
