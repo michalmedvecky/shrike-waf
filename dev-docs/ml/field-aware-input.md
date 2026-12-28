@@ -4,7 +4,8 @@ Status: **revision 6.** It addresses the reviews on PR #250
 (issuecomment-8155739646, issuecomment-8156077884,
 issuecomment-8156427115 and issuecomment-8156994779) and the lead's
 direction on each. Revision 6 adds the Python span binding to the C5 table
-and says what happens to a target with no name field. Revision 4
+and says what happens to a target with no name field. A later fix, before
+any run, states the byte-identity check exactly ("Training side"). Revision 4
 changed criterion 1b, before any run (see "Criterion 1b" below). Revision 5
 makes the renaming rule exact ("Renaming rule"), sets probe set 2 to the 688
 requests that rule can rename, uses one per-run floor (6.6 pp) for 1b and
@@ -236,15 +237,27 @@ if N1 passes.
   - it is deterministic;
   - it applies to train and validation token tables only. The records
     themselves are not changed.
-- **Byte-identical, checked before any training:**
-  - `split/test.jsonl.gz`;
-  - `split/validation.jsonl.gz`;
-  - `split/train.jsonl.gz`;
-  - `augment/test-evasion.*`;
-  - `augment/body-probes.jsonl.gz`.
+- **Identical to format 1, checked before any training**
+  (`scripts/n1_probes.py identity`):
+  - `split/test.jsonl.gz`, `split/validation.jsonl.gz`,
+    `split/train.jsonl.gz` and `augment/test-evasion.jsonl.gz`: the same
+    records in the same order, byte for byte once each field's
+    `windows[0]` (the row reference) is left out. Each field's window
+    count (`windows[1]`) and each record's `windows` total must match;
+  - `augment/body-probes.jsonl.gz`: byte for byte, whole.
+- **Why without the row reference.** A field's `windows` is
+  `[start, count]`. `start` is a row reference into the run's own token
+  table, and a format 2 table has more distinct rows (one value under two
+  names is two rows), so the references differ by construction. The count
+  does not: the prefilter still sees the value alone and a format 2 window
+  holds the same value bytes, so the counts and the record totals must be
+  identical. They decide which fields the prefilter clears and so the
+  probes' scored group. Ids, kinds, names, decoded values, labels and
+  window counts are what the check is for. This was corrected after
+  revision 6 and before any run; it changes no criterion.
 - **What changes:** the token tables (`*.tokens.gz` and extract's tables),
-  which hold 290-token rows. The test set therefore stays the same
-  requests, byte for byte.
+  which hold 290-token rows, and the row references into them. The test
+  set therefore stays the same requests, byte for byte.
 
 ## Cost
 
