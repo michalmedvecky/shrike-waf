@@ -1,8 +1,9 @@
 # Design note: field-aware model input
 
-Status: **draft, revision 3.** It addresses the reviews on PR #250
+Status: **draft, revision 4.** It addresses the reviews on PR #250
 (issuecomment-8155739646 and issuecomment-8156077884) and the lead's
-direction on each. For review by team 1
+direction on each. Revision 4 changes only criterion 1b, before any run
+(see "Criterion 1b" below). For review by team 1
 (`shrike-core`, the ML engine) and team 2. Owner: team 2. Source: step 2 of
 the lead's proposal on #226 (issuecomment-8144792333). Base model: the seed
 ensemble E (#249).
@@ -289,8 +290,9 @@ run: N1_k with E_k.
 - **Seen names do not count toward the gain.** A gain from names that
   train shows with attacks is a shortcut, not context:
   - criterion 1 counts the 179 seen-name requests at E's result;
-  - criterion 1b requires N1 to be at least E on the 587 unseen-name
-    requests, in every run.
+  - criterion 1b requires N1 not to be worse than E on the 587
+    unseen-name requests: the paired 5-run mean difference is at least 0,
+    and no single run falls more than 6.6 pp below its E run.
 
 **Noise.** E's run-to-run spread sets the margins. Each N1_k is a different
 set of seeds from E_k (the larger embedding changes the random stream), so
@@ -303,7 +305,7 @@ here, before any run:
 | Set | E sd over 5 runs | sd of one paired difference | se of the 5-run mean difference | Draft margin | Margin now |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | scored group (1,008) | 2.21 | 3.1 | 1.40 | gain +2.0 | gain +2.0 (kept; about 1.4 se, stated) |
-| unseen names (587) | 2.36 | 3.3 | 1.49 | (new) | N1_k ≥ E_k in every run (lead direction; strict, see below) |
+| unseen names (587) | 2.36 | 3.3 | 1.49 | (new) | mean difference ≥ 0, and every run ≥ −6.6 (2 × 3.3; see below) |
 | probe set 2 (701) | 2.35 | 3.3 | 1.49 | −1.0 per run | mean ≥ −3.0, and every run ≥ −6.5 |
 | control, `path`/`body_raw` (159) | 3.98 | 5.6 | 2.52 | −2.0 | −5.0 |
 | all classes, uploads out | 1.65 | 2.3 | 1.04 | −1.0 | −2.0 |
@@ -317,13 +319,23 @@ Sources of the E spreads:
 - `rev250.json` and `anStab.txt` on the training host;
 - the per-run values in #249 and in #226 issuecomment-8152999401.
 
-**Criterion 1b is strict by design.**
-- If N1 equals E on the 587 unseen-name requests, the chance that all
-  five paired runs come out at or above E is about 1 in 32.
-- With a true gain of +3.3 pp there (one sd of a paired difference), it
-  is about 0.4.
-- So criterion 1b passes reliably only if the name helps clearly on names
-  the model never saw with attacks, which is the point of the arm.
+**Criterion 1b.**
+- Rule: the paired mean of N1_k − E_k over the 5 runs is at least 0, and
+  no single N1_k − E_k is below −6.6 pp (2 × 3.3, the sd of one paired
+  difference in the table above).
+- **Changed before any run.** Revision 3 required N1_k ≥ E_k in every
+  run. Under the noise above, that passes only about 1 time in 32 with no
+  effect and about 0.4 of the time with a true +3.3 pp gain, so it mostly
+  measured noise. The lead replaced it with the rule above before any N1
+  run existed. No result was seen.
+- Pass probability of the new rule, from 400,000 simulated sets of 5
+  paired differences drawn with sd 3.3 (normal, independent runs):
+  - no effect: about 0.49 (the mean condition alone is 0.50; the per-run
+    floor alone is 0.89);
+  - true gain of +3.3 pp: about 0.98.
+- So 1b is a guard, not the gain test. It fails N1 when the name makes
+  the model worse on names it never saw with attacks, or when one run
+  collapses there. The gain itself is criterion 1.
 
 ### Pre-registered criteria
 
@@ -334,7 +346,7 @@ unless the row says otherwise.
 | # | Criterion | E today | Source of the E value | N1 needs |
 | --- | --- | ---: | --- | ---: |
 | 1 | Scored group (1,008) at 0.02%, mean, **with the 179 seen-name requests counted at E_k's result** | 73.12% | `rev250.json` | ≥ 75.12% |
-| 1b | Unseen-name requests (587) at 0.02%, paired, **in every run** | 68.5 / 70.2 / 72.7 / 72.9 / 67.8 | `rev250.json` | N1_k ≥ E_k |
+| 1b | Unseen-name requests (587) at 0.02%, paired | 68.5 / 70.2 / 72.7 / 72.9 / 67.8 | `rev250.json` | mean of N1_k − E_k ≥ 0 pp, and every N1_k − E_k ≥ −6.6 pp |
 | 2 | Control: payload only in `path` or `body_raw` (159), mean | 67.3% | `rev250.json` | ≥ 62.3% |
 | 3 | All classes at 0.02%, mean | 94.97% | #226 issuecomment-8152999401, "all classes, uploads out" | ≥ 92.97% |
 | 4 | FPR at the medium block threshold, mean | 0.25% | #226 issuecomment-8152999401, criteria table | ≤ 0.39% |
