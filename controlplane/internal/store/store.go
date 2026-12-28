@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-// Store holds enrolment tokens and instances. Methods that take a time take
+// Store holds enrolment tokens, instances, their links and config sets. Methods that take a time take
 // it from the caller, so that tests control the clock.
 type Store interface {
 	// CreateToken stores a token by its hash. A token for an existing
@@ -38,6 +38,7 @@ type Store interface {
 	// instance. Re-enrolment clears it too.
 	ClearConflict(ctx context.Context, instanceID string) (bool, error)
 	LinkStore
+	ConfigStore
 	Close() error
 }
 
@@ -60,7 +61,8 @@ type LinkStore interface {
 	// the instance's open link is newer (a greater LinkID), or the
 	// instance is unknown, revoked, re-enrolled (its credential hash is
 	// not SecretHash) or in conflict.
-	LinkOpened(ctx context.Context, o LinkOpen) error
+	// See LinkOpenResult for what new labels did.
+	LinkOpened(ctx context.Context, o LinkOpen) (LinkOpenResult, error)
 	// LinkFlush writes, in one transaction, the last status of links
 	// that sent one, the last contact of open links, and the end of
 	// links that closed.
@@ -80,14 +82,35 @@ type LinkCheck struct {
 }
 
 // LinkOpen is a link that completed hello. Version and commit are stored
-// cut to 64 bytes, control characters replaced.
+// cut to 64 bytes, control characters replaced. Labels, when not nil,
+// replace the instance's (hello is authoritative: the daemon's
+// shriked.yaml owns them); a change rewrites its desired bundle.
 type LinkOpen struct {
 	InstanceID, LinkID string
 	SecretHash         []byte // the credential the link authenticated with
 	Source             string
 	Version, Commit    string
+	Labels             map[string]string
 	At                 time.Time
 }
+
+// LinkOpenResult is what a hello's new labels did to the instance's
+// desired delivery. Neither stops the link.
+type LinkOpenResult struct {
+	// Blocked is set when the new labels moved the instance from ready
+	// or none to overlap or too_large: a hello cannot be refused, so the
+	// caller logs it.
+	Blocked *InstanceDesired
+	// RecomputeErr is set when rewriting the desired bundle failed. The
+	// labels are stored and the old desired bundle stays until the next
+	// config set put or delete rewrites every instance's.
+	RecomputeErr error
+}
+
+// MaxLabels bounds an instance's labels as JSON. Enrolment bodies are
+// limited to 64 KiB; a hello whose labels are larger keeps the stored
+// ones (internal/link logs it).
+const MaxLabels = 64 << 10
 
 // LinkStatus is a link's last status message.
 type LinkStatus struct {
@@ -170,6 +193,8 @@ type Instance struct {
 	// last status.
 	ClockOffset *time.Duration
 	Conflict    *Conflict
+	// Desired is the bundle the control plane would deliver.
+	Desired Desired
 }
 
 // Online reports whether the instance has an open link at now.
@@ -197,6 +222,10 @@ type Enrolled struct {
 	Reenrolled bool
 	// Repeated: the same token and secret enrolled before; nothing changed.
 	Repeated bool
+	// Blocked is set when the enrolment's labels moved the instance from
+	// ready or none to overlap or too_large: an enrolment is not refused
+	// for it, so the caller logs it (as a hello's, LinkOpenResult).
+	Blocked *InstanceDesired
 }
 
 // Reasons of a rejected enrolment: the `reason` of C10's problem.

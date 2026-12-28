@@ -1,0 +1,415 @@
+{
+ "$comment": "Generated from dev-docs/contracts/admin-api/openapi.yaml by internal/c3schema/c3gen (go generate ./internal/delivery): the schemas EngineConfig, EngineKind, Exception, ExceptionMatch, FailMode, FieldRef, LocationKind, Mode, Name, Origin, PathMatch, Policy, PolicyBlock, PolicyBody, PolicyEngine, Site, Ulid. Do not edit.",
+ "components": {
+  "schemas": {
+   "EngineConfig": {
+    "description": "Engine-specific settings, validated against the engine's schema.",
+    "properties": {
+     "engine": {
+      "$ref": "#/components/schemas/EngineKind"
+     },
+     "kind": {
+      "const": "EngineConfig",
+      "type": "string"
+     },
+     "name": {
+      "$ref": "#/components/schemas/Name"
+     },
+     "origin": {
+      "$ref": "#/components/schemas/Origin"
+     },
+     "spec": {
+      "default": {},
+      "description": "Settings for the engine, validated against\n`GET /v1/engines/{kind}/schema`. Omitted keys take the engine's\ndefaults.\n",
+      "type": "object"
+     }
+    },
+    "required": [
+     "kind",
+     "name",
+     "engine"
+    ],
+    "type": "object"
+   },
+   "EngineKind": {
+    "description": "An engine kind, such as `ml` or `noop`. At most 62 characters, so that a reason `<kind>.<code>` fits in 64.",
+    "examples": [
+     "ml"
+    ],
+    "pattern": "^[a-z][a-z0-9_]{0,61}$",
+    "type": "string"
+   },
+   "Exception": {
+    "description": "A scoped exemption (spec 6.4). `configs` holds EngineConfig names,\nthe same names as `Policy.engines[].config` (spec 6.3 calls the\nfield `engines`; renamed because `engine` means a kind). An\nexception without `match.field` must use `action: skip_engine`, and\none with `match.field` must use `action: exclude_field`: a field\ncondition on `skip_engine` would let any client skip inspection by\nsending the field, so it is rejected with `422` at `match.field`\n(use `exclude_field`, or a path or method condition).\n",
+    "if": {
+     "additionalProperties": true,
+     "properties": {
+      "match": {
+       "additionalProperties": true,
+       "not": {
+        "additionalProperties": true,
+        "properties": {
+         "field": true
+        },
+        "required": [
+         "field"
+        ],
+        "type": "object"
+       },
+       "type": "object"
+      }
+     },
+     "type": "object"
+    },
+    "not": {
+     "additionalProperties": true,
+     "properties": {
+      "action": {
+       "const": "skip_engine"
+      },
+      "match": {
+       "additionalProperties": true,
+       "properties": {
+        "field": true
+       },
+       "required": [
+        "field"
+       ],
+       "type": "object"
+      }
+     },
+     "required": [
+      "action",
+      "match"
+     ],
+     "type": "object"
+    },
+    "properties": {
+     "action": {
+      "description": "`skip_engine`: the configs are not called for matching requests. `exclude_field`: the matching field is hidden from the configs.",
+      "enum": [
+       "skip_engine",
+       "exclude_field"
+      ],
+      "type": "string"
+     },
+     "configs": {
+      "description": "Names of the EngineConfigs the exception applies to.",
+      "items": {
+       "$ref": "#/components/schemas/Name"
+      },
+      "minItems": 1,
+      "type": "array",
+      "uniqueItems": true
+     },
+     "kind": {
+      "const": "Exception",
+      "type": "string"
+     },
+     "match": {
+      "$ref": "#/components/schemas/ExceptionMatch"
+     },
+     "name": {
+      "$ref": "#/components/schemas/Name"
+     },
+     "origin": {
+      "$ref": "#/components/schemas/Origin"
+     },
+     "reason": {
+      "default": "",
+      "description": "Why the exception exists, for people. At most 1024 bytes of UTF-8.",
+      "maxLength": 1024,
+      "type": "string"
+     },
+     "site": {
+      "$ref": "#/components/schemas/Name",
+      "description": "Name of the Site the exception applies to."
+     },
+     "source_event": {
+      "$ref": "#/components/schemas/Ulid",
+      "description": "The event the exception was derived from, if any."
+     }
+    },
+    "required": [
+     "kind",
+     "name",
+     "site",
+     "configs",
+     "match",
+     "action"
+    ],
+    "then": {
+     "additionalProperties": true,
+     "properties": {
+      "action": {
+       "const": "skip_engine"
+      }
+     },
+     "type": "object"
+    },
+    "type": "object"
+   },
+   "ExceptionMatch": {
+    "description": "Which requests (and fields) an exception matches. All given\nconditions must hold; at least one is required. `path` compares the\ndecoded path (see `PathMatch`), never the raw target.\n",
+    "minProperties": 1,
+    "properties": {
+     "field": {
+      "$ref": "#/components/schemas/FieldRef"
+     },
+     "method": {
+      "description": "The request method, compared exactly.",
+      "examples": [
+       "POST"
+      ],
+      "pattern": "^[A-Z]{1,16}$",
+      "type": "string"
+     },
+     "path": {
+      "$ref": "#/components/schemas/PathMatch"
+     }
+    },
+    "type": "object"
+   },
+   "FailMode": {
+    "description": "What happens when the deadline passes or an engine fails.",
+    "enum": [
+     "open",
+     "closed"
+    ],
+    "type": "string"
+   },
+   "FieldRef": {
+    "description": "A request field by location kind and name: the parameter, header,\ncookie or JSON path name. Exactly one of `name` (valid UTF-8) and\n`name_base64` (any other bytes, conventions \"Binary data\") is\npresent; `name` is the empty string for kinds that have no name\n(`path`, `body_raw`). Names are at most 1024 bytes; `maxLength` is\nonly the character upper bound, and the server rejects a longer\nname in a request with `422`. Header names\ncompare without regard to ASCII case; other names compare byte for\nbyte.\n",
+    "minProperties": 2,
+    "not": {
+     "additionalProperties": true,
+     "properties": {
+      "name": true,
+      "name_base64": true
+     },
+     "required": [
+      "name",
+      "name_base64"
+     ],
+     "type": "object"
+    },
+    "properties": {
+     "kind": {
+      "$ref": "#/components/schemas/LocationKind"
+     },
+     "name": {
+      "maxLength": 1024,
+      "type": "string"
+     },
+     "name_base64": {
+      "contentEncoding": "base64",
+      "maxLength": 1368,
+      "type": "string"
+     }
+    },
+    "required": [
+     "kind"
+    ],
+    "type": "object"
+   },
+   "LocationKind": {
+    "description": "The location kind of a request field (spec 3.2).",
+    "enum": [
+     "path",
+     "query",
+     "query_name",
+     "header",
+     "cookie",
+     "form",
+     "form_name",
+     "json",
+     "json_name",
+     "multipart",
+     "body_raw",
+     "cookie_name",
+     "multipart_name",
+     "multipart_filename"
+    ],
+    "type": "string"
+   },
+   "Mode": {
+    "description": "How a policy applies an engine (spec 3.5).",
+    "enum": [
+     "off",
+     "detect",
+     "block"
+    ],
+    "type": "string"
+   },
+   "Name": {
+    "description": "An RFC 1123 label, used for resource and site names.",
+    "examples": [
+     "default"
+    ],
+    "maxLength": 63,
+    "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$",
+    "type": "string"
+   },
+   "Origin": {
+    "description": "Where a resource comes from: `file` (loaded from `resources_dir`,\nread-only through the API) or `api` (created through the API, or one\nof the three defaults, which the daemon creates once, in the first\nrevision whose start can build them, unless a resource of that name\nexists). Read only; a value sent by a client is ignored. Milestone\nM5 adds a third value for resources delivered by the control plane.\n",
+    "enum": [
+     "file",
+     "api"
+    ],
+    "readOnly": true,
+    "type": "string"
+   },
+   "PathMatch": {
+    "description": "Matches the normalised `path` field (spec 3.2): the decoded path the\nengines see, never the raw target. `exact` compares the whole path,\n`prefix` its beginning, `pattern` the whole path where `*` matches\nany run of characters, `/` included. A path that contains a `.` or\n`..` segment never matches (segments split at `/` and `\\`, each cut\nat its first `;`), so such a request is always inspected (otherwise\n`/health/../admin` or `/health/..;/admin` would match prefix\n`/health/`). `value` is at most 2048 bytes of UTF-8; `maxLength` is\nonly the character upper bound.\n",
+    "properties": {
+     "kind": {
+      "enum": [
+       "exact",
+       "prefix",
+       "pattern"
+      ],
+      "type": "string"
+     },
+     "value": {
+      "maxLength": 2048,
+      "minLength": 1,
+      "pattern": "^/",
+      "type": "string"
+     }
+    },
+    "required": [
+     "kind",
+     "value"
+    ],
+    "type": "object"
+   },
+   "Policy": {
+    "description": "An ordered list of engine entries and the request handling around them.",
+    "properties": {
+     "block": {
+      "$ref": "#/components/schemas/PolicyBlock"
+     },
+     "body": {
+      "$ref": "#/components/schemas/PolicyBody"
+     },
+     "engines": {
+      "description": "Engine entries in the order they run. Each `config` appears at most once. May be empty.",
+      "items": {
+       "$ref": "#/components/schemas/PolicyEngine"
+      },
+      "type": "array"
+     },
+     "kind": {
+      "const": "Policy",
+      "type": "string"
+     },
+     "name": {
+      "$ref": "#/components/schemas/Name"
+     },
+     "origin": {
+      "$ref": "#/components/schemas/Origin"
+     }
+    },
+    "required": [
+     "kind",
+     "name",
+     "engines"
+    ],
+    "type": "object"
+   },
+   "PolicyBlock": {
+    "description": "The response sent when a request is blocked.",
+    "properties": {
+     "status": {
+      "default": 403,
+      "description": "HTTP status of the block response.",
+      "maximum": 599,
+      "minimum": 400,
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   },
+   "PolicyBody": {
+    "description": "Request body inspection.",
+    "properties": {
+     "inspect": {
+      "default": true,
+      "description": "Request the body from the connector when an engine needs it.",
+      "type": "boolean"
+     },
+     "max_bytes": {
+      "default": 131072,
+      "description": "Largest body prefix that is inspected. Daemon limit 16 MiB.",
+      "maximum": 16777216,
+      "minimum": 1,
+      "type": "integer"
+     }
+    },
+    "type": "object"
+   },
+   "PolicyEngine": {
+    "description": "One engine entry of a policy.",
+    "properties": {
+     "config": {
+      "$ref": "#/components/schemas/Name",
+      "description": "Name of the EngineConfig to run."
+     },
+     "mode": {
+      "$ref": "#/components/schemas/Mode"
+     }
+    },
+    "required": [
+     "config",
+     "mode"
+    ],
+    "type": "object"
+   },
+   "Site": {
+    "description": "Binds a connector's site name to a policy.",
+    "properties": {
+     "deadline_ms": {
+      "default": 20,
+      "description": "Time from receipt of the headers after which the daemon stops waiting for engines. Daemon limit 1 to 1000.",
+      "maximum": 1000,
+      "minimum": 1,
+      "type": "integer"
+     },
+     "fail_mode": {
+      "$ref": "#/components/schemas/FailMode",
+      "default": "open",
+      "description": "`open` allows and `closed` blocks with status 503 when the deadline passes or an engine fails."
+     },
+     "kind": {
+      "const": "Site",
+      "type": "string"
+     },
+     "name": {
+      "$ref": "#/components/schemas/Name"
+     },
+     "origin": {
+      "$ref": "#/components/schemas/Origin"
+     },
+     "policy": {
+      "$ref": "#/components/schemas/Name",
+      "description": "Name of the Policy this site uses."
+     }
+    },
+    "required": [
+     "kind",
+     "name",
+     "policy"
+    ],
+    "type": "object"
+   },
+   "Ulid": {
+    "description": "A ULID in canonical form: 26 Crockford base32 characters in upper\ncase, the first `0` to `7` (larger values overflow 128 bits). Lower\ncase is not canonical and is a `400` in a path.\n",
+    "examples": [
+     "01JDZ3K7Q4R8S6T2V9W5X1Y0AB"
+    ],
+    "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+    "type": "string"
+   }
+  }
+ }
+}

@@ -33,3 +33,9 @@ cargo run --quiet --release --locked --manifest-path tools/clientgen-rust/Cargo.
 rustfmt --config-path "$root/rustfmt.toml" "$rust_out"
 
 (cd controlplane && go run "$OAPI_CODEGEN" -config adminapi/oapi-codegen.yaml -o "$go_out" "$spec")
+
+# The C3 resource schemas shrike-cp embeds (Go only; scripts/check go
+# checks them), refreshed with the committed files.
+if [ $# -eq 0 ]; then
+    (cd controlplane && go generate ./internal/delivery)
+fi

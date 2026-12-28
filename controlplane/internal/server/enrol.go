@@ -7,14 +7,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/creds"
+	"github.com/michalmedvecky/shrike-waf/controlplane/internal/delivery"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/peertext"
 	"github.com/michalmedvecky/shrike-waf/controlplane/internal/store"
 )
@@ -122,6 +125,7 @@ func (s *Server) tryEnrol(w http.ResponseWriter, r *http.Request, source string,
 	}
 	if !res.Repeated {
 		s.log.Info("enrolled", "instance", res.InstanceID, "name", *req.Name, "source", source, "reenrolled", res.Reenrolled)
+		logBlocked(s.log, res.Blocked)
 	}
 	// A re-enrolled instance's open link is closed with 4001 (C10,
 	// enrolment rule 8) by the link hub's next re-check.
@@ -184,4 +188,22 @@ func parseEnrol(body []byte) (enrolRequest, string) {
 		return req, "commit: must be at most 64 characters"
 	}
 	return req, ""
+}
+
+// logBlocked warns when an enrolment's labels leave the instance without
+// a new bundle, as the link hub does for a hello's: an enrolment is not
+// refused for it.
+func logBlocked(log *slog.Logger, b *store.InstanceDesired) {
+	if b == nil {
+		return
+	}
+	d := b.Desired
+	if d.State == delivery.StateTooLarge {
+		log.Warn("enrolment: the instance's labels make its bundle too large; it keeps its current delivery",
+			"instance", b.ID, "size_bytes", d.SizeBytes, "limit", delivery.MaxBundle)
+	}
+	for _, c := range d.Overlaps {
+		log.Warn("enrolment: the instance's labels select config sets that define the same resource; it keeps its current delivery",
+			"instance", b.ID, "kind", c.Kind, "name", c.Name, "config_sets", strings.Join(c.ConfigSets, ","))
+	}
 }

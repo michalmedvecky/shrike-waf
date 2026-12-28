@@ -13,6 +13,8 @@ progress) and what other Go code needs from the admin API contract (C3,
 | `internal/store/` | The database: the `Store` interface, SQLite, embedded migrations. |
 | `internal/server/` | The HTTPS link endpoints of C10 (`POST /v1/enrol`, the refusals of `GET /v1/link`) and the instance credential check. |
 | `internal/link/` | The WebSocket link: one link per instance, hello, status, liveness, supersede and conflict. |
+| `internal/delivery/` | Config set files and their check against the C3 schemas, label selectors, bundle building, the artifact directory. |
+| `internal/c3schema/` | Extracts the C3 resource schemas `internal/delivery` embeds (`go generate ./internal/delivery`). |
 | `internal/creds/` | Formats and hashes of enrolment tokens and instance credentials. |
 | `internal/peertext/` | Peer text made safe to log, quote or store. |
 | `internal/ulid/` | ULIDs. |
@@ -28,8 +30,9 @@ chosen: [decision 0010](../dev-docs/decisions/0010-admin-api-clients.md).
 `dev-docs/contracts/control-plane-link.md`): it creates enrolment tokens,
 answers `POST /v1/enrol` over HTTPS, and serves the WebSocket link
 `GET /v1/link` (hello, status, liveness, one link per instance, the
-`conflict` of cloned instances). Configuration delivery, event upload and
-the gateway come in later changes.
+`conflict` of cloned instances). It holds config sets and artifacts and
+works out the bundle each instance should get; offering bundles over the
+link, event upload and the gateway come in later changes.
 
 ```sh
 shrike-cp serve [--config /etc/shrike-cp/shrike-cp.yaml]
@@ -39,6 +42,13 @@ shrike-cp token revoke ID
 shrike-cp instance list [--output json]
 shrike-cp instance revoke ID
 shrike-cp instance clear-conflict ID
+shrike-cp configset put NAME -f FILE|DIR|- [--selector key=value,...|--all] [--output json]
+shrike-cp configset list [--output json]
+shrike-cp configset show NAME [--output json]
+shrike-cp configset delete NAME [--keep-delivered]
+shrike-cp artifact put FILE|- [--name NAME] [--output json]
+shrike-cp artifact list [--output json]
+shrike-cp artifact delete REF
 ```
 
 `token create` prints the token once, with the enrolment snippet to run on
@@ -49,23 +59,93 @@ and the serving process closes the instance's open link within 10 s.
 `instance list` shows which instances are online, how long ago each was
 last heard from, its version and source, and notes for instances in
 conflict (both hosts by name and address, and the fix) and for clocks
-more than 5 s off. `instance clear-conflict` clears a conflict once one
+more than 5 s off. `instance list` also shows each instance's labels (from enrolment,
+replaced by every `hello`) and its desired delivery: a bundle digest,
+`overlap` (two config sets it selects define the same resource), `too
+large`, or `-` when no config set selects it.
+`instance clear-conflict` clears a conflict once one
 host has been enrolled as a new instance; then restart shriked on the
 other host, which otherwise retries only hourly.
+
+**Config sets.** A config set is a name, a selector and a list of
+resources, delivered to the instances its selector picks. The commands
+run as the service user, which may not read your files, so the examples
+pipe them in (`-` reads stdin):
+
+```sh
+ref=$(sudo -u shrike-cp shrike-cp artifact put - --name model.bundle < model.bundle)  # prints only the sha256: ref
+cat > prod-web.yaml <<END
+kind: EngineConfig
+name: ml-strict
+engine: ml
+spec: {model: "$ref"}
+---
+kind: Policy
+name: shop
+engines: [{config: ml-strict, mode: block}]
+---
+kind: Site
+name: shop
+policy: shop
+END
+sudo -u shrike-cp shrike-cp configset put prod-web -f - --selector env=prod,tier=web < prod-web.yaml
+sudo -u shrike-cp shrike-cp configset show prod-web   # resources, artifacts, instances it selects
+```
+
+`-f` takes a file, `-` (stdin), or a directory, read as the daemon reads
+`resources_dir`: `*.yaml` and `*.yml` files in name order, one C3
+resource per YAML document (`---` between them; JSON is YAML), each as it
+would be `PUT` to the local admin API. Every resource is checked against
+the C3 schema, unknown keys included, and every problem is listed with
+its file and line; nothing is stored unless all pass. Numbers and
+booleans must be spelled so that the daemon reads them the same way:
+integers in plain decimal (not `0777`, `0x1F`, `1_000`, `+1`), no
+`403.0` outside an EngineConfig `spec`, booleans `true` or `false`.
+Engine settings
+inside `spec` are checked by the daemon when the bundle is delivered. An
+empty file (`/dev/null`) is an empty set. A new set needs `--selector
+key=value,...` (all pairs must match an instance's labels) or `--all`;
+`--selector ''` selects nothing. On an existing set, neither keeps its
+selector. The version counts changes of the resources. A change that
+would leave an instance with two sets defining the same kind and name,
+or a bundle over 4 MiB, is refused and changes nothing; an instance can
+still get there by changing its own labels, and `instance list` and
+`configset show` then say why it gets no new bundle. **`configset
+delete` is refused when an instance would be left selected by no set**,
+because such an instance keeps the resources it has (C10): empty the set
+with `-f /dev/null` to remove them, or add `--keep-delivered` to leave
+them. Every change is recorded with the operator's user name; there is
+no history command yet. **Config sets are not confidential between
+instances:** an instance asserts its own labels, so do not put secrets
+for one group into sets other enrolled instances must not see.
+`artifact put FILE` records FILE's base name; with `-` give it with
+`--name`. Artifacts live in `artifacts/` beside the database (mode
+0700); one still referenced cannot be deleted. Details and reasons:
+[dev-docs/control-plane.md, "Config sets and
+bundles"](../dev-docs/control-plane.md#config-sets-and-bundles) and
+[decision 0020](../dev-docs/decisions/0020-config-set-model.md).
 
 One `serve` process per database: `serve` locks `<database_file>.lock`
 and a second one exits saying so. The other commands run beside it.
 
-The `--output json` shapes of `token` and `instance` are the CLI's own for
+The `--output json` shapes of `token`, `instance`, `configset` and
+`artifact` are the CLI's own for
 now. They will change to the fleet API's shapes when that API lands in the
 admin API contract (C3); do not treat them as stable.
 
-**Administration needs a shell on the control plane host.** The `token`
-and `instance` commands work directly on the local database; there is no
-remote fleet API yet. Who may administer a control plane (roles, single
-sign-on) is an open product-owner question (spec 16.2), and until it is
-answered only someone who can already read the database can issue tokens
-or revoke instances.
+**Administration needs a shell on the control plane host.** The
+`token`, `instance`, `configset` and `artifact` commands work directly
+on the local database; there is no remote fleet API yet. They refuse to
+run as any user but the database file's owner, root included, reads
+too: opening the database creates its `-wal` and `-shm` files, and
+files another user creates would be unusable for the service. Run them
+as the service user, for example `sudo -u shrike-cp shrike-cp configset
+list`, and pipe in files that user cannot read (`-f -`, `artifact put -
+--name NAME`); a "permission denied" on an input file says how. Who may
+administer a control plane (roles, single sign-on) is an open
+product-owner question (spec 16.2), and until it is answered only
+someone who can already read the database can issue tokens, revoke
+instances or change config sets.
 
 TLS is required: `serve` has no plain-HTTP mode and accepts TLS 1.3 and
 HTTP/1.1 only (the link is a WebSocket upgrade).
@@ -77,7 +157,7 @@ The configuration keys, their defaults and how to run it locally are in
 [dev-docs/control-plane.md](../dev-docs/control-plane.md).
 
 ```sh
-scripts/check go        # gofmt, vet, tests and self-tests, licences
+scripts/check go        # gofmt, embedded C3 schemas current, vet, tests and self-tests, licences
 scripts/check clients   # the generated clients match the contract
 ```
 
@@ -94,11 +174,15 @@ reason:
   client (parameter encoding).
 - `github.com/santhosh-tekuri/jsonschema/v6` (Apache-2.0): the contract
   suite validates responses against the contract's JSON Schema 2020-12
+  schemas, and `shrike-cp` checks config set resources against the C3
   schemas.
-- `go.yaml.in/yaml/v3` (MIT, Apache-2.0): the suite reads the YAML contract.
-- `golang.org/x/text` (BSD-3-Clause, indirect, through jsonschema): raised
+- `go.yaml.in/yaml/v3` (MIT, Apache-2.0): the suite reads the YAML
+  contract; `shrike-cp` reads config set files, and `c3gen` the contract
+  when it extracts the schemas `shrike-cp` embeds.
+- `golang.org/x/text` (BSD-3-Clause, through jsonschema): raised
   to v0.44.0 because the version jsonschema asks for has advisories
-  (GO-2026-5970, GO-2026-6629).
+  (GO-2026-5970, GO-2026-6629). Used directly for the English messages
+  of schema errors.
 - `github.com/coder/websocket` (ISC): the link's WebSocket server (and
   the test client that plays the daemon). No dependencies of its own,
   context-aware, lets the server turn compression off and set the read
