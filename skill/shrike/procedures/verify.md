@@ -10,6 +10,20 @@
    [docs/troubleshoot.md](https://github.com/michalmedvecky/shrike-waf/blob/main/docs/troubleshoot.md) at the matching section.
    Its `journalctl`, log and `curl` commands are for the user: give them
    to the user for their own terminal and ask what they show.
+
+   Then check recent revisions:
+
+   ```sh
+   sudo shrikectl --output redacted revisions list --limit 10
+   ```
+
+   If any has `cause` `start_repair`, the daemon left out resources that
+   no longer validated when it started, so protection may still be
+   partial, even if later revisions exist. Tell the user its revision
+   number (REPAIR) and ask them to run `sudo shrikectl revisions show
+   REPAIR` in their own terminal: the `deleted` entries under `changes`
+   name what was left out. Ask whether those resources have been fixed
+   since. Do not change modes until they have.
 2. Ask the user for one URL that nginx serves on this host, such as
    `https://www.example.com/` (default `http://localhost/`); call it URL.
    Print the time and keep it as a literal (T); shell variables do not
