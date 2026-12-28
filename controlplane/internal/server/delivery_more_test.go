@@ -36,7 +36,7 @@ func (f *linkFixture) exec(query string, args ...any) {
 }
 
 // rawGet fetches a link path without the contract check: for answers
-// C10 does not list yet (#TBD-c10).
+// C10 does not list yet (#239).
 func (f *linkFixture) rawGet(cred, path string) (*http.Response, []byte) {
 	f.t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, f.http.URL+path, nil)
@@ -172,7 +172,7 @@ func TestDeliveryPauseAndRedeliver(t *testing.T) {
 	d.quiet(150 * time.Millisecond)
 }
 
-// Fetch answers C10 does not list yet (#TBD-c10): 503 when the store
+// Fetch answers C10 does not list yet (#239): 503 when the store
 // fails, 429 after repeated 401; and 404 for an artifact whose file is
 // gone (R8).
 func TestDeliveryFetchRefusals(t *testing.T) {

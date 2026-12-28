@@ -1003,7 +1003,7 @@ failure is `503` with `Retry-After` 10 s; an artifact file of the wrong
 size (or unreadable) is `500` `internal-error` and an error log naming
 the fix (`artifact put` the file again).
 
-**C10 gap** (C10 issue `#TBD-c10`): the openapi for `getBundle` and
+**C10 gap** (C10 issue `#239`): the openapi for `getBundle` and
 `getArtifact` lists `200`/`206`/`416`, `401` and `404` only. The control
 plane also answers `405`, `403` (`Origin`), `429`, `503` and `500` as
 above, the same refusals as `GET /v1/link`; the contract should list
@@ -1112,7 +1112,7 @@ Where C10 is silent, the conservative option:
    comes up.
 
 **Left out:** staged rollout (every instance gets its desired bundle
-now, within the cap; C10 issue (staged rollout) `#TBD-staged`); labels
+now, within the cap; C10 issue (staged rollout) `#238`); labels
 and pause are the manual brake and canary meanwhile ("Brake, canary and
 rollback"). A fleet API for all of this (the CLI only, as for tokens
 and config sets).
@@ -1153,7 +1153,7 @@ documented response.
   fleet API's when it lands in C3.
 
 - **Staged rollout** (spec 15.5: "can be staged"; optional; C10 issue
-  (staged rollout) `#TBD-staged`). Every instance's desired bundle is
+  (staged rollout) `#238`). Every instance's desired bundle is
   the merge of its sets now, offered within the cap of 64 outstanding;
   labels, `delivery pause` and rollback by re-put are the manual brake
   ("Brake, canary and rollback"). Stages and hold times come on top of
