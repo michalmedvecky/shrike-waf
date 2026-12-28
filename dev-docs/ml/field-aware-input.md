@@ -241,15 +241,20 @@ if N1 passes.
   (`scripts/n1_probes.py identity`):
   - `split/test.jsonl.gz`, `split/validation.jsonl.gz`,
     `split/train.jsonl.gz` and `augment/test-evasion.jsonl.gz`: the same
-    records in the same order, byte for byte once each record's and each
-    field's `windows` are left out;
+    records in the same order, byte for byte once each field's
+    `windows[0]` (the row reference) is left out. Each field's window
+    count (`windows[1]`) and each record's `windows` total must match;
   - `augment/body-probes.jsonl.gz`: byte for byte, whole.
-- **Why without `windows`.** `windows` is a row reference into the run's
-  own token table, and a format 2 table has more distinct rows (one value
-  under two names is two rows), so the references differ by construction.
-  Ids, kinds, names, decoded values and labels are what the check is for.
-  This was corrected after revision 6 and before any run; it changes no
-  criterion.
+- **Why without the row reference.** A field's `windows` is
+  `[start, count]`. `start` is a row reference into the run's own token
+  table, and a format 2 table has more distinct rows (one value under two
+  names is two rows), so the references differ by construction. The count
+  does not: the prefilter still sees the value alone and a format 2 window
+  holds the same value bytes, so the counts and the record totals must be
+  identical. They decide which fields the prefilter clears and so the
+  probes' scored group. Ids, kinds, names, decoded values, labels and
+  window counts are what the check is for. This was corrected after
+  revision 6 and before any run; it changes no criterion.
 - **What changes:** the token tables (`*.tokens.gz` and extract's tables),
   which hold 290-token rows, and the row references into them. The test
   set therefore stays the same requests, byte for byte.
