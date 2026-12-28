@@ -1,7 +1,8 @@
 # Design note: field-aware model input
 
-Status: **draft, revision 2.** It addresses the review on PR #250
-(issuecomment-8155739646) and the lead's direction. For review by team 1
+Status: **draft, revision 3.** It addresses the reviews on PR #250
+(issuecomment-8155739646 and issuecomment-8156077884) and the lead's
+direction on each. For review by team 1
 (`shrike-core`, the ML engine) and team 2. Owner: team 2. Source: step 2 of
 the lead's proposal on #226 (issuecomment-8144792333). Base model: the seed
 ensemble E (#249).
@@ -39,12 +40,20 @@ value.** The name gives context to values the engine already scores. An
 example is `actionOutcome=...` or `bsh.script=...` beside the same bytes
 in an anonymous field.
 
-From `names250.py` on the training host (E, 0.02% FPR point, 5-run mean):
+From `rev250.py` on the training host (E, 0.02% FPR point, 5-run mean). The
+groups follow the name table under "Proposal":
 
 | Scored group | Requests | E misses (mean) | E detected | Name slot in N1 |
 | --- | ---: | ---: | ---: | --- |
-| a payload value with a name (query, form, JSON, multipart, cookie, header) | 766 | 196.2 | 74.4% | filled |
-| payload only in `path` or `body_raw` | 242 | 74.8 | 69.1% | empty (C5 gives no name) |
+| payload in a named value; the name never occurs on a scored attack value in train's recorded requests ("unseen name") | 587 | 173.6 | 70.4% | filled |
+| payload in a named value; the name does occur there ("seen name") | 179 | 22.6 | 87.4% | filled |
+| payload in `multipart_filename` (slot holds the part name) | 25 | 13.8 | 44.8% | filled |
+| payload only in name kinds (`form_name`, `query_name`, `multipart_name`, some with `body_raw`) | 58 | 9.0 | 84.5% | empty (name table) |
+| payload only in `path` or `body_raw` | 159 | 52.0 | 67.3% | empty (C5 gives no name) |
+
+- **Named values** here are `query`, `form`, `json`, `multipart`, `cookie` and `header`, with header names lowercased.
+- **Seen names** are counted kind-agnostic, against the names of scored attack values in train's recorded requests.
+- **The seen names are where a name shortcut would pay.** `cmd` is on 25 of those test requests, and train has it on 706 attack values and on no benign value.
 
 **Out of N1's reach, stated openly:**
 - **The 79 requests whose payload needs its name.** Every field of the
@@ -161,6 +170,23 @@ windows, so that check 16 covers the name code:
 - a name with bytes that are not UTF-8;
 - the same value under two names whose scores differ.
 
+**How `export` picks the names.**
+- `export` already takes its vector values from the splits and assigns
+  kinds round-robin. In format 2 each vector also gets `name_base64`:
+  - for a kind with a name, a name drawn by sha256 of the vector id from
+    the benign value names of that kind in train, the same pool as for bare
+    payload-list records;
+  - empty for name kinds, `path` and `body_raw`.
+- The required cases above are added as fixed records in `export`'s code:
+  - a 40-byte name;
+  - a header name in mixed case (`X-Forwarded-For`);
+  - the JSON path `a.b[0].c.d`;
+  - the name bytes `n\xff\xfe`;
+  - one value under `title` and under `cmd`.
+- The slot itself is always computed by `shrike_core`'s `NameSlot` through
+  the binding. Vectors therefore only hold names the pipeline itself
+  produces, and the engine's check 16 runs the same function on them.
+
 **Score cache (spec 9.1 step 3).** The key becomes:
 - the location class;
 - the 32-byte name slot **after** truncation and lowercasing;
@@ -246,54 +272,114 @@ run: N1_k with E_k.
   #249), unless a row says otherwise.
 
 **The primary bar, derived from the mechanism:**
-- E misses about 271 of the scored group. Of those, 196 have a named
-  value where N1 can add context. The other 75 are in `path` or
-  `body_raw`, where the slot is empty.
-- The names on those misses are mostly template-specific:
+- E misses about 271 of the scored group (`rev250.py`):
+  - 196 in named values: 174 under unseen names, 23 under seen names;
+  - 14 in `multipart_filename` values;
+  - 61 where the slot is empty (name kinds, `path`, `body_raw`).
+- The names on the misses are mostly template-specific:
   - `actionOutcome` 30, `queryString` 12, `SOAPAction` 18 in two
     spellings, `Content-Type` 10;
   - only a few say what the value is: `cmd` 7, `bsh.script` 8,
     `payload` 6, `log` 8.
-- A gain counts only if it survives criterion 9 (renaming), so memorised
-  template names do not count.
-- One in ten named misses is 20 requests, which is **+2.0 pp** on the
-  scored group. The first draft's +4.0 pp on the 1,209 would need about 40
-  more requests from this group alone: one in five named misses, mostly
-  under names that carry no meaning. **The mechanism does not support
-  +4.0, so the bar is +2.0 on the scored group.**
+- **One in ten named misses is 20 requests, which is +2.0 pp** on the
+  scored group.
+- The first draft's +4.0 pp on the 1,209 would be 48 requests from this
+  group alone: one in four named misses, mostly under names that carry no
+  meaning. The mechanism does not support +4.0.
+- **Seen names do not count toward the gain.** A gain from names that
+  train shows with attacks is a shortcut, not context:
+  - criterion 1 counts the 179 seen-name requests at E's result;
+  - criterion 1b requires N1 to be at least E on the 587 unseen-name
+    requests, in every run.
+
+**Noise.** E's run-to-run spread sets the margins. Each N1_k is a different
+set of seeds from E_k (the larger embedding changes the random stream), so
+a paired difference has about √2 times E's spread. The mean of 5 such
+differences has a standard error of that divided by √5. A margin smaller
+than about 2 standard errors would let a model with no real change fail by
+chance. Where the first draft's margin was smaller than that, it is widened
+here, before any run:
+
+| Set | E sd over 5 runs | sd of one paired difference | se of the 5-run mean difference | Draft margin | Margin now |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| scored group (1,008) | 2.21 | 3.1 | 1.40 | gain +2.0 | gain +2.0 (kept; about 1.4 se, stated) |
+| unseen names (587) | 2.36 | 3.3 | 1.49 | (new) | N1_k ≥ E_k in every run (lead direction; strict, see below) |
+| probe set 2 (701) | 2.35 | 3.3 | 1.49 | −1.0 per run | mean ≥ −3.0, and every run ≥ −6.5 |
+| control, `path`/`body_raw` (159) | 3.98 | 5.6 | 2.52 | −2.0 | −5.0 |
+| all classes, uploads out | 1.65 | 2.3 | 1.04 | −1.0 | −2.0 |
+| FPR at medium block (%) | 0.30 | 0.42 | 0.19 | ≤ E (0.25) | ≤ 0.39, the bar of #226 and #227 |
+| other_attack | 4.26 | 6.0 | 2.69 | −2.0 | −5.0 |
+| traversal | 1.13 | 1.6 | 0.71 | −2.0 | −2.0 (kept, above 2 se) |
+| evasion, with fullwidth | 1.15 | 1.6 | 0.73 | −1.0 | −1.5 |
+| probe set 1 (2,000 benign) | E blocks 0 in every run | | | +0.5 pp per run | +0.5 pp per run (kept) |
+
+Sources of the E spreads:
+- `rev250.json` and `anStab.txt` on the training host;
+- the per-run values in #249 and in #226 issuecomment-8152999401.
+
+**Criterion 1b is strict by design.**
+- If N1 equals E on the 587 unseen-name requests, the chance that all
+  five paired runs come out at or above E is about 1 in 32.
+- With a true gain of +3.3 pp there (one sd of a paired difference), it
+  is about 0.4.
+- So criterion 1b passes reliably only if the name helps clearly on names
+  the model never saw with attacks, which is the point of the arm.
 
 ### Pre-registered criteria
 
 These are registered here, before any run. N1 passes only if every line
-holds.
+holds. "Paired" means N1_k against E_k. Per-template with the uploads out
+unless the row says otherwise.
 
 | # | Criterion | E today | Source of the E value | N1 needs |
 | --- | --- | ---: | --- | ---: |
-| 1 | Scored group (1,008), detected at 0.02%, mean | 73.1% | `miss226.json` | ≥ 75.1% |
-| 2 | Control: payload only in `path` or `body_raw` (242), mean | 69.1% | `names250.py` | ≥ 67.1% |
-| 3 | All classes, per-template, uploads out, at 0.02%, mean | 94.97% | #226 issuecomment-8152999401, "all classes, uploads out" | ≥ 93.97% |
-| 4 | FPR at the medium block threshold, mean | 0.25% | #226 issuecomment-8152999401, criteria table | ≤ 0.25% |
+| 1 | Scored group (1,008) at 0.02%, mean, **with the 179 seen-name requests counted at E_k's result** | 73.12% | `rev250.json` | ≥ 75.12% |
+| 1b | Unseen-name requests (587) at 0.02%, paired, **in every run** | 68.5 / 70.2 / 72.7 / 72.9 / 67.8 | `rev250.json` | N1_k ≥ E_k |
+| 2 | Control: payload only in `path` or `body_raw` (159), mean | 67.3% | `rev250.json` | ≥ 62.3% |
+| 3 | All classes at 0.02%, mean | 94.97% | #226 issuecomment-8152999401, "all classes, uploads out" | ≥ 92.97% |
+| 4 | FPR at the medium block threshold, mean | 0.25% | #226 issuecomment-8152999401, criteria table | ≤ 0.39% |
 | 5 | Referer probes blocked (of 96), in every run | 0 / 1 / 0 / 0 / 0 | #226 issuecomment-8152999401, Referer table | ≤ 2 each |
-| 6 | other_attack at 0.02%, mean | 74.19% | #226 issuecomment-8152999401 | ≥ 72.19% |
+| 6 | other_attack at 0.02%, mean | 74.19% | #226 issuecomment-8152999401 | ≥ 69.19% |
 | 7 | traversal at 0.02%, mean | 90.57% | #226 issuecomment-8152999401 | ≥ 88.57% |
-| 8 | Evasion gate, **with** fullwidth (spec 11.3), medium block, mean | 70.4% | #226 issuecomment-8152999401; per run in #249 | ≥ 69.4% |
-| 9 | **Probe set 2, renaming (hard criterion against name learning),** in every run | E_k on the same set | measured with N1 (E is name-blind) | ≥ E_k − 1.0 pp |
-| 10 | **Probe set 1, benign values under attack names,** blocked at the 0.02% point, in every run | (new) | measured with N1 | ≤ the same requests unchanged + 0.5 pp |
+| 8 | Evasion gate, **with** fullwidth (spec 11.3), medium block, mean | 70.44% | per run in #249 | ≥ 68.94% |
+| 9 | **Probe set 2, renaming (hard criterion against name learning),** paired, on the same renamed requests | (measured with both) | | mean difference ≥ −3.0 pp, and every run ≥ −6.5 pp |
+| 10 | **Probe set 1, benign values under attack names,** blocked at the 0.02% point, in every run | E blocks 0 of 2,000 in every run | `rev250.json` | renamed ≤ unchanged + 0.5 pp (10 requests) |
+
+**Note on criterion 8 (`id` and `page`).**
+- The evasion set and evaluate's placements reuse `placement.PARAM_NAMES`.
+  Two of them, `id` and `page`, are rare on benign values in train (13 and
+  45), so a name shortcut could lift evasion and help criterion 8 pass.
+- Criterion 8 counts as passed only after the per-name report has been
+  read. If N1's evasion gain over E sits mainly under `id` and `page`, that
+  is recorded as a shortcut, and the guard is not used as evidence.
+- Probe set 1 includes both names.
 
 **Probe set 2** (criterion 9) tests whether N1's detection depends on
 recorded attack names, which a real attacker does not have to use.
 - **Source:** the scored group's requests whose payload is in a named
   `query`, `form`, `json` or `multipart` value. That is **701 requests**
-  (`cnt250.py` on the training host).
-- **Change:** each payload-carrying value field's name is replaced by a
-  neutral name, drawn by sha256 of the request id out of the 20 most
-  frequent benign value names of the same kind in train (`title`,
-  `description`, `search`, `comment`, ...). For `json`, the last key is
-  replaced. Nothing else in the request changes.
-- **Measure:** N1_k's detection at the 0.02% point on the renamed set must
-  be at least E_k's on the same set minus 1.0 pp. Because E is
-  name-blind, that is E_k on the original requests. If N1 has learned
-  attack names rather than values, it drops below E here.
+  (`cnt250.py`, `rev250.py`).
+- **Not covered:** the 65 named requests whose payload is only in a header
+  or cookie value (`soapaction` 29, `content-type` 12, ...). A header name
+  carries meaning for the server, so it cannot be swapped for a neutral
+  one without changing the request.
+- **Change, at request level:** in the raw request, each parameter whose
+  value carries the payload is renamed:
+  - a query or form key, a JSON key (the last key of the path) or a
+    multipart part `name`;
+  - to a neutral name drawn by sha256 of the request id out of the 20 most
+    frequent benign value names of that kind in train (`title`,
+    `description`, `search`, `comment`, ...).
+
+  The request is then normalised again, so the name field and the value's
+  name change together.
+- **Measure:** E_k and N1_k are both scored on the same renamed requests.
+  E is not name-blind at request level, because name fields such as
+  `params.script.code` pass the prefilter and are scored, so E is measured
+  on the renamed set too, not taken from the original.
+- **Reported beside it:** each arm's detection on the original against the
+  renamed requests. N1's loss under renaming, compared with E's, is the
+  name dependence.
 
 **Probe set 1** (criterion 10) tests whether a benign value becomes
 suspicious under a name that attacks use in training.
@@ -301,18 +387,21 @@ suspicious under a name that attacks use in training.
   or `json` that **the prefilter passes** are eligible, because a cleared
   value scores nothing under either name. There are 7,849 such fields.
 - **Size:** 2,000 fields, those with the lowest sha256 of (record id,
-  field index). Each becomes one request: its own request with that one
-  field renamed.
+  field index). Each becomes one request: its own raw request with that one
+  parameter renamed, normalised again.
 - **Names:** 12, fixed now. Each field gets one, drawn by sha256 of its
   record id:
-  - the 10 most frequent names on attack values in train that are not
-    among the 25 most frequent benign names (counted on arm A's train
-    split by `names250.py`): `cmd`, `username`, `password`, `host`,
-    `id`, `page`, `path_prefix`, `mosConfig_absolute_path`, `url`, `n`;
+  - the 10 most frequent names over **all scored attack values** in train's
+    **recorded** requests (placed payload-list variants excluded, so
+    `PARAM_NAMES` do not dominate), leaving out the 25 most frequent benign
+    names: `cmd` 706, `username` 491, `password` 483, `host` 78, `id` 55,
+    `page` 33, `path_prefix` 33, `mosConfig_absolute_path` 32, `url` 28,
+    `n` 26;
   - plus `exec` and `entrypoint` from `labels.COMMAND_NAME`.
 - **Measure:** the share of the 2,000 blocked at the 0.02% point, renamed
   against unchanged. In every run, renamed may be at most 0.5 pp above
-  unchanged (10 requests).
+  unchanged (10 requests). E blocks none of the 2,000 unchanged requests in
+  any run.
 
 **Reported as usual:**
 - detection at 0.02%, 0.1% and 0.5% FPR and at the run's own threshold;
@@ -322,7 +411,8 @@ suspicious under a name that attacks use in training.
 - evasion without fullwidth;
 - the Referer probes per seed;
 - the #222 probe set;
-- the four groups of the problem table, per run;
+- the four groups of the problem table and the five scored subgroups, per
+  run, including the 179 seen-name requests on their own;
 - detection on evaluate's placed test values per `PARAM_NAMES` name (a
   placement-name check);
 - the offline latency ratio to E.
@@ -336,8 +426,8 @@ suspicious under a name that attacks use in training.
 
 ## Risks
 
-- **Name shortcuts.** Criteria 9 and 10 are there to make such a model
-  fail.
+- **Name shortcuts.** Criteria 1, 1b, 9 and 10 are there to make such a
+  model fail.
   - Train's attack names are concentrated: `cmd` alone is on 706 attack
     values.
   - The `PARAM_NAMES` placements share eight names between train variants
