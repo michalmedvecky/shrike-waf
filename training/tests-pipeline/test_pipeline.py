@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 import pathlib
+import random
 import re
 import shutil
 import sys
@@ -556,6 +557,17 @@ class Transforms(unittest.TestCase):
         self.assertEqual(transforms.check_lists(), [])
         self.assertFalse({t.name for t in transforms.TRAINING} & {t.name for t in transforms.EVASION})
         self.assertFalse({t.family for t in transforms.TRAINING} & {t.family for t in transforms.EVASION})
+
+    def test_fullwidth_is_undone_by_the_normaliser(self):
+        """Decision 0021: fullwidth reaches the model as the plain payload, and the check holds C5 to it."""
+        fullwidth, = [t for t in transforms.EVASION if t.name == "fullwidth"]
+        self.assertTrue(fullwidth.undone)
+        for _label, p in transforms.PROBES:
+            self.assertEqual(shrike_core.decode("query", fullwidth(p, random.Random(0))), shrike_core.decode("query", p))
+        # A transform marked undone that the normaliser does not undo is an error.
+        fake = transforms.Transform("fake_undone", "fake-family", lambda p, _r: p + b"!", undone=True)
+        errors = transforms.check_lists(evasion=transforms.EVASION + (fake,))
+        self.assertTrue(any("fake_undone is marked as undone" in e for e in errors), errors)
 
     def test_check_lists_catches_overlap(self):
         over = transforms.TRAINING[0]
@@ -1486,9 +1498,11 @@ class AttackField(AttackLabBase):
         for r in recs:
             a = r["augment"]
             self.assertEqual(a["placement"], "query")
-            # The model sees the transformed value exactly, `%` and `+` included, and the request rebuilds.
+            # The model sees the transformed value exactly, `%` and `+` included, and the request rebuilds;
+            # a transform the normaliser undoes (fullwidth, decision 0021) reaches it as the value itself.
             value = records.get_bytes(a, "recorded")
-            want = by_name[a["transform"]](value, augment._rng(a["of"], a["transform"] + "/transform"))
+            t = by_name[a["transform"]]
+            want = value if t.undone else t(value, augment._rng(a["of"], a["transform"] + "/transform"))
             self.assertEqual(augment.payload_of(r), want)
             self.assertEqual(replay.check_variant(r, replay.variant_request(raw, r)), [])
         self.assertIn(b"bob' AND x LIKE '%a+b%", {records.get_bytes(r["augment"], "recorded") for r in recs})
