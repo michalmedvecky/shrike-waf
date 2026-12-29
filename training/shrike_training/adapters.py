@@ -663,12 +663,22 @@ class CrsRegressionTests:
       one expect the rule to match on the body's parameters (ARGS), which the WAF under test reads as a
       form; read as a raw body, the record would not hold the field the test is about. Counted
       (`content_type_added`).
-    - **User-Agent**: every test sends the same `OWASP CRS test agent`, which would teach the model that
-      header, not the attack; it is replaced like the attack lab's (lab_user_agent, chosen by content).
+    - **The harness's constant headers** would teach the model the source, not the attack, so they are
+      replaced by exact value only; any other value of those headers is the test's own and kept, since some
+      tests put the attack there (a User-Agent carrying a command). Both replacements are counted:
+      - User-Agent `OWASP CRS test agent` (HARNESS_USER_AGENT) becomes a lab browser's (lab_user_agent, by
+        content), as for the attack lab;
+      - go-ftw's default `Accept` (HARNESS_ACCEPT), which no other source sends, becomes BROWSER_ACCEPT, the
+        navigation Accept of the benign lab's browsers (the most common Accept value of benign train,
+        61,919 of 97,069 records in E's split).
     - **Group**: the file (one rule), so a rule's tests land on one side of the split.
     """
 
     BASE = "tests/regression/tests/"
+    HARNESS_USER_AGENT = b"OWASP CRS test agent"
+    HARNESS_ACCEPT = (b"text/xml,application/xml,application/xhtml+xml,text/html;q=0.9,text/plain;q=0.8,"
+                      b"image/png,*/*;q=0.5")
+    BROWSER_ACCEPT = b"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
 
     def __init__(self, families):
         self.families = families
@@ -689,6 +699,7 @@ class CrsRegressionTests:
                               "encoded_request": 0}
         report["content_type_added"] = 0
         report["user_agent_replaced"] = 0
+        report["accept_replaced"] = 0
         for path in sorted(chosen):
             family = path[len(self.BASE):].split("/", 1)[0] if path.startswith(self.BASE) else None
             label = self.families.get(family)
@@ -730,9 +741,19 @@ class CrsRegressionTests:
         if body and not any(k.lower() == b"content-type" for k, _ in headers):
             headers.append((b"Content-Type", b"application/x-www-form-urlencoded"))
             report["content_type_added"] += 1
+        harness = CrsRegressionTests
         ua = lab_user_agent(method, target, body)
-        report["user_agent_replaced"] += sum(k.lower() == b"user-agent" for k, _ in headers)
-        headers = [(k, ua if k.lower() == b"user-agent" else v) for k, v in headers]
+        out = []
+        for k, v in headers:
+            if k.lower() == b"user-agent" and v == harness.HARNESS_USER_AGENT:
+                out.append((k, ua))
+                report["user_agent_replaced"] += 1
+            elif k.lower() == b"accept" and v == harness.HARNESS_ACCEPT:
+                out.append((k, harness.BROWSER_ACCEPT))
+                report["accept_replaced"] += 1
+            else:
+                out.append((k, v))
+        headers = out
         return records.request_record(
             id=f"{source['name']}/{path}:{test_id}:{s_index}",
             source=source["name"],

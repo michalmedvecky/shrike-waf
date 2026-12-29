@@ -221,7 +221,9 @@ sources:
     split: auto
     live_traffic: false
     public_model: true
-    expected_requests: 300
+    # Benign requests: the stages that expect no match, 1,086 in the whole suite at the pin (4,175 expect a
+    # match; family 932: 342 and 791). The adapter reads none of them yet.
+    expected_requests: 1086
 
   - name: sqlmap-payload-files
     description: >-

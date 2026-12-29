@@ -25,9 +25,9 @@ STAGE = """      - input:
           method: "{method}"
           port: 80
           headers:
-            User-Agent: "OWASP CRS test agent"
+            User-Agent: "{ua}"
             Host: "localhost"
-{extra}          uri: "{uri}"
+{accept}{extra}          uri: "{uri}"
 {data}          version: "HTTP/1.1"
         output:
           log:
@@ -35,8 +35,13 @@ STAGE = """      - input:
 """
 
 
-def stage(method="GET", uri="/get", data=None, log="expect_ids: [932001]", extra=""):
-    return STAGE.format(method=method, uri=uri, log=log, extra=extra,
+DEFAULT_ACCEPT = ("            Accept: text/xml,application/xml,application/xhtml+xml,text/html;q=0.9,text/plain;q=0.8,"
+                  "image/png,*/*;q=0.5\n")
+
+
+def stage(method="GET", uri="/get", data=None, log="expect_ids: [932001]", extra="", ua="OWASP CRS test agent",
+          accept=DEFAULT_ACCEPT):
+    return STAGE.format(method=method, uri=uri, log=log, extra=extra, ua=ua, accept=accept,
                         data=f"          data: '{data}'\n" if data is not None else "")
 
 
@@ -54,6 +59,8 @@ FILES = {
         stage(uri="/get?x=none", log="{}"),                                   # no expectation
         stage("POST", "/post", data='{"a":"fixture-probe-three"}',
               extra='            Content-Type: "application/json"\n'),        # attack, own content type
+        stage(ua="fixture-agent; cat /etc/passwd",
+              accept='            Accept: "*/*"\n'),                          # attack in the User-Agent
     ]),
     f"{RCE}/positivetest.yaml.skeleton": "not a test file\n",
     "tests/regression/tests/REQUEST-942-APPLICATION-ATTACK-SQLI/942001.yaml": test_file(942001, [
@@ -97,7 +104,8 @@ class Adapter(unittest.TestCase):
 
     def test_reads_the_attack_stages_of_family_932_only(self):
         out, rep = self.read()
-        self.assertEqual([r["id"] for r in out], [f"crs-regression-tests/{RCE}/932001.yaml:{i}:0" for i in (1, 2, 6)])
+        self.assertEqual([r["id"] for r in out],
+                         [f"crs-regression-tests/{RCE}/932001.yaml:{i}:0" for i in (1, 2, 6, 7)])
         self.assertEqual({r["label"] for r in out}, {"cmdi"})
         self.assertEqual({r["group"] for r in out}, {f"crs-regression-tests/{RCE}/932001.yaml"})
         self.assertEqual({r["licence"] for r in out}, {"Apache-2.0"})
@@ -108,7 +116,7 @@ class Adapter(unittest.TestCase):
 
     def test_request_parts(self):
         out, rep = self.read()
-        get, form, js = (records.request_parts(r) for r in out)
+        get, form, js, in_ua = (records.request_parts(r) for r in out)
         self.assertEqual(get[:2], (b"GET", b"/get?x=fixture-probe-one"))
         self.assertEqual(get[4], "none")
         self.assertEqual(form[3], b"cmd=fixture-probe-two")
@@ -123,6 +131,19 @@ class Adapter(unittest.TestCase):
             self.assertEqual(len(ua), 1)
             self.assertIn(ua[0], adapters.LAB_USER_AGENTS)
         self.assertEqual(rep["user_agent_replaced"], 3)
+
+    def test_a_tests_own_user_agent_is_kept(self):
+        # The attack is in the User-Agent: it must reach the record, or the record is a cmdi with no payload.
+        out, _rep = self.read()
+        headers = records.request_parts(out[3])[2]
+        self.assertIn((b"User-Agent", b"fixture-agent; cat /etc/passwd"), headers)
+
+    def test_the_default_accept_becomes_the_browsers(self):
+        out, rep = self.read()
+        accepts = [[v for k, v in records.request_parts(r)[2] if k.lower() == b"accept"] for r in out]
+        browser = adapters.CrsRegressionTests.BROWSER_ACCEPT
+        self.assertEqual(accepts, [[browser], [browser], [browser], [b"*/*"]])  # a test's own Accept is kept
+        self.assertEqual(rep["accept_replaced"], 3)
 
     def test_encoded_requests_are_counted_not_read(self):
         files = {f"{RCE}/932002.yaml": test_file(932002, [

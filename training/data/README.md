@@ -335,7 +335,7 @@ validation part:
 | `benign-apps-train` | 50,000 | Both |
 | `benign-lab` | 95,615 | Both; measured |
 | `tldr-pages` | 50,000 | Both (field values) |
-| `crs-regression-tests` | 300 | Both |
+| `crs-regression-tests` | 1,086 | Both; counted at the pin, not read yet |
 
 For the public model, all of these together come to about 0.80M, and only
 part of that can go to validation; calibrating `low` at 0.001% is not
