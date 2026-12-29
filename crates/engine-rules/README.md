@@ -16,7 +16,10 @@ their measurement (#202).
 
 - **R1 is 0015's recommended variant** (0019): registrable domains, and
   internal targets only from a public `Host`. A URL to an internal host is
-  never external: from an intranet `Host` it passes. The `Host` is the
+  never external: from an intranet `Host` it passes. A URL's host is
+  percent-decoded once and IDNA-mapped (fullwidth ASCII, ideographic dots,
+  circled letters and digits, ignored code points) before it is classified
+  (#265); a host a client would refuse after that is not flagged. The `Host` is the
   request's own header (#202), never `X-Forwarded-Host`.
 - **Public suffix list** (module `psl`): read at run time, unmodified, from
   `/usr/share/publicsuffix/public_suffix_list.dat` (the system's), then
