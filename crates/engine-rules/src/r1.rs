@@ -18,6 +18,13 @@
 //!   (behind a reverse proxy, the proxy's upstream `Host`), never
 //!   `X-Forwarded-Host` (#202). Without a `Host`, the authority of an
 //!   absolute-form target.
+//! - **Host as a client reads it:** a URL's host is percent-decoded once,
+//!   then mapped as IDNA (UTS #46) maps it for the forms that matter here:
+//!   fullwidth ASCII (`ｌｏｃａｌｈｏｓｔ`), the ideographic and fullwidth
+//!   dots (`127。0。0。1`), circled letters and digits, and the code points
+//!   UTS #46 ignores (soft hyphen, zero-width space). A host that is then
+//!   not a valid host name for a client (a `/`, `@`, `%` and the like) is
+//!   not a URL a client follows, and is not flagged (#265).
 //! - **No list, no R1:** without the public suffix list no host is public
 //!   and no registrable domain is known, so R1 flags nothing (fail open).
 
@@ -143,7 +150,7 @@ impl Host {
             });
         }
         let text = std::str::from_utf8(host).ok()?;
-        let name = normalise_host(text)?;
+        let name = normalise_host(&map_host(text))?;
         if let Some(v4) = parse_ipv4(&name) {
             return Some(Host::V4(v4));
         }
@@ -181,6 +188,78 @@ impl Host {
             Host::Name(n) => psl.registrable_domain(n).unwrap_or(n).to_owned(),
         }
     }
+}
+
+/// A URL's host as a client reads it: an IPv6 literal as written; any other
+/// host percent-decoded once and mapped ([`map_host`]). `None` when the
+/// result is not UTF-8 or holds a code point a client refuses in a host
+/// (WHATWG URL's forbidden domain code points), so the client would not
+/// follow the URL.
+fn url_host(raw: &[u8]) -> Option<Host> {
+    if raw.starts_with(b"[") {
+        return Host::parse(raw);
+    }
+    let decoded = percent_decode(raw);
+    let mapped = map_host(std::str::from_utf8(&decoded).ok()?);
+    let forbidden = |c: char| {
+        c.is_ascii_control()
+            || matches!(
+                c,
+                ' ' | '#' | '%' | '/' | ':' | '<' | '>' | '?' | '@' | '[' | '\\' | ']' | '^' | '|'
+            )
+    };
+    if mapped.is_empty() || mapped.chars().any(forbidden) {
+        return None;
+    }
+    Host::parse(mapped.as_bytes())
+}
+
+/// Percent-decodes once; a `%` not followed by two hex digits stays.
+fn percent_decode(b: &[u8]) -> Vec<u8> {
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    out
+}
+
+/// The subset of the IDNA mapping (UTS #46) that turns look-alike forms
+/// into ASCII host names and addresses: fullwidth ASCII (U+FF01 to U+FF5E),
+/// the dots U+3002, U+FF0E and U+FF61, circled letters (U+24B6 to U+24E9)
+/// and digits (U+2460 to U+2468, U+24EA), and the ignored code points
+/// U+00AD, U+200B, U+2060, U+FEFF and U+FE00 to U+FE0F, which are dropped.
+/// Letters come out lower case.
+fn map_host(host: &str) -> String {
+    let mut out = String::with_capacity(host.len());
+    for c in host.chars() {
+        let u = c as u32;
+        let mapped = match u {
+            0xFF01..=0xFF5E => char::from_u32(u - 0xFF01 + 0x21),
+            // U+FF0E, the fullwidth full stop, is in the range above.
+            0x3002 | 0xFF61 => Some('.'),
+            0x24B6..=0x24CF => char::from_u32(u - 0x24B6 + u32::from(b'a')),
+            0x24D0..=0x24E9 => char::from_u32(u - 0x24D0 + u32::from(b'a')),
+            0x2460..=0x2468 => char::from_u32(u - 0x2460 + u32::from(b'1')),
+            0x24EA => Some('0'),
+            0x00AD | 0x200B | 0x2060 | 0xFEFF | 0xFE00..=0xFE0F => None,
+            _ => Some(c),
+        };
+        if let Some(m) = mapped {
+            out.push(m.to_ascii_lowercase());
+        }
+    }
+    out
 }
 
 /// The IPv4 address an IPv6 address carries: IPv4-mapped (`::ffff:a.b.c.d`),
@@ -405,7 +484,7 @@ fn url(value: &[u8]) -> Option<Url> {
     }
     let first = kept[start + host_from];
     let last = kept[start + host_from + host.len() - 1];
-    Some(Url::Absolute(Host::parse(host)?, first..last + 1))
+    Some(Url::Absolute(url_host(host)?, first..last + 1))
 }
 
 /// R1 on one field: the kind and the matching bytes, or `None`.
@@ -468,6 +547,64 @@ mod tests {
         ] {
             assert_eq!(parse_ipv4(name), want.map(Ipv4Addr::from), "{name}");
         }
+    }
+
+    /// #265: the host is read as a client reads it, percent-decoded once
+    /// and IDNA-mapped, so encoded and look-alike forms of internal hosts
+    /// are internal, not another site.
+    #[test]
+    fn hosts_decoded_and_mapped() {
+        let target = |v: &str| match url(v.as_bytes()) {
+            Some(Url::Absolute(h, _)) => Some(h),
+            _ => None,
+        };
+        let v4 = |a, b, c, d| Some(Host::V4(Ipv4Addr::new(a, b, c, d)));
+        let name = |n: &str| Some(Host::Name(n.to_owned()));
+        for (value, want) in [
+            ("http://127%2e0%2e0%2e1/", v4(127, 0, 0, 1)),
+            (
+                "http://%31%36%39.254.169.254/latest/",
+                v4(169, 254, 169, 254),
+            ),
+            (
+                "http://%6c%6f%63%61%6c%68%6f%73%74:8080/",
+                name("localhost"),
+            ),
+            ("http://ｌｏｃａｌｈｏｓｔ/", name("localhost")),
+            ("http://ＬＯＣＡＬＨＯＳＴ/", name("localhost")),
+            ("http://１２７．０．０．１/", v4(127, 0, 0, 1)),
+            ("http://127。0。0。1/", v4(127, 0, 0, 1)),
+            ("http://169｡254｡169｡254/", v4(169, 254, 169, 254)),
+            ("http://ⓛⓞⓒⓐⓛⓗⓞⓢⓣ/", name("localhost")),
+            ("http://①②⑦.⓪.⓪.①/", v4(127, 0, 0, 1)),
+            ("http://⑦⑦.⓪.⓪.①/", v4(77, 0, 0, 1)),
+            ("http://local\u{AD}host/", name("localhost")),
+            ("http://local%C2%ADhost/", name("localhost")),
+            (
+                "http://meta\u{200B}data.google.internal/",
+                name("metadata.google.internal"),
+            ),
+            ("http://%E2%93%9Bocalhost/", name("localhost")),
+            ("https://evil%2ecom/", name("evil.com")),
+            ("https://ｅｖｉｌ．ｃｏｍ/", name("evil.com")),
+            ("https://bücher%2Eexample/", name("xn--bcher-kva.example")),
+            // Decoded once only: `%252e` is `%2e`, and `%` is refused.
+            ("http://127%252e0%252e0%252e1/", None),
+            // What a client refuses in a host after decoding.
+            ("http://evil%2fx.com/", None),
+            ("http://a%40127.0.0.1/", None),
+            ("http://127.0.0.1%3a80/", None),
+            ("http://evil％2ecom/", None),
+            ("http://%ff%fe/", None),
+            ("http://%2e/", None),
+        ] {
+            assert_eq!(target(value), want, "{value}");
+        }
+        // The request's own Host is mapped too, but not percent-decoded.
+        assert_eq!(
+            Host::parse("ｓｈｏｐ．ｔｅｓｔ".as_bytes()),
+            name("shop.test")
+        );
     }
 
     #[test]

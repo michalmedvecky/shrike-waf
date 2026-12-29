@@ -291,3 +291,25 @@ async fn without_a_list_r1_flags_nothing() {
         )]
     );
 }
+
+/// #265: a host encoded twice in the query is decoded once by the
+/// normaliser and once more by R1, as the fetching client would.
+#[tokio::test]
+async fn r1_encoded_internal_host_under_url() {
+    let engine = with_list();
+    let (d, _) = run_with(
+        &engine,
+        tx_on(
+            "www.shop.example.com",
+            "GET",
+            "/preview?url=http%3A%2F%2F127%252e0%252e0%252e1%2Fadmin",
+            &[],
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(
+        found(&d),
+        [("redirect_fetch_internal", LocationKind::Query, "url".into())]
+    );
+}

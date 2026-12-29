@@ -29,6 +29,10 @@ are read too.
   host such as `shop.test`, links to private addresses are normal and pass.
 - **Another site** means another registrable domain: `next=https://login.example.com/`
   on `www.example.com` passes, `next=https://evil.com/` is flagged.
+- **A URL's host is read as a browser reads it:** percent-encoding is
+  decoded once, and look-alike forms are mapped to ASCII, so
+  `http://127%2e0%2e0%2e1/`, `http://ｌｏｃａｌｈｏｓｔ/` and
+  `http://169。254。169。254/` are internal targets.
 - **The `Host` it reads** is the request's own `Host` header, as the web
   server passes it. Behind a reverse proxy that is the `Host` the proxy
   sends upstream. `X-Forwarded-Host` is not read.
