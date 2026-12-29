@@ -24,7 +24,7 @@ fn query(name: &str, value: &str) -> [Field; 2] {
 
 fn hits(fields: &[Field]) -> Vec<(Rule, LocationKind, String, Range<usize>)> {
     let cx = EngineCx::new(Instant::now(), &[]);
-    scan(fields, 0, &cx)
+    scan(fields, 0, &cx, None)
         .into_iter()
         .map(|h| {
             let f = &fields[h.field];
@@ -399,7 +399,7 @@ fn excluded_fields_are_skipped() {
         FieldRef::new(LocationKind::Query, &b"filename"[..]).unwrap(),
     ];
     let cx = EngineCx::new(Instant::now(), &excluded);
-    assert_eq!(scan(&fields, 0, &cx), []);
+    assert_eq!(scan(&fields, 0, &cx, None), []);
 }
 
 #[test]
@@ -411,7 +411,7 @@ fn findings_are_capped() {
         })
         .collect();
     let cx = EngineCx::new(Instant::now(), &[]);
-    let found = scan(&fields, 0, &cx);
+    let found = scan(&fields, 0, &cx, None);
     assert_eq!(found.len(), MAX_FINDINGS);
     assert_eq!(decision(&fields, &found).findings.len(), MAX_FINDINGS);
 }
@@ -425,7 +425,7 @@ fn decision_names_the_rule_and_the_parameter() {
     fields.extend(query("filename", "x.php"));
     fields.extend(query("LD_PRELOAD", "/tmp/x.so"));
     let cx = EngineCx::new(Instant::now(), &[]);
-    let d = decision(&fields, &scan(&fields, 0, &cx));
+    let d = decision(&fields, &scan(&fields, 0, &cx, None));
     assert_eq!(d.verdict, Verdict::Block);
     assert_eq!(d.score, Score::ONE);
     assert_eq!(d.reason.as_str(), "rules.script_upload");
@@ -458,11 +458,19 @@ fn decision_names_the_rule_and_the_parameter() {
 
 #[test]
 fn reasons_belong_to_the_kind() {
-    for r in [SCRIPT_UPLOAD, LOADER_VARIABLE, PASS] {
+    for r in [REDIRECT_FETCH, SCRIPT_UPLOAD, LOADER_VARIABLE, PASS] {
         assert_eq!(r.engine(), KIND);
     }
     for rule in [Rule::ScriptUpload, Rule::LoaderVariable] {
         assert_eq!(rule.reason().as_str(), format!("rules.{}", rule.class()));
+    }
+    // R1's classes add the kind of match to the rule's name.
+    for (rule, class) in [
+        (Rule::RedirectInternal, "redirect_fetch_internal"),
+        (Rule::RedirectExternal, "redirect_fetch_external"),
+    ] {
+        assert_eq!(rule.reason(), REDIRECT_FETCH);
+        assert_eq!(rule.class(), class);
     }
 }
 
@@ -479,5 +487,268 @@ fn config_has_no_settings() {
     assert_eq!(f.kind(), "rules");
     assert!(shrike_core::is_valid_engine_kind(f.kind()));
     assert_eq!(f.config_schema()["additionalProperties"], false);
-    assert_eq!(RulesEngine.health(), Health::Ready);
+    assert_eq!(RulesEngine::default().health(), Health::Ready);
+}
+
+// --- R1 -----------------------------------------------------------------
+
+/// The vendored list (`third_party/publicsuffix`), as the package installs it.
+fn vendored() -> PublicSuffixList {
+    psl::read(&vendored_path()).unwrap()
+}
+
+fn vendored_path() -> std::path::PathBuf {
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../third_party/publicsuffix/public_suffix_list.dat")
+}
+
+/// The vendored list is the pinned file, unmodified (its README records
+/// the version; MPL-2.0 file-level terms need it separate and unchanged).
+#[test]
+fn vendored_list_is_the_pinned_file() {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(vendored_path()).unwrap();
+    let digest: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert_eq!(
+        digest,
+        "1e517643606d13f3eff2f0b10e76e2617a257784f0737cd1e75e11134b6b52c7"
+    );
+    let list = vendored();
+    assert_eq!(list.version(), Some("2026-12-23_14-22-00_UTC"));
+    assert_eq!(
+        list.commit(),
+        Some("fb7b2f6c14cfb03225337305b59adbc9a0fadc1e")
+    );
+    assert!(list.len() > 9_000, "{}", list.len());
+    assert_eq!(list.registrable_domain("a.shop.co.uk"), Some("shop.co.uk"));
+    assert_eq!(
+        list.registrable_domain("x.y.github.io"),
+        Some("y.github.io")
+    );
+    assert!(list.is_public_name("shop.example.com"));
+    assert!(list.is_public_name("xn--80aswg.xn--p1ai"));
+    assert!(!list.is_public_name("shop.test"));
+    assert!(!list.is_public_name("intranet.local"));
+}
+
+/// R1's hits on `fields` for a request whose `Host` is `host`.
+fn r1_hits(list: &PublicSuffixList, host: &str, fields: &[Field]) -> Vec<(Rule, String, String)> {
+    let host = r1::Host::parse(host.as_bytes());
+    let cx = EngineCx::new(Instant::now(), &[]);
+    let input = R1Input {
+        psl: list,
+        host: host.as_ref(),
+    };
+    scan(fields, 0, &cx, Some(input))
+        .into_iter()
+        .filter(|h| h.rule.reason() == REDIRECT_FETCH)
+        .map(|h| {
+            let f = &fields[h.field];
+            (
+                h.rule,
+                String::from_utf8_lossy(&f.name).into_owned(),
+                String::from_utf8_lossy(&f.decoded[h.range]).into_owned(),
+            )
+        })
+        .collect()
+}
+
+fn one(list: &PublicSuffixList, host: &str, name: &str, value: &str) -> Option<Rule> {
+    let hits = r1_hits(list, host, &query(name, value));
+    assert!(hits.len() <= 1, "{hits:?}");
+    hits.first().map(|h| h.0)
+}
+
+/// From a public `Host`: internal, metadata and non-web-scheme URLs in all
+/// 19 names, and other sites in all but `url`.
+#[test]
+fn r1_from_a_public_host() {
+    let l = vendored();
+    let host = "www.shop.example.com";
+    let internal = Some(Rule::RedirectInternal);
+    let external = Some(Rule::RedirectExternal);
+    for (name, value, want) in [
+        ("next", "http://169.254.169.254/latest/meta-data/", internal),
+        ("url", "http://169.254.169.254/latest/meta-data/", internal),
+        ("redirect", "http://localhost:8080/admin", internal),
+        ("dest", "http://127.1/", internal),
+        ("image_url", "http://0x7f000001/", internal),
+        ("go", "http://[::1]/", internal),
+        ("target", "http://10.0.0.7/", internal),
+        (
+            "view",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            internal,
+        ),
+        ("url", "file:///etc/passwd", internal),
+        ("rurl", "gopher://127.0.0.1:6379/_", internal),
+        ("return", "javascript:alert(1)", internal),
+        ("next", "https://evil.com/", external),
+        ("NEXT", "//evil.com", external),
+        ("returnTo", "/\\evil.com", external),
+        ("returnto", "https://evil.com", external),
+        ("redirect_uri", "https://app.partner.io/callback", external),
+        ("continue", "http://93.184.216.34/", external),
+        // `url` takes other sites: a commenter's website, an oEmbed target.
+        ("url", "https://evil.com/", None),
+        // The same site: another subdomain of one registrable domain.
+        ("next", "https://login.example.com/sso", None),
+        ("next", "https://EXAMPLE.com./", None),
+        // Not a URL, or not one of the 19 names.
+        ("next", "/account/orders", None),
+        ("next", "evil.com", None),
+        ("next", "mailto:a@example.com", None),
+        ("website", "https://evil.com/", None),
+        ("page_url", "http://127.0.0.1/", None),
+    ] {
+        assert_eq!(one(&l, host, name, value), want, "{name}={value}");
+    }
+    // Registrable domains follow the list: co.uk is a public suffix.
+    assert_eq!(
+        one(&l, "shop.co.uk", "next", "https://other.co.uk/"),
+        external
+    );
+    assert_eq!(
+        one(&l, "shop.co.uk", "next", "https://pay.shop.co.uk/"),
+        None
+    );
+    // A global address is a public Host.
+    assert_eq!(
+        one(&l, "93.184.216.34", "next", "http://192.168.1.1/"),
+        internal
+    );
+}
+
+/// The lab's `.test` hosts are not public names (`.test` is not in the
+/// list), so internal targets are not flagged there; other sites still are.
+#[test]
+fn r1_from_a_test_host() {
+    let l = vendored();
+    for host in ["shop.test", "lab.test:8080"] {
+        assert_eq!(one(&l, host, "next", "http://127.0.0.1/"), None, "{host}");
+        assert_eq!(one(&l, host, "url", "file:///etc/passwd"), None, "{host}");
+        assert_eq!(
+            one(&l, host, "next", "http://169.254.169.254/"),
+            None,
+            "{host}"
+        );
+        assert_eq!(
+            one(&l, host, "next", "https://interact.sh/"),
+            Some(Rule::RedirectExternal)
+        );
+        assert_eq!(
+            one(&l, host, "next", "http://other.test/"),
+            Some(Rule::RedirectExternal)
+        );
+    }
+    // Registrable domains of unlisted suffixes use the list's implicit `*`.
+    assert_eq!(one(&l, "shop.test", "next", "http://api.shop.test/"), None);
+    assert_eq!(
+        one(&l, "lab.test", "next", "http://api.shop.test/"),
+        Some(Rule::RedirectExternal)
+    );
+}
+
+/// Behind a reverse proxy the rule reads the `Host` the connector passes
+/// (the proxy's upstream name or address), never `X-Forwarded-Host`: an
+/// intranet upstream `Host` is not public, so private targets pass.
+#[test]
+fn r1_behind_a_reverse_proxy() {
+    let l = vendored();
+    for host in ["10.0.0.5:8080", "app.internal", "backend", "[fd00::5]:443"] {
+        assert_eq!(one(&l, host, "next", "http://10.0.0.9/"), None, "{host}");
+        assert_eq!(
+            one(&l, host, "next", "http://169.254.169.254/"),
+            None,
+            "{host}"
+        );
+        assert_eq!(
+            one(&l, host, "next", "https://evil.com/"),
+            Some(Rule::RedirectExternal),
+            "{host}"
+        );
+    }
+}
+
+/// The name is the last key segment, in every parameter kind R1 reads.
+#[test]
+fn r1_names_and_kinds() {
+    let l = vendored();
+    let host = "shop.example.com";
+    let value = "https://evil.com/";
+    let mut fields = Vec::new();
+    fields.extend(param(
+        LocationKind::FormName,
+        LocationKind::Form,
+        "user[redirect]",
+        value,
+    ));
+    fields.extend(param(
+        LocationKind::JsonName,
+        LocationKind::Json,
+        "a.b[0].next",
+        value,
+    ));
+    fields.extend(param(
+        LocationKind::MultipartName,
+        LocationKind::Multipart,
+        "return_to",
+        value,
+    ));
+    fields.extend(query("next[]", value));
+    fields.push(field(LocationKind::Header, "Referer", value));
+    fields.push(field(LocationKind::Cookie, "next", value));
+    let names: Vec<String> = r1_hits(&l, host, &fields)
+        .into_iter()
+        .map(|h| h.1)
+        .collect();
+    assert_eq!(
+        names,
+        ["user[redirect]", "a.b[0].next", "return_to", "next[]"]
+    );
+}
+
+/// A field can match R2 and R1 at once: two findings.
+#[test]
+fn r1_and_r2_on_one_field() {
+    let l = vendored();
+    let fields = query("dest", "https://evil.com/shell.php");
+    let host = r1::Host::parse(b"shop.example.com");
+    let cx = EngineCx::new(Instant::now(), &[]);
+    let rules: Vec<Rule> = scan(
+        &fields,
+        0,
+        &cx,
+        Some(R1Input {
+            psl: &l,
+            host: host.as_ref(),
+        }),
+    )
+    .into_iter()
+    .map(|h| h.rule)
+    .collect();
+    assert_eq!(rules, [Rule::ScriptUpload, Rule::RedirectExternal]);
+}
+
+/// Without a `Host` there is no public host and no site to compare.
+#[test]
+fn r1_without_a_host() {
+    let l = vendored();
+    let fields = query("next", "https://evil.com/");
+    let cx = EngineCx::new(Instant::now(), &[]);
+    assert_eq!(
+        scan(
+            &fields,
+            0,
+            &cx,
+            Some(R1Input {
+                psl: &l,
+                host: None
+            })
+        ),
+        []
+    );
 }

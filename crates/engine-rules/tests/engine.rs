@@ -1,16 +1,22 @@
 //! The rules engine on real requests, through the normaliser, over both
-//! request phases.
+//! request phases. R2 and R3 run on an engine without a public suffix list
+//! (R1 off); R1 runs with the vendored list.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use engine_rules::RulesEngine;
+use engine_rules::{RulesEngine, psl};
+use serde_json::json;
 use shrike_core::{
     BodyState, Bytes, Client, Decision, Engine, EngineCx, Header, HttpVersion, LocationKind, Phase,
     Request, Transaction, TransactionId, Verdict,
 };
 
 fn tx(method: &str, target: &str, headers: &[(&str, &str)]) -> Transaction {
+    tx_on("shop.test", method, target, headers)
+}
+
+fn tx_on(host: &str, method: &str, target: &str, headers: &[(&str, &str)]) -> Transaction {
     let mut request = Request::new(
         Bytes::copy_from_slice(method.as_bytes()),
         Bytes::copy_from_slice(target.as_bytes()),
@@ -18,7 +24,7 @@ fn tx(method: &str, target: &str, headers: &[(&str, &str)]) -> Transaction {
     );
     request.headers.push(Header {
         name: Bytes::from_static(b"Host"),
-        value: Bytes::from_static(b"shop.test"),
+        value: Bytes::copy_from_slice(host.as_bytes()),
     });
     for (name, value) in headers {
         request.headers.push(Header {
@@ -39,8 +45,23 @@ fn tx(method: &str, target: &str, headers: &[(&str, &str)]) -> Transaction {
 
 /// Runs `request_headers`, then, with `body`, `request_body` on the same
 /// context, as the pipeline does.
-async fn run(mut tx: Transaction, body: Option<&str>) -> (Decision, Option<Decision>) {
-    let engine = RulesEngine;
+async fn run(tx: Transaction, body: Option<&str>) -> (Decision, Option<Decision>) {
+    run_with(&RulesEngine::default(), tx, body).await
+}
+
+/// An engine with the vendored public suffix list, as the package installs it.
+fn with_list() -> RulesEngine {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../third_party/publicsuffix/public_suffix_list.dat");
+    let list = psl::read(&path).unwrap();
+    RulesEngine::with_list(&json!({}), Some(Arc::new(list))).unwrap()
+}
+
+async fn run_with(
+    engine: &RulesEngine,
+    mut tx: Transaction,
+    body: Option<&str>,
+) -> (Decision, Option<Decision>) {
     let deadline = Instant::now() + Duration::from_secs(1);
     let mut cx = EngineCx::new(deadline, &[]);
     let headers = engine
@@ -177,5 +198,96 @@ async fn json_key_and_file_name() {
             ),
             ("script_upload", LocationKind::Json, "file.name".into()),
         ]
+    );
+}
+
+/// R1 from a public `Host`: a metadata URL in a query parameter, then an
+/// open redirect in a form body. The verdict's reason is the rule; each
+/// finding names the parameter, its location kind and the kind of match.
+#[tokio::test]
+async fn r1_redirect_and_fetch_parameters() {
+    let engine = with_list();
+    let (d, b) = run_with(
+        &engine,
+        tx_on(
+            "www.shop.example.com",
+            "POST",
+            "/fetch?url=http%3A%2F%2F169.254.169.254%2Flatest%2F&page=2",
+            &[("Content-Type", "application/x-www-form-urlencoded")],
+        ),
+        Some(
+            "user%5Breturn_to%5D=https%3A%2F%2Fevil.com%2F&next=https%3A%2F%2Flogin.example.com%2F",
+        ),
+    )
+    .await;
+    assert_eq!(d.verdict, Verdict::Block);
+    assert_eq!(d.reason.as_str(), "rules.redirect_fetch");
+    assert_eq!(
+        found(&d),
+        [("redirect_fetch_internal", LocationKind::Query, "url".into())]
+    );
+    let b = b.unwrap();
+    assert_eq!(b.reason.as_str(), "rules.redirect_fetch");
+    assert_eq!(
+        found(&b),
+        [(
+            "redirect_fetch_external",
+            LocationKind::Form,
+            "user[return_to]".into()
+        )]
+    );
+}
+
+/// The lab's `.test` host and a reverse proxy's upstream `Host` are not
+/// public: an internal target passes, another site is still flagged.
+/// `X-Forwarded-Host` is not read.
+#[tokio::test]
+async fn r1_test_host_and_reverse_proxy() {
+    let engine = with_list();
+    for (host, extra) in [
+        ("shop.test", vec![]),
+        (
+            "10.0.0.5:8080",
+            vec![("X-Forwarded-Host", "www.example.com")],
+        ),
+    ] {
+        let (d, _) = run_with(
+            &engine,
+            tx_on(host, "GET", "/go?next=http://127.0.0.1/admin", &extra),
+            None,
+        )
+        .await;
+        assert_eq!(d.verdict, Verdict::Pass, "{host}");
+        let (d, _) = run_with(
+            &engine,
+            tx_on(host, "GET", "/go?next=https://evil.com/", &extra),
+            None,
+        )
+        .await;
+        assert_eq!(
+            found(&d),
+            [(
+                "redirect_fetch_external",
+                LocationKind::Query,
+                "next".into()
+            )],
+            "{host}"
+        );
+    }
+}
+
+/// Without a public suffix list R1 flags nothing (fail open); R2 and R3 run
+/// as before.
+#[tokio::test]
+async fn without_a_list_r1_flags_nothing() {
+    let target = "/go?next=http://169.254.169.254/&dest=https://evil.com/&LD_DEBUG=all";
+    let (d, _) = run(tx_on("www.shop.example.com", "GET", target, &[]), None).await;
+    assert_eq!(
+        found(&d),
+        [(
+            "loader_variable",
+            LocationKind::QueryName,
+            "LD_DEBUG".into()
+        )]
     );
 }

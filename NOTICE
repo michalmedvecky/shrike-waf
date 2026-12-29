@@ -1,0 +1,24 @@
+Shrike
+Copyright the Shrike developers.
+
+Shrike's code is licensed under the Apache License, Version 2.0 (LICENSE).
+
+Third-party components
+======================
+
+Public Suffix List
+  Files:   third_party/publicsuffix/public_suffix_list.dat
+           (installed as /usr/share/shrike/public_suffix_list.dat)
+  Source:  https://publicsuffix.org/list/public_suffix_list.dat
+  Licence: Mozilla Public License 2.0 (third_party/publicsuffix/LICENSE)
+  Use:     read at run time by rule R1 of the rules engine; distributed
+           unmodified, as a separate file. Its source form is the file itself.
+           Version and commit: third_party/publicsuffix/README.md.
+
+ONNX Runtime (in the release packages only)
+  Licence: MIT; its own notices are installed with it
+           (/usr/share/doc/shrike/onnxruntime/ThirdPartyNotices.txt.gz).
+
+Rust crate dependencies
+  Licences: as listed in each crate; cargo deny (deny.toml) allows only the
+           licences named there.

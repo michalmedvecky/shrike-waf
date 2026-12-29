@@ -87,10 +87,11 @@ in one release's files.
 | `/run/shrike/` | shrike:shrike, 0750 | systemd `RuntimeDirectory`; socket `shriked.sock` 0660 |
 | `/usr/lib/shrike/libonnxruntime.so.1.31.0` | root, 0644 | release build; Microsoft's file, unmodified |
 | `/usr/share/shrike/` | root, 0755 | |
+| `/usr/share/shrike/public_suffix_list.dat` | root, 0644 | both builds; the Public Suffix List (MPL-2.0, unmodified) for rule R1; `shriked` prefers `/usr/share/publicsuffix/public_suffix_list.dat` where it exists (docs/rules-engine.md) |
 | `/usr/share/shrike/artifacts/` | root, 0755 | release build |
 | `/usr/share/shrike/artifacts/general` | root, 0644 | release build; the model `builtin:general` |
 | `/usr/share/shrike/builtin-artifacts.sha256` | root, 0644 | release build; the list of built-in digests |
-| `/usr/share/doc/shrike/copyright` | root, 0644 | Apache-2.0; in the release build also ONNX Runtime's MIT licence |
+| `/usr/share/doc/shrike/copyright` | root, 0644 | Apache-2.0, then the Public Suffix List's MPL-2.0; in the release build also ONNX Runtime's MIT licence |
 | `/usr/share/doc/shrike/onnxruntime/ThirdPartyNotices.txt.gz` | root, 0644 | release build |
 | `/usr/lib/nginx/modules/ngx_http_shrike_module.so` | root, 0644 | module package |
 | `/usr/share/nginx/modules-available/mod-http-shrike.conf` | root, 0644 | module package; one `load_module` line |

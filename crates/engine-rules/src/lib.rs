@@ -1,23 +1,26 @@
 //! Structural rules engine (decision 0019): fixed facts about a request that
 //! the ML engine's input does not carry, checked beside the model.
 //!
-//! Two rules, both in detect mode only:
+//! Three rules, all in detect mode only:
 //!
 //! | Reason | Rule | Finding on |
 //! | --- | --- | --- |
+//! | `rules.redirect_fetch` | R1: a redirect or fetch parameter whose value is an internal, metadata or non-web-scheme URL (from a public `Host` only), or an absolute URL to another site ([`r1`]). Finding class `redirect_fetch_internal` or `redirect_fetch_external`. | the parameter's value field (`query`, `form`, `json`, `multipart`) |
 //! | `rules.script_upload` | R2: a multipart file part, or a file-name parameter, whose file name is a server-side script's. | the `multipart_filename` field, or the parameter's value field (`query`, `form`, `json`, `multipart`) |
 //! | `rules.loader_variable` | R3: a parameter name that is a dynamic-loader or interpreter variable. | the name field (`query_name`, `form_name`, `json_name`, `multipart_name`) |
 //!
-//! R1 (redirect and fetch parameters, decision 0015) is not here yet: it
-//! needs the public suffix list, whose licence waits for the product owner.
+//! R1 needs the public suffix list ([`psl`]), read at run time from the
+//! system or the Shrike package. Without it, R1 flags nothing (fail open).
 //!
 //! # What the engine returns
 //!
 //! When a rule matches, the decision is `block` with score 1.0, the reason of
 //! the first match in field order, and one finding per matching field (at
 //! most [`MAX_FINDINGS`]). The finding's class is the rule's code
-//! (`script_upload`, `loader_variable`); its field names the parameter and
-//! its kind. Otherwise the decision is `pass` with reason `rules.pass`.
+//! (`script_upload`, `loader_variable`; for R1 with its kind,
+//! `redirect_fetch_internal` or `redirect_fetch_external`); its field names
+//! the parameter and its location kind. Otherwise the decision is `pass`
+//! with reason `rules.pass`.
 //!
 //! The engine is meant to run in mode `detect`, where a `block` is recorded
 //! as `would_block` and never enforced (decision 0019 rule 2). The daemon
@@ -31,11 +34,18 @@
 //! # Cost
 //!
 //! One pass over the fields new in each phase, comparing names and the ends
-//! of values; no allocation unless a rule matches. It never returns an error
+//! of values; R1 reads a value only under one of its 19 names. No
+//! allocation unless a rule matches or an R1 value is a URL. It never returns an error
 //! and never waits, so it cannot miss the deadline on its own account.
 
 use std::ops::Range;
 use std::sync::Arc;
+
+pub mod psl;
+pub mod r1;
+
+use psl::PublicSuffixList;
+use r1::Host;
 
 use serde_json::{Value, json};
 use shrike_core::{
@@ -52,6 +62,8 @@ pub const KIND: &str = "rules";
 /// so the event stays small (contract C7, large events).
 pub const MAX_FINDINGS: usize = 16;
 
+/// Reason of R1.
+pub const REDIRECT_FETCH: Reason = Reason::from_static("rules.redirect_fetch");
 /// Reason and finding class of R2.
 pub const SCRIPT_UPLOAD: Reason = Reason::from_static("rules.script_upload");
 /// Reason and finding class of R3.
@@ -97,6 +109,10 @@ pub const LOADER_NAMES: [&str; 28] = [
 /// The rule a finding belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rule {
+    /// R1, `rules.redirect_fetch`, internal kind.
+    RedirectInternal,
+    /// R1, `rules.redirect_fetch`, external kind.
+    RedirectExternal,
     /// R2, `rules.script_upload`.
     ScriptUpload,
     /// R3, `rules.loader_variable`.
@@ -107,14 +123,18 @@ impl Rule {
     /// The decision's reason.
     pub fn reason(self) -> Reason {
         match self {
+            Rule::RedirectInternal | Rule::RedirectExternal => REDIRECT_FETCH,
             Rule::ScriptUpload => SCRIPT_UPLOAD,
             Rule::LoaderVariable => LOADER_VARIABLE,
         }
     }
 
-    /// The finding's class: the reason without `rules.`.
+    /// The finding's class: the reason without `rules.`, and for R1 the
+    /// kind of match.
     pub fn class(self) -> &'static str {
         match self {
+            Rule::RedirectInternal => "redirect_fetch_internal",
+            Rule::RedirectExternal => "redirect_fetch_external",
             Rule::ScriptUpload => "script_upload",
             Rule::LoaderVariable => "loader_variable",
         }
@@ -281,18 +301,39 @@ pub struct Hit {
     pub range: Range<usize>,
 }
 
-/// Runs both rules over `fields[from..]`, skipping fields `cx` excludes, and
-/// returns at most [`MAX_FINDINGS`] hits in field order.
+/// What R1 needs besides the fields: the list and the request's own host.
+#[derive(Debug, Clone, Copy)]
+pub struct R1Input<'a> {
+    /// The public suffix list.
+    pub psl: &'a PublicSuffixList,
+    /// The request's own host ([`r1::request_host`]).
+    pub host: Option<&'a Host>,
+}
+
+/// Runs the rules over `fields[from..]`, skipping fields `cx` excludes, and
+/// returns at most [`MAX_FINDINGS`] hits in field order. R1 runs only with
+/// `r1` (the list was found).
 ///
-/// A parameter value's name is the field right before it, as the normaliser
-/// writes them (`query_name` then `query`; contract C5). For JSON that is the
-/// key itself, not the whole path, as in the training pipeline.
-pub fn scan(fields: &[Field], from: usize, cx: &EngineCx<'_>) -> Vec<Hit> {
+/// For R2 and R3, a parameter value's name is the field right before it, as
+/// the normaliser writes them (`query_name` then `query`; contract C5). For
+/// JSON that is the key itself, not the whole path, as in the training
+/// pipeline. R1 reads the last key segment of the value field's own name
+/// (decision 0015).
+pub fn scan(fields: &[Field], from: usize, cx: &EngineCx<'_>, r1: Option<R1Input<'_>>) -> Vec<Hit> {
     let mut hits = Vec::new();
     for (i, f) in fields.iter().enumerate().skip(from) {
         if hits.len() >= MAX_FINDINGS {
             break;
         }
+        let redirect = r1
+            .and_then(|r| r1::check(f, r.host, r.psl))
+            .map(|(kind, range)| {
+                let rule = match kind {
+                    r1::Kind::Internal => Rule::RedirectInternal,
+                    r1::Kind::External => Rule::RedirectExternal,
+                };
+                (rule, range)
+            });
         let range = match f.kind {
             LocationKind::MultipartFilename => {
                 script_file(&f.decoded).map(|r| (Rule::ScriptUpload, r))
@@ -308,14 +349,17 @@ pub fn scan(fields: &[Field], from: usize, cx: &EngineCx<'_>) -> Vec<Hit> {
                 script_file(&f.decoded).map(|r| (Rule::ScriptUpload, r))
             }),
         };
-        if let Some((rule, range)) = range
-            && !cx.is_excluded(f)
-        {
-            hits.push(Hit {
-                rule,
-                field: i,
-                range,
-            });
+        if (range.is_some() || redirect.is_some()) && cx.is_excluded(f) {
+            continue;
+        }
+        for (rule, range) in range.into_iter().chain(redirect) {
+            if hits.len() < MAX_FINDINGS {
+                hits.push(Hit {
+                    rule,
+                    field: i,
+                    range,
+                });
+            }
         }
     }
     hits
@@ -369,33 +413,70 @@ impl EngineFactory for RulesFactory {
         json!({
             "$schema": "https://json-schema.org/draft/2020-12/schema",
             "title": "rules engine config",
-            "description": "Structural rules (decision 0019): script uploads and loader variables, detect mode only. No settings.",
+            "description": "Structural rules (decision 0019): redirect and fetch parameters, script uploads and loader variables, detect mode only. No settings.",
             "type": "object",
             "additionalProperties": false,
             "properties": {}
         })
     }
 
-    fn build(&self, spec: &Value, _deps: &EngineDeps) -> Result<Arc<dyn Engine>, ConfigError> {
-        Ok(Arc::new(RulesEngine::from_spec(spec)?))
+    fn build(&self, spec: &Value, deps: &EngineDeps) -> Result<Arc<dyn Engine>, ConfigError> {
+        let engine = RulesEngine::from_spec(spec)?;
+        // The list R1 uses is part of what the engine runs: its source and
+        // version go to the log at every build (#202).
+        match psl::system() {
+            Ok(l) => tracing::info!(
+                parent: &deps.span,
+                path = %l.path.display(),
+                version = l.list.version().unwrap_or("unknown"),
+                commit = l.list.commit().unwrap_or("unknown"),
+                rules = l.list.len(),
+                "public suffix list loaded for rule R1"
+            ),
+            Err(errors) => tracing::warn!(
+                parent: &deps.span,
+                tried = %errors
+                    .iter()
+                    .map(|(p, e)| format!("{}: {e}", p.display()))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                "no public suffix list: rule R1 flags nothing"
+            ),
+        }
+        Ok(Arc::new(engine))
     }
 }
 
 /// An instance of the `rules` engine.
 #[derive(Debug, Default)]
-pub struct RulesEngine;
+pub struct RulesEngine {
+    /// The public suffix list; without it R1 flags nothing.
+    psl: Option<Arc<PublicSuffixList>>,
+}
 
 /// Per-transaction state kept between phases: fields already scanned. The
 /// view after the body starts with exactly the headers-only fields (C1).
 struct Seen(usize);
 
 impl RulesEngine {
-    /// Builds an instance. The `spec` must be an empty object (or null):
+    /// Builds an instance with the system's public suffix list
+    /// ([`psl::system`]). The `spec` must be an empty object (or null):
     /// every key is reported as unknown.
     pub fn from_spec(spec: &Value) -> Result<Self, ConfigError> {
+        let list = psl::system().as_ref().ok().map(|l| Arc::clone(&l.list));
+        Self::with_list(spec, list)
+    }
+
+    /// Builds an instance with `list` as R1's public suffix list (`None`:
+    /// R1 flags nothing).
+    pub fn with_list(
+        spec: &Value,
+        list: Option<Arc<PublicSuffixList>>,
+    ) -> Result<Self, ConfigError> {
+        let engine = RulesEngine { psl: list };
         match spec {
-            Value::Null => Ok(RulesEngine),
-            Value::Object(m) if m.is_empty() => Ok(RulesEngine),
+            Value::Null => Ok(engine),
+            Value::Object(m) if m.is_empty() => Ok(engine),
             Value::Object(m) => Err(ConfigError::new(
                 m.keys()
                     .map(|k| shrike_core::ConfigIssue {
@@ -424,7 +505,15 @@ impl Engine for RulesEngine {
         let fields = tx.parsed().fields();
         let from = cx.scratch::<Seen>().map_or(0, |s| s.0).min(fields.len());
         cx.set_scratch(Seen(fields.len()));
-        let hits = scan(fields, from, cx);
+        let host = self
+            .psl
+            .as_ref()
+            .and_then(|_| r1::request_host(tx.request()));
+        let r1 = self.psl.as_deref().map(|psl| R1Input {
+            psl,
+            host: host.as_ref(),
+        });
+        let hits = scan(fields, from, cx, r1);
         Ok(decision(fields, &hits))
     }
 

@@ -177,8 +177,8 @@ and change through the admin API on `127.0.0.1:7480`:
   and blocks with status 403 when an engine is in block mode;
 - the engine config `ml-default`: the built-in model `builtin:general` at
   sensitivity `medium`, in **detect** mode;
-- the engine config `rules-default`: fixed checks for script uploads and
-  loader variables, in **detect** mode only
+- the engine config `rules-default`: fixed checks for redirect and fetch
+  parameters, script uploads and loader variables, in **detect** mode only
   ([The rules engine](rules-engine.md)).
 
 The model, its settings and metrics: [The ML engine](ml-engine.md).
