@@ -64,7 +64,9 @@ def _parser():
     _prefilter_option(c)
     cmd("split", "assign train, validation and test by source", split=True)
     cmd("check-split", "verify a finished split again, for example after copying WORK (spec 10.4)")
-    cmd("augment", "variants of training attacks, and the test evasion subset")
+    c = cmd("augment", "variants of training attacks, and the test evasion subset")
+    c.add_argument("--recorded-cmdi", action="store_true",
+                   help="arm A: also place the recorded cmdi values of train in templates of benign train requests")
     cmd("check-augment", "verify a finished augment stage again (spec 10.4, transform lists)")
     _prefilter_option(cmd("run", "ingest, extract, split and augment", raw=True, split=True))
     c = cmd("train", "train the model with fixed seeds")
@@ -110,7 +112,7 @@ def main(argv=None):
             rep = split.run(manifest, work, args.line)
             _summary(f"split ({rep['line']} line)", {s: r["records"] for s, r in rep["splits"].items()})
         if args.command in ("augment", "run"):
-            rep = augment.run(manifest, work)
+            rep = augment.run(manifest, work, getattr(args, "recorded_cmdi", False))
             _summary("augment", {"train": rep["train"]["records"], "train_variants": rep["train"]["variants"],
                                  "test-evasion": rep["test_evasion"]["records"]})
         if args.command in ("train", "model"):

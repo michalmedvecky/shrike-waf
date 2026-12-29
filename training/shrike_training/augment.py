@@ -42,15 +42,16 @@ for a path variant, without the path prefix):
 - the training and evasion lists are disjoint (`transforms.check_lists`).
 """
 
+import collections
 import hashlib
 import random
 
 import shrike_core
 
-from . import attackfield, bodies, dedup, records, split, windows
+from . import attackfield, bodies, dedup, labels, records, split, windows
 from .extract import extracted
 from .ingest import refusal
-from .placement import PLACEMENTS, canonical, place
+from .placement import PLACEMENTS, TEMPLATE_KINDS, TEMPLATE_NAME, TEMPLATE_PATH, canonical, place, place_template
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 from .transforms import EVASION, TRAINING, check_lists
 
@@ -188,7 +189,141 @@ def _emit(v, rep, seen, blocked_keys, blocked_payloads):
     return True
 
 
-def _train_records(work, raw, listed, rep, table, blocked_keys, blocked_payloads, train_payloads):
+# --- Arm A (issue #253 options memo): recorded cmdi values of train in more contexts -----------------------------
+#
+# A recorded cmdi request of train (a tool's request, not a payload-list line) whose one payload field is a query,
+# form, json, header, cookie or path value gives its decoded value; one value per folded payload and tool. Each
+# value is placed, plain, at every TEMPLATE_KINDS placement, and once per training transform that applies, at a
+# placement drawn by the seeded generator: the payload-list plan. The path and parameter name come from a template:
+# a (path, name) pair of a query, form or json field of a benign train request, never one that occurs in any
+# validation or test record (`blocked_routes`). The leak checks of every variant apply, and check_files proves the
+# template rule again on the written file; a failure stops the stage (fail closed).
+RECORDED_SOURCE = "recorded-train"
+RECORDED_LABEL = "cmdi"
+_ROUTE_KINDS = ("query", "form", "json", "multipart")
+
+
+def _path(rec):
+    return next((records.get_bytes(f, "decoded") for f in rec["fields"] if f["kind"] == "path"), b"")
+
+
+def _routes(rec):
+    """The (path, name) pairs of a record's named value fields; for json also with the last key of the path."""
+    path, out = _path(rec), set()
+    for f in rec["fields"]:
+        if f["kind"] in _ROUTE_KINDS:
+            name = records.get_bytes(f, "name")
+            out.add((path, name))
+            if f["kind"] == "json":
+                out.add((path, name.rsplit(b".", 1)[-1].split(b"[", 1)[0]))
+    return out
+
+
+def blocked_routes(work):
+    """Every (path, name) pair of every validation and test record, attack or benign, and as (path, None) the path
+    of every validation and test attack request (a template path is never a value of an evaluation attack)."""
+    out = set()
+    for name in ("validation", "test"):
+        for rec in records.read_jsonl_gz(work / "split" / f"{name}.jsonl.gz"):
+            out |= _routes(rec)
+            if rec["label"] != "benign":
+                out.add((_path(rec), None))
+    return out
+
+
+def templates(work, blocked):
+    """{kind: sorted [(path, name)]}: the template pairs of benign train requests, and how many were blocked."""
+    found = {k: set() for k in TEMPLATE_KINDS}
+    for rec in records.read_jsonl_gz(work / "split" / "train.jsonl.gz"):
+        if rec["label"] != "benign" or rec.get("payload_fields") is not None:
+            continue
+        path = _path(rec)
+        if not TEMPLATE_PATH.fullmatch(path):
+            continue
+        for f in rec["fields"]:
+            name = records.get_bytes(f, "name")
+            if f["kind"] in found and TEMPLATE_NAME.fullmatch(name):
+                found[f["kind"]].add((path, name))
+    out = {k: sorted(t for t in v if t not in blocked and (t[0], None) not in blocked) for k, v in found.items()}
+    return out, {k: len(found[k]) - len(out[k]) for k in found}
+
+
+def payload_field(rec):
+    """The index of the one payload field (labels.payload) of a recorded request at a placement, or None."""
+    hits, name = [], None
+    for i, f in enumerate(rec["fields"]):
+        if f["kind"] in PLACEMENTS and labels.payload(f, name if f["kind"] in ("query", "form", "json") else None):
+            hits.append(i)
+        name = records.get_bytes(f, "decoded") if f["kind"].endswith("_name") else None
+    return hits[0] if len(hits) == 1 else None
+
+
+def recorded_train_values(work, rep):
+    """[(record, decoded value)]: one per (tool, folded value) of the recorded cmdi requests of train."""
+    kept, why = {}, {}
+    for rec in records.read_jsonl_gz(work / "split" / "train.jsonl.gz"):
+        if rec["label"] != RECORDED_LABEL or rec.get("payload_fields") is not None:
+            continue
+        tool = split.tool_of(rec) or rec["source"]
+        _l, reason = labels.evaluation_label(rec, split.tool_of(rec))
+        i = None if reason else payload_field(rec)
+        counts = why.setdefault(tool, {})
+        key = reason or ("one payload field" if i is not None else "not one payload field")
+        counts[key] = counts.get(key, 0) + 1
+        if i is None:
+            continue
+        value = records.get_bytes(rec["fields"][i], "decoded")
+        order = hashlib.sha256(rec["id"].encode()).hexdigest()
+        k = (tool, payload_hash(value))
+        if k not in kept or order < kept[k][0]:
+            kept[k] = (order, rec, value)
+    rep["requests"] = {t: dict(sorted(c.items())) for t, c in sorted(why.items())}
+    rep["values"] = dict(sorted(collections.Counter(t for t, _h in kept).items()))
+    return [(rec, value) for _o, rec, value in sorted(kept.values(), key=lambda t: t[0])]
+
+
+def template_variant(rec, payload, transform, kind, template, table):
+    """The extracted record of a recorded value, transformed, at kind with template (path, name); None if not
+    placeable."""
+    tag = transform.name if transform else "plain"
+    data = literal(transform(payload, _rng(rec["id"], tag + "/transform")) if transform else payload)
+    method, target, headers, body, state, (fkind, fname, offset) = place_template(kind, data, *template)
+    fields, partial = shrike_core.normalise(method, target, headers, body, state)
+    fields = [(k, n, d) for k, n, _raw, d in fields]
+    hits = [i for i, (k, n, _d) in enumerate(fields) if k == fkind and n == fname]
+    if len(hits) != 1:
+        return None
+    out = extracted(dict(rec, id=variant_id(rec["id"], tag, kind)), fields, partial, hits, table)
+    out["augment"] = {"of": rec["id"], "transform": tag, "placement": kind, "payload_offset": offset,
+                      "source": RECORDED_SOURCE}
+    records.put_bytes(out["augment"], "template_path", template[0])
+    records.put_bytes(out["augment"], "template_name", template[1])
+    return out
+
+
+def _recorded_train_records(work, rep, table, seen, blocked_keys, blocked_payloads, train_payloads):
+    blocked = blocked_routes(work)
+    tpl, rep["templates_blocked"] = templates(work, blocked)
+    rep["templates"] = {k: len(v) for k, v in tpl.items()}
+    rep |= _counter()
+    if not all(tpl.values()):
+        raise StageError(f"arm A: a placement has no template left: {rep['templates']}")
+    for rec, payload in recorded_train_values(work, rep):
+        plan = [(None, k) for k in TEMPLATE_KINDS]
+        for t in TRAINING:
+            if t.applies(rec["label"]) and t(payload, _rng(rec["id"], t.name + "/transform")) != payload:
+                plan.append((t, _rng(rec["id"], t.name + "/placement").choice(TEMPLATE_KINDS)))
+        for t, kind in plan:
+            tag = t.name if t else "plain"
+            choices = tpl[kind]
+            template = choices[int.from_bytes(_rng(rec["id"], f"{tag}/{kind}/template").randbytes(8), "big") % len(choices)]
+            v = template_variant(rec, payload, t, kind, template, table)
+            if _emit(v, rep, seen, blocked_keys, blocked_payloads):
+                train_payloads.add(payload_hash(payload_of(v)))
+                yield v
+
+
+def _train_records(work, raw, listed, rep, table, blocked_keys, blocked_payloads, train_payloads, recorded=False):
     path = work / "split" / "train.jsonl.gz"
     in_files = []
     seen = {rec["dedup_key"] for rec in records.read_jsonl_gz(path)}
@@ -241,6 +376,11 @@ def _train_records(work, raw, listed, rep, table, blocked_keys, blocked_payloads
             yield v
     for c in rep["in_files"].values():
         c["payloads"] = len(c["payloads"])
+    if recorded:
+        # Last, so every other record keeps its rows (arm A).
+        rep["recorded_cmdi"] = {}
+        yield from _recorded_train_records(work, rep["recorded_cmdi"], table, seen, blocked_keys, blocked_payloads,
+                                           train_payloads)
 
 
 def _body_probes(work, listed, train_payloads, rep):
@@ -321,7 +461,8 @@ def _evasion_records(work, raw, rep, table, blocked_keys, blocked_payloads):
                 yield v
 
 
-def run(manifest, work):
+def run(manifest, work, recorded_cmdi=False):
+    """recorded_cmdi: arm A, the recorded cmdi values of train in more contexts (RECORDED_SOURCE)."""
     errors = check_lists()
     if errors:
         raise StageError("the training and evasion transform lists overlap:\n" + "\n".join(errors))
@@ -336,6 +477,7 @@ def run(manifest, work):
     out = fresh_dir(work, "augment")
     report = {
         "seed": SEED,
+        "recorded_cmdi": bool(recorded_cmdi),
         "line": sp["report"]["line"],
         "shrike_core": windows.versions(prefilter),
         "placements": list(PLACEMENTS),
@@ -350,7 +492,8 @@ def run(manifest, work):
     path = out / "train.jsonl.gz"
     with windows.TokenTable(windows.table_path(path), prefilter) as table:
         rep["records"] = records.write_jsonl_gz(
-            path, _train_records(work, raw, listed, rep, table, eval_keys, eval_payloads, train_payloads))
+            path, _train_records(work, raw, listed, rep, table, eval_keys, eval_payloads, train_payloads,
+                                 recorded_cmdi))
     rep["windows"] = table.stats
     report["train"] = rep
 
@@ -412,6 +555,39 @@ def _provenance(rec, originals, allowed, list_name, where):
     return errors
 
 
+def _recorded_provenance(rec, originals, allowed, allowed_templates, blocked, eval_payloads, where):
+    """Errors of an arm A variant: provenance, and the template rule (fail closed)."""
+    a = rec["augment"]
+    errors = []
+    if a.get("transform") not in allowed:
+        errors.append(f"{where}: transform {a.get('transform')} is not in the training list")
+    kind = a.get("placement")
+    if kind not in TEMPLATE_KINDS:
+        errors.append(f"{where}: placement {kind} is not a template placement")
+    orig = originals.get(a.get("of"))
+    if orig is None:
+        errors.append(f"{where}: made from {a.get('of')}, which is not a recorded cmdi request of train")
+    elif orig != (rec["source"], rec["label"], rec["group"]):
+        errors.append(f"{where}: source, label or group differ from those of {a['of']}")
+    if rec["id"] != variant_id(a.get("of"), a.get("transform"), kind):
+        errors.append(f"{where}: id does not match its provenance")
+    try:
+        template = (records.get_bytes(a, "template_path"), records.get_bytes(a, "template_name"))
+    except KeyError:
+        return errors + [f"{where}: no template recorded"]
+    if template not in allowed_templates.get(kind, ()):
+        errors.append(f"{where}: its template is not a (path, name) pair of a benign train request")
+    # What the written record holds, not what it says: its routes, its path and its payload. The other fields are
+    # the fixed Host and Content-Type of every placed variant (placement.py).
+    if _routes(rec) & blocked or (_path(rec), None) in blocked:
+        errors.append(f"{where}: a (path, name) pair or the path of the request occurs in validation or test")
+    if (_path(rec), records.get_bytes(rec["fields"][rec["payload_fields"][0]], "name")) != template:
+        errors.append(f"{where}: the request's path and name are not those of its template")
+    if payload_hash(payload_of(rec)) in eval_payloads:
+        errors.append(f"{where}: its payload occurs in a validation or test attack")
+    return errors
+
+
 def check_files(manifest, work, line):
     """Errors in augment/ against split/: spec 10.4, provenance and the two transform lists."""
     errors = list(check_lists())
@@ -424,6 +600,12 @@ def check_files(manifest, work, line):
     _, eval_payloads = _split_sets(work, ("validation", "test"))
     train_originals = _attack_values(work, "train")
     test_originals = _attack_values(work, "test", requests=True)
+    # Arm A: what a recorded-train variant may come from, and the template rule, recomputed from split/.
+    recorded_originals = {r["id"]: (r["source"], r["label"], r["group"])
+                          for r, _v in recorded_train_values(work, {})}
+    blocked = blocked_routes(work)
+    allowed_templates, _ = templates(work, blocked)
+    allowed_templates = {k: set(v) for k, v in allowed_templates.items()}
 
     train_keys, train_payloads = set(), set()
     for rec in records.read_jsonl_gz(d / "train.jsonl.gz"):
@@ -436,7 +618,10 @@ def check_files(manifest, work, line):
         if rec["dedup_key"] in train_keys:
             errors.append(f"{where}: duplicate of another train record")
         train_keys.add(rec["dedup_key"])
-        if "augment" in rec:
+        if rec.get("augment", {}).get("source") == RECORDED_SOURCE:
+            errors.extend(_recorded_provenance(rec, recorded_originals, training, allowed_templates, blocked,
+                                               eval_payloads, where))
+        elif "augment" in rec:
             errors.extend(_provenance(rec, train_originals, training, "training", where))
         elif rec["dedup_key"] not in split_train:
             errors.append(f"{where}: neither a split train record nor a variant")
