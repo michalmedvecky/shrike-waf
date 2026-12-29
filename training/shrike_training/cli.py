@@ -10,7 +10,7 @@ Usage (from training/, or with training/ on PYTHONPATH):
     python3 -m shrike_training check-augment --work WORK
     python3 -m shrike_training run     --raw RAW --work WORK [--prefilter-version 1|2]   (the four in order)
     python3 -m shrike_training train   --work WORK [--epochs N] [--batch-size N] [--lr X] [--device auto|cpu|cuda]
-                                       [--seed N] [--keep-epochs DIR] [--benign-weight uniform|log]
+                                       [--seed N] [--keep-epochs DIR] [--benign-weight uniform|sqrt|log]
     python3 -m shrike_training export  --work WORK
     python3 -m shrike_training verify-vectors --work WORK  (golden check on this machine's architecture)
     python3 -m shrike_training calibrate --work WORK [--workers N]
@@ -78,8 +78,8 @@ def _parser():
                                             "in stage.json)")
     c.add_argument("--keep-epochs", type=pathlib.Path, metavar="DIR",
                    help="also save the weights after every epoch to DIR, for experiments only (issue #226)")
-    c.add_argument("--benign-weight", choices=("uniform", "log"),
-                   help="benign row sampling: uniform (default) or log of the row's benign uses, for "
+    c.add_argument("--benign-weight", choices=("uniform", "sqrt", "log"),
+                   help="benign row sampling: uniform (default), or sqrt or log of the row's benign uses, for "
                         "experiments only (issue #275)")
     cmd("export", "ONNX export, int8 quantisation and its check, golden vectors")
     cmd("verify-vectors", "run the golden check of the exported model on this machine (C6, both architectures)")

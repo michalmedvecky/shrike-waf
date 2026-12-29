@@ -29,11 +29,11 @@ being repeated as often as the largest one.
 
 Within the benign half every distinct row is drawn equally often by default
 (`benign_weight` `uniform`), so a value most requests carry (`Accept: */*`)
-weighs the same as one seen once. `benign_weight` `log`, an experiment
-(issue #275), draws each benign row in proportion to log(1 + n), n being how
-many fields of benign training records use it (at least 1): common values are
-seen more often, a value seen once still gets log 2. The class shares do not
-change.
+weighs the same as one seen once. `benign_weight` `sqrt` or `log`, an
+experiment (issue #275; arm W1 uses `sqrt`), draws each benign row in
+proportion to sqrt(n) or log(1 + n), n being how many fields of benign
+training records use it (at least 1): common values are seen more often, and
+a value seen once is still drawn. The class shares do not change.
 
 **Attack requests** (the attack lab, issue #102 point 1) say which request
 is an attack, not which field. They train through a multiple-instance loss
@@ -77,7 +77,7 @@ from .stage import fresh_dir, read_stage, sha256_file, write_stage
 SEED = 20261210
 DEFAULTS = {"epochs": 20, "batch_size": 512, "lr": 2e-3, "weight_decay": 1e-4, "benign_share": 0.5,
             "bag_batch": 64, "bag_weight": 1.0, "benign_weight": "uniform"}
-BENIGN_WEIGHTS = ("uniform", "log")
+BENIGN_WEIGHTS = ("uniform", "sqrt", "log")
 
 
 def bag_loss(logits, mask, y, torch):
@@ -110,16 +110,21 @@ def _bag_tensors(bags, table, max_len, torch, dev):
             torch.from_numpy(mask).to(dev), torch.from_numpy(y).to(dev))
 
 
-def benign_row_weights(uses):
-    """log(1 + n) per row, n the row's benign uses counted at least 1 (`benign_weight` `log`)."""
-    return np.log1p(np.maximum(np.asarray(uses, dtype=np.float64), 1.0))
+def benign_row_weights(uses, form):
+    """sqrt(n) or log(1 + n) per row (`benign_weight` `sqrt` or `log`), n the row's benign uses counted at least 1."""
+    n = np.maximum(np.asarray(uses, dtype=np.float64), 1.0)
+    if form == "sqrt":
+        return np.sqrt(n)
+    if form == "log":
+        return np.log1p(n)
+    raise ValueError(f"no benign row weight {form!r}")
 
 
-def _weight_summary(uses):
-    """Benign rows, their weights and use counts, for the report of a `log` run."""
+def _weight_summary(uses, form):
+    """Benign rows, their weights and use counts, for the report of a weighted run."""
     if not len(uses):
         return {"rows": 0}
-    w = benign_row_weights(uses)
+    w = benign_row_weights(uses, form)
     return {"rows": int(len(uses)), "weight_min": float(w.min()), "weight_max": float(w.max()),
             "weight_mean": float(w.mean()), "weight_of_top_1000": float(np.sort(w)[-1000:].sum() / w.sum()),
             "uses_quantiles": {q: int(np.quantile(uses, float(q))) for q in ("0.5", "0.9", "0.99", "1.0")}}
@@ -162,8 +167,8 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     stability): the weights at the end of every epoch go there as `epoch-NN.pt`. Saving them changes nothing
     in training: the exported model is still the last epoch's.
 
-    benign_weight: None or `uniform` (the default every release uses), or `log` for the experiment of
-    issue #275 (module docstring); recorded with the hyperparameters.
+    benign_weight: None or `uniform` (the default every release uses), or `sqrt` or `log` for the experiment
+    of issue #275 (module docstring); recorded with the hyperparameters.
     """
     import torch
 
@@ -185,10 +190,11 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     if rows.size == 0:
         raise ValueError("no labelled training windows in augment/train.jsonl.gz")
     rlabels = labels[rows].astype(np.int64)
-    weights = benign_row_weights(uses[rows]) if hp["benign_weight"] == "log" else None
+    weighted = hp["benign_weight"] != "uniform"
+    weights = benign_row_weights(uses[rows], hp["benign_weight"]) if weighted else None
     probs, shares = _class_probabilities(rlabels, hp["benign_share"], weights)
     if weights is not None:
-        train_rep["benign_weights"] = _weight_summary(uses[rows][rlabels == data.BENIGN])
+        train_rep["benign_weights"] = _weight_summary(uses[rows][rlabels == data.BENIGN], hp["benign_weight"])
     vrows = np.flatnonzero(vlabels >= 0)
     load_seconds = time.monotonic() - t0
 

@@ -387,26 +387,27 @@ class Tiny(unittest.TestCase):
         for k in a:
             self.assertTrue((a[k] == b[k]).all(), k)
 
-    def test_log_benign_weight_trains_and_is_recorded(self):
-        # Issue #275: --benign-weight log is an experiment; the default stays uniform and is recorded.
+    def test_sqrt_benign_weight_trains_and_is_recorded(self):
+        # Issue #275: --benign-weight sqrt (arm W1) is an experiment; the default stays uniform and is recorded.
         self.assertEqual(self.stage("train")["report"]["hyperparameters"]["benign_weight"], "uniform")
         self.assertNotIn("benign_weights", self.stage("train")["report"]["train_data"])
-        other = self.tmp / "log-weight"
+        other = self.tmp / "sqrt-weight"
         shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify", "calibrate",
                                                                           "evaluate", "bundle"))
         with contextlib.redirect_stdout(io.StringIO()):
             code = cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs", EPOCHS,
-                             "--device", "cpu", "--benign-weight", "log"])
+                             "--device", "cpu", "--benign-weight", "sqrt"])
         self.assertEqual(code, 0)
         rep = json.loads((other / "train" / "stage.json").read_text())["report"]
-        self.assertEqual(rep["hyperparameters"]["benign_weight"], "log")
+        self.assertEqual(rep["hyperparameters"]["benign_weight"], "sqrt")
         self.assertEqual(rep["class_shares"], self.stage("train")["report"]["class_shares"])  # shares unchanged
         w = rep["train_data"]["benign_weights"]
         self.assertEqual(w["rows"], rep["train_data"]["rows_per_class"]["benign"])
-        self.assertGreaterEqual(w["weight_min"], __import__("math").log(2) - 1e-12)
+        self.assertGreaterEqual(w["weight_min"], 1.0)  # sqrt of at least one use
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
-            cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--benign-weight", "sqrt"])
+            cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--benign-weight", "cube"])
 
+    def test_seed_stability_candidates(self):
         # Issue #226: --keep-epochs changes nothing in training, and each candidate of scripts/stability.py is a
         # WORK the later stages accept.
         sys.path.insert(0, str(HERE.parent / "scripts"))
@@ -1113,17 +1114,25 @@ class Units(unittest.TestCase):
         self.assertTrue(np.allclose(uniform[:3], 0.5 / 3))
         same, _ = train._class_probabilities(labels, 0.5, np.ones(len(labels)))
         self.assertTrue(np.allclose(same, uniform))
-        w = train.benign_row_weights(np.array([0, 1, 99, 5, 5, 5]))
-        self.assertTrue(np.allclose(w[:3], np.log([2.0, 2.0, 100.0])))  # a row never used counts as 1
+        uses = np.array([0, 1, 99, 5, 5, 5])
+        self.assertTrue(np.allclose(train.benign_row_weights(uses, "log")[:3], np.log([2.0, 2.0, 100.0])))
+        self.assertTrue(np.allclose(train.benign_row_weights(uses, "sqrt")[:3], [1.0, 1.0, np.sqrt(99.0)]))
+        with self.assertRaises(ValueError):
+            train.benign_row_weights(uses, "cube")
+        w = train.benign_row_weights(uses, "log")  # a row never used counts as 1
         p, shares_w = train._class_probabilities(labels, 0.5, w)
         self.assertEqual(shares_w, shares)
         self.assertAlmostEqual(p.sum(), 1.0)
         self.assertAlmostEqual(p[:3].sum(), 0.5)
         self.assertTrue(np.allclose(p[3:], uniform[3:]))  # attack rows are not touched
         self.assertAlmostEqual(p[2] / p[0], np.log(100.0) / np.log(2.0))
+        ps, _ = train._class_probabilities(labels, 0.5, train.benign_row_weights(uses, "sqrt"))
+        self.assertAlmostEqual(ps[:3].sum(), 0.5)
+        self.assertAlmostEqual(ps[2] / ps[0], np.sqrt(99.0))
         with self.assertRaises(ValueError):
             train._class_probabilities(labels, 0.5, np.zeros(len(labels)))
 
+    def test_bag_loss_trains_only_the_most_attack_like_candidate(self):
         import torch
 
         # Two bags of three candidates; the second bag's third slot is padding.

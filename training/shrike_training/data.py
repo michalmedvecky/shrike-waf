@@ -243,7 +243,7 @@ def load(records_path, width, manifest, requests=False, allow_test=False, bags=F
     field key of each candidate (`field_key`)), see the module docstring.
     With benign_uses=True, also an int64 array: for each row, how many fields
     of benign records use it (a row twice in one record counts twice). `train`
-    weights benign rows by it when `benign_weight` is `log`.
+    weights benign rows by it when `benign_weight` is `sqrt` or `log`.
     """
     table = read_table(records_path_table(records_path), width)
     report = {"records": 0, "attack_requests_skipped": 0, "rows_benign_and_attack": 0,
