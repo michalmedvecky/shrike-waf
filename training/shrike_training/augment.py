@@ -12,6 +12,9 @@ Reads the split and, for the raw payload bytes, the ingest output. Writes
   generator. Benign records and attack requests are copied, never varied.
   Last come training payloads inside generated binary files (`bodies.py`,
   issue #217).
+  With `--recorded-cmdi` (arm A, issue #262), the recorded cmdi values of
+  train follow, placed in templates of benign train requests: see
+  "Arm A" below, and its leakage guard in check_files.
 - `body-probes.jsonl.gz`: whole requests with payloads training does not
   hold inside such files, and clean twins: reported, never a gate.
 - `test-evasion.jsonl.gz`: the evasion subset. Each attack value record of
