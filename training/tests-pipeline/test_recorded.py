@@ -11,8 +11,10 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
 
-from shrike_training import augment, placement, records, windows  # noqa: E402
+import test_pipeline  # noqa: E402
+from shrike_training import augment, extract, ingest, placement, records, split, windows  # noqa: E402
 from shrike_training.stage import StageError  # noqa: E402
 
 
@@ -48,6 +50,7 @@ TRAIN = [benign("1", b"/search", "query", b"q"), benign("2", b"/login", "form", 
          benign("3", b"/notes", "json", b"title"), benign("4", b"/shop", "query", b"item"),
          benign("5", b"/feed", "query", b"tag"), benign("6", b"/bad path", "query", b"z"),
          benign("7", b"/profile", "form", b"bio"), benign("8", b"/api/items", "json", b"text"),
+         benign("9", b"/about", "query", b"lang"),
          commix("a", b";id"), commix("b", b";id"), commix("c", b"|cat /etc/passwd"),
          commix("d", b";uname -a", extra=[("query_name", b"", b"x"), ("query", b"x", b";whoami")])]
 VALIDATION = [rec("benign-lab/r/v1", "benign", [("path", b"", b"/notes"), ("json", b"doc.title", b"x")])]
@@ -64,7 +67,7 @@ class Templates(unittest.TestCase):
         self.assertIn((b"/notes", b"title"), blocked)  # a validation json key, by its last key
         self.assertIn((b"/shop", None), blocked)  # the path of a test attack
         tpl, dropped = augment.templates(w.dir, blocked)
-        self.assertEqual(tpl, {"query": [(b"/feed", b"tag")], "form": [(b"/login", b"user"), (b"/profile", b"bio")],
+        self.assertEqual(tpl, {"query": [(b"/about", b"lang"), (b"/feed", b"tag")], "form": [(b"/login", b"user"), (b"/profile", b"bio")],
                                "json": [(b"/api/items", b"text")]})
         self.assertEqual(dropped, {"query": 2, "form": 0, "json": 1})  # /bad path is not a template at all
         for kind, pairs in tpl.items():
@@ -93,6 +96,13 @@ class Values(unittest.TestCase):
 class Variants(unittest.TestCase):
     def setUp(self):
         self.w = Work(TRAIN, VALIDATION, TEST)
+        self.blocked = augment.blocked_routes(self.w.dir)
+        tpl, _ = augment.templates(self.w.dir, self.blocked)
+        self.allowed = {k: set(v) for k, v in tpl.items()}
+        # As check_files builds it: unfiltered, with the hash of the source value.
+        self.origins = {r["id"]: (r["source"], r["label"], r["group"], augment.payload_hash(v))
+                        for r, v in augment.recorded_train_values(self.w.dir, {})}
+        self.training = {t.name for t in augment.TRAINING} | {"plain"}
         self.table = windows.TokenTable(self.w.dir / "t.tokens.gz", None)
         self.addCleanup(self.table.close)
 
@@ -105,11 +115,7 @@ class Variants(unittest.TestCase):
         out, rep = self._variants()
         self.assertGreater(len(out), 0)
         self.assertEqual(rep["values"], {"commix": 2})
-        blocked = augment.blocked_routes(self.w.dir)
-        tpl, _ = augment.templates(self.w.dir, blocked)
-        allowed = {k: set(v) for k, v in tpl.items()}
-        origins = {r["id"]: (r["source"], r["label"], r["group"]) for r, _v in augment.recorded_train_values(self.w.dir, {})}
-        training = {t.name for t in augment.TRAINING} | {"plain"}
+        blocked, allowed, origins, training = self.blocked, self.allowed, self.origins, self.training
         placements = set()
         for v in out:
             a = v["augment"]
@@ -124,11 +130,7 @@ class Variants(unittest.TestCase):
 
     def test_check_fails_closed_on_every_kind_of_leak(self):
         out, _ = self._variants()
-        blocked = augment.blocked_routes(self.w.dir)
-        tpl, _ = augment.templates(self.w.dir, blocked)
-        allowed = {k: set(v) for k, v in tpl.items()}
-        origins = {r["id"]: (r["source"], r["label"], r["group"]) for r, _v in augment.recorded_train_values(self.w.dir, {})}
-        training = {t.name for t in augment.TRAINING} | {"plain"}
+        blocked, allowed, origins, training = self.blocked, self.allowed, self.origins, self.training
         v = next(x for x in out if x["augment"]["placement"] == "query")
 
         def errors(rec, eval_payloads=frozenset(), templates=allowed):
@@ -152,18 +154,98 @@ class Variants(unittest.TestCase):
         a = {k: x for k, x in v["augment"].items() if not k.startswith("template")}
         self.assertTrue(errors({**v, "augment": a}))
 
+    def errors(self, rec, eval_payloads=frozenset()):
+        return augment._recorded_provenance(rec, self.origins, self.training, self.allowed, self.blocked,
+                                            eval_payloads, "v")
+
+    def _query_variant(self):
+        out, _ = self._variants()
+        return next(x for x in out if x["augment"]["placement"] == "query" and x["augment"]["transform"] == "plain")
+
+    def test_rule_c_request_must_match_its_template(self):
+        v = self._query_variant()
+        self.assertEqual(self.errors(v), [])
+        a = dict(v["augment"])
+        other = next(t for t in sorted(self.allowed["query"]) if t != (a["template_path"].encode(),
+                                                                         a["template_name"].encode()))
+        records.put_bytes(a, "template_path", other[0])
+        records.put_bytes(a, "template_name", other[1])
+        # Both pairs are allowed templates; only the request no longer matches the one it names.
+        self.assertEqual(self.errors({**v, "augment": a}),
+                         ["v: the request's path and name are not those of its template"])
+
+    def test_rule_f_transform_must_be_a_training_transform(self):
+        v = self._query_variant()
+        bad = {**v, "augment": {**v["augment"], "transform": "fullwidth"}}
+        self.assertIn("v: transform fullwidth is not in the training list", self.errors(bad))
+
+    def test_id_must_match_provenance(self):
+        v = self._query_variant()
+        self.assertEqual(self.errors({**v, "id": v["id"] + "x"}), ["v: id does not match its provenance"])
+
+    def test_source_label_and_group_must_be_the_originals(self):
+        v = self._query_variant()
+        for key, value in (("source", "benign-lab"), ("label", "sqli"), ("group", "other")):
+            self.assertEqual(self.errors({**v, key: value}),
+                             [f"v: source, label or group differ from those of {v['augment']['of']}"], key)
+
+    def test_a_value_of_validation_or_test_gives_no_variant_at_all(self):
+        # The test attack holds `|cat /etc/passwd`: a transform that changes its hash (whitespace) must not let it in.
+        leak = rec("attack-lab-test/run2/commix/t3", "cmdi", [("path", b"", b"/x"), ("query", b"c", b"|cat /etc/passwd")],
+                   source="attack-lab-test")
+        self.w = Work(TRAIN, VALIDATION, TEST + [leak])
+        _keys, eval_payloads = augment._split_sets(self.w.dir, ("validation", "test"))
+        rep = {}
+        out = list(augment._recorded_train_records(self.w.dir, rep, self.table, set(), set(), eval_payloads, set()))
+        source = "attack-lab/run1/commix/c"
+        self.assertEqual([v["id"] for v in out if v["augment"]["of"] == source], [])
+        self.assertEqual(rep["dropped_values_payload_overlap"], {"commix": 1})
+        self.assertEqual(rep["values"], {"commix": 1})
+        # A hand-made whitespace variant of it fails the check, though its own payload hash is not blocked.
+        src = next(r for r in TRAIN if r["id"] == source)
+        ws = next(t for t in augment.TRAINING if t.name == "whitespace")
+        v = augment.template_variant(src, b"|cat /etc/passwd", ws, "query", sorted(self.allowed["query"])[0], self.table)
+        self.assertNotIn(augment.payload_hash(augment.payload_of(v)), eval_payloads)
+        self.assertIn("v: the value it is made from occurs in a validation or test attack",
+                      self.errors(v, eval_payloads))
+
     def test_a_payload_of_validation_or_test_is_dropped(self):
         out, _ = self._variants()
-        hashes = {augment.payload_hash(augment.payload_of(v)) for v in out}
-        again, rep = self._variants(eval_payloads=hashes)
-        self.assertEqual(again, [])
-        self.assertEqual(rep["variants"], 0)
-        self.assertGreaterEqual(rep["dropped_payload_overlap"], len(out))
+        # Every plain value blocked: no value is used, so no variant is made.
+        plain = {augment.payload_hash(augment.payload_of(v)) for v in out if v["augment"]["transform"] == "plain"}
+        again, rep = self._variants(eval_payloads=plain)
+        self.assertEqual((again, rep["variants"], rep["dropped_values_payload_overlap"]), ([], 0, {"commix": 2}))
+        # Only the transformed payloads blocked: those variants are dropped one by one, the plain ones stay.
+        other = {augment.payload_hash(augment.payload_of(v)) for v in out} - plain
+        again, rep = self._variants(eval_payloads=other)
+        self.assertEqual({v["augment"]["transform"] for v in again}, {"plain"})
+        self.assertEqual(rep["dropped_payload_overlap"], len(out) - len(again))
 
     def test_no_template_left_stops_the_stage(self):
         w = Work([r for r in TRAIN if r["fields"][1]["kind"] != "json"], VALIDATION, TEST)
         with self.assertRaisesRegex(StageError, "no template"):
             list(augment._recorded_train_records(w.dir, {}, self.table, set(), set(), set(), set()))
+
+
+class EndToEnd(test_pipeline.Base):
+    def test_a_bad_variant_leaves_no_stage_json(self):
+        m = self.manifest()
+        ingest.run(m, self.raw, self.work)
+        extract.run(m, self.work)
+        split.run(m, self.work, "public", 40)
+        forged = {"id": "attack-lab/run1/commix/forged", "source": "attack-lab", "licence": "MIT", "label": "cmdi",
+                  "group": "g"}
+
+        def planted(work, rep, table, *_args):
+            # Not made from a recorded cmdi request of train, on a template no benign train request has.
+            yield augment.template_variant(forged, b";id", None, "query", (b"/forged", b"cmd"), table)
+
+        original = augment._recorded_train_records
+        augment._recorded_train_records = planted
+        self.addCleanup(setattr, augment, "_recorded_train_records", original)
+        with self.assertRaisesRegex(StageError, "augment/stage.json not written"):
+            augment.run(m, self.work, recorded_cmdi=True)
+        self.assertFalse((self.work / "augment" / "stage.json").exists())
 
 
 if __name__ == "__main__":

@@ -261,9 +261,13 @@ def payload_field(rec):
     return hits[0] if len(hits) == 1 else None
 
 
-def recorded_train_values(work, rep):
-    """[(record, decoded value)]: one per (tool, folded value) of the recorded cmdi requests of train."""
-    kept, why = {}, {}
+def recorded_train_values(work, rep, blocked_payloads=frozenset()):
+    """[(record, decoded value)]: one per (tool, folded value) of the recorded cmdi requests of train.
+
+    A value whose payload, before any transform, is that of a validation or test attack (blocked_payloads) is
+    left out, so none of its variants is made: the rule for payload-list originals (issue #262 amendment).
+    """
+    kept, why, leaked = {}, {}, collections.Counter()
     for rec in records.read_jsonl_gz(work / "split" / "train.jsonl.gz"):
         if rec["label"] != RECORDED_LABEL or rec.get("payload_fields") is not None:
             continue
@@ -278,10 +282,14 @@ def recorded_train_values(work, rep):
         value = records.get_bytes(rec["fields"][i], "decoded")
         order = hashlib.sha256(rec["id"].encode()).hexdigest()
         k = (tool, payload_hash(value))
+        if k[1] in blocked_payloads:
+            leaked[k] += 1
+            continue
         if k not in kept or order < kept[k][0]:
             kept[k] = (order, rec, value)
     rep["requests"] = {t: dict(sorted(c.items())) for t, c in sorted(why.items())}
     rep["values"] = dict(sorted(collections.Counter(t for t, _h in kept).items()))
+    rep["dropped_values_payload_overlap"] = dict(sorted(collections.Counter(t for t, _h in leaked).items()))
     return [(rec, value) for _o, rec, value in sorted(kept.values(), key=lambda t: t[0])]
 
 
@@ -311,7 +319,7 @@ def _recorded_train_records(work, rep, table, seen, blocked_keys, blocked_payloa
     rep |= _counter()
     if not all(tpl.values()):
         raise StageError(f"arm A: a placement has no template left: {rep['templates']}")
-    for rec, payload in recorded_train_values(work, rep):
+    for rec, payload in recorded_train_values(work, rep, blocked_payloads):
         plan = [(None, k) for k in TEMPLATE_KINDS]
         for t in TRAINING:
             if t.applies(rec["label"]) and t(payload, _rng(rec["id"], t.name + "/transform")) != payload:
@@ -570,8 +578,11 @@ def _recorded_provenance(rec, originals, allowed, allowed_templates, blocked, ev
     orig = originals.get(a.get("of"))
     if orig is None:
         errors.append(f"{where}: made from {a.get('of')}, which is not a recorded cmdi request of train")
-    elif orig != (rec["source"], rec["label"], rec["group"]):
-        errors.append(f"{where}: source, label or group differ from those of {a['of']}")
+    else:
+        if orig[:3] != (rec["source"], rec["label"], rec["group"]):
+            errors.append(f"{where}: source, label or group differ from those of {a['of']}")
+        if orig[3] in eval_payloads:
+            errors.append(f"{where}: the value it is made from occurs in a validation or test attack")
     if rec["id"] != variant_id(a.get("of"), a.get("transform"), kind):
         errors.append(f"{where}: id does not match its provenance")
     try:
@@ -604,8 +615,9 @@ def check_files(manifest, work, line):
     train_originals = _attack_values(work, "train")
     test_originals = _attack_values(work, "test", requests=True)
     # Arm A: what a recorded-train variant may come from, and the template rule, recomputed from split/.
-    recorded_originals = {r["id"]: (r["source"], r["label"], r["group"])
-                          for r, _v in recorded_train_values(work, {})}
+    # Not filtered here, so a variant of a value of validation or test is reported, not just unknown.
+    recorded_originals = {r["id"]: (r["source"], r["label"], r["group"], payload_hash(v))
+                          for r, v in recorded_train_values(work, {})}
     blocked = blocked_routes(work)
     allowed_templates, _ = templates(work, blocked)
     allowed_templates = {k: set(v) for k, v in allowed_templates.items()}
