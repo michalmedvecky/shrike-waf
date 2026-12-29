@@ -1029,14 +1029,14 @@ class Units(unittest.TestCase):
         def hdr(name, start, value):
             return {"kind": "header", "name": name, "decoded": value, "windows": [start, 1]}
 
-        req = {"id": "r", "label": "cmdi", "source": "attack-lab", "group": "g", "payload_fields": None,
+        req = {"id": "r", "label": "cmdi", "source": "payloads", "group": "p", "payload_fields": None,
                "fields": [hdr("Referer", 0, "http://dvwa.lab.test/vulnerabilities/exec/"),
                           hdr("Origin", 1, "https://wiki.lab.test"),
                           hdr("Referer", 2, "http://dvwa.lab.test/vulnerabilities/exec/?ip=1;cat /etc/passwd"),
                           hdr("Referer", 3, "http://dvwa.lab.test.attacker.invalid/x"),
                           {"kind": "form", "name": "ip", "decoded": "http://dvwa.lab.test/", "windows": [4, 1]},
                           {"kind": "form", "name": "ip", "decoded": "127.0.0.1;id", "windows": [5, 1]}]}
-        only = {"id": "o", "label": "cmdi", "source": "attack-lab", "group": "g", "payload_fields": None,
+        only = {"id": "o", "label": "cmdi", "source": "payloads", "group": "p", "payload_fields": None,
                 "fields": [hdr("Referer", 0, "http://dvwa.lab.test/vulnerabilities/exec/")]}
         _table, _labels, report, bags = _load([req, only], 6, bags=True)
         self.assertEqual([(r.tolist(), k) for r, _c, k in bags], [([2, 3, 4, 5], ["header:referer"] * 2 + ["form"] * 2)])
