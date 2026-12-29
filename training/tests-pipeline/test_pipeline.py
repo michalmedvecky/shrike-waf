@@ -2021,8 +2021,90 @@ class HardNegatives(Base):
         self.assertGreater(len(seen), 20)
         self.assertEqual(set(hardneg.RESERVED_TLDS), {"test", "invalid"})
 
+    def test_opaque_paths_teach_no_traversal_or_script_shape(self):
+        # Issue #270: opaque ids and percent-encoded file names in paths, never a shape an attack on paths needs.
+        import collections
+        import random
+
+        from shrike_training import hardneg, probes
+
+        kinds = collections.Counter()
+        uuid = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
+        for i in range(hardneg.COUNTS["opaque_paths"]):
+            method, target, headers, body, _state = hardneg.opaque_paths(i)
+            path = target.split("?", 1)[0]
+            self.assertIsNone(hardneg.path_guard(target), target)
+            self.assertIn(method, ("GET", "HEAD", "DELETE", "PUT"))
+            self.assertTrue(any(path.startswith(p + "/") for p in hardneg.OPAQUE_PREFIXES), path)
+            segs = path.split("/")[1:]
+            self.assertTrue(2 <= len(segs) <= 12, path)
+            low = target.lower()
+            decoded = urllib.parse.unquote(target).lower()
+            for m in ("..", "%2e", "%2f", "%5c", "%00", "%25", "%u", "%c0", "%c1", "\\", "//", "\x00", "'", '"', "<", ">",
+                      "`", "$", ";", "|", "{", "}", "://", "@"):
+                self.assertNotIn(m, low, target)
+                if m not in ("%2e", "%2f", "%5c", "%00", "%25", "%u", "%c0", "%c1"):
+                    self.assertNotIn(m, decoded, target)
+            for t in probes.TRAVERSAL_TARGETS:
+                self.assertNotIn(t.rsplit("/", 1)[1].lower(), [x.lower() for x in urllib.parse.unquote(path).split("/")])
+            for seg in segs:
+                d = urllib.parse.unquote(seg)
+                kinds["uuid" if uuid.match(seg) else "hex" if re.fullmatch(r"[0-9a-f]{32,64}", seg) else
+                      "ulid" if re.fullmatch(r"[0-9A-HJKMNP-TV-Z]{26}", seg) else "encoded name" if d != seg else
+                      "base64url" if re.fullmatch(r"[A-Za-z0-9_-]{20,}", seg) else "other"] += 1
+                for e in hardneg.SCRIPT_EXTENSIONS:
+                    self.assertNotIn(e, d.lower(), target)
+        for k in ("uuid", "hex", "ulid", "encoded name", "base64url"):
+            self.assertGreater(kinds[k], 300, kinds)
+        # The guard refuses what it must.
+        for bad in ("/s/a/..", "/s/%2e%2e/x", "/s/a%2fb", "/s/a%5cb", "/s/a%00", "/s/%252e", "/s/%u002e", "/s/%c0%af",
+                    "/s/%e0%80%af", "/s/%ff", "/s/x/shell.php", "/s/x.php.jpg", "/s/etc/x", "/s/passwd", "/s/.env",
+                    "/s/a.htaccess", "/s//x", "/s/a\\b", "/s/run.sh", "/s/WEB-INF"):
+            self.assertIsNotNone(hardneg.path_guard(bad), bad)
+        self.assertIsNone(hardneg.path_guard("/s/" + hardneg.encoded_file_name(random.Random(1))))
+
+    def test_page_referers_stay_off_the_probes(self):
+        # Issue #270: page URLs on public top-level domains in Referer and Origin only, never a probe's top-level
+        # domain, host or page name, and the same plain shape as `referers`.
+        import random
+
+        from shrike_training import hardneg, probes
+
+        self.assertFalse({"com", "org", "net"} & {t.rsplit(".", 1)[-1] for t in hardneg.PUBLIC_TLDS})
+        probe_files = {urllib.parse.urlsplit("http://h" + p).path.rsplit("/", 1)[1] for p in probes.REFERER_PAGES}
+        self.assertEqual(probe_files, set(hardneg.PROBE_PAGE_FILES))
+        urls = [hardneg.public_page_url(random.Random(i)) for i in range(20_000)]
+        urls += [v for v in self._family_values("page_referers") if "://" in v]
+        hosts = {urllib.parse.urlsplit(u).hostname for u in probes.referer_values()}
+        pages = set(hardneg.PAGE_REFERER_PAGES)
+        for u in urls:
+            parts = urllib.parse.urlsplit(u)
+            self.assertIn(parts.scheme, ("http", "https"), u)
+            host = parts.hostname
+            self.assertNotIn(host, hosts, u)
+            self.assertTrue(any(host.endswith("." + t) for t in hardneg.PUBLIC_TLDS), u)
+            self.assertNotRegex(host, r"(^|\.)lab\.test$|localhost|^[0-9.]+$", u)
+            self.assertRegex(host, r"^[a-z0-9.-]+$", u)
+            self.assertFalse(parts.username or parts.port or parts.fragment, u)
+            if parts.path:
+                page = "/" + parts.path.rsplit("/", 1)[1]
+                self.assertIn(page, pages, u)
+                self.assertNotIn(page.lstrip("/"), probe_files, u)
+                self.assertRegex(parts.path, r"^(/[a-z]+)*/[a-z]*(\.[a-z]+)?$", u)
+            self.assertNotIn(parts.path + ("?" + parts.query if parts.query else ""), probes.REFERER_PAGES, u)
+            self.assertRegex(parts.query, r"^([a-z]+=[A-Za-z0-9]+)?$", u)
+            low = u.lower()
+            for m in ("..", "'", '"', "<", ">", "`", "$", ";", "|", "{", "}", "%", "\\", "@", "etc/", "passwd",
+                      "file:", "javascript:", "data:", "remote.php", "nextcloud", "redirect", "example"):
+                self.assertNotIn(m, low, u)
+        # Headers only (#139): no URL in a target or body.
+        for i in range(hardneg.COUNTS["page_referers"]):
+            _m, target, headers, body, _s = hardneg.page_referers(i)
+            self.assertNotIn("://", target + body.decode(), i)
+            self.assertTrue(any(k == "Referer" for k, _v in headers), i)
+
     # The families written after the benign test set's false positives were read (issue #217).
-    GUIDED = ("uploads", "base64_tokens", "upload_text")
+    GUIDED = ("uploads", "base64_tokens", "upload_text", "opaque_paths", "page_referers")
 
     def test_uploads_are_readable_files(self):
         # Issue #217: the family stands for real uploads, so the files have to be files, not a magic number and noise.

@@ -88,6 +88,32 @@ templates and a seeded generator, never from captured traffic:
   looked like a path. A cookie carries the value as it is, quoted or
   percent-encoded, as servers differ.
 
+- `opaque_paths` (generator version 9, issue #270): request paths of
+  API, storage and share services built from opaque segments: UUIDs (RFC
+  9562), hexadecimal digests of 32, 40 and 64 characters, base64url of 16
+  to 48 bytes, ULIDs (Crockford base32), numbers, and a percent-encoded
+  UTF-8 file name at the end (words, spaces, accented letters and an
+  ordinary extension). In train such segments were nearly all on the attack
+  side: no benign request had a percent-encoded file name in its path (917
+  attack records did), and hexadecimal or UUID segments came only from
+  this source's other families. No dot segment, encoded slash, backslash or
+  dot, `%00`, `%25`, overlong UTF-8, `%u` escape, invalid UTF-8,
+  well-known target file name or script extension occurs in any segment
+  (`path_guard`, checked on every request), so the family cannot teach a
+  traversal or script-upload shape as benign.
+- `page_referers` (generator version 9, issue #270): `Referer` and
+  `Origin` headers to ordinary script and index pages, as `referers`, on
+  invented hosts under public country and generic top-level domains other
+  than `.com`, `.org` and `.net` (`PUBLIC_TLDS`). In train every absolute
+  URL on a public top-level domain was an attack (remote file inclusion,
+  open redirect, SSRF). Headers only, as #139 requires. The Referer probes
+  (`probes.py`) use `.com`, `.org` and `.net` and their page names, so
+  neither occurs here (`PROBE_PAGE_FILES`) and the probes still measure
+  transfer.
+
+Both version 9 families were written after the benign test set's false
+blocks were read (#268), so that set is in-sample evidence for them.
+
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
 occur anywhere in a request of any family (target, body, header names and
@@ -128,11 +154,11 @@ import shrike_core
 
 from . import binfiles, records, windows
 
-GENERATOR_VERSION = 8
+GENERATOR_VERSION = 9
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
           "uploads": 2000, "base64_tokens": 2000,
-          "upload_text": 2500}
+          "upload_text": 2500, "opaque_paths": 2000, "page_referers": 1600}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -835,9 +861,154 @@ def base64_tokens(i):
     return _send(rng, path, values, headers)
 
 
+# ------------------------------------------------------------------ opaque paths (version 9, #270)
+
+OPAQUE_PREFIXES = ("/api/v1/objects", "/api/v2/files", "/api/v1/items", "/s", "/f", "/d", "/files", "/media", "/blobs",
+                   "/v1/buckets", "/content", "/shares", "/attachments", "/download", "/storage/v1/b", "/assets",
+                   "/drive/items", "/p", "/u", "/raw")
+OPAQUE_WORDS = ("versions", "revisions", "children", "content", "thumbnail", "preview", "meta", "parts", "objects",
+                "items", "blocks", "chunks", "latest", "original", "small", "large")
+ACCENTED = ("café", "résumé", "größe", "año", "smörgås", "jalapeño", "crème", "façade", "über", "naïve", "déjà",
+            "ångström", "zürich", "señal", "příloha", "łódka", "ökonomie", "brûlée")
+CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+# What path_guard refuses in a segment (percent-decoded, any case): script extensions anywhere in the segment, and
+# the names traversal attacks target (probes.TRAVERSAL_TARGETS' and other common ones).
+SCRIPT_EXTENSIONS = (".php", ".phtml", ".phar", ".asp", ".aspx", ".ashx", ".jsp", ".jspx", ".cgi", ".pl", ".py", ".rb",
+                     ".sh", ".exe", ".dll", ".bat", ".cmd", ".ps1", ".war", ".cfm")
+TARGET_FILES = ("passwd", "shadow", "hosts", "group", "nginx.conf", "environ", "cmdline", "id_rsa", ".bash_history",
+                "access.log", "win.ini", "boot.ini", "system.ini", "web.config", ".htaccess", ".htpasswd", ".env",
+                "web-inf", "meta-inf", "etc", "proc", "root", "windows", "system32")
+ENCODED_BAD = ("%2e", "%2f", "%5c", "%00", "%25", "%u", "%c0", "%c1", "%e0%80", "%f0%80")
+
+
+def path_guard(path):
+    """None when a generated path is safe to teach as benign, else what is wrong with it."""
+    raw = path.split("?", 1)[0]
+    low = raw.lower()
+    for bad in ENCODED_BAD + ("\\", "//"):
+        if bad in low:
+            return f"holds {bad}"
+    try:
+        decoded = urllib.parse.unquote(raw, errors="strict")
+    except UnicodeDecodeError:
+        return "invalid UTF-8"
+    for seg in decoded.split("/")[1:]:
+        s = seg.lower()
+        if s in ("", ".", "..") or "\x00" in s:
+            return f"segment {seg!r}"
+        if any(e in s for e in SCRIPT_EXTENSIONS):
+            return f"script extension in {seg!r}"
+        if s in TARGET_FILES or any(s.endswith(t) for t in TARGET_FILES if t.startswith(".")):
+            return f"target name {seg!r}"
+    return None
+
+
+def _ulid(rng):
+    return "".join(rng.choice(CROCKFORD) for _ in range(26))
+
+
+def _opaque_segment(rng):
+    kind = rng.randrange(6)
+    if kind == 0:
+        return _uuid(rng)
+    if kind == 1:
+        return _hex(rng, rng.choice((32, 40, 64)))
+    if kind == 2:
+        return _b64(rng, rng.choice((16, 18, 24, 32, 48)), urlsafe=True, pad=False)
+    if kind == 3:
+        return _ulid(rng)
+    if kind == 4:
+        return str(rng.randrange(1, 10 ** rng.randrange(3, 12)))
+    return rng.choice(OPAQUE_WORDS)
+
+
+def encoded_file_name(rng):
+    """A file name with spaces and accented letters, percent-encoded as UTF-8."""
+    words = [rng.choice(ACCENTED if rng.random() < 0.4 else NAME_WORDS) for _ in range(rng.choice((1, 2, 2, 3)))]
+    name = rng.choice((" ", "_", "-", " - ")).join(words)
+    name += rng.choice(("", f" {rng.randrange(2010, 2027)}", " (1)", " (copy)", f" v{rng.randrange(2, 9)}"))
+    return urllib.parse.quote(f"{name}.{rng.choice(EXTENSIONS)}", safe="")
+
+
+def opaque_path(rng):
+    """A path of 2 to 9 segments under a service prefix, with at least one opaque id."""
+    while True:
+        segs = [_opaque_segment(rng) for _ in range(rng.randrange(1, 7))]
+        if all(s in OPAQUE_WORDS or s.isdigit() for s in segs):
+            segs.append(_uuid(rng))
+        if rng.random() < 0.55:
+            segs.append(encoded_file_name(rng))
+        path = rng.choice(OPAQUE_PREFIXES) + "".join("/" + s for s in segs)
+        if path_guard(path) is None and not held_out(urllib.parse.unquote(path)):
+            return path
+
+
+def opaque_paths(i):
+    rng = _rng("opaque_paths", i)
+    headers = [("Host", "storage.example.org"), ("User-Agent", rng.choice(API_CLIENTS + DAV_CLIENTS[:3]))]
+    if rng.random() < 0.5:
+        headers.append(("Authorization", f"Bearer {_jwt(rng)}"))
+    path = opaque_path(rng)
+    if rng.random() < 0.3:
+        path += "?" + rng.choice((f"v={_hex(rng, 8)}", "download=1", f"size={rng.choice((64, 256, 1024))}",
+                                  f"rev={rng.randrange(1, 200)}"))
+    method = rng.choice(("GET", "GET", "GET", "HEAD", "DELETE", "PUT"))
+    if method == "PUT":
+        _kind, data = binary_file(rng)
+        headers.append(("Content-Type", "application/octet-stream"))
+        return method, path, headers, data, "complete"
+    return method, path, headers, b"", "none"
+
+
+# ------------------------------------------------------------------ page referers (version 9, #270)
+
+# Public top-level domains: not `.com`, `.org` or `.net`, which the Referer probes use (probes.py).
+PUBLIC_TLDS = ("de", "fr", "nl", "it", "es", "se", "ch", "at", "pl", "cz", "be", "dk", "fi", "pt", "io", "co.uk",
+               "com.au", "ca", "eu", "info")
+# The page names of the Referer probes (probes.REFERER_PAGES): never generated, so the probes stay unseen.
+PROBE_PAGE_FILES = ("index.php", "default.aspx", "index.html", "login.php", "products.php", "home.aspx", "search.php")
+PAGE_REFERER_PAGES = tuple(p for p in SCRIPT_PAGES if p.lstrip("/") not in PROBE_PAGE_FILES)
+
+
+def _public_host(rng):
+    words = [_invented(rng).lower() for _ in range(rng.choice((1, 1, 2)))]
+    return f"{rng.choice(SUBDOMAINS)}{'-'.join(words)}.{rng.choice(PUBLIC_TLDS)}"
+
+
+def public_page_url(rng, host=None):
+    """A URL of an ordinary page on an invented host under a public top-level domain (not a probe's)."""
+    dirs = [rng.choice((rng.choice(NAME_WORDS), _invented(rng).lower())) for _ in range(rng.choice((0, 0, 1, 1, 2)))]
+    url = f"{rng.choice(('https', 'https', 'http'))}://{host or _public_host(rng)}" + "".join("/" + d for d in dirs) + \
+        rng.choice(PAGE_REFERER_PAGES)
+    if rng.random() < 0.35:
+        q = rng.choice((("page", rng.choice(NAME_WORDS)), ("id", str(rng.randrange(1, 100000))),
+                        ("p", str(rng.randrange(1, 500))), ("lang", rng.choice(("en", "de", "cs", "fr"))),
+                        ("cat", str(rng.randrange(1, 60)))))
+        url += f"?{q[0]}={q[1]}"
+    return url
+
+
+def page_referers(i):
+    rng = _rng("page_referers", i)
+    host = _public_host(rng)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS[:2] + DAV_CLIENTS[:1])),
+               ("Referer", public_page_url(rng, host if rng.random() < 0.5 else None))]
+    if rng.random() < 0.4:
+        headers.append(("Origin", f"{rng.choice(('https', 'http'))}://{host}"))
+    path = rng.choice(("/api/v1/stats", "/comments", "/track", "/cart/add", "/newsletter", "/feedback", "/search",
+                       "/login", "/assets/app.js", "/events"))
+    # A visit or item number, so that no target and body repeat between train and validation: the Referer is
+    # what this family teaches, and calibration has to meet it on requests it has not seen.
+    if rng.random() < 0.6:
+        return "GET", f"{path}?{rng.choice(('page', 'ref', 'id'))}={rng.randrange(1, 10 ** 9)}", headers, b"", "none"
+    return _send(rng, path, [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS)),
+                             ("id", str(rng.randrange(1, 10 ** 9)))], headers)
+
+
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
             "referers": referers, "uploads": uploads,
-            "base64_tokens": base64_tokens, "upload_text": upload_text}
+            "base64_tokens": base64_tokens, "upload_text": upload_text,
+            "opaque_paths": opaque_paths, "page_referers": page_referers}
 
 
 class HardNegatives:
