@@ -562,8 +562,8 @@ class Transforms(unittest.TestCase):
         """Decision 0021: fullwidth reaches the model as the plain payload, and the check holds C5 to it."""
         fullwidth, = [t for t in transforms.EVASION if t.name == "fullwidth"]
         self.assertTrue(fullwidth.undone)
-        for _label, p in transforms.PROBES:
-            self.assertEqual(shrike_core.decode("query", fullwidth(p, random.Random(0))), shrike_core.decode("query", p))
+        for p in [p for _label, p in transforms.PROBES] + [b"a+b%41"]:
+            self.assertEqual(shrike_core.decode("query", fullwidth(p, random.Random(0))), p)
         # A transform marked undone that the normaliser does not undo is an error.
         fake = transforms.Transform("fake_undone", "fake-family", lambda p, _r: p + b"!", undone=True)
         errors = transforms.check_lists(evasion=transforms.EVASION + (fake,))

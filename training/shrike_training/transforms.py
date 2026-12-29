@@ -32,8 +32,8 @@ of its own.
 One evasion transform is the exception: `fullwidth`, which the normaliser
 folds back to ASCII (C5 decoding step 4, decision 0021). It is marked
 `undone`, and `check_lists` requires the opposite of it: on every probe,
-its decoded output must equal the decoded payload, so the check fails if C5
-ever stops folding.
+its decoded output must equal the payload, so the check fails if C5 ever
+stops folding.
 
 Every transform is a function of the payload bytes and a seeded
 `random.Random`, so a variant depends only on the seed, the record and the
@@ -196,8 +196,9 @@ def check_lists(training=TRAINING, evasion=EVASION):
             if not t.applies(label):
                 continue
             if t.undone:
-                plain = shrike_core.decode("query", p)
-                if any(shrike_core.decode("query", t(p, random.Random(s))) != plain for s in PROBE_SEEDS):
+                # Against p itself, not decode(p): folding comes after percent and plus decoding, so the
+                # fullwidth form of `%41` or `+` folds back to those bytes and is not decoded again.
+                if any(shrike_core.decode("query", t(p, random.Random(s))) != p for s in PROBE_SEEDS):
                     errors.append(f"evasion transform {t.name} is marked as undone by the normaliser, "
                                   f"but its output does not decode to the payload for {p!r}")
                 continue
