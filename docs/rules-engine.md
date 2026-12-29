@@ -53,8 +53,9 @@ sudo apt install publicsuffix
 sudo systemctl restart shriked
 ```
 
-At start and at each config apply, the log names the list used, with its
-version:
+`shriked` reads the list once, at start: a list installed or updated
+later is used after the next restart. At start and at each config apply,
+the log names the list used, with its version:
 
 ```text
 public suffix list loaded for rule R1 path=/usr/share/publicsuffix/public_suffix_list.dat version=2026-12-23_14-22-00_UTC ...

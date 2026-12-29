@@ -137,7 +137,7 @@ impl Host {
             let text = std::str::from_utf8(inner).ok()?;
             let text = text.split('%').next().unwrap_or(text);
             let v6: Ipv6Addr = text.parse().ok()?;
-            return Some(match v6.to_ipv4_mapped() {
+            return Some(match embedded_ipv4(v6) {
                 Some(v4) => Host::V4(v4),
                 None => Host::V6(v6),
             });
@@ -181,6 +181,20 @@ impl Host {
             Host::Name(n) => psl.registrable_domain(n).unwrap_or(n).to_owned(),
         }
     }
+}
+
+/// The IPv4 address an IPv6 address carries: IPv4-mapped (`::ffff:a.b.c.d`),
+/// IPv4-compatible (`::a.b.c.d`, not `::` or `::1`) and NAT64
+/// (`64:ff9b::/96`) reach that IPv4 host.
+fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return Some(v4);
+    }
+    let s = v6.segments();
+    let tail = Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8);
+    let nat64 = s[0] == 0x64 && s[1] == 0xff9b && s[2..6] == [0; 4];
+    let compatible = s[..6] == [0; 6] && u32::from(tail) > 1;
+    (nat64 || compatible).then_some(tail)
 }
 
 /// IPv4 in WHATWG URL form: one to four dot-separated parts in decimal,
@@ -360,12 +374,18 @@ fn url(value: &[u8]) -> Option<Url> {
         }
         k = end + 1;
     }
-    // Two slashes, either way round: `//`, `/\`, `\\`, `\/`.
     let slash = |k: usize| k < kept.len() && matches!(at(k), b'/' | b'\\');
-    if !(slash(k) && slash(k + 1)) {
-        return None;
+    if scheme_end.is_none() {
+        // No scheme: two slashes, either way round (`//`, `/\`, `\\`,
+        // `\/`); one slash is a path on the same site.
+        if !(slash(k) && slash(k + 1)) {
+            return None;
+        }
+        k += 2;
     }
-    k += 2;
+    // After `http:` or `https:`, any number of slashes, none included: a
+    // browser follows `https:evil.com` and `https:/evil.com` to evil.com
+    // from a page of the other scheme.
     while slash(k) {
         k += 1;
     }
@@ -496,7 +516,32 @@ mod tests {
         assert_eq!(host("/local/path"), None);
         assert_eq!(host("evil.com"), None);
         assert_eq!(host("mailto:a@b.c"), None);
-        assert_eq!(host("https:evil.com"), None);
+        assert_eq!(
+            host("https:evil.com"),
+            Some((name("evil.com"), "evil.com".into()))
+        );
+        assert_eq!(
+            host("https:/evil.com"),
+            Some((name("evil.com"), "evil.com".into()))
+        );
+        assert_eq!(
+            host("http:\\evil.com"),
+            Some((name("evil.com"), "evil.com".into()))
+        );
+        assert_eq!(host("/evil.com"), None);
+        assert_eq!(host("http:"), None);
+        assert_eq!(
+            host("http://[64:ff9b::7f00:1]/").map(|h| h.0),
+            Some(Host::V4(Ipv4Addr::LOCALHOST))
+        );
+        assert_eq!(
+            host("http://[::169.254.169.254]/").map(|h| h.0),
+            Some(Host::V4(Ipv4Addr::new(169, 254, 169, 254)))
+        );
+        assert_eq!(
+            host("http://[::1]/").map(|h| h.0),
+            Some(Host::V6(Ipv6Addr::LOCALHOST))
+        );
         assert_eq!(host("http://"), None);
         assert_eq!(url(b"file:///etc/passwd"), Some(Url::NonWeb(0..5)));
         assert_eq!(url(b" JavaScript:alert(1)"), Some(Url::NonWeb(1..12)));
