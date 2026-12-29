@@ -314,7 +314,9 @@ jobs:
     # bindings/python and the ML engine's ml-replay binary.
     name: training pipeline
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Successful runs take 11.5-14 min as the suite grew (225 tests); 15
+    # left no margin and cancelled healthy runs.
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
