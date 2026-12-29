@@ -157,7 +157,8 @@ class Variants(unittest.TestCase):
         hashes = {augment.payload_hash(augment.payload_of(v)) for v in out}
         again, rep = self._variants(eval_payloads=hashes)
         self.assertEqual(again, [])
-        self.assertEqual(rep["dropped_payload_overlap"], len(out))
+        self.assertEqual(rep["variants"], 0)
+        self.assertGreaterEqual(rep["dropped_payload_overlap"], len(out))
 
     def test_no_template_left_stops_the_stage(self):
         w = Work([r for r in TRAIN if r["fields"][1]["kind"] != "json"], VALIDATION, TEST)

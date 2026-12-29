@@ -573,7 +573,7 @@ def _recorded_provenance(rec, originals, allowed, allowed_templates, blocked, ev
         errors.append(f"{where}: id does not match its provenance")
     try:
         template = (records.get_bytes(a, "template_path"), records.get_bytes(a, "template_name"))
-    except KeyError:
+    except (KeyError, records.RecordError):
         return errors + [f"{where}: no template recorded"]
     if template not in allowed_templates.get(kind, ()):
         errors.append(f"{where}: its template is not a (path, name) pair of a benign train request")
