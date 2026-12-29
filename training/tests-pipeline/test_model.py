@@ -1023,6 +1023,29 @@ class Units(unittest.TestCase):
             self.assertFalse(data.browser_standard({"kind": "header", "name": name, "decoded": value}), value)
         self.assertFalse(data.browser_standard({"kind": "query", "name": "Accept", "decoded": "*/*"}))
 
+    def test_lab_referers_without_a_payload_are_not_bag_candidates(self):
+        # Issue #270: the attack lab's tools send their target page as Referer; it says where the tool was. A lab
+        # URL with a payload appended, a Referer on another host and a lab-looking value in a form stay candidates.
+        def hdr(name, start, value):
+            return {"kind": "header", "name": name, "decoded": value, "windows": [start, 1]}
+
+        req = {"id": "r", "label": "cmdi", "source": "payloads", "group": "p", "payload_fields": None,
+               "fields": [hdr("Referer", 0, "http://dvwa.lab.test/vulnerabilities/exec/"),
+                          hdr("Origin", 1, "https://wiki.lab.test"),
+                          hdr("Referer", 2, "http://dvwa.lab.test/vulnerabilities/exec/?ip=1;cat /etc/passwd"),
+                          hdr("Referer", 3, "http://dvwa.lab.test.attacker.invalid/x"),
+                          {"kind": "form", "name": "ip", "decoded": "http://dvwa.lab.test/", "windows": [4, 1]},
+                          {"kind": "form", "name": "ip", "decoded": "127.0.0.1;id", "windows": [5, 1]}]}
+        only = {"id": "o", "label": "cmdi", "source": "payloads", "group": "p", "payload_fields": None,
+                "fields": [hdr("Referer", 0, "http://dvwa.lab.test/vulnerabilities/exec/")]}
+        _table, _labels, report, bags = _load([req, only], 6, bags=True)
+        self.assertEqual([(r.tolist(), k) for r, _c, k in bags], [([2, 3, 4, 5], ["header:referer"] * 2 + ["form"] * 2)])
+        self.assertEqual(report["bag_candidates_lab_referers"], 3)
+        self.assertEqual(report["attack_requests_no_candidates"], 1)
+        self.assertTrue(data.lab_header(hdr("referer", 0, "HTTP://Shop.LAB.TEST:8080/")))
+        self.assertFalse(data.lab_header(hdr("Referer", 0, "http://lab.test/")))
+        self.assertFalse(data.lab_header(hdr("X-Referer", 0, "http://dvwa.lab.test/")))
+
     def test_near_thresholds_counts_the_band_below_each_threshold(self):
         from shrike_training import evaluate
 

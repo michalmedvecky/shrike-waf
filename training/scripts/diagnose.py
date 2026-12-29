@@ -174,12 +174,8 @@ def compare(work, model_works, extra):
 
 
 TARGETS = (0.0310, 0.0338, 0.0100)  # decision 0011's primary points
-LAB_URL = re.compile(rb"^https?://[^/]*\.lab\.test(?:[:/?#]|$)", re.I)
-
-
-def _lab_header(f):
-    return (f["kind"] == "header" and records.get_bytes(f, "name").lower() in (b"referer", b"origin")
-            and bool(LAB_URL.match(records.get_bytes(f, "decoded"))))
+LAB_URL = data.LAB_URL
+_lab_header = data.lab_header  # scoring leaves every lab Referer out; training only those without a payload
 
 
 def _at(ben, target):
