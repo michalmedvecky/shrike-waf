@@ -1,0 +1,21 @@
+{
+ "name": "fold-fullwidth-json",
+ "description": "JSON escapes resolve first, then fullwidth forms fold, in keys and strings",
+ "normaliser_version": 3,
+ "request": {
+  "method": "POST",
+  "target": "/api",
+  "headers": [
+   ["Content-Type", "application/json"]
+  ],
+  "body": "{\"\\uff55ser\":\"\\uff07 \uff35\uff2e\uff29\uff2f\uff2e\u3000SELECT\"}",
+  "body_state": "complete"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/api", "decoded": "/api", "span": {"source": "target", "raw": [0, 4]}},
+  {"kind": "header", "kind_id": 3, "name": "Content-Type", "raw": "application/json", "decoded": "application/json", "span": {"source": "header", "header": 0, "raw": [0, 16]}},
+  {"kind": "json_name", "kind_id": 8, "name": "user", "raw": "\\uff55ser", "decoded": "user", "span": {"source": "body", "raw": [2, 11], "value": [13, 46]}},
+  {"kind": "json", "kind_id": 7, "name": "user", "raw": "\\uff07 \uff35\uff2e\uff29\uff2f\uff2e\u3000SELECT", "decoded": "' UNION SELECT", "span": {"source": "body", "raw": [14, 45]}}
+ ]
+}

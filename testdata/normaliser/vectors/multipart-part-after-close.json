@@ -1,7 +1,7 @@
 {
  "name": "multipart-part-after-close",
  "description": "PHP keeps reading parts after the close delimiter: the whole body is one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

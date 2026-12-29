@@ -1,7 +1,7 @@
 {
  "name": "multipart-hidden-part-lf",
  "description": "a part hidden in file content after a bare LF, which other parsers split as a text field: the whole body is one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

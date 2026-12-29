@@ -33,7 +33,7 @@ const DEFAULTS: [&str; 3] = [
 
 /// SHA-256 of `testdata/model-bundle/valid/tiny.swm`, packaged in the tests
 /// as `builtin:general`.
-const TINY: &str = "9455ae1fe494b61cbd613b6dbd42a8229328e23b1021d925449f10197c73b629";
+const TINY: &str = "9d902d8b716be03297c7c7dc8f8f2fe270952e1997383fd779fc0214134c032c";
 
 fn tiny_bundle() -> Vec<u8> {
     std::fs::read(

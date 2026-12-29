@@ -1,7 +1,7 @@
 {
  "name": "multipart-no-name",
  "description": "a part without a name has an empty name and sets partial_parse",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

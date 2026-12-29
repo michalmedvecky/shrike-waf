@@ -1,7 +1,7 @@
 {
  "name": "multipart-lf-only",
  "description": "delimiters need CRLF; PHP, Werkzeug and Go also accept bare LF, so a delimiter after a bare LF makes the whole body one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

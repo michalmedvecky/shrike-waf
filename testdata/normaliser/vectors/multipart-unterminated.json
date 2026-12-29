@@ -1,7 +1,7 @@
 {
  "name": "multipart-unterminated",
  "description": "a complete body without a close delimiter sets partial_parse",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

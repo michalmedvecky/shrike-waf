@@ -604,3 +604,33 @@ fn hostile_inputs_are_bounded() {
         check_invariants(&req, &Bytes::from(body), BodyState::Complete);
     }
 }
+
+/// Decision 0021: a request written in fullwidth ASCII normalises to the
+/// fields of its ASCII twin, so the model's windows and tokens, built from
+/// decoded values only, are the twin's too. The raw bytes differ.
+#[test]
+fn fullwidth_request_equals_its_ascii_twin() {
+    let ct: &[(&[u8], &[u8])] = &[(b"Content-Type", b"application/x-www-form-urlencoded")];
+    let wide = view(
+        "/\u{FF41}\u{FF44}\u{FF4D}\u{FF49}\u{FF4E}?\u{FF49}\u{FF44}=1\u{FF07}\u{3000}OR\u{3000}1\u{FF1D}1".as_bytes(),
+        ct,
+        "q=%EF%BC%9Cscript%EF%BC%9Ealert(1)%EF%BC%9C/script%EF%BC%9E".as_bytes(),
+    );
+    let plain = view(b"/admin?id=1' OR 1=1", ct, b"q=<script>alert(1)</script>");
+    let decoded = |v: &NormalisedView| -> Vec<(LocationKind, Vec<u8>, Vec<u8>)> {
+        v.fields()
+            .iter()
+            .map(|f| (f.kind, f.name.to_vec(), f.decoded.to_vec()))
+            .collect()
+    };
+    assert_eq!(decoded(&wide), decoded(&plain));
+    assert_ne!(rows(&wide), rows(&plain), "raw bytes are kept as sent");
+    for (w, p) in wide.fields().iter().zip(plain.fields()) {
+        let tokens = |f: &Field| -> Vec<_> {
+            crate::window::windows(&f.decoded)
+                .map(|win| win.tokens(f.kind))
+                .collect()
+        };
+        assert_eq!(tokens(w), tokens(p), "{:?}", w.kind);
+    }
+}

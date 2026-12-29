@@ -1,7 +1,7 @@
 {
  "name": "multipart-basic",
  "description": "every part gives multipart_name; a text part then its content, a file part its filename; file contents are not inspected",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

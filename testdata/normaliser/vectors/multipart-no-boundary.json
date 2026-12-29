@@ -1,7 +1,7 @@
 {
  "name": "multipart-no-boundary",
  "description": "multipart without a boundary is one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

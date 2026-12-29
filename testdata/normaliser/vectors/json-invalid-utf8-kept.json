@@ -1,7 +1,7 @@
 {
  "name": "json-invalid-utf8-kept",
  "description": "bytes that are not UTF-8 inside a string are kept",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/api",

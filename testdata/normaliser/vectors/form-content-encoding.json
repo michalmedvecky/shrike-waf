@@ -1,7 +1,7 @@
 {
  "name": "form-content-encoding",
  "description": "any Content-Encoding other than identity sets partial_parse: the fields are split from the coded bytes",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/",

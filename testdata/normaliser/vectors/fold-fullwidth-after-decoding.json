@@ -1,0 +1,22 @@
+{
+ "name": "fold-fullwidth-after-decoding",
+ "description": "folding comes after every percent-decoding round, once: a double-encoded form folds, an escape made of fullwidth characters stays an escape, and a fullwidth plus stays a plus",
+ "normaliser_version": 3,
+ "request": {
+  "method": "GET",
+  "target": "/?a=%25EF%25BC%258E%25EF%25BC%258E&b=\uff05\uff12\uff17&c=1\uff0b1",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "query_name", "kind_id": 2, "name": "a", "raw": "a", "decoded": "a", "span": {"source": "target", "raw": [2, 3]}},
+  {"kind": "query", "kind_id": 1, "name": "a", "raw": "%25EF%25BC%258E%25EF%25BC%258E", "decoded": "..", "span": {"source": "target", "raw": [4, 34]}},
+  {"kind": "query_name", "kind_id": 2, "name": "b", "raw": "b", "decoded": "b", "span": {"source": "target", "raw": [35, 36]}},
+  {"kind": "query", "kind_id": 1, "name": "b", "raw": "\uff05\uff12\uff17", "decoded": "%27", "span": {"source": "target", "raw": [37, 46]}},
+  {"kind": "query_name", "kind_id": 2, "name": "c", "raw": "c", "decoded": "c", "span": {"source": "target", "raw": [47, 48]}},
+  {"kind": "query", "kind_id": 1, "name": "c", "raw": "1\uff0b1", "decoded": "1+1", "span": {"source": "target", "raw": [49, 54]}}
+ ]
+}

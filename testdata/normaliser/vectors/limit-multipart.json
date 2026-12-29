@@ -1,7 +1,7 @@
 {
  "name": "limit-multipart",
  "description": "past the field limit the rest of a multipart body, from the delimiter of the part that did not fit, is one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/",

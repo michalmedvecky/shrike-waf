@@ -138,7 +138,7 @@ Decoding rules. There is exactly one implementation, in Rust; the training code 
 
 1. Percent-decode repeatedly until the value stops changing, at most three rounds. Invalid escapes are kept literally.
 2. In `query` and `form` kinds, `+` becomes a space before percent-decoding.
-3. Bytes are never case-folded and never Unicode-normalised. Invalid UTF-8 is kept as bytes.
+3. Bytes are never case-folded and never Unicode-normalised, except that fullwidth ASCII (U+FF01 to U+FF5E, and U+3000) is folded to ASCII after percent-decoding (decision 0021). Invalid UTF-8 is kept as bytes.
 4. Limits: at most 512 fields per request, JSON depth at most 32. When a limit is hit, the remaining data becomes one `body_raw` field and the transaction is flagged `partial_parse`.
 
 Behaviour is pinned by golden vectors in `testdata/normaliser/`: request inputs with the exact expected field list. The normaliser carries a version number that is raised on any change to its output, and model bundles record the version they were trained with.

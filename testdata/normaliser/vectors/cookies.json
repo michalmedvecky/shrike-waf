@@ -1,7 +1,7 @@
 {
  "name": "cookies",
  "description": "Cookie headers become cookie_name and cookie fields in their place: pairs split on ;, spaces trimmed, a pair without = has an empty name, no plus rule",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "GET",
   "target": "/",

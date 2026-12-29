@@ -40,9 +40,13 @@ fn scheme(kind: LocationKind) -> Scheme {
 /// 3. For every kind: percent-decoding, repeated until a round decodes no
 ///    escape, at most [`MAX_DECODE_ROUNDS`] rounds. A `%` that is not
 ///    followed by two hex digits is kept literally.
+/// 4. For every kind: fullwidth ASCII is folded ([`fold_fullwidth`]):
+///    U+FF01 to U+FF5E become U+0021 to U+007E, and U+3000 (ideographic
+///    space) a space. Once, last, so an escape that folding produces
+///    (`％２７` to `%27`) is not decoded (decision 0021).
 ///
-/// Bytes are never case-folded or Unicode-normalised, and invalid UTF-8 is
-/// kept. The result is never longer than `value`. For every field `f` the
+/// Bytes are otherwise never case-folded or Unicode-normalised, and invalid
+/// UTF-8 is kept. The result is never longer than `value`. For every field `f` the
 /// normaliser produces, `decode(f.kind, &f.raw) == f.decoded`.
 ///
 /// Work and memory are linear in `value.len()`.
@@ -98,7 +102,47 @@ fn decode_inner(scheme: Scheme, input: &[u8]) -> (Option<Vec<u8>>, bool) {
     if rounds == MAX_DECODE_ROUNDS && buf.as_deref().is_some_and(has_escape) {
         ambiguous = true;
     }
+    if let Some(folded) = fold_fullwidth(buf.as_deref().unwrap_or(input)) {
+        buf = Some(folded);
+    }
     (buf, ambiguous)
+}
+
+/// Folds fullwidth ASCII to ASCII (decision 0021): the three-byte UTF-8 of
+/// U+FF01 to U+FF5E becomes the byte U+0021 to U+007E, and that of U+3000
+/// (ideographic space) a space, as NFKC would map them. Nothing else changes,
+/// invalid UTF-8 included: a byte sequence is folded only where a UTF-8
+/// decoder would read that character, and UTF-8 is self-synchronising, so
+/// matching the three bytes anywhere is exact. `None` when nothing folds.
+pub(crate) fn fold_fullwidth(input: &[u8]) -> Option<Vec<u8>> {
+    // The lead byte of every folded character is EF or E3.
+    let first = input.windows(3).position(|w| fullwidth(w).is_some())?;
+    let mut out = Vec::with_capacity(input.len());
+    out.extend_from_slice(&input[..first]);
+    let mut i = first;
+    while i < input.len() {
+        if let Some(c) = input.get(i..i + 3).and_then(fullwidth) {
+            out.push(c);
+            i += 3;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The ASCII byte a three-byte fullwidth form folds to.
+fn fullwidth(w: &[u8]) -> Option<u8> {
+    match *w {
+        // U+FF01 to U+FF3F: EF BC 81 to EF BC BF.
+        [0xEF, 0xBC, c @ 0x81..=0xBF] => Some(c - 0x81 + 0x21),
+        // U+FF40 to U+FF5E: EF BD 80 to EF BD 9E.
+        [0xEF, 0xBD, c @ 0x80..=0x9E] => Some(c - 0x80 + 0x60),
+        // U+3000, ideographic space.
+        [0xE3, 0x80, 0x80] => Some(b' '),
+        _ => None,
+    }
 }
 
 fn hex(b: u8) -> Option<u8> {
@@ -229,6 +273,52 @@ mod tests {
 
     fn d(kind: LocationKind, s: &[u8]) -> Vec<u8> {
         decode(kind, s)
+    }
+
+    #[test]
+    fn fullwidth_folds_after_percent_decoding() {
+        let q = LocationKind::Query;
+        let p = LocationKind::Path;
+        let j = LocationKind::Json;
+        // Every fullwidth ASCII character, and the ideographic space.
+        let all: String = (0xFF01..=0xFF5Eu32)
+            .chain([0x3000])
+            .map(|u| char::from_u32(u).unwrap())
+            .collect();
+        let ascii: Vec<u8> = (0x21..=0x7Eu8).chain(*b" ").collect();
+        assert_eq!(d(p, all.as_bytes()), ascii);
+        // Raw, percent-encoded once or twice, or as JSON escapes.
+        assert_eq!(d(q, "＜ｓｃｒｉｐｔ＞".as_bytes()), b"<script>");
+        assert_eq!(d(q, b"%EF%BC%9Cscript%EF%BC%9E"), b"<script>");
+        assert_eq!(d(q, b"%25EF%25BC%259C"), b"<");
+        assert_eq!(d(j, br"\uFF07 OR 1=1"), b"' OR 1=1");
+        assert_eq!(
+            d(p, "ｕｎｉｏｎ\u{3000}ｓｅｌｅｃｔ".as_bytes()),
+            b"union select"
+        );
+        // Folding is last and once: an escape it makes is not decoded, and
+        // a fullwidth plus is not a space.
+        assert_eq!(d(q, "％２７".as_bytes()), b"%27");
+        assert_eq!(d(q, "a＋b".as_bytes()), b"a+b");
+        // Nothing else: the boundaries, halfwidth forms, other scripts,
+        // NFKC-only mappings, and invalid UTF-8 around a fullwidth form.
+        for kept in [
+            "\u{FF00}",
+            "\u{FF5F}",
+            "\u{FF61}",
+            "\u{FFE5}",
+            "日本語",
+            "ﬁ",
+            "①",
+            "é",
+        ] {
+            assert_eq!(d(p, kept.as_bytes()), kept.as_bytes(), "{kept:?}");
+        }
+        assert_eq!(d(p, b"\xEF\xBC"), b"\xEF\xBC");
+        assert_eq!(d(p, b"\xE0\xEF\xBC\x81\xBC\x81"), b"\xE0!\xBC\x81");
+        assert_eq!(d(p, b"%EF%BC%81%EF"), b"!\xEF");
+        // Shorter, never longer.
+        assert_eq!(d(p, "ＡＢＣ".as_bytes()).len(), 3);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 {
  "name": "path-only",
  "description": "a path without query is one path field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "GET",
   "target": "/index.html",

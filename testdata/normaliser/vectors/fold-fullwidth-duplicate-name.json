@@ -1,0 +1,20 @@
+{
+ "name": "fold-fullwidth-duplicate-name",
+ "description": "names compare after folding, so a fullwidth name repeats its ASCII twin and sets partial_parse",
+ "normaliser_version": 3,
+ "request": {
+  "method": "GET",
+  "target": "/?id=1&\uff49\uff44=2",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": true,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "query_name", "kind_id": 2, "name": "id", "raw": "id", "decoded": "id", "span": {"source": "target", "raw": [2, 4]}},
+  {"kind": "query", "kind_id": 1, "name": "id", "raw": "1", "decoded": "1", "span": {"source": "target", "raw": [5, 6]}},
+  {"kind": "query_name", "kind_id": 2, "name": "id", "raw": "\uff49\uff44", "decoded": "id", "span": {"source": "target", "raw": [7, 13]}},
+  {"kind": "query", "kind_id": 1, "name": "id", "raw": "2", "decoded": "2", "span": {"source": "target", "raw": [14, 15]}}
+ ]
+}
