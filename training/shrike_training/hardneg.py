@@ -158,7 +158,7 @@ GENERATOR_VERSION = 9
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
           "uploads": 2000, "base64_tokens": 2000,
-          "upload_text": 2500, "opaque_paths": 2000, "page_referers": 1000}
+          "upload_text": 2500, "opaque_paths": 2000, "page_referers": 1600}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
