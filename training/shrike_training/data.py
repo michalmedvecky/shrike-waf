@@ -48,7 +48,14 @@ field it belongs to:
   0.02 below detect. A value outside that grammar stays a candidate,
   so a payload in one of these headers (shell, quote, path or template
   characters, a quoted parameter) is still attack evidence. Candidates left out this way are
-  counted (`bag_candidates_browser_headers`). Each
+  counted (`bag_candidates_browser_headers`).
+  **A lab Referer or Origin is not a candidate either** (issue #270): the
+  attack lab's tools send their target page as `Referer` (`http://dvwa.lab.test/vulnerabilities/exec/`),
+  which says where the tool was, not what it sent; scoring already leaves
+  these windows out (`scripts/diagnose.py`, `_lab_header`). Such a header
+  stays a candidate when `labels.payload` finds a payload in it, so a
+  payload appended to a lab URL is still evidence. Candidates left out
+  this way are counted (`bag_candidates_lab_referers`). Each
   candidate carries its field's kind (and, for headers and cookies, its
   name) so `train` can report which fields the loss picks. The
   request-level stages (calibrate, evaluate) still score attack requests
@@ -88,7 +95,7 @@ import re
 
 import numpy as np
 
-from . import records
+from . import labels, records
 
 BENIGN = 0
 CLASSES = ("benign", "sqli", "xss", "cmdi", "traversal", "ssti", "xxe", "other_attack")
@@ -182,6 +189,21 @@ def browser_standard(f):
     grammar = BROWSER_HEADERS.get(records.get_bytes(f, "name").lower())
     value = records.get_bytes(f, "decoded")
     return grammar is not None and 0 < len(value) <= BROWSER_VALUE_MAX and grammar.fullmatch(value) is not None
+
+
+# The attack lab's own hosts (labs/attack): a Referer or Origin on one of them is where the tool was.
+LAB_URL = re.compile(rb"^https?://[^/]*\.lab\.test(?:[:/?#]|$)", re.I)
+
+
+def lab_header(f):
+    """Whether a field is a Referer or Origin header whose value starts with a lab host's URL."""
+    return (f["kind"] == "header" and records.get_bytes(f, "name").lower() in (b"referer", b"origin")
+            and bool(LAB_URL.match(records.get_bytes(f, "decoded"))))
+
+
+def lab_referer(f):
+    """A lab Referer or Origin (lab_header) that carries no payload (labels.payload): never attack evidence."""
+    return lab_header(f) and not labels.payload(f)
 
 
 def engine_rows(fields, max_windows=32, with_fields=False):
@@ -296,16 +318,19 @@ def load(records_path, width, manifest, requests=False, allow_test=False, bags=F
     if requests:
         out += (reqs,)
     if bags:
-        made, browser = [], 0
+        made, browser, lab = [], 0, 0
         for rows_, cls in pending_bags:
             kept = [(r, f) for r, f in rows_ if not curated_benign[r]]
             browser += sum(1 for _r, f in kept if browser_standard(f))
             kept = [(r, f) for r, f in kept if not browser_standard(f)]
+            lab += sum(1 for _r, f in kept if lab_referer(f))
+            kept = [(r, f) for r, f in kept if not lab_referer(f)]
             if kept:
                 made.append((np.array([r for r, _f in kept], dtype=np.int64), cls, [field_key(f) for _r, f in kept]))
         report["attack_requests_bagged"] = len(made)
         report["attack_requests_no_candidates"] = len(pending_bags) - len(made)
         report["bag_candidates_browser_headers"] = browser
+        report["bag_candidates_lab_referers"] = lab
         report["bags_per_class"] = {c: sum(1 for _r, k, _f in made if k == i) for i, c in enumerate(CLASSES) if i}
         report["bag_rows"] = int(len(set().union(*(set(r.tolist()) for r, _k, _f in made)))) if made else 0
         out += (made,)
