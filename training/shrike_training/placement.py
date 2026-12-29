@@ -21,6 +21,8 @@ from small fixed lists by the caller's seeded random generator, so the
 same payload, seed and placement always give the same request.
 """
 
+import re
+
 PLACEMENTS = ("query", "form", "json", "header", "cookie", "path")
 
 PATHS = (b"/", b"/search", b"/index.php", b"/api/items", b"/login", b"/view")
@@ -104,3 +106,26 @@ def place(kind, payload, rng):
         prefix = rng.choice(PATH_PREFIXES)
         return b"GET", prefix + _pct(payload, _PATH), [HOST], b"", "none", ("path", b"", len(prefix))
     raise ValueError(f"no placement for kind {kind!r}; placements are {', '.join(PLACEMENTS)}")
+
+
+# Arm A (recorded cmdi values in more contexts, augment): a template is a (path, parameter name) pair taken from a
+# benign train request. Only these two come from the template; the rest of the request is the fixed HOST and,
+# for a body, its content type, as in `place`. augment checks that no template pair occurs in validation or test.
+TEMPLATE_KINDS = ("query", "form", "json")
+TEMPLATE_PATH = re.compile(rb"/[A-Za-z0-9/._~-]{0,200}")
+TEMPLATE_NAME = re.compile(rb"[A-Za-z0-9_-]{1,32}")
+
+
+def place_template(kind, payload, path, name):
+    """As `place`, with the path and parameter name of a template; kind is one of TEMPLATE_KINDS."""
+    if not TEMPLATE_PATH.fullmatch(path) or not TEMPLATE_NAME.fullmatch(name):
+        raise ValueError(f"not a template: {path[:64]!r} {name[:64]!r}")
+    if kind == "query":
+        return b"GET", path + b"?" + name + b"=" + _pct(payload, _QUERY), [HOST], b"", "none", ("query", name, 0)
+    if kind == "form":
+        headers = [HOST, (b"Content-Type", b"application/x-www-form-urlencoded")]
+        return b"POST", path, headers, name + b"=" + _pct(payload, _QUERY), "complete", ("form", name, 0)
+    if kind == "json":
+        body = b'{"' + name + b'":"' + _json_string(payload) + b'"}'
+        return b"POST", path, [HOST, (b"Content-Type", b"application/json")], body, "complete", ("json", name, 0)
+    raise ValueError(f"no template placement for kind {kind!r}; they are {', '.join(TEMPLATE_KINDS)}")
