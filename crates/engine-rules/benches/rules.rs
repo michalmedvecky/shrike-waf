@@ -57,7 +57,13 @@ fn tx(target: &str, content_type: Option<&str>, body: Option<String>) -> Transac
 }
 
 fn bench(rt: &tokio::runtime::Runtime, name: &str, tx: &Transaction) {
-    let engine = RulesEngine;
+    // With the vendored public suffix list, so R1 is measured too.
+    let list = engine_rules::psl::read(
+        &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../third_party/publicsuffix/public_suffix_list.dat"),
+    )
+    .unwrap();
+    let engine = RulesEngine::with_list(&serde_json::json!({}), Some(Arc::new(list))).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3600);
     let mut per_call: Vec<Duration> = Vec::with_capacity(BATCHES);
     rt.block_on(async {
@@ -115,6 +121,17 @@ fn main() {
             "/f?LD_DEBUG=all",
             Some("application/x-www-form-urlencoded"),
             Some(format!("{form}&filename=x.php")),
+        ),
+    );
+    bench(
+        &rt,
+        "form, 50 parameters, 3 R1 URLs",
+        &tx(
+            "/login?next=https%3A%2F%2Fevil.com%2F",
+            Some("application/x-www-form-urlencoded"),
+            Some(format!(
+                "{form}&url=http%3A%2F%2F169.254.169.254%2F&return_to=https%3A%2F%2Fapp.shop.test%2F"
+            )),
         ),
     );
     let json = format!(

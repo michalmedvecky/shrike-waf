@@ -10,11 +10,22 @@ their measurement (#202).
 
 | Rule | Reason | Matches |
 | --- | --- | --- |
+| R1 redirect and fetch | `rules.redirect_fetch` | A `query`, `form`, `json` or `multipart` value under one of the 19 names of decision 0015 (last key segment, ASCII case ignored). **Internal** (class `redirect_fetch_internal`): a URL to a loopback, private, link-local or metadata host, or a non-web scheme, when the request's `Host` is public. **External** (`redirect_fetch_external`): an absolute URL to another registrable domain, in every name but `url`. Module `r1`. |
 | R2 script upload | `rules.script_upload` | A `multipart_filename`, or the value of a `query`, `form`, `json` or `multipart` parameter whose name is a file name's (`labels.FILE_NAME`), that ends in a script extension (`labels.SCRIPT_FILE`). |
 | R3 loader variable | `rules.loader_variable` | A `query_name`, `form_name`, `json_name` or `multipart_name` that starts with `LD_` or `DYLD_`, or is one of the 28 names of `LOADER_NAMES`. Exact case. |
 
-R1 (redirect and fetch parameters) is not built: it needs the public suffix
-list, whose licence (MPL-2.0) waits for the product owner.
+- **R1 is 0015's recommended variant** (0019): registrable domains, and
+  internal targets only from a public `Host`. A URL to an internal host is
+  never external: from an intranet `Host` it passes. The `Host` is the
+  request's own header (#202), never `X-Forwarded-Host`.
+- **Public suffix list** (module `psl`): read at run time, unmodified, from
+  `/usr/share/publicsuffix/public_suffix_list.dat` (the system's), then
+  `/usr/share/shrike/public_suffix_list.dat` (the pinned copy in
+  [`third_party/publicsuffix`](../../third_party/publicsuffix/README.md),
+  MPL-2.0, approved by the product owner on 2026-12-29). Our own parser
+  (punycode for Unicode rules), no crate: the crates embed their own copy.
+  Each build logs the list's path, version and commit. Without a valid
+  list R1 flags nothing (fail open).
 
 - **Same patterns as training.** `labels.SCRIPT_FILE` and
   `labels.FILE_NAME` (`training/shrike_training/labels.py`) are ported

@@ -422,6 +422,9 @@ strip --strip-unneeded "$r/usr/bin/shrikectl"
 install -D -m 0644 packaging/shriked.service "$r/usr/lib/systemd/system/shriked.service"
 # The inactive control plane drop-in (C9), in both builds.
 install -D -m 0644 packaging/systemd/control-plane-link.conf "$r/usr/share/shrike/systemd/control-plane-link.conf"
+# The public suffix list for rule R1, unmodified, in both builds; shriked
+# prefers the system's /usr/share/publicsuffix copy where it exists (#202).
+install -D -m 0644 third_party/publicsuffix/public_suffix_list.dat "$r/usr/share/shrike/public_suffix_list.dat"
 install -d -m 0750 "$r/etc/shrike/resources"
 install -d "$r/DEBIAN"
 if [ "$capture" = yes ]; then
@@ -478,6 +481,14 @@ else
     about=" It runs the built-in ML model in detect mode: requests are scored,
  never blocked, and flagged ones are recorded in the local event store."
 fi
+# Both builds: the public suffix list's licence (MPL-2.0) after Shrike's.
+{
+    printf '\n%s\n\n' "--------------------------------------------------------------------------"
+    printf '%s\n' "/usr/share/shrike/public_suffix_list.dat is the Public Suffix List" \
+        "(https://publicsuffix.org/), unmodified, version $(sed -n 's|^// VERSION: ||p' third_party/publicsuffix/public_suffix_list.dat)," \
+        "under the Mozilla Public License 2.0 below. The file is its own source form." ""
+    cat third_party/publicsuffix/LICENSE
+} >>"$r/usr/share/doc/shrike/copyright"
 maintscripts "$r" shrike preinst postinst prerm postrm
 build_deb "$r" shrike "$depends, adduser, init-system-helpers" \
     "$title

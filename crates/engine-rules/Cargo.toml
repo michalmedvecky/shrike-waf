@@ -1,6 +1,6 @@
 [package]
 name = "engine-rules"
-description = "Structural rules engine (decision 0019): script uploads and loader variables, detect mode only."
+description = "Structural rules engine (decision 0019): redirect and fetch parameters, script uploads and loader variables, detect mode only."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,18 +11,23 @@ publish.workspace = true
 # Each dependency has a reason (AGENTS.md principle 1, spec 2.3):
 # - shrike-core: the engine interface and the normalised view.
 # - serde_json: the (empty) config `spec` and its JSON Schema.
+# - tracing: logs which public suffix list R1 loaded, and its version.
 # The rules are matched by hand-written byte matchers, not the regex crate:
 # the two patterns are small and fixed (decision 0019), so a dependency would
-# buy nothing.
+# buy nothing. The public suffix list is read by our own parser, not a crate:
+# the crates embed their own copy of the list, while R1 must use the system's
+# copy, unmodified, at run time (#202).
 [dependencies]
 serde_json = "1.0.157"
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 shrike-core = { path = "../shrike-core", default-features = false }
 
 # The tests and the benchmark drive `inspect` on tokio, the runtime the
 # daemon uses.
 [dev-dependencies]
 tokio = { version = "1.54.1", default-features = false, features = ["rt", "macros"] }
-tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+# Checks that the vendored public suffix list is the pinned file.
+sha2 = { version = "0.11", default-features = false }
 
 [[bench]]
 name = "rules"
