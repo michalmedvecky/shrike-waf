@@ -997,9 +997,12 @@ def page_referers(i):
         headers.append(("Origin", f"{rng.choice(('https', 'http'))}://{host}"))
     path = rng.choice(("/api/v1/stats", "/comments", "/track", "/cart/add", "/newsletter", "/feedback", "/search",
                        "/login", "/assets/app.js", "/events"))
+    # A visit or item number, so that no target and body repeat between train and validation: the Referer is
+    # what this family teaches, and calibration has to meet it on requests it has not seen.
     if rng.random() < 0.6:
-        return "GET", f"{path}?{rng.choice(('page', 'ref', 'id'))}={rng.randrange(1, 1000)}", headers, b"", "none"
-    return _send(rng, path, [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS))], headers)
+        return "GET", f"{path}?{rng.choice(('page', 'ref', 'id'))}={rng.randrange(1, 10 ** 9)}", headers, b"", "none"
+    return _send(rng, path, [(rng.choice(("name", "title", "comment")), rng.choice(NAME_WORDS)),
+                             ("id", str(rng.randrange(1, 10 ** 9)))], headers)
 
 
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
