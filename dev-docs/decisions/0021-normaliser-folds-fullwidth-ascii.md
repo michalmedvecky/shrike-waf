@@ -1,6 +1,6 @@
 # 0021 The normaliser folds fullwidth ASCII
 
-Status: **proposed** (PR to be linked). It becomes accepted when the PR
+Status: **proposed** (PR #277). It becomes accepted when the PR
 merges with the approvals that contract C5 requires for an output change:
 the team 2 lead (models must be retrained) and the architect (spec 3.2
 rule 3). The lead directed the change on the evidence of #274.
