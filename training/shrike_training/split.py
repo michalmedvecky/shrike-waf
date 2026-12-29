@@ -56,6 +56,12 @@
   the training record is left out instead of the test record
   (`left_out_for_test`, per source and tool). Such keys are mostly
   nikto's random paths, which deduplication folds to the same value.
+- **A source added after the test set never changes it** (issue #262 memo): a record of a source in
+  ADDED_SOURCES (an `auto` source added once the test set was fixed) is left out, not the test record, when
+  its dedup key occurs in a test source, or when a field that carries its payload (`labels.payload`) equals,
+  after dedup's folding, any field of a test attack (`added_source_left_out`, per source and reason, with
+  the first ids). Only exact matches: a near duplicate (the same probe with another marker) is kept.
+  check_files proves both rules again on the written files.
 - **Attack requests with no prefilter-flagged field** (an attack-labelled
   request, `payload_fields` null, whose every field the prefilter cleared:
   a crawl, a plain first request, a neutral probe inside a tool's window)
@@ -99,7 +105,7 @@ copied to another machine.
 
 import hashlib
 
-from . import adapters, labels, records, windows
+from . import adapters, dedup, labels, records, windows
 from .ingest import refusal
 from .stage import StageError, fresh_dir, read_stage, sha256_file, write_stage
 
@@ -119,6 +125,9 @@ TOOL_CLASS_CAP = 1000
 # validation, few enough that a pair with a few dozen distinct requests
 # still fills two buckets. Recorded in split/stage.json.
 GROUP_BUCKETS = 20
+# Sources added after the test set was fixed: their records give way to test (added_source_overlap). Each
+# entry has a reason: crs-regression-tests, the CRS rule family 932 tests (issue #262 memo).
+ADDED_SOURCES = frozenset({"crs-regression-tests"})
 
 
 def tool_of(rec):
@@ -268,6 +277,51 @@ def later_run_overlap(manifest, inputs, line):
     return {i: (name, tool) for i, k, name, tool in candidates if k in test_keys and k not in other_keys}
 
 
+def fold_hash(decoded):
+    """A value's identity for the leak rules: dedup's folding, as augment.payload_hash."""
+    return hashlib.sha256(dedup.fold(decoded)).hexdigest()[:32]
+
+
+def payload_values(rec):
+    """The decoded values of the fields of a request record that carry its payload (labels.payload)."""
+    out, name = [], None
+    for f in rec["fields"]:
+        if labels.payload(f, name):
+            out.append(records.get_bytes(f, "decoded"))
+        name = records.get_bytes(f, "decoded") if f["kind"].endswith("_name") else None
+    return out
+
+
+def test_sets(manifest, inputs, line):
+    """(dedup keys of test records, folded hashes of every field of test attacks)."""
+    keys, attack = set(), set()
+    for name, path in inputs:
+        if destination(manifest.source(name), line) != "test":
+            continue
+        for rec in records.read_jsonl_gz(path):
+            keys.add(rec["dedup_key"])
+            if rec["label"] != "benign":
+                attack.update(fold_hash(d) for _k, _n, d in windows.fields_of_record(rec))
+    return keys, attack
+
+
+def added_source_overlap(manifest, inputs, line):
+    """{record id: (source, reason)} of the records of ADDED_SOURCES that would remove a test record or carry a
+    test attack's payload; reason is `test_key` or `test_payload`."""
+    added = [(n, p) for n, p in inputs if n in ADDED_SOURCES and destination(manifest.source(n), line) == "auto"]
+    if not added:
+        return {}
+    test_keys, test_payloads = test_sets(manifest, inputs, line)
+    out = {}
+    for name, path in added:
+        for rec in records.read_jsonl_gz(path):
+            if rec["dedup_key"] in test_keys:
+                out[rec["id"]] = (name, "test_key")
+            elif any(fold_hash(v) in test_payloads for v in payload_values(rec)):
+                out[rec["id"]] = (name, "test_payload")
+    return out
+
+
 def _sources(work, ext):
     return [(n, work / "extract" / f"{n}.jsonl.gz") for n in sorted(ext["report"]["sources"])]
 
@@ -285,6 +339,14 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
     for name, tool in give_way.values():
         counts = left_out_for_test.setdefault(name, {})
         counts[tool] = counts.get(tool, 0) + 1
+    added = added_source_overlap(manifest, inputs, line)
+    added_left_out = {}
+    for rid, (name, why) in sorted(added.items()):
+        a = added_left_out.setdefault(name, {"test_key": 0, "test_payload": 0, "first_ids": []})
+        a[why] += 1
+        if len(a["first_ids"]) < 50:
+            a["first_ids"].append(rid)
+    give_way = give_way | {rid: (name, None) for rid, (name, _why) in added.items()}
 
     def read(path):
         return (rec for rec in records.read_jsonl_gz(path) if rec["id"] not in give_way)
@@ -352,6 +414,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         "validation_percent": validation_percent,
         "excluded_by_line": excluded,
         "left_out_for_test": left_out_for_test,
+        "added_source_left_out": added_left_out,
         "groups": {"attack_lab": "<source>/<tool>/<class>/b<bucket>, bucket = SHA-256 of the dedup key "
                                  "modulo group_buckets (issue #117); other sources: the record's group",
                    "group_buckets": group_buckets},
@@ -453,6 +516,11 @@ def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GR
     per_pair = {}
     keys = {s: set() for s in SPLITS}
     groups = {s: set() for s in SPLITS}
+    # Test first: the added-source rules need its attack payloads.
+    test_payloads = set()
+    for rec in records.read_jsonl_gz(directory / "test.jsonl.gz"):
+        if rec["label"] != "benign":
+            test_payloads.update(fold_hash(d) for _k, _n, d in windows.fields_of_record(rec))
     for split in SPLITS:
         for rec in records.read_jsonl_gz(directory / f"{split}.jsonl.gz"):
             where = f"{split}: record {rec['id']}"
@@ -487,6 +555,9 @@ def check_files(manifest, directory, line, tool_class_cap=None, group_buckets=GR
             if split != "test" and tool is not None:
                 k = (split, tool, rec["label"])
                 per_pair[k] = per_pair.get(k, 0) + 1
+            if split != "test" and rec["source"] in ADDED_SOURCES and \
+                    any(fold_hash(v) in test_payloads for v in payload_values(rec)):
+                errors.append(f"{where}: a source added after the test set carries a test attack's payload")
             if rec["dedup_key"] in keys[split]:
                 errors.append(f"{where}: duplicate of another {split} record")
             keys[split].add(rec["dedup_key"])
