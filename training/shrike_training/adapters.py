@@ -20,6 +20,8 @@ import re
 import subprocess
 import urllib.parse
 
+import yaml
+
 from . import records
 from .hardneg import HardNegatives
 from .stage import sha256_file
@@ -638,6 +640,140 @@ PAYLOADSALLTHETHINGS_CLASSES = {
     "XXE Injection": "xxe",
 }
 
+# ------------------------------------------------ CRS regression tests (go-ftw)
+
+
+class CrsRegressionTests:
+    """The OWASP CRS regression tests (go-ftw YAML) in Git: one request record per test stage that expects a
+    rule of its file's family to match.
+
+    Layout: `sources/<name>/` under the raw directory holds the pinned commit, as for GitPayloadList; files are
+    read from that commit's tree and filtered by the manifest's paths. The class of a file comes from its
+    directory under `tests/regression/tests/` (`families`, for example REQUEST-932-APPLICATION-ATTACK-RCE ->
+    cmdi); a selected file of a directory with no class fails ingest, so a family is added on purpose.
+
+    - **Attacks only, for now.** A stage is read when its `output.log.expect_ids` holds a rule id of its
+      file's family (`<family number>xxx`). Stages that expect no match (`no_expect_ids`, false-positive
+      tests) would be benign, and stages that expect only other rules belong to other families; both are
+      counted and not read yet (`not_read`), so benign train does not move with this source.
+    - **The request** is the stage's `input`: method, `uri` (default `/`), headers in their order, `data` as
+      the body. `encoded_request` (a raw request in base64) is not read yet and is counted. go-ftw's
+      transport fields (dest_addr, port, protocol, version) are not part of a record.
+    - **A form body without a Content-Type** gets `application/x-www-form-urlencoded`: the tests that send
+      one expect the rule to match on the body's parameters (ARGS), which the WAF under test reads as a
+      form; read as a raw body, the record would not hold the field the test is about. Counted
+      (`content_type_added`).
+    - **The harness's constant headers** would teach the model the source, not the attack, so they are
+      replaced by exact value only; any other value of those headers is the test's own and kept, since some
+      tests put the attack there (a User-Agent carrying a command). Both replacements are counted:
+      - User-Agent `OWASP CRS test agent` (HARNESS_USER_AGENT) becomes a lab browser's (lab_user_agent, by
+        content), as for the attack lab;
+      - go-ftw's default `Accept` (HARNESS_ACCEPT), which no other source sends, becomes BROWSER_ACCEPT, the
+        navigation Accept of the benign lab's browsers (the most common Accept value of benign train,
+        61,919 of 97,069 records in E's split).
+    - **Group**: the file (one rule), so a rule's tests land on one side of the split.
+    """
+
+    BASE = "tests/regression/tests/"
+    HARNESS_USER_AGENT = b"OWASP CRS test agent"
+    HARNESS_ACCEPT = (b"text/xml,application/xml,application/xhtml+xml,text/html;q=0.9,text/plain;q=0.8,"
+                      b"image/png,*/*;q=0.5")
+    BROWSER_ACCEPT = b"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+
+    def __init__(self, families):
+        self.families = families
+
+    def read(self, source, raw, manifest, report):
+        repo = raw / "sources" / source["name"]
+        if not repo.is_dir():
+            raise SourceError(f"{repo} is missing: fetch {source['origin']} at {source['pin']} there")
+        pin = source["pin"]
+        _git(repo, "cat-file", "-e", f"{pin}^{{commit}}")
+        files = [p.decode("utf-8") for p in _git(repo, "ls-tree", "-r", "-z", "--name-only", pin).split(b"\0") if p]
+        chosen = [f for f in select_paths(files, source.get("paths")) if f.endswith(".yaml")]
+        if not chosen:
+            raise SourceError(f"{source['name']}: paths select no test file at {pin}")
+        report["commit"] = pin
+        report["files"] = {}
+        report["not_read"] = {"expect_no_match": 0, "expect_other_rules": 0, "no_expectation": 0,
+                              "encoded_request": 0}
+        report["content_type_added"] = 0
+        report["user_agent_replaced"] = 0
+        report["accept_replaced"] = 0
+        for path in sorted(chosen):
+            family = path[len(self.BASE):].split("/", 1)[0] if path.startswith(self.BASE) else None
+            label = self.families.get(family)
+            if label is None:
+                raise SourceError(f"{source['name']}: no class for test directory {family!r} ({path}); add it to the "
+                                  f"adapter's families")
+            number = family.split("-")[1]
+            data = _git(repo, "cat-file", "blob", f"{pin}:{path}")
+            try:
+                doc = yaml.safe_load(data)
+                tests = doc["tests"]
+            except (yaml.YAMLError, KeyError, TypeError) as e:
+                raise SourceError(f"{source['name']}: {path} is not a go-ftw test file: {e}") from None
+            count = 0
+            for t_index, test in enumerate(tests):
+                for s_index, stage in enumerate(test.get("stages") or []):
+                    inp, log = stage.get("input") or {}, (stage.get("output") or {}).get("log") or {}
+                    expect = [str(i) for i in log.get("expect_ids") or []]
+                    if not any(i.startswith(number) for i in expect):
+                        why = ("expect_no_match" if log.get("no_expect_ids") and not expect else
+                               "expect_other_rules" if expect else "no_expectation")
+                        report["not_read"][why] += 1
+                        continue
+                    if "encoded_request" in inp:
+                        report["not_read"]["encoded_request"] += 1
+                        continue
+                    yield self._record(source, path, test.get("test_id", t_index + 1), s_index, inp, label, report)
+                    count += 1
+            report["files"][path] = {"label": label, "records": count, "sha256": hashlib.sha256(data).hexdigest()}
+
+    @staticmethod
+    def _record(source, path, test_id, s_index, inp, label, report):
+        def b(v):
+            return str(v).encode("utf-8")
+        method = b(inp.get("method", "GET"))
+        target = b(inp.get("uri", "/"))
+        body = b(inp["data"]) if inp.get("data") is not None else b""
+        headers = [(b(k), b(v)) for k, v in (inp.get("headers") or {}).items()]
+        if body and not any(k.lower() == b"content-type" for k, _ in headers):
+            headers.append((b"Content-Type", b"application/x-www-form-urlencoded"))
+            report["content_type_added"] += 1
+        harness = CrsRegressionTests
+        ua = lab_user_agent(method, target, body)
+        out = []
+        for k, v in headers:
+            if k.lower() == b"user-agent" and v == harness.HARNESS_USER_AGENT:
+                out.append((k, ua))
+                report["user_agent_replaced"] += 1
+            elif k.lower() == b"accept" and v == harness.HARNESS_ACCEPT:
+                out.append((k, harness.BROWSER_ACCEPT))
+                report["accept_replaced"] += 1
+            else:
+                out.append((k, v))
+        headers = out
+        return records.request_record(
+            id=f"{source['name']}/{path}:{test_id}:{s_index}",
+            source=source["name"],
+            licence=source["licence"],
+            label=label,
+            group=f"{source['name']}/{path}",
+            method=method,
+            target=target,
+            headers=headers,
+            body=body,
+            body_state="complete" if body else "none",
+        )
+
+
+# CRS regression tests: test directory -> class of spec 9.2. Rule family 932 (remote command execution: Unix
+# and Windows shells, PowerShell) first (issue #262 memo); other families are added here on purpose.
+CRS_FAMILIES = {
+    "REQUEST-932-APPLICATION-ATTACK-RCE": "cmdi",
+}
+
 # Source name -> adapter. Sources not listed here are not read yet.
 ADAPTERS = {
     "benign-lab": EventsExport(),
@@ -648,4 +784,5 @@ ADAPTERS = {
     "attack-lab-benign-test": AttackLabExport("benign", "test"),
     "payloadsallthethings": GitPayloadList(PAYLOADSALLTHETHINGS_CLASSES),
     "hard-negatives": HardNegatives(),
+    "crs-regression-tests": CrsRegressionTests(CRS_FAMILIES),
 }

@@ -198,11 +198,15 @@ sources:
     description: >-
       Regression tests of the OWASP Core Rule Set (go-ftw YAML). Tests that
       expect a rule match are attacks; tests that expect none are benign.
+      Read by adapters.CrsRegressionTests, one family at a time
+      (adapters.CRS_FAMILIES): rule family 932 (remote command execution,
+      cmdi) first, attack stages only (issue #262 memo). Its records give
+      way to the test set (split.ADDED_SOURCES).
     kind: mixed
     origin: https://github.com/coreruleset/coreruleset
     pin: af4996c059bb1bdfc269f685b5c816d33027f242 # tag v4.31.0
     paths:
-      - "tests/regression/tests/**"
+      - "tests/regression/tests/REQUEST-932-APPLICATION-ATTACK-RCE/*.yaml"
     licence: Apache-2.0
     licence_url: https://github.com/coreruleset/coreruleset/blob/af4996c059bb1bdfc269f685b5c816d33027f242/LICENSE
     attribution: OWASP CRS regression tests, Copyright the OWASP CRS project, Apache License 2.0
@@ -210,12 +214,16 @@ sources:
       outcome: cleared
       notes: >-
         Apache-2.0, the same licence as Shrike. There is no NOTICE file at
-        the pinned tag.
+        the pinned tag (checked again for the adapter, 2026-12-29); the
+        attribution below reaches the model bundle's notice with the other
+        sources' (bundle.py).
       reviewed_at: "2026-12-03"
     split: auto
     live_traffic: false
     public_model: true
-    expected_requests: 300
+    # Benign requests: the stages that expect no match, 1,086 in the whole suite at the pin (4,175 expect a
+    # match; family 932: 342 and 791). The adapter reads none of them yet.
+    expected_requests: 1086
 
   - name: sqlmap-payload-files
     description: >-
