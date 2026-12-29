@@ -232,14 +232,18 @@ def field_key(f):
     return f["kind"]
 
 
-def load(records_path, width, manifest, requests=False, allow_test=False, bags=False, max_windows=32):
-    """(table, row labels, report[, Requests][, bags]) of a records file and its token table.
+def load(records_path, width, manifest, requests=False, allow_test=False, bags=False, max_windows=32,
+         benign_uses=False):
+    """(table, row labels, report[, Requests][, bags][, benign uses]) of a records file and its token table.
 
     Row labels: -1 for a row no labelled field uses, or whose labels
     conflict without enough benign evidence (never trained on).
     With bags=True, also the bags of attack requests without
     `payload_fields`: a list of (candidate rows as an int64 array, class id,
     field key of each candidate (`field_key`)), see the module docstring.
+    With benign_uses=True, also an int64 array: for each row, how many fields
+    of benign records use it (a row twice in one record counts twice). `train`
+    weights benign rows by it when `benign_weight` is `log`.
     """
     table = read_table(records_path_table(records_path), width)
     report = {"records": 0, "attack_requests_skipped": 0, "rows_benign_and_attack": 0,
@@ -249,6 +253,7 @@ def load(records_path, width, manifest, requests=False, allow_test=False, bags=F
     reqs = Requests() if requests else None
     attack = np.full(len(table), -1, dtype=np.int8)   # first attack class seen per row
     benign = np.zeros(len(table), dtype=bool)          # any benign field uses the row
+    uses = np.zeros(len(table), dtype=np.int64)        # fields of benign records using the row
     groups = {}                                        # row -> curated benign groups (rows with an attack label only)
     first_field = {}                                   # row -> (record, field) of its first attack use
     curated, public = {}, {}
@@ -290,6 +295,8 @@ def load(records_path, width, manifest, requests=False, allow_test=False, bags=F
                         report["rows_two_attack_classes"] += 1
             else:
                 benign[start:start + count] = True
+                if cls == BENIGN:
+                    uses[start:start + count] += 1
                 if trusted and count:
                     curated_benign[start:start + count] = True
                     pending.append((start, count, rec.get("group", rec["id"])))
@@ -334,6 +341,8 @@ def load(records_path, width, manifest, requests=False, allow_test=False, bags=F
         report["bags_per_class"] = {c: sum(1 for _r, k, _f in made if k == i) for i, c in enumerate(CLASSES) if i}
         report["bag_rows"] = int(len(set().union(*(set(r.tolist()) for r, _k, _f in made)))) if made else 0
         out += (made,)
+    if benign_uses:
+        out += (uses,)
     return out
 
 

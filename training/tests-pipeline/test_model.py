@@ -387,7 +387,26 @@ class Tiny(unittest.TestCase):
         for k in a:
             self.assertTrue((a[k] == b[k]).all(), k)
 
-    def test_seed_stability_candidates(self):
+    def test_log_benign_weight_trains_and_is_recorded(self):
+        # Issue #275: --benign-weight log is an experiment; the default stays uniform and is recorded.
+        self.assertEqual(self.stage("train")["report"]["hyperparameters"]["benign_weight"], "uniform")
+        self.assertNotIn("benign_weights", self.stage("train")["report"]["train_data"])
+        other = self.tmp / "log-weight"
+        shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify", "calibrate",
+                                                                          "evaluate", "bundle"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs", EPOCHS,
+                             "--device", "cpu", "--benign-weight", "log"])
+        self.assertEqual(code, 0)
+        rep = json.loads((other / "train" / "stage.json").read_text())["report"]
+        self.assertEqual(rep["hyperparameters"]["benign_weight"], "log")
+        self.assertEqual(rep["class_shares"], self.stage("train")["report"]["class_shares"])  # shares unchanged
+        w = rep["train_data"]["benign_weights"]
+        self.assertEqual(w["rows"], rep["train_data"]["rows_per_class"]["benign"])
+        self.assertGreaterEqual(w["weight_min"], __import__("math").log(2) - 1e-12)
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--benign-weight", "sqrt"])
+
         # Issue #226: --keep-epochs changes nothing in training, and each candidate of scripts/stability.py is a
         # WORK the later stages accept.
         sys.path.insert(0, str(HERE.parent / "scripts"))
@@ -1072,7 +1091,39 @@ class Units(unittest.TestCase):
         self.assertEqual(data.engine_rows(fields), [0, 1, 2, 3, 4])
         self.assertEqual(data.engine_rows(fields, max_windows=3), [0, 1, 2])
 
-    def test_bag_loss_trains_only_the_most_attack_like_candidate(self):
+    def test_benign_uses_count_fields_of_benign_records(self):
+        # Issue #275: row 0 is used by three benign fields (twice in one record), row 1 by one, row 2 only by
+        # the payload of an attack record, row 3 by a benign field of that attack record (not a benign record).
+        b1 = {"id": "b1", "label": "benign", "source": "lab", "group": "g1", "payload_fields": None,
+              "fields": [_field(0, 1, "v0"), _field(0, 1, "v0"), _field(1, 1, "v1")]}
+        b2 = {"id": "b2", "label": "benign", "source": "live", "group": "g2", "payload_fields": None,
+              "fields": [_field(0, 1, "v0")]}
+        a = {"id": "a", "label": "sqli", "source": "payloads", "group": "p", "payload_fields": [0],
+             "fields": [_field(2, 1, "v2"), _field(3, 1, "v3")]}
+        out = _load([b1, b2, a], 4, benign_uses=True)
+        self.assertEqual(len(out), 4)
+        self.assertEqual(out[3].tolist(), [3, 1, 0, 0])
+        plain = _load([b1, b2, a], 4)
+        self.assertEqual(len(plain), 3)
+        self.assertEqual(out[1].tolist(), plain[1].tolist())  # labels do not depend on the flag
+
+    def test_benign_weights_spread_only_the_benign_share(self):
+        labels = np.array([0, 0, 0, data.CLASS_ID["sqli"], data.CLASS_ID["sqli"], data.CLASS_ID["xss"]])
+        uniform, shares = train._class_probabilities(labels, 0.5)
+        self.assertTrue(np.allclose(uniform[:3], 0.5 / 3))
+        same, _ = train._class_probabilities(labels, 0.5, np.ones(len(labels)))
+        self.assertTrue(np.allclose(same, uniform))
+        w = train.benign_row_weights(np.array([0, 1, 99, 5, 5, 5]))
+        self.assertTrue(np.allclose(w[:3], np.log([2.0, 2.0, 100.0])))  # a row never used counts as 1
+        p, shares_w = train._class_probabilities(labels, 0.5, w)
+        self.assertEqual(shares_w, shares)
+        self.assertAlmostEqual(p.sum(), 1.0)
+        self.assertAlmostEqual(p[:3].sum(), 0.5)
+        self.assertTrue(np.allclose(p[3:], uniform[3:]))  # attack rows are not touched
+        self.assertAlmostEqual(p[2] / p[0], np.log(100.0) / np.log(2.0))
+        with self.assertRaises(ValueError):
+            train._class_probabilities(labels, 0.5, np.zeros(len(labels)))
+
         import torch
 
         # Two bags of three candidates; the second bag's third slot is padding.
