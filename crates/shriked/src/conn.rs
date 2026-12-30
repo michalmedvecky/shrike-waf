@@ -715,6 +715,11 @@ impl StreamCtx {
             }
         };
         drop(body_rx);
+        // The verdict goes out first, so bookkeeping never delays it; a
+        // reader of the counters can see it before they change (#287).
+        // Nothing below may await: a connection that closes aborts its
+        // stream tasks at their next await point, and the transaction's
+        // counters, event and log phase must not be lost with it.
         self.send_verdict(verdict(&outcome, &run, id)).await;
         if fallback {
             stats.site_notices.fallback(tx.site());

@@ -138,6 +138,41 @@ impl TestDaemon {
         c
     }
 
+    /// Waits until `n` finished transactions are fully accounted for: in
+    /// the counters (`shrike_requests_total` over every action) and in the
+    /// report sink ([`Recorder`]), at most 5 seconds.
+    ///
+    /// The daemon sends a transaction's verdict first and then records it,
+    /// counters and sink (`conn.rs`), so bookkeeping never delays a verdict.
+    /// A test that reads either as soon as its last verdict arrives can see
+    /// the last transactions unrecorded (#287). Waiting for the totals keeps
+    /// every exact assertion exact.
+    pub async fn recorded(&self, n: u64) {
+        let counted = || {
+            let s = self.daemon().stats();
+            ["allow", "block", "fail_open", "fail_closed"]
+                .iter()
+                .map(|a| s.requests(a))
+                .sum::<u64>()
+        };
+        let sunk = || self.recorder.0.lock().unwrap().len() as u64;
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        while counted() < n || sunk() < n {
+            assert!(
+                std::time::Instant::now() < until,
+                "after 5 s: {} counted and {} reported of {n} transactions",
+                counted(),
+                sunk()
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            (counted(), sunk()),
+            (n, n),
+            "more transactions recorded than the test sent"
+        );
+    }
+
     pub async fn stop(mut self) {
         if let Some(d) = self.daemon.take() {
             d.stop().await;
