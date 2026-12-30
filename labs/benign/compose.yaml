@@ -142,6 +142,62 @@ services:
       HASURA_GRAPHQL_ENABLE_TELEMETRY: "false"
       HASURA_GRAPHQL_UNAUTHORIZED_ROLE: anonymous
 
+  # --- File storage (permissive licences; Nextcloud stays the held-out
+  # application, so no ownCloud and no sabre/dav-based server here).
+  # dufs: plain HTTP file server with WebDAV, search, ?json, ?hash, ?zip
+  dufs:
+    image: sigoden/dufs:v0.47.0
+    restart: unless-stopped
+    ports: ["127.0.0.1:8088:5000"]
+    command: ["/data", "--allow-all"]
+    environment:
+      # Anonymous visitors read; the admin and the sync account write.
+      DUFS_AUTH: "labadmin:${ADMIN_PASSWORD}@/:rw|sync:${SYNC_PASSWORD}@/:rw|@/"
+    volumes: [dufs:/data]
+
+  # File Browser: JSON API behind a single-page web UI (login token in
+  # X-Auth, resources, search, rename and copy by PATCH, shares, tus).
+  # Archived upstream in 2026 (v2.63.23 is the last release): lab only,
+  # behind the lab's loopback nginx, command runner off (its default).
+  files:
+    image: filebrowser/filebrowser:v2.63.23
+    restart: unless-stopped
+    ports: ["127.0.0.1:8089:80"]
+    environment:
+      FB_ADDRESS: 0.0.0.0
+      FB_PORT: "80"
+    volumes:
+      - files:/srv
+      - filesdb:/database
+      - filescfg:/config
+
+  # hacdias/webdav: a plain WebDAV server (Go's x/net/webdav), the usual
+  # target of sync clients. Configuration written by `setup`.
+  dav:
+    image: hacdias/webdav:v5.18.0
+    restart: unless-stopped
+    ports: ["127.0.0.1:8090:6065"]
+    command: ["-c", "/config.yml"]
+    environment:
+      DAV_ADMIN_PASSWORD: ${ADMIN_PASSWORD}
+      DAV_SYNC_PASSWORD: ${SYNC_PASSWORD}
+    volumes:
+      - /srv/lab/dav.yml:/config.yml:ro
+      - dav:/data
+
+  # SeaweedFS: one `weed server` with the filer HTTP API (filer.lab.test)
+  # and the S3 gateway (s3.lab.test). S3 keys from /srv/lab/s3.json,
+  # written by `setup`.
+  weed:
+    image: chrislusf/seaweedfs:4.55
+    restart: unless-stopped
+    ports: ["127.0.0.1:8091:8888", "127.0.0.1:8092:8333"]
+    command: ["server", "-dir=/data", "-ip=weed", "-ip.bind=0.0.0.0", "-volume.max=16",
+              "-master.volumeSizeLimitMB=512", "-filer", "-s3", "-s3.config=/etc/seaweedfs/s3.json"]
+    volumes:
+      - /srv/lab/s3.json:/etc/seaweedfs/s3.json:ro
+      - weed:/data
+
 volumes:
   wpdb:
   wp:
@@ -150,3 +206,9 @@ volumes:
   wikiimages:
   cloud:
   shopdb:
+  dufs:
+  files:
+  filesdb:
+  filescfg:
+  dav:
+  weed:

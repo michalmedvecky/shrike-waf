@@ -14,12 +14,14 @@ import base64
 import json
 import os
 import sys
+import tempfile
 import time
 
 import requests
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import labdata as d  # noqa: E402
+import rclone_lab  # noqa: E402
 
 rng = d.make_rng(20261209)
 problems = []
@@ -256,6 +258,80 @@ def seed_vikunja(env, accounts):
     return {"users": users}
 
 
+# --- File storage ----------------------------------------------------------------
+
+FOLDERS = d.STORAGE_FOLDERS
+BUCKETS = ["lab-archive", "lab-media", "lab-exports"]
+
+
+def seed_file_browser(env, accounts):
+    base = "http://files.lab.test/api"
+    r = requests.post(f"{base}/login", json={"username": "labadmin", "password": env["ADMIN_PASSWORD"], "recaptcha": ""})
+    if not check(r, "file browser admin login"):
+        return {"users": []}
+    h = {"X-Auth": r.text.strip()}
+    for folder in FOLDERS[:5]:
+        for _ in range(rng.randint(1, 3)):
+            fname, data, _ = d.storage_file(rng)
+            check(requests.post(f"{base}/resources/{requests.utils.quote(folder)}/{requests.utils.quote(fname)}",
+                                params={"override": "true"}, headers=h, data=data), "file browser put")
+    users = []
+    for a in accounts:
+        r = requests.post(f"{base}/users", headers=h, json={
+            "what": "user", "which": [], "current_password": env["ADMIN_PASSWORD"],
+            "data": {"username": a["username"], "password": a["password"], "scope": ".", "locale": "en",
+                     "viewMode": "list", "perm": {"admin": False, "execute": False, "create": True, "rename": True,
+                                                  "modify": True, "delete": True, "share": True, "download": True}},
+        })
+        if check(r, f"file browser user {a['username']}", (200, 201)):
+            users.append({"username": a["username"], "password": a["password"]})
+    log(f"file browser: {len(users)} users")
+    return {"users": users}
+
+
+def seed_storage(env):
+    """Folders and files in dufs, WebDAV, the SeaweedFS filer and S3, and
+    the shared sync account the rclone personas use."""
+    admin = ("labadmin", env["ADMIN_PASSWORD"])
+    for host in ("dufs.lab.test", "dav.lab.test"):
+        for folder in FOLDERS:
+            url = f"http://{host}/{requests.utils.quote(folder)}"
+            requests.request("MKCOL", url + "/", auth=admin)
+            for _ in range(rng.randint(1, 4)):
+                fname, data, ctype = d.storage_file(rng)
+                check(requests.put(f"{url}/{requests.utils.quote(fname)}", auth=admin, data=data,
+                                   headers={"Content-Type": ctype}), f"{host} put", (200, 201, 204))
+    for folder in FOLDERS[:5]:
+        for _ in range(rng.randint(1, 4)):
+            fname, data, ctype = d.storage_file(rng)
+            check(requests.post(f"http://filer.lab.test/shared/{requests.utils.quote(folder)}/",
+                                files={"file": (fname, data, ctype)}), "filer post", (200, 201))
+    sync = {"user": "sync", "password": env["SYNC_PASSWORD"], "obscured": rclone_lab.obscure(env["SYNC_PASSWORD"]),
+            "s3_key": env["S3_SYNC_KEY"], "s3_secret": env["S3_SYNC_SECRET"], "buckets": BUCKETS}
+    with tempfile.TemporaryDirectory() as tmp:
+        renv = rclone_lab.environment(sync, tmp)
+        for b in BUCKETS:
+            st, _ = rclone_lab.run(["mkdir", f"s3:{b}"], renv)
+            if st != 0:
+                problems.append(f"s3 bucket {b}: rclone exit {st}")
+                continue
+            local = os.path.join(tmp, b)
+            os.makedirs(local)
+            for _ in range(rng.randint(2, 6)):
+                fname, data, _ = d.storage_file(rng)
+                with open(os.path.join(local, fname), "wb") as f:
+                    f.write(data)
+            st, _ = rclone_lab.run(["copy", local, f"s3:{b}/{rng.choice(FOLDERS)}"], renv)
+            if st != 0:
+                problems.append(f"s3 copy to {b}: rclone exit {st}")
+        st, _ = rclone_lab.run(["mkdir", "dav:sync"], renv)
+        st2, _ = rclone_lab.run(["mkdir", "dufs:sync"], renv)
+        if st or st2:
+            problems.append(f"sync folders: rclone exit {st}, {st2}")
+    log("storage: dufs, WebDAV, filer and S3 seeded")
+    return sync
+
+
 # --- Hasura --------------------------------------------------------------------
 
 def seed_hasura(env):
@@ -307,12 +383,14 @@ def main():
     out["wiki"] = seed_wiki(env, accounts)
     out["cloud"] = seed_nextcloud(env, accounts)
     out["todo"] = seed_vikunja(env, accounts)
+    out["files"] = seed_file_browser(env, accounts)
+    out["sync"] = seed_storage(env)
     seed_hasura(env)
     out["hasura_secret"] = env["HASURA_SECRET"]
     fd = os.open(a.out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(out, f, indent=1)
-    empty = [k for k in ("wp", "gitea", "wiki", "cloud", "todo") if not out[k]["users"]]
+    empty = [k for k in ("wp", "gitea", "wiki", "cloud", "todo", "files") if not out[k]["users"]]
     log(f"{len(problems)} problems")
     if empty:
         log(f"FAILED: no accounts in {', '.join(empty)}")

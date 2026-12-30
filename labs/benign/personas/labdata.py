@@ -102,6 +102,22 @@ SNIPPETS = [
     "Wildcard search: *.txt and ?.md both work.",
 ]
 
+# The file-storage applications (dufs, File Browser, WebDAV, SeaweedFS)
+# have their own vocabulary, folders and file maker (storage_file), apart
+# from a_file and LANG_WORDS, which the Nextcloud persona uses. The
+# file-storage hosts are training data, Nextcloud is the test set: their
+# folder and file names and file contents must not repeat its own, nor the
+# held-out stems (training/shrike_training/hardneg.py, HELD_OUT_STEMS).
+# A pipeline test checks all of this.
+STORAGE_WORDS = (
+    "scan contract tenancy warranty manual diagram sketch blueprint spreadsheet ledger roster "
+    "timesheet payslip minutes floorplan catalogue brochure poster flyer logo palette mockup "
+    "wireframe dataset sample dump snapshot archive config firmware toolkit installer keystore "
+    "certificate inventory checklist compendium syllabus transcript diploma quarterly pricing "
+    "schedule shipping customs permit lab results thesis slides score lyrics vinyl podcast"
+).split()
+STORAGE_FOLDERS = ["Scans", "Contracts", "Manuals", "Firmware", "Ledger 2025", "Smlouvy", "Handbücher", "Planos"]
+
 
 def name(rng):
     return f"{rng.choice(FIRST)} {rng.choice(LAST)}"
@@ -244,6 +260,42 @@ def a_file(rng):
         return stem + ".jpg", b"\xff\xd8\xff\xe0\x00\x10JFIF\x00" + rng.randbytes(rng.randint(20_000, 400_000)) + b"\xff\xd9", "image/jpeg"
     return stem + ".bin", bytes(rng.getrandbits(8) for _ in range(rng.randint(64, 4096))), "application/octet-stream"
 
+
+
+def storage_slug(rng, n=None):
+    """A folder or file stem from STORAGE_WORDS, such as `pricing_schedule.v3`."""
+    ws = rng.sample(STORAGE_WORDS, n or rng.randint(1, 2))
+    stem = rng.choice(["_", ".", ""]).join(ws)
+    return stem + rng.choice(["", "", f"_{rng.randint(2019, 2026)}{rng.randint(1, 12):02d}{rng.randint(1, 28):02d}",
+                              f".v{rng.randint(2, 9)}", f"_rev{rng.choice('ABCDE')}"])
+
+
+def storage_file(rng):
+    """(filename, bytes, content type) of a small file for the file-storage
+    applications: formats a_file does not make, filled from STORAGE_WORDS."""
+    kind = rng.choice(["log", "yaml", "svg", "tsv", "gif", "ini", "dat"])
+    stem = storage_slug(rng)
+    w = lambda: rng.choice(STORAGE_WORDS)  # noqa: E731
+    if kind == "log":
+        lines = [f"2026-{rng.randint(1, 12):02d}-{rng.randint(1, 28):02d}T{rng.randint(0, 23):02d}:{rng.randint(0, 59):02d}:{rng.randint(0, 59):02d}Z "
+                 f"{rng.choice(['INFO', 'WARN', 'DEBUG'])} {w()}: {w()} {w()} took {rng.randint(1, 9999)}ms" for _ in range(rng.randint(5, 80))]
+        return stem + ".log", ("\n".join(lines) + "\n").encode(), "text/plain"
+    if kind == "yaml":
+        body = "".join(f"{w()}:\n  {w()}: {rng.randint(0, 500)}\n  {w()}: {w()}\n" for _ in range(rng.randint(2, 12)))
+        return stem + ".yaml", body.encode(), "application/yaml"
+    if kind == "svg":
+        shapes = "".join(f'<circle cx="{rng.randint(0, 200)}" cy="{rng.randint(0, 200)}" r="{rng.randint(2, 40)}" fill="#{rng.randrange(1 << 24):06x}"/>'
+                         for _ in range(rng.randint(1, 20)))
+        return stem + ".svg", f'<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200">{shapes}</svg>'.encode(), "image/svg+xml"
+    if kind == "tsv":
+        rows = ["\t".join([w(), str(rng.randint(1, 99)), f"{rng.uniform(0, 999):.2f}"]) for _ in range(rng.randint(3, 60))]
+        return stem + ".tsv", ("item\tcount\tprice\n" + "\n".join(rows) + "\n").encode(), "text/tab-separated-values"
+    if kind == "gif":
+        return stem + ".gif", b"GIF89a" + rng.randbytes(rng.randint(2_000, 150_000)) + b"\x3b", "image/gif"
+    if kind == "ini":
+        body = "".join(f"[{w()}]\n{w()} = {rng.choice(['true', 'false', str(rng.randint(0, 65535))])}\n" for _ in range(rng.randint(2, 10)))
+        return stem + ".ini", body.encode(), "text/plain"
+    return stem + ".dat", rng.randbytes(rng.randint(64, 8192)), "application/octet-stream"
 
 def password(rng):
     alphabet = "abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789"

@@ -63,9 +63,15 @@ The result lands in `target/infra/benign-<time>/` and in
 | `rest.lab.test` | PostgREST 12.2.3 on PostgreSQL 16.6 (synthetic shop, `shopdb-init.sh`) | MIT; PostgreSQL Licence | Query operators in parameters (`price=lt.100`, `or=(…)`, `select=*,reviews(*)`), JSON writes, `Prefer` and `Range` headers, HEAD |
 | `graphql.lab.test` | Hasura GraphQL Engine 2.44.0 on the same database | Apache-2.0 | GraphQL queries with variables, mutations, occasional introspection |
 | `www.lab.test` | Static site served by nginx (`personas/gen_static.py`) | generated | Crawling via `robots.txt` and `sitemap.xml`, conditional and range requests, assets, 404s |
+| `dufs.lab.test` | dufs 0.47.0 (`sigoden/dufs:v0.47.0`) | MIT OR Apache-2.0 | Directory listings (`?json`, `?simple`, sorting), `?q=` search, `?hash`, `?zip`, range downloads, WebDAV PUT, MKCOL, MOVE, DELETE; anonymous reads |
+| `files.lab.test` | File Browser 2.63.23 (`filebrowser/filebrowser:v2.63.23`) | Apache-2.0 | JSON login, token in `X-Auth`, `/api/resources` with raw-body uploads, rename and copy by PATCH with query parameters, checksums, search, shares, `/api/raw?auth=` downloads |
+| `dav.lab.test` | hacdias/webdav 5.18.0 (`hacdias/webdav:v5.18.0`) | MIT | Desktop WebDAV clients and rclone: OPTIONS, PROPFIND (allprop, prop lists, empty body), LOCK and UNLOCK with `If` headers, PUT, HEAD, COPY, MOVE, DELETE |
+| `filer.lab.test` | SeaweedFS 4.55 filer (`chrislusf/seaweedfs:4.55`) | Apache-2.0 | JSON listings, multipart uploads, `?metadata=true`, renames by `?mv.from=`, DELETE |
+| `s3.lab.test` | SeaweedFS 4.55 S3 gateway (same container) | Apache-2.0 | S3 with AWS Signature V4 from rclone: ListObjectsV2, PutObject, HEAD, CopyObject and DeleteObject (moves), path-style buckets |
 
 nginx is Debian's package (BSD-2-Clause), Docker is Debian's `docker.io`
-(Apache-2.0). The applications run only inside the lab server; nothing of
+(Apache-2.0), rclone is Debian's package (1.60.1, MIT). `NOTICE` lists
+every image and package with its version, licence and source. The applications run only inside the lab server; nothing of
 them is redistributed by this repository. Image tags are pinned in
 `compose.yaml`; `setup` records the digests it pulled in `images.txt`, and
 the first capture's digests are in
@@ -75,6 +81,14 @@ Lab-only settings, because all personas reach the applications from the
 same address (the Docker gateway) and would otherwise be throttled:
 WordPress comment flood check off, MediaWiki rate limits off, Nextcloud
 brute-force and rate-limit protection off, Vikunja rate limits off.
+File Browser is archived upstream (2.63.23 is its last release); it runs
+here only behind the lab's loopback nginx, with its command runner off
+(the default). The SeaweedFS filer has no authentication, as by default.
+
+The file-storage applications are all under permissive licences. ownCloud
+and servers built on sabre/dav are left out on purpose: Nextcloud is built
+on sabre/dav and is the held-out application (below), so nothing in the
+lab shares its WebDAV code.
 Telemetry, update checks and outgoing mail are off where the application
 has a switch for it.
 
@@ -85,10 +99,10 @@ has a switch for it.
 slot, so a one-hour run sees several hundred distinct clients. A persona
 has:
 
-- a kind: anonymous reader (30 %), signed-in member (25 %), API client
-  (15 %), mobile user (12 %), fumbler (8 %: wrong passwords, empty and
-  misspelt searches, URLs that do not exist), crawler (5 %), administrator
-  (5 %);
+- a kind: anonymous reader (28 %), signed-in member (23 %), API client
+  (14 %), mobile user (11 %), fumbler (7 %: wrong passwords, empty and
+  misspelt searches, URLs that do not exist), sync client (7 %, below),
+  crawler (5 %), administrator (5 %);
 - a user agent matching the kind (desktop and mobile browsers, HTTP
   libraries and app clients, crawlers), and browser-like headers for the
   browser kinds;
@@ -97,6 +111,18 @@ has:
 - its own loopback source address 127.x.y.z, so the daemon sees distinct
   clients (exports truncate them to /24);
 - one of the seeded accounts per application, with its own cookies.
+
+The sync client keeps a local folder of generated files in step with one
+of three remotes, mostly with rclone (`personas/rclone_lab.py`): WebDAV on
+`dav.lab.test` and `dufs.lab.test`, S3 on `s3.lab.test`. It copies the
+folder (files from `labdata.storage_file`, below), then changes it and runs `sync`, `check`, listings (`lsjson`,
+`lsf`, `lsl`, `size`, `lsd`), downloads and renames (`copyto`,
+`moveto`). rclone connects from the persona's own loopback address
+(`--bind`) with its own user agent; its remotes are given in environment
+variables, so no rclone configuration file is written. Between rclone runs it
+also behaves as a desktop WebDAV client (Windows, macOS, GNOME, KDE,
+davfs2, Cyberduck and WinSCP user agents). The other kinds use dufs,
+File Browser and the filer API now and then.
 
 Inputs mix plain text with the benign inputs that matter for false
 positives: names with apostrophes, HTML in comments, shell and SQL
@@ -111,7 +137,9 @@ status), never content.
    `compose.yaml`, nginx virtual hosts (`nginx/lab.conf`), each
    application's install, then `personas/seed.py` creates 16 synthetic
    accounts per application and content (posts, repositories, issues, wiki
-   pages, files, tasks). Seeding happens before the Shrike packages are
+   pages, files, tasks; folders and files in the file-storage applications
+   and three S3 buckets; one shared `sync` account for WebDAV and dufs and
+   one S3 key pair for the sync clients). Seeding happens before the Shrike packages are
    installed, so it is not recorded. Then the packages are installed,
    `/etc/shrike/shriked.yaml` is set for the lab (below), the module is
    enabled for the whole `http` block (`/etc/nginx/conf.d/shrike.conf`),
@@ -186,12 +214,28 @@ Requests served during an outage pass uninspected and are not recorded.
 - Vocabulary, user agents (about 30) and persona plans are small, and the
   seeded content is the same in every run (fixed seed). Bodies and queries
   repeat: deduplicate on normalised content and split by run or persona,
-  not by event. Shape counts of Gitea and Nextcloud are inflated by random
-  file names.
+  not by event. Shape counts of Gitea, Nextcloud and the file-storage
+  applications are inflated by random file names.
+- The sync clients share one WebDAV account and one S3 key pair, and the
+  files are small and generated (at most about 150 KB), far below rclone's
+  multipart cutoff (200 MiB): no multipart or chunked uploads.
+- The file-storage applications get their own vocabulary, folders and file
+  maker (`labdata.STORAGE_WORDS`, `STORAGE_FOLDERS`, `storage_file`):
+  log, YAML, SVG, TSV, GIF, INI and binary files, none of the formats or
+  words the Nextcloud persona's `a_file` uses. Their traffic is planned as
+  training data and Nextcloud is the test set, so a pipeline test checks
+  that they share no word, held-out stem, name suffix or 32-byte piece of
+  file content with it.
 - Think times are not fitted to any real traffic.
 - The applications and versions do not match `training/data/manifest.yaml`
   yet (it holds Nextcloud out for testing); filing a capture under a data
-  source is team 2's decision before `ingest`.
+  source is team 2's decision before `ingest`. The file-storage hosts are
+  in no manifest source yet: `ingest` counts their events as unlisted
+  hosts and reads none of them until team 2 files them (they are planned
+  as an unlabelled transfer set for distillation, not as test data). They
+  are WebDAV, like the held-out Nextcloud, so a model trained on them no
+  longer meets Nextcloud's WebDAV as an unseen kind of traffic; report
+  results on `cloud.lab.test` separately when they are used.
 
 ## Running parts by hand
 

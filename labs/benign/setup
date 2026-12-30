@@ -13,7 +13,7 @@ set -eu
 here="$(cd "$(dirname "$0")" && pwd -P)"
 debs="$(cd "${1:?usage: setup DEB_DIR}" && pwd -P)"
 LAB=/srv/lab
-APP_HOSTS="wp git wiki cloud todo rest graphql www"
+APP_HOSTS="wp git wiki cloud todo rest graphql www dufs files dav filer s3"
 export DEBIAN_FRONTEND=noninteractive
 
 log() { echo "== setup: $*"; }
@@ -46,7 +46,7 @@ wait_http() {
 log "packages"
 apt-get update -q
 apt-get install -y -q --no-install-recommends nginx docker.io docker-compose apparmor python3 python3-requests \
-    curl git jq ca-certificates >/dev/null
+    rclone curl git jq ca-certificates >/dev/null
 systemctl enable --now docker >/dev/null
 
 for h in $APP_HOSTS; do
@@ -70,6 +70,11 @@ if [ ! -f "$LAB/.env" ]; then
         echo "GITEA_SECRET=$(gen)$(gen)"
         echo "VIKUNJA_SECRET=$(gen)$(gen)"
         echo "HASURA_SECRET=$(gen)"
+        echo "SYNC_PASSWORD=$(gen)"
+        echo "S3_ADMIN_KEY=LAB$(gen | tr '[:lower:]' '[:upper:]' | head -c 17)"
+        echo "S3_ADMIN_SECRET=$(gen)$(gen)"
+        echo "S3_SYNC_KEY=SYNC$(gen | tr '[:lower:]' '[:upper:]' | head -c 16)"
+        echo "S3_SYNC_SECRET=$(gen)$(gen)"
     } >"$LAB/.env"
     umask 022
 fi
@@ -77,6 +82,36 @@ set -a
 # shellcheck disable=SC1091 # written above
 . "$LAB/.env"
 set +a
+
+# hacdias/webdav reads the passwords from its environment ({env}NAME);
+# SeaweedFS's S3 gateway reads its keys from this file.
+cat >"$LAB/dav.yml" <<'YAML'
+address: 0.0.0.0
+port: 6065
+prefix: /
+directory: /data
+permissions: CRUD
+behindProxy: true
+users:
+  - username: labadmin
+    password: "{env}DAV_ADMIN_PASSWORD"
+  - username: sync
+    password: "{env}DAV_SYNC_PASSWORD"
+YAML
+umask 077
+cat >"$LAB/s3.json" <<JSON
+{"identities": [
+  {"name": "labadmin", "credentials": [{"accessKey": "$S3_ADMIN_KEY", "secretKey": "$S3_ADMIN_SECRET"}],
+   "actions": ["Admin", "Read", "List", "Tagging", "Write"]},
+  {"name": "sync", "credentials": [{"accessKey": "$S3_SYNC_KEY", "secretKey": "$S3_SYNC_SECRET"}],
+   "actions": ["Read", "List", "Tagging", "Write"]}
+]}
+JSON
+umask 022
+# The SeaweedFS image drops to its own user, whose uid the image fixes, so
+# the file is world-readable. The lab server is single-purpose, has no other
+# users and SSH for root only; the keys are synthetic and die with it.
+chmod 644 "$LAB/s3.json"
 
 log "pull images (pinned tags in compose.yaml)"
 n=0
@@ -86,6 +121,13 @@ until dc pull -q; do
     sleep 10
 done
 dc --profile tools pull -q wpcli
+# File Browser: database and first admin before the first start (otherwise
+# it creates an admin with a random password).
+fb() { dc run --rm --no-deps -T --entrypoint filebrowser files -d /database/filebrowser.db "$@"; }
+if ! dc run --rm --no-deps -T --entrypoint sh files -c 'test -s /database/filebrowser.db'; then
+    fb config init --address 0.0.0.0 --port 80 --root /srv >/dev/null
+    fb users add labadmin "$ADMIN_PASSWORD" --perm.admin >/dev/null
+fi
 dc up -d
 docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort >"$LAB/images.txt"
 
@@ -176,6 +218,14 @@ wait_http http://127.0.0.1:8085/api/v1/info 300
 wait_http http://127.0.0.1:8086/ 300
 wait_http http://127.0.0.1:8087/healthz 300
 
+# --- file storage ---------------------------------------------------------------
+log "dufs, File Browser, WebDAV, SeaweedFS"
+wait_http http://127.0.0.1:8088/__dufs__/health 300
+wait_http http://127.0.0.1:8089/health 300
+wait_http http://127.0.0.1:8090/__webdav__/health 300
+wait_http http://127.0.0.1:8091/ 300
+wait_http http://127.0.0.1:8092/ 300
+
 # --- synthetic accounts and content --------------------------------------------
 log "seed accounts and content (not recorded: the module is not enabled yet)"
 python3 "$LAB/personas/seed.py" --env "$LAB/.env" --out "$LAB/accounts.json"
@@ -214,6 +264,7 @@ for h in $APP_HOSTS; do
 done
 sleep 2
 after="$(curl -s http://127.0.0.1:7480/metrics | awk '/^shrike_requests_total\{.*action="allow"/ {s += $2} END {print s + 0}')"
-[ $((after - before)) -ge 8 ] || die "shriked saw $((after - before)) of 8 requests: is the module enabled?"
+nhosts="$(echo "$APP_HOSTS" | wc -w)"
+[ $((after - before)) -ge "$nhosts" ] || die "shriked saw $((after - before)) of $nhosts requests: is the module enabled?"
 curl -s http://127.0.0.1:7480/metrics | grep -E '^shrike_(events_redaction_disabled|connector_connections)'
 log "done"
