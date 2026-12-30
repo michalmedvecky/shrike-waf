@@ -407,6 +407,30 @@ class Tiny(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--benign-weight", "cube"])
 
+    def test_width_trains_exports_and_is_recorded(self):
+        # Issue #291: --width (channels and hidden units) is an experiment; the default stays the spec 9.2
+        # baseline. A smaller model is recorded in config.json and the report, exports and passes export's checks.
+        self.assertEqual(self.stage("train")["report"]["architecture"], M.config())
+        other = self.tmp / "width-96"
+        shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify", "calibrate",
+                                                                          "evaluate", "bundle"))
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs", EPOCHS,
+                             "--device", "cpu", "--width", "96"])
+            self.assertEqual(code, 0)
+            code = cli.main(["export", "--manifest", str(self.manifest_path), "--work", str(other)])
+            self.assertEqual(code, 0)
+        rep = json.loads((other / "train" / "stage.json").read_text())["report"]
+        self.assertEqual(rep["architecture"], M.config(96))
+        self.assertEqual((rep["architecture"]["channels"], rep["architecture"]["hidden"]), (96, 96))
+        self.assertLess(rep["parameters"], self.stage("train")["report"]["parameters"])
+        self.assertEqual(json.loads((other / "train" / "config.json").read_text()), M.config(96))
+        exported = json.loads((other / "export" / "stage.json").read_text())["report"]["parameters"]
+        self.assertEqual(M.count_parameters(train.load_weights(other)), exported)  # folded: no batch-norm terms
+        self.assertLess(exported, self.stage("export")["report"]["parameters"])
+        with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
+            cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--width", "100"])
+
     def test_seed_stability_candidates(self):
         # Issue #226: --keep-epochs changes nothing in training, and each candidate of scripts/stability.py is a
         # WORK the later stages accept.
@@ -1197,12 +1221,33 @@ class Units(unittest.TestCase):
         _table, labels, _report = _load(recs, 1, allow_test=True)
         self.assertEqual(labels.tolist(), [data.BENIGN])
 
+    def test_config_widths(self):
+        # Issue #291: a width sets channels and hidden units; nothing else changes, and nothing else is accepted.
+        self.assertEqual(M.config(M.CHANNELS), M.config())
+        small = M.config(96)
+        self.assertEqual({k for k in small if small[k] != M.config()[k]}, {"channels", "hidden"})
+        for w in M.WIDTHS:
+            self.assertEqual(M.check_config(M.config(w)), M.config(w))
+        with self.assertRaises(ValueError):
+            M.config(100)
+        for bad in (dict(M.config(), hidden=64), dict(M.config(), kernel=5), dict(M.config(), channels=100), [],
+                    None):
+            with self.assertRaises(ValueError):
+                M.check_config(bad)
+        self.assertEqual(M.torch_model(small).config, small)
+
     def test_graph_matches_pytorch(self):
-        # The hand-written ONNX graph against PyTorch on random weights and batch statistics.
+        # The hand-written ONNX graph against PyTorch on random weights and batch statistics, at the baseline
+        # width and a smaller one (issue #291).
+        for width in (None, 96):
+            with self.subTest(width=width):
+                self._graph_matches_pytorch(width)
+
+    def _graph_matches_pytorch(self, width):
         import numpy as np
 
         torch.manual_seed(0)
-        net = M.torch_model()
+        net = M.torch_model(M.config(width))
         for m in net.modules():
             if isinstance(m, torch.nn.BatchNorm1d):
                 m.running_mean.uniform_(-0.5, 0.5)

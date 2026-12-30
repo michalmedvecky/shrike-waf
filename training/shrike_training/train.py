@@ -160,7 +160,7 @@ def _class_probabilities(labels, benign_share, benign_weight=None):
 
 
 def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print, seed=None,
-        keep_epochs=None, benign_weight=None):
+        keep_epochs=None, benign_weight=None, model_width=None):
     """seed: None for SEED, the default every release uses; another value only for experiments (noise floor).
 
     keep_epochs: a directory outside WORK's stage directories, for experiments only (issue #226, seed
@@ -169,6 +169,9 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
 
     benign_weight: None or `uniform` (the default every release uses), or `sqrt` or `log` for the experiment
     of issue #275 (module docstring); recorded with the hyperparameters.
+
+    model_width: None for the spec 9.2 baseline, or one of model.WIDTHS (channels and hidden units), for experiments
+    only (issue #291); recorded in the architecture.
     """
     import torch
 
@@ -213,7 +216,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
         torch.backends.cudnn.benchmark = False
 
-    net = M.torch_model().to(dev)
+    net = M.torch_model(M.config(model_width)).to(dev)
     n_params = M.parameters(net)
     if n_params > M.MAX_PARAMETERS:
         raise ValueError(f"the model has {n_params} parameters, spec 9.2 allows {M.MAX_PARAMETERS}")
@@ -281,7 +284,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
             entry["val_attack_requests_at_0.5"] = _validate_bags(net, vbag, torch)
         log_lines.append(entry)
         if keep_epochs is not None:
-            torch.save({"epoch": epoch + 1, "config": M.config(),
+            torch.save({"epoch": epoch + 1, "config": net.config,
                         "state_dict": {k: v.detach().cpu().clone() for k, v in net.state_dict().items()}},
                        keep_epochs / f"epoch-{epoch + 1:02d}.pt")
         log(f"train: epoch {entry['epoch']}/{hp['epochs']} loss {entry['loss']:.4f} "
@@ -300,7 +303,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     report = {
         "seed": seed,
         "hyperparameters": hp,
-        "architecture": M.config(),
+        "architecture": net.config,
         "parameters": n_params,
         "class_shares": shares,
         "bag_class_shares": bag_shares,
@@ -324,14 +327,14 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
 def write_model(out, net, check_tokens, torch):
     """model.pt, weights.npz, config.json and check.npz of a trained network (net ends up on the CPU)."""
     state = {k: v.detach().cpu() for k, v in net.state_dict().items()}
-    torch.save({"config": M.config(), "state_dict": state}, out / "model.pt")
+    torch.save({"config": net.config, "state_dict": state}, out / "model.pt")
     # Batch normalisation folded in, as NumPy arrays: what export reads, so
     # the later stages need no PyTorch.
     np.savez(out / "weights.npz", **M.folded_weights(state))
     with torch.no_grad():
         check_probs = net.cpu()(torch.from_numpy(check_tokens)).numpy()
     np.savez(out / "check.npz", tokens=check_tokens, probabilities=check_probs)
-    (out / "config.json").write_text(data.dumps(M.config()), encoding="utf-8")
+    (out / "config.json").write_text(data.dumps(net.config), encoding="utf-8")
 
 
 def _validate(net, vx, vy, loss_fn, torch):
@@ -382,7 +385,9 @@ def _validate_bags(net, vbag, torch):
 def load_weights(work):
     """The folded float weights of the trained model (export), without PyTorch."""
     config = json.loads((work / "train" / "config.json").read_text(encoding="utf-8"))
-    if config != M.config():
-        raise ValueError("the train stage ran with another architecture; rerun train")
+    try:
+        M.check_config(config)
+    except ValueError:
+        raise ValueError("the train stage ran with another architecture; rerun train") from None
     with np.load(work / "train" / "weights.npz") as z:
         return {k: z[k] for k in z.files}

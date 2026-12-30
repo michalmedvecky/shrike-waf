@@ -11,6 +11,11 @@ Batch normalisation is folded into the convolutions before export, so the
 graph has no batch statistics and a row's output depends on that row only
 (C6, "The model").
 
+`train --width` sets the channels and the hidden units together to another
+value of WIDTHS, for experiments only (issue #291); the width is recorded
+in config.json and every checkpoint, and the ONNX graph reads it from the
+weights. Tokens, inputs and outputs are the same at every width.
+
 The ONNX graph is written here node by node with `onnx.helper` rather than
 by `torch.onnx.export`: the graph is small, its opset, IR version and node
 set are then exactly what C6 allows (opset 17, default domain only, no
@@ -41,6 +46,9 @@ CHANNELS = 128
 KERNEL = 7
 DILATIONS = (1, 2, 4, 8)
 HIDDEN = 128
+# Widths (channels and hidden units) a run may set instead of the baseline,
+# for experiments only (issue #291): smaller students for the latency gate.
+WIDTHS = (64, 80, 96, 112, 128)
 MAX_PARAMETERS = 3_000_000
 # C6: one explicit opset from 17 to 21. 17 is the lowest, which every
 # ONNX Runtime the engine could pin supports.
@@ -51,17 +59,33 @@ BN_EPS = 1e-5
 MASK_PENALTY = 1e4
 
 
-def config():
-    """The architecture's hyperparameters, recorded with every checkpoint."""
+def config(width=None):
+    """The architecture's hyperparameters, recorded with every checkpoint.
+
+    width: None for the spec 9.2 baseline (CHANNELS and HIDDEN), or one of WIDTHS, which sets both the
+    channels and the hidden units. Everything else (tokens, inputs, outputs) is the same at every width."""
+    if width is not None and width not in WIDTHS:
+        raise ValueError(f"width must be one of {WIDTHS}, not {width!r}")
     return {"vocabulary": VOCABULARY, "sequence": SEQUENCE, "padding": PADDING, "classes": list(CLASSES),
-            "embedding": EMBEDDING, "channels": CHANNELS, "kernel": KERNEL, "dilations": list(DILATIONS),
-            "hidden": HIDDEN}
+            "embedding": EMBEDDING, "channels": CHANNELS if width is None else width, "kernel": KERNEL,
+            "dilations": list(DILATIONS), "hidden": HIDDEN if width is None else width}
 
 
-def torch_model():
-    """A new PyTorch model (torch is imported here only: the other stages do not need it)."""
+def check_config(cfg):
+    """cfg if it is this architecture at one of its widths; ValueError otherwise."""
+    width = cfg.get("channels") if isinstance(cfg, dict) else None
+    if width in WIDTHS and cfg == config(width):
+        return cfg
+    raise ValueError("the configuration is not this architecture at one of its widths")
+
+
+def torch_model(cfg=None):
+    """A new PyTorch model of cfg (default: config()); torch is imported here only: the other stages do not
+    need it. The model keeps its configuration as `.config`."""
     import torch
     from torch import nn
+    cfg = check_config(config() if cfg is None else cfg)
+    channels, hidden_units = cfg["channels"], cfg["hidden"]
 
     def _pointwise(conv, x):
         # conv(x) for a 1x1 Conv1d, as a matrix product on CPU: PyTorch
@@ -73,11 +97,11 @@ def torch_model():
     class Block(nn.Module):
         def __init__(self, dilation):
             super().__init__()
-            self.depthwise = nn.Conv1d(CHANNELS, CHANNELS, KERNEL, padding=dilation * (KERNEL // 2),
-                                       dilation=dilation, groups=CHANNELS)
-            self.bn_a = nn.BatchNorm1d(CHANNELS, eps=BN_EPS)
-            self.pointwise = nn.Conv1d(CHANNELS, CHANNELS, 1)
-            self.bn_b = nn.BatchNorm1d(CHANNELS, eps=BN_EPS)
+            self.depthwise = nn.Conv1d(channels, channels, KERNEL, padding=dilation * (KERNEL // 2),
+                                       dilation=dilation, groups=channels)
+            self.bn_a = nn.BatchNorm1d(channels, eps=BN_EPS)
+            self.pointwise = nn.Conv1d(channels, channels, 1)
+            self.bn_b = nn.BatchNorm1d(channels, eps=BN_EPS)
 
         def _depthwise(self, x):
             # The same cross-correlation as self.depthwise(x), written as
@@ -102,11 +126,12 @@ def torch_model():
     class Model(nn.Module):
         def __init__(self):
             super().__init__()
+            self.config = cfg
             self.embedding = nn.Embedding(VOCABULARY, EMBEDDING)
-            self.project = nn.Conv1d(EMBEDDING, CHANNELS, 1)
+            self.project = nn.Conv1d(EMBEDDING, channels, 1)
             self.blocks = nn.ModuleList(Block(d) for d in DILATIONS)
-            self.hidden = nn.Linear(2 * CHANNELS, HIDDEN)
-            self.out = nn.Linear(HIDDEN, len(CLASSES))
+            self.hidden = nn.Linear(2 * channels, hidden_units)
+            self.out = nn.Linear(hidden_units, len(CLASSES))
 
         def logits(self, tokens):
             mask = (tokens != PADDING).unsqueeze(1).to(torch.float32)  # [B, 1, L]
@@ -174,6 +199,7 @@ def onnx_model(weights, quantised):
     from onnx import TensorProto, helper, numpy_helper
 
     nodes, inits = [], []
+    channels = weights["project.w"].shape[0]  # the width the weights were trained at
 
     def const(name, array):
         inits.append(numpy_helper.from_array(np.ascontiguousarray(array), name))
@@ -210,7 +236,7 @@ def onnx_model(weights, quantised):
     for i, d in enumerate(DILATIONS):
         p = f"blocks.{i}"
         h = node("Conv", [x, weight(f"{p}.dw.w", weights[f"{p}.dw.w"], 0), const(f"{p}.dw.b", weights[f"{p}.dw.b"])],
-                 f"{p}.dw", kernel_shape=[KERNEL], dilations=[d], group=CHANNELS,
+                 f"{p}.dw", kernel_shape=[KERNEL], dilations=[d], group=channels,
                  pads=[d * (KERNEL // 2), d * (KERNEL // 2)])
         h = node("Relu", [h], f"{p}.dw_relu")
         h = node("Conv", [h, weight(f"{p}.pw.w", weights[f"{p}.pw.w"], 0), const(f"{p}.pw.b", weights[f"{p}.pw.b"])],
