@@ -115,7 +115,7 @@ has:
 The sync client keeps a local folder of generated files in step with one
 of three remotes, mostly with rclone (`personas/rclone_lab.py`): WebDAV on
 `dav.lab.test` and `dufs.lab.test`, S3 on `s3.lab.test`. It copies the
-folder, then changes it and runs `sync`, `check`, listings (`lsjson`,
+folder (files from `labdata.storage_file`, below), then changes it and runs `sync`, `check`, listings (`lsjson`,
 `lsf`, `lsl`, `size`, `lsd`), downloads and renames (`copyto`,
 `moveto`). rclone connects from the persona's own loopback address
 (`--bind`) with its own user agent; its remotes are given in environment
@@ -217,8 +217,15 @@ Requests served during an outage pass uninspected and are not recorded.
   not by event. Shape counts of Gitea, Nextcloud and the file-storage
   applications are inflated by random file names.
 - The sync clients share one WebDAV account and one S3 key pair, and the
-  files are small and generated (at most about 400 KB), far below rclone's
+  files are small and generated (at most about 150 KB), far below rclone's
   multipart cutoff (200 MiB): no multipart or chunked uploads.
+- The file-storage applications get their own vocabulary, folders and file
+  maker (`labdata.STORAGE_WORDS`, `STORAGE_FOLDERS`, `storage_file`):
+  log, YAML, SVG, TSV, GIF, INI and binary files, none of the formats or
+  words the Nextcloud persona's `a_file` uses. Their traffic is planned as
+  training data and Nextcloud is the test set, so a pipeline test checks
+  that they share no word, held-out stem, name suffix or 32-byte piece of
+  file content with it.
 - Think times are not fitted to any real traffic.
 - The applications and versions do not match `training/data/manifest.yaml`
   yet (it holds Nextcloud out for testing); filing a capture under a data

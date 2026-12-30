@@ -108,7 +108,9 @@ cat >"$LAB/s3.json" <<JSON
 ]}
 JSON
 umask 022
-# The SeaweedFS image drops to its own user: the file must stay readable.
+# The SeaweedFS image drops to its own user, whose uid the image fixes, so
+# the file is world-readable. The lab server is single-purpose, has no other
+# users and SSH for root only; the keys are synthetic and die with it.
 chmod 644 "$LAB/s3.json"
 
 log "pull images (pinned tags in compose.yaml)"
@@ -122,8 +124,10 @@ dc --profile tools pull -q wpcli
 # File Browser: database and first admin before the first start (otherwise
 # it creates an admin with a random password).
 fb() { dc run --rm --no-deps -T --entrypoint filebrowser files -d /database/filebrowser.db "$@"; }
-fb config init --address 0.0.0.0 --port 80 --root /srv >/dev/null
-fb users add labadmin "$ADMIN_PASSWORD" --perm.admin >/dev/null
+if ! dc run --rm --no-deps -T --entrypoint sh files -c 'test -s /database/filebrowser.db'; then
+    fb config init --address 0.0.0.0 --port 80 --root /srv >/dev/null
+    fb users add labadmin "$ADMIN_PASSWORD" --perm.admin >/dev/null
+fi
 dc up -d
 docker image ls --digests --format '{{.Repository}}:{{.Tag}} {{.Digest}}' | sort >"$LAB/images.txt"
 

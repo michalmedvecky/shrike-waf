@@ -1979,22 +1979,71 @@ class HardNegatives(Base):
             for stem in hardneg.HELD_OUT_STEMS:
                 self.assertNotIn(stem, low, v[:300])
 
-    def test_lab_file_storage_folders_are_not_held_out(self):
-        # The lab's file-storage hosts are training data; their folders must not carry the benign test set's
-        # folder names or stems, or that set stops measuring unseen names.
+    def test_lab_file_storage_shares_nothing_with_the_benign_test_set(self):
+        # The lab's file-storage hosts are planned training data (an unlabelled transfer set, #296); Nextcloud is the
+        # benign test set. Their folders, file names and file contents come from labdata's own storage vocabulary and
+        # storage_file, never from a_file or LANG_WORDS (what the Nextcloud persona uses), carry no held-out stem and
+        # none of a_file's name suffixes, and share no 32-byte piece with a_file's files.
         import ast
+        import random
+        import sys
 
         from shrike_training import hardneg
 
-        labdata = fixtures.TRAINING.parent / "labs" / "benign" / "personas" / "labdata.py"
-        folders = None
-        for node in ast.parse(labdata.read_text(encoding="utf-8")).body:
-            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "STORAGE_FOLDERS" for t in node.targets):
-                folders = [e.value for e in node.value.elts]
-        self.assertTrue(folders)
-        for name in folders:
-            self.assertFalse(hardneg.held_out(name), name)
-        self.assertFalse(set(folders) & set(hardneg.HELD_OUT_NAMES))
+        personas = fixtures.TRAINING.parent / "labs" / "benign" / "personas"
+        sys.path.insert(0, str(personas))
+        try:
+            import labdata
+        finally:
+            sys.path.remove(str(personas))
+        lab = {w.lower() for ws in labdata.LANG_WORDS.values() for w in ws if len(w) >= 4}
+        storage = [w.lower() for w in labdata.STORAGE_WORDS] + [f.lower() for f in labdata.STORAGE_FOLDERS]
+        for w in storage:
+            self.assertFalse(hardneg.held_out(w), w)
+            self.assertFalse([v for v in lab if v in w or w in v], w)
+        self.assertFalse(set(labdata.STORAGE_FOLDERS) & set(hardneg.HELD_OUT_NAMES))
+
+        # The code of the flows and the seeding: no call to the shared generators, no held-out stem or a_file
+        # suffix in any string.
+        shared = {"a_file", "words", "sentence", "paragraph", "markdown", "search_query", "q", "ascii_slug"}
+        flows = {"lab_traffic.py": {"__init__", "put_local_files", "rclone", "dufs_web", "files_web", "dav_client",
+                                    "filer_api"},
+                 "seed.py": {"seed_file_browser", "seed_storage"}}
+        for name, functions in flows.items():
+            for fn in ast.walk(ast.parse((personas / name).read_text(encoding="utf-8"))):
+                if not (isinstance(fn, ast.FunctionDef) and fn.name in functions):
+                    continue
+                if fn.name == "__init__":
+                    # Only the sync folder of the persona's constructor belongs to file storage.
+                    nodes = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign)
+                             and any(isinstance(t, ast.Attribute) and t.attr == "syncdir" for t in n.targets)]
+                    self.assertEqual(len(nodes), 1)
+                else:
+                    nodes = [fn]
+                functions.discard(fn.name)
+                for node in (c for n in nodes for c in ast.walk(n)):
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                        self.assertNotIn(node.func.attr, shared, (name, fn.name))
+                    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                        for word in re.findall(r"[^\W\d_]+", node.value):
+                            self.assertFalse(hardneg.held_out(word), (fn.name, node.value))
+                        self.assertNotRegex(node.value, r"\(copy\)|_final", fn.name)
+            self.assertFalse(functions, name)
+
+        # Generated names and contents.
+        made = [labdata.storage_file(random.Random(i)) for i in range(3000)]
+        names = [m[0] for m in made] + [labdata.storage_slug(random.Random(i)) for i in range(3000)]
+        for n in names:
+            self.assertFalse(hardneg.held_out(n), n)
+            self.assertNotRegex(n, r"\(copy\)|_final|-\d{1,2}\.", n)
+        fixed = re.compile(rb"^[0-9 nf\n]+$|(.)\1{15}|0 65535 f|0 obj\n|endobj\n|startxref\n|\nendstream", re.S)
+        lab_files = [labdata.a_file(random.Random(i))[1] for i in range(400)]
+        pieces = {d[p:p + 32] for d in lab_files for p in range(0, min(len(d), 4000) - 31)}
+        pieces = {p for p in pieces if not fixed.search(p)}
+        self.assertGreater(len(pieces), 1000)
+        for _name, body, _ctype in made[:1000]:
+            shared_pieces = {body[p:p + 32] for p in range(0, min(len(body), 4000) - 31)} & pieces
+            self.assertFalse(shared_pieces, _name)
 
     def test_folders_are_plain_folder_names(self):
         # Leading-slash folder names as values (0.4.0 blocked `/Uploads`), and nothing a traversal or

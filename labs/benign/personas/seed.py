@@ -261,7 +261,7 @@ def seed_vikunja(env, accounts):
 # --- File storage ----------------------------------------------------------------
 
 FOLDERS = d.STORAGE_FOLDERS
-BUCKETS = ["lab-backups", "lab-photos", "lab-exports"]
+BUCKETS = ["lab-archive", "lab-media", "lab-exports"]
 
 
 def seed_file_browser(env, accounts):
@@ -272,9 +272,9 @@ def seed_file_browser(env, accounts):
     h = {"X-Auth": r.text.strip()}
     for folder in FOLDERS[:5]:
         for _ in range(rng.randint(1, 3)):
-            fname, data, _ = d.a_file(rng)
+            fname, data, _ = d.storage_file(rng)
             check(requests.post(f"{base}/resources/{requests.utils.quote(folder)}/{requests.utils.quote(fname)}",
-                                params={"override": "true"}, headers=h, data=data), "file browser upload")
+                                params={"override": "true"}, headers=h, data=data), "file browser put")
     users = []
     for a in accounts:
         r = requests.post(f"{base}/users", headers=h, json={
@@ -298,14 +298,14 @@ def seed_storage(env):
             url = f"http://{host}/{requests.utils.quote(folder)}"
             requests.request("MKCOL", url + "/", auth=admin)
             for _ in range(rng.randint(1, 4)):
-                fname, data, ctype = d.a_file(rng)
+                fname, data, ctype = d.storage_file(rng)
                 check(requests.put(f"{url}/{requests.utils.quote(fname)}", auth=admin, data=data,
                                    headers={"Content-Type": ctype}), f"{host} put", (200, 201, 204))
     for folder in FOLDERS[:5]:
         for _ in range(rng.randint(1, 4)):
-            fname, data, ctype = d.a_file(rng)
+            fname, data, ctype = d.storage_file(rng)
             check(requests.post(f"http://filer.lab.test/shared/{requests.utils.quote(folder)}/",
-                                files={"file": (fname, data, ctype)}), "filer upload", (200, 201))
+                                files={"file": (fname, data, ctype)}), "filer post", (200, 201))
     sync = {"user": "sync", "password": env["SYNC_PASSWORD"], "obscured": rclone_lab.obscure(env["SYNC_PASSWORD"]),
             "s3_key": env["S3_SYNC_KEY"], "s3_secret": env["S3_SYNC_SECRET"], "buckets": BUCKETS}
     with tempfile.TemporaryDirectory() as tmp:
@@ -318,7 +318,7 @@ def seed_storage(env):
             local = os.path.join(tmp, b)
             os.makedirs(local)
             for _ in range(rng.randint(2, 6)):
-                fname, data, _ = d.a_file(rng)
+                fname, data, _ = d.storage_file(rng)
                 with open(os.path.join(local, fname), "wb") as f:
                     f.write(data)
             st, _ = rclone_lab.run(["copy", local, f"s3:{b}/{rng.choice(FOLDERS)}"], renv)

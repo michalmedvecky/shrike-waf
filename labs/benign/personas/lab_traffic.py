@@ -155,7 +155,7 @@ class Persona:
         # The sync persona's local folder and its place on each remote.
         self.local = None
         self.synced = set()
-        self.syncdir = f"{d.ascii_slug(d.words(rng, 'en', rng.randint(1, 2)))}-{uuid.UUID(int=rng.getrandbits(128)).hex[:8]}"
+        self.syncdir = f"{d.storage_slug(rng)}.{uuid.UUID(int=rng.getrandbits(128)).hex[:8]}"
         with stats.lock:
             stats.clients.add((self.ip, self.ua))
 
@@ -527,7 +527,7 @@ class Persona:
 
     def put_local_files(self, n):
         for _ in range(n):
-            name, data, _ = d.a_file(self.rng)
+            name, data, _ = d.storage_file(self.rng)
             with open(os.path.join(self.local, name), "wb") as f:
                 f.write(data)
 
@@ -597,15 +597,15 @@ class Persona:
         self.get("dufs", "browse", "/")
         self.get("dufs", "browse", f"/{folder}/", params=r.choice([None, {"json": ""}, {"simple": ""}, {"sort": "mtime", "order": "desc"}]))
         if r.random() < 0.3:
-            self.get("dufs", "search", "/", params={"q": self.q()})
+            self.get("dufs", "search", "/", params={"q": r.choice(d.STORAGE_WORDS)})
         if not s or self.kind in ("reader", "crawler") or r.random() < 0.3:
             return
         auth = (s["user"], s["password"])
         if self.kind == "fumbler" and r.random() < 0.3:
             auth = (s["user"], d.wrong_password(r, s["password"]))
-        name, data, ctype = d.a_file(r)
+        name, data, ctype = d.storage_file(r)
         target = f"/{folder}/{requests.utils.quote(name)}"
-        put = self.req("dufs", "upload", "PUT", target, auth=auth, data=data, headers={"Content-Type": ctype})
+        put = self.req("dufs", "put", "PUT", target, auth=auth, data=data, headers={"Content-Type": ctype})
         if put is None or put.status_code not in (200, 201, 204):
             return
         c = r.random()
@@ -615,13 +615,13 @@ class Persona:
             self.get("dufs", "download", target, headers={"Range": f"bytes=0-{r.randint(10, 1000)}"})
         elif c < 0.55:
             self.req("dufs", "dav", "MOVE", target, auth=auth, headers={
-                "Destination": f"http://dufs.lab.test/{folder}/{requests.utils.quote('old ' + name)}"})
+                "Destination": f"http://dufs.lab.test/{folder}/{requests.utils.quote('moved_' + name)}"})
         elif c < 0.8:
             self.req("dufs", "dav", "DELETE", target, auth=auth)
         elif c < 0.9:
             self.get("dufs", "zip", f"/{folder}", params={"zip": ""}, auth=auth)
         else:
-            sub = f"/{folder}/{d.ascii_slug(d.words(r, 'en', 1))}-{r.randint(1, 99)}/"
+            sub = f"/{folder}/{d.storage_slug(r, 1)}/"
             self.req("dufs", "dav", "MKCOL", sub, auth=auth)
 
     def files_web(self):
@@ -645,18 +645,18 @@ class Persona:
         folder = requests.utils.quote(r.choice(folders[:5]))
         lst = self.get("files", "api", f"/api/resources/{folder}/", headers=h)
         if r.random() < 0.3:
-            self.get("files", "search", f"/api/search/{folder}/", params={"query": self.q()}, headers=h)
+            self.get("files", "search", f"/api/search/{folder}/", params={"query": r.choice(d.STORAGE_WORDS)}, headers=h)
         for _ in range(r.randint(0, 2)):
-            name, data, ctype = d.a_file(r)
+            name, data, ctype = d.storage_file(r)
             target = f"{folder}/{requests.utils.quote(name)}"
-            up = self.req("files", "upload", "POST", f"/api/resources/{target}", params={"override": "false"},
+            up = self.req("files", "put", "POST", f"/api/resources/{target}", params={"override": "false"},
                           headers=dict(h, **{"Content-Type": ctype}), data=data)
             if up is None or not up.ok:
                 continue
             c = r.random()
             if c < 0.25:
                 self.req("files", "api", "PATCH", f"/api/resources/{target}", headers=h, params={
-                    "action": "rename", "destination": f"/{folder}/{requests.utils.quote(r.choice(['final ', 'v2-', 'copy of ']) + name)}",
+                    "action": "rename", "destination": f"/{folder}/{requests.utils.quote(r.choice(['moved_', 'old.', '2026_']) + name)}",
                     "override": "false", "rename": "false"})
             elif c < 0.4:
                 self.req("files", "api", "PATCH", f"/api/resources/{target}", headers=h, params={
@@ -700,7 +700,7 @@ class Persona:
             hdr["Content-Type"] = "application/xml; charset=utf-8"
         self.req("dav", "dav", "OPTIONS", "/", auth=auth, headers=ua)
         self.req("dav", "dav", "PROPFIND", f"/{folder}/", auth=auth, headers=hdr, data=body)
-        name, data, ctype = d.a_file(r)
+        name, data, ctype = d.storage_file(r)
         target = f"/{folder}/{requests.utils.quote(name)}"
         token = None
         if "Microsoft" in ua["User-Agent"] or r.random() < 0.2:
@@ -712,14 +712,14 @@ class Persona:
         put_h = dict(ua, **{"Content-Type": ctype})
         if token:
             put_h["If"] = f"({token})"
-        put = self.req("dav", "upload", "PUT", target, auth=auth, data=data, headers=put_h)
+        put = self.req("dav", "put", "PUT", target, auth=auth, data=data, headers=put_h)
         if token:
             self.req("dav", "dav", "UNLOCK", target, auth=auth, headers=dict(ua, **{"Lock-Token": token}))
         if put is None or put.status_code not in (200, 201, 204):
             return
         self.req("dav", "dav", "HEAD", target, auth=auth, headers=ua)
         c = r.random()
-        dest = f"http://dav.lab.test/{folder}/{requests.utils.quote(r.choice(['Copy of ', 'backup-', '']) + name)}"
+        dest = f"http://dav.lab.test/{folder}/{requests.utils.quote(r.choice(['dup_', 'prev.', '']) + name)}"
         if c < 0.25:
             self.req("dav", "dav", "COPY", target, auth=auth, headers=dict(ua, Destination=dest, Overwrite="F"))
         elif c < 0.5:
@@ -730,14 +730,14 @@ class Persona:
             self.req("dav", "download", "GET", target, auth=auth, headers=ua)
 
     def filer_api(self):
-        """SeaweedFS filer HTTP API: JSON listings, multipart uploads, metadata, renames."""
+        """SeaweedFS filer HTTP API: JSON listings, multipart posts, metadata, renames."""
         r = self.rng
         folders = d.STORAGE_FOLDERS
         folder = "/shared/" + requests.utils.quote(r.choice(folders[:5])) + "/"
         js = {"Accept": "application/json"}
         self.get("filer", "list", folder, headers=js, params=r.choice([{"pretty": "y"}, {"limit": "50"}, None]))
-        name, data, ctype = d.a_file(r)
-        up = self.req("filer", "upload", "POST", folder, files={"file": (name, data, ctype)})
+        name, data, ctype = d.storage_file(r)
+        up = self.req("filer", "put", "POST", folder, files={"file": (name, data, ctype)})
         if up is None or not up.ok:
             return
         target = folder + requests.utils.quote(name)
@@ -747,7 +747,7 @@ class Persona:
         elif c < 0.5:
             self.get("filer", "download", target)
         elif c < 0.7:
-            self.req("filer", "move", "POST", folder + requests.utils.quote("renamed-" + name), params={"mv.from": folder + name})
+            self.req("filer", "move", "POST", folder + requests.utils.quote("moved_" + name), params={"mv.from": folder + name})
         else:
             self.req("filer", "delete", "DELETE", target)
 
