@@ -1,0 +1,47 @@
+Benign traffic lab: third-party software it runs
+=================================================
+
+The lab pulls these images and packages onto its own server at run time.
+This repository redistributes none of them; it holds only the configuration
+that names them. Requests sent to them are recorded, responses are not, so
+their licences do not reach the recorded data (training/data/manifest.yaml,
+source benign-lab, licence review). Image digests are recorded at run time
+in images.txt and copied into dev-docs/benign-lab/ for each capture.
+
+Web applications (compose.yaml)
+-------------------------------
+  WordPress            wordpress:6.7.1-php8.3-apache     GPL-2.0-or-later
+  WP-CLI               wordpress:cli-2.11.0-php8.3       MIT
+  MariaDB              mariadb:11.4.4                    GPL-2.0
+  Gitea                gitea/gitea:1.22.6                MIT
+  MediaWiki            mediawiki:1.42.3                  GPL-2.0-or-later
+  Nextcloud            nextcloud:30.0.4-apache           AGPL-3.0-or-later
+  Vikunja              vikunja/vikunja:0.24.6            AGPL-3.0-or-later
+  PostgreSQL           postgres:16.6                     PostgreSQL Licence
+  PostgREST            postgrest/postgrest:v12.2.3       MIT
+  Hasura GraphQL       hasura/graphql-engine:v2.44.0     Apache-2.0
+
+File storage (compose.yaml)
+---------------------------
+  dufs                 sigoden/dufs:v0.47.0              MIT OR Apache-2.0
+    https://github.com/sigoden/dufs (LICENSE-MIT, LICENSE-APACHE)
+  File Browser         filebrowser/filebrowser:v2.63.23  Apache-2.0
+    https://github.com/filebrowser/filebrowser (LICENSE). Archived upstream;
+    v2.63.23 is its last release. Runs on loopback only, command runner off.
+  webdav               hacdias/webdav:v5.18.0            MIT
+    https://github.com/hacdias/webdav (LICENSE)
+  SeaweedFS            chrislusf/seaweedfs:4.55          Apache-2.0
+    https://github.com/seaweedfs/seaweedfs (LICENSE); filer and S3 gateway
+
+Not used, on purpose: ownCloud and any sabre/dav-based server. Nextcloud
+is built on sabre/dav and is the lab's held-out application (manifest
+source benign-lab-test), so servers that share its WebDAV code stay out of
+the lab.
+
+Debian 12 packages (setup)
+--------------------------
+  nginx                Debian bookworm package           BSD-2-Clause
+  docker.io            Debian bookworm package           Apache-2.0
+  docker-compose       Debian bookworm package           Apache-2.0
+  rclone               Debian bookworm, 1.60.1+dfsg-2    MIT
+    Drives the sync personas (personas/rclone_lab.py).

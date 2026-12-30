@@ -4,7 +4,8 @@
 Each persona is a thread with its own browser or client identity (user
 agent, language, loopback source address 127.x.y.z, cookies) and a
 behaviour: anonymous reader, signed-in member, API client, mobile user,
-crawler, administrator, or a "fumbler" who mistypes passwords and URLs.
+sync client (rclone and desktop WebDAV clients), crawler, administrator,
+or a "fumbler" who mistypes passwords and URLs.
 Personas live a few minutes and are replaced by new ones, so a run sees
 many distinct clients. Every input is synthetic (labdata.py); every
 request goes to the lab's own nginx on this host and nowhere else.
@@ -24,6 +25,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -36,9 +38,16 @@ from requests.adapters import HTTPAdapter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import labdata as d  # noqa: E402
+import rclone_lab  # noqa: E402
 
 TIMEOUT = 30
-APPS = ["wp", "git", "wiki", "cloud", "todo", "rest", "graphql", "www"]
+APPS = ["wp", "git", "wiki", "cloud", "todo", "rest", "graphql", "www", "dufs", "files", "dav", "filer", "s3"]
+# User agents of WebDAV clients, for the "sync" kind.
+DAV_CLIENTS = [
+    "Microsoft-WebDAV-MiniRedir/10.0.19045", "WebDAVFS/3.0.0 (03008000) Darwin/23.6.0 (arm64)",
+    "gvfs/1.50.4", "davfs2/1.7.0 neon/0.32.5", "Cyberduck/9.1.2.42722 (Mac OS X/15.1) (arm64)",
+    "WinSCP/6.3.5 neon/0.33.0", "Dolphin/24.12 KIO/6.8",
+]
 
 
 def host(app):
@@ -105,7 +114,7 @@ def field(text, name):
 
 class Persona:
     KINDS = [("reader", 30), ("member", 25), ("api", 15), ("mobile", 12),
-             ("fumbler", 8), ("crawler", 5), ("admin", 5)]
+             ("fumbler", 8), ("sync", 8), ("crawler", 5), ("admin", 5)]
 
     def __init__(self, n, rng, accounts, stats, deadline):
         self.n = n
@@ -117,6 +126,8 @@ class Persona:
         self.locale, self.lang = rng.choice(d.LOCALES)
         if self.kind == "api":
             self.ua = rng.choice(d.CLIENTS)
+        elif self.kind == "sync":
+            self.ua = rng.choice(DAV_CLIENTS)
         elif self.kind == "mobile":
             self.ua = rng.choice(d.MOBILE)
         elif self.kind == "crawler":
@@ -141,6 +152,10 @@ class Persona:
         # The account this persona signs in with, if any (same index in every app).
         self.ai = rng.randrange(1_000_000)
         self.think = rng.choice([0.3, 0.7, 1.5, 3.0])
+        # The sync persona's local folder and its place on each remote.
+        self.local = None
+        self.synced = set()
+        self.syncdir = f"{d.ascii_slug(d.words(rng, 'en', rng.randint(1, 2)))}-{uuid.UUID(int=rng.getrandbits(128)).hex[:8]}"
         with stats.lock:
             stats.clients.add((self.ip, self.ua))
 
@@ -508,6 +523,239 @@ class Persona:
                 except (ValueError, KeyError, TypeError):
                     pass
 
+    # -- File storage ------------------------------------------------------------
+
+    def put_local_files(self, n):
+        for _ in range(n):
+            name, data, _ = d.a_file(self.rng)
+            with open(os.path.join(self.local, name), "wb") as f:
+                f.write(data)
+
+    def rclone(self):
+        """A sync client: copies a local folder to WebDAV or S3, then keeps it
+        in step (sync, check, listings, downloads, renames, deletes)."""
+        r = self.rng
+        s = self.acc.get("sync")
+        if not s:
+            return
+        if self.local is None:
+            self.local = tempfile.mkdtemp(prefix="lab-sync-")
+            self.put_local_files(r.randint(2, 8))
+        remote = r.choice(rclone_lab.REMOTES)
+        top = r.choice(s["buckets"]) if remote == "s3" else "sync"
+        dest = f"{remote}:{top}/{self.syncdir}"
+        os.makedirs(self.local + ".rc", exist_ok=True)
+        env = rclone_lab.environment(s, self.local + ".rc")
+
+        def rc(action, *args):
+            if time.time() > self.deadline:
+                raise TimeoutError
+            st, out = rclone_lab.run(args, env, bind=self.ip)
+            self.stats.add(remote, f"rclone:{action}", f"rc{st}")
+            return st, out
+
+        if dest not in self.synced:
+            if rc("copy", "copy", self.local, dest)[0] == 0:
+                self.synced.add(dest)
+            return
+        c = r.random()
+        if c < 0.35:
+            # Local changes, then a one-way sync (uploads, deletes on the remote).
+            files = os.listdir(self.local)
+            if files and r.random() < 0.4:
+                os.remove(os.path.join(self.local, r.choice(files)))
+            self.put_local_files(r.randint(0, 3))
+            rc("sync", "sync", self.local, dest, *r.choice([[], ["--checksum"], ["--size-only"], ["--dry-run"]]))
+        elif c < 0.55:
+            rc("list", r.choice(["lsjson", "lsf", "lsl", "size"]), dest, *(["--recursive"] if r.random() < 0.4 else []))
+        elif c < 0.7:
+            rc("check", "check", self.local, dest, *r.choice([[], ["--one-way"], ["--size-only"]]))
+        elif c < 0.82:
+            st, out = rc("list", "lsf", dest)
+            names = [n for n in out.splitlines() if n and not n.endswith("/")]
+            if names:
+                rc("download", "copyto", f"{dest}/{r.choice(names)}", os.path.join(self.local + ".rc", "download"))
+        elif c < 0.92:
+            st, out = rc("list", "lsf", dest)
+            names = [n for n in out.splitlines() if n and not n.endswith("/")]
+            if names:
+                n = r.choice(names)
+                rc("move", "moveto", f"{dest}/{n}", f"{dest}/archive/{n}")
+                # The local copy follows, so the next sync does not upload it again.
+                if os.path.exists(os.path.join(self.local, n)):
+                    os.makedirs(os.path.join(self.local, "archive"), exist_ok=True)
+                    os.replace(os.path.join(self.local, n), os.path.join(self.local, "archive", n))
+        else:
+            rc("list", "lsd", f"{remote}:" if remote == "s3" else f"{remote}:{top}")
+
+    def dufs_web(self):
+        """dufs: a browser or curl user; anonymous reads, the sync account writes."""
+        r = self.rng
+        s = self.acc.get("sync") or {}
+        folders = d.STORAGE_FOLDERS
+        folder = requests.utils.quote(r.choice(folders))
+        self.get("dufs", "browse", "/")
+        self.get("dufs", "browse", f"/{folder}/", params=r.choice([None, {"json": ""}, {"simple": ""}, {"sort": "mtime", "order": "desc"}]))
+        if r.random() < 0.3:
+            self.get("dufs", "search", "/", params={"q": self.q()})
+        if not s or self.kind in ("reader", "crawler") or r.random() < 0.3:
+            return
+        auth = (s["user"], s["password"])
+        if self.kind == "fumbler" and r.random() < 0.3:
+            auth = (s["user"], d.wrong_password(r, s["password"]))
+        name, data, ctype = d.a_file(r)
+        target = f"/{folder}/{requests.utils.quote(name)}"
+        put = self.req("dufs", "upload", "PUT", target, auth=auth, data=data, headers={"Content-Type": ctype})
+        if put is None or put.status_code not in (200, 201, 204):
+            return
+        c = r.random()
+        if c < 0.2:
+            self.get("dufs", "hash", target, params={"hash": ""}, auth=auth)
+        elif c < 0.35:
+            self.get("dufs", "download", target, headers={"Range": f"bytes=0-{r.randint(10, 1000)}"})
+        elif c < 0.55:
+            self.req("dufs", "dav", "MOVE", target, auth=auth, headers={
+                "Destination": f"http://dufs.lab.test/{folder}/{requests.utils.quote('old ' + name)}"})
+        elif c < 0.8:
+            self.req("dufs", "dav", "DELETE", target, auth=auth)
+        elif c < 0.9:
+            self.get("dufs", "zip", f"/{folder}", params={"zip": ""}, auth=auth)
+        else:
+            sub = f"/{folder}/{d.ascii_slug(d.words(r, 'en', 1))}-{r.randint(1, 99)}/"
+            self.req("dufs", "dav", "MKCOL", sub, auth=auth)
+
+    def files_web(self):
+        """File Browser's single-page app, as its API calls (token in X-Auth)."""
+        r = self.rng
+        a = self.account("files")
+        if not a:
+            return
+        self.get("files", "browse", "/login")
+        pw = a["password"]
+        if self.kind == "fumbler" and r.random() < 0.4:
+            self.req("files", "login", "POST", "/api/login", json={"username": a["username"], "password": d.wrong_password(r, pw), "recaptcha": ""})
+            self.pause()
+        res = self.req("files", "login", "POST", "/api/login", json={"username": a["username"], "password": pw, "recaptcha": ""})
+        if res is None or not res.ok:
+            return
+        h = {"X-Auth": res.text.strip(), "Accept": "application/json"}
+        folders = d.STORAGE_FOLDERS
+        self.get("files", "api", "/api/resources/", headers=h)
+        self.get("files", "api", "/api/usage/", headers=h)
+        folder = requests.utils.quote(r.choice(folders[:5]))
+        lst = self.get("files", "api", f"/api/resources/{folder}/", headers=h)
+        if r.random() < 0.3:
+            self.get("files", "search", f"/api/search/{folder}/", params={"query": self.q()}, headers=h)
+        for _ in range(r.randint(0, 2)):
+            name, data, ctype = d.a_file(r)
+            target = f"{folder}/{requests.utils.quote(name)}"
+            up = self.req("files", "upload", "POST", f"/api/resources/{target}", params={"override": "false"},
+                          headers=dict(h, **{"Content-Type": ctype}), data=data)
+            if up is None or not up.ok:
+                continue
+            c = r.random()
+            if c < 0.25:
+                self.req("files", "api", "PATCH", f"/api/resources/{target}", headers=h, params={
+                    "action": "rename", "destination": f"/{folder}/{requests.utils.quote(r.choice(['final ', 'v2-', 'copy of ']) + name)}",
+                    "override": "false", "rename": "false"})
+            elif c < 0.4:
+                self.req("files", "api", "PATCH", f"/api/resources/{target}", headers=h, params={
+                    "action": "copy", "destination": f"/{requests.utils.quote(r.choice(folders[:5]))}/{requests.utils.quote(name)}",
+                    "override": "false", "rename": "true"})
+            elif c < 0.55:
+                self.get("files", "api", f"/api/resources/{target}", params={"checksum": r.choice(["md5", "sha1", "sha256"])}, headers=h)
+            elif c < 0.7:
+                self.get("files", "download", f"/api/raw/{target}", params={"auth": h["X-Auth"]})
+            elif c < 0.8:
+                self.req("files", "share", "POST", f"/api/share/{target}", headers=h, json={"password": "", "expires": str(r.choice([1, 7, 30])), "unit": r.choice(["hours", "days"])})
+            else:
+                self.req("files", "api", "DELETE", f"/api/resources/{target}", headers=h)
+        if lst is not None and lst.ok and r.random() < 0.3:
+            try:
+                items = [i for i in lst.json().get("items", []) if not i.get("isDir")]
+            except ValueError:
+                items = []
+            if items:
+                self.get("files", "download", f"/api/raw/{folder}/{requests.utils.quote(r.choice(items)['name'])}", params={"auth": h["X-Auth"], "inline": "true"})
+        if r.random() < 0.2:
+            self.get("files", "api", "/api/shares", headers=h)
+
+    def dav_client(self):
+        """A desktop WebDAV client on dav.lab.test: PROPFIND, PUT, COPY, MOVE, LOCK."""
+        r = self.rng
+        s = self.acc.get("sync")
+        if not s:
+            return
+        auth = (s["user"], s["password"])
+        ua = {"User-Agent": self.ua if self.kind == "sync" else r.choice(DAV_CLIENTS)}
+        folder = requests.utils.quote(r.choice(d.STORAGE_FOLDERS))
+        body = r.choice([
+            '<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:allprop/></D:propfind>',
+            '<?xml version="1.0" encoding="utf-8" ?><D:propfind xmlns:D="DAV:"><D:prop><D:getlastmodified/><D:getcontentlength/>'
+            '<D:resourcetype/><D:getetag/><D:getcontenttype/></D:prop></D:propfind>',
+            "",
+        ])
+        hdr = dict(ua, Depth=r.choice(["0", "1", "1"]))
+        if body:
+            hdr["Content-Type"] = "application/xml; charset=utf-8"
+        self.req("dav", "dav", "OPTIONS", "/", auth=auth, headers=ua)
+        self.req("dav", "dav", "PROPFIND", f"/{folder}/", auth=auth, headers=hdr, data=body)
+        name, data, ctype = d.a_file(r)
+        target = f"/{folder}/{requests.utils.quote(name)}"
+        token = None
+        if "Microsoft" in ua["User-Agent"] or r.random() < 0.2:
+            lk = self.req("dav", "dav", "LOCK", target, auth=auth, headers=dict(ua, Timeout="Second-3600", **{"Content-Type": "application/xml"}),
+                          data='<?xml version="1.0" encoding="utf-8" ?><D:lockinfo xmlns:D="DAV:"><D:lockscope><D:exclusive/></D:lockscope>'
+                               f'<D:locktype><D:write/></D:locktype><D:owner><D:href>{s["user"]}</D:href></D:owner></D:lockinfo>')
+            if lk is not None and lk.ok:
+                token = lk.headers.get("Lock-Token")
+        put_h = dict(ua, **{"Content-Type": ctype})
+        if token:
+            put_h["If"] = f"({token})"
+        put = self.req("dav", "upload", "PUT", target, auth=auth, data=data, headers=put_h)
+        if token:
+            self.req("dav", "dav", "UNLOCK", target, auth=auth, headers=dict(ua, **{"Lock-Token": token}))
+        if put is None or put.status_code not in (200, 201, 204):
+            return
+        self.req("dav", "dav", "HEAD", target, auth=auth, headers=ua)
+        c = r.random()
+        dest = f"http://dav.lab.test/{folder}/{requests.utils.quote(r.choice(['Copy of ', 'backup-', '']) + name)}"
+        if c < 0.25:
+            self.req("dav", "dav", "COPY", target, auth=auth, headers=dict(ua, Destination=dest, Overwrite="F"))
+        elif c < 0.5:
+            self.req("dav", "dav", "MOVE", target, auth=auth, headers=dict(ua, Destination=dest, Overwrite="T"))
+        elif c < 0.75:
+            self.req("dav", "dav", "DELETE", target, auth=auth, headers=ua)
+        else:
+            self.req("dav", "download", "GET", target, auth=auth, headers=ua)
+
+    def filer_api(self):
+        """SeaweedFS filer HTTP API: JSON listings, multipart uploads, metadata, renames."""
+        r = self.rng
+        folders = d.STORAGE_FOLDERS
+        folder = "/shared/" + requests.utils.quote(r.choice(folders[:5])) + "/"
+        js = {"Accept": "application/json"}
+        self.get("filer", "list", folder, headers=js, params=r.choice([{"pretty": "y"}, {"limit": "50"}, None]))
+        name, data, ctype = d.a_file(r)
+        up = self.req("filer", "upload", "POST", folder, files={"file": (name, data, ctype)})
+        if up is None or not up.ok:
+            return
+        target = folder + requests.utils.quote(name)
+        c = r.random()
+        if c < 0.25:
+            self.get("filer", "meta", target, params={"metadata": "true", "pretty": "yes"}, headers=js)
+        elif c < 0.5:
+            self.get("filer", "download", target)
+        elif c < 0.7:
+            self.req("filer", "move", "POST", folder + requests.utils.quote("renamed-" + name), params={"mv.from": folder + name})
+        else:
+            self.req("filer", "delete", "DELETE", target)
+
+    def cleanup(self):
+        if self.local:
+            shutil.rmtree(self.local, ignore_errors=True)
+            shutil.rmtree(self.local + ".rc", ignore_errors=True)
+
     # -- Vikunja ---------------------------------------------------------------
 
     def todo(self):
@@ -668,19 +916,23 @@ class Persona:
     def plan(self):
         """(weight, function) pairs for this persona's kind."""
         k = self.kind
+        if k == "sync":
+            return [(6, self.rclone), (2, self.dav_client), (1, self.dufs_web)]
         if k == "api":
-            return [(3, self.rest), (3, self.graphql), (2, self.gitea_api), (2, self.wp_api), (2, self.cloud_dav), (2, self.todo), (1, self.wiki_api)]
+            return [(3, self.rest), (3, self.graphql), (2, self.gitea_api), (2, self.wp_api), (2, self.cloud_dav), (2, self.todo), (1, self.wiki_api),
+                    (2, self.filer_api), (1, self.dav_client), (1, self.dufs_web)]
         if k == "crawler":
-            return [(4, self.www), (2, self.wp), (2, self.wiki), (1, self.gitea)]
+            return [(4, self.www), (2, self.wp), (2, self.wiki), (1, self.gitea), (1, self.dufs_web)]
         if k == "admin":
-            return [(3, self.wp_login), (2, self.gitea_login), (2, self.cloud_web), (1, self.wiki_edit_random), (1, self.graphql), (1, self.wp_api)]
+            return [(3, self.wp_login), (2, self.gitea_login), (2, self.cloud_web), (1, self.wiki_edit_random), (1, self.graphql), (1, self.wp_api), (1, self.files_web)]
         if k == "member":
-            return [(3, self.wp), (2, self.wiki), (2, self.gitea), (2, self.cloud_web), (2, self.cloud_dav), (3, self.todo), (1, self.www), (1, self.rest)]
+            return [(3, self.wp), (2, self.wiki), (2, self.gitea), (2, self.cloud_web), (2, self.cloud_dav), (3, self.todo), (1, self.www), (1, self.rest),
+                    (2, self.files_web), (1, self.dufs_web)]
         if k == "fumbler":
-            return [(2, self.wp), (2, self.wiki), (2, self.gitea), (1, self.cloud_web), (2, self.todo), (2, self.www)]
+            return [(2, self.wp), (2, self.wiki), (2, self.gitea), (1, self.cloud_web), (2, self.todo), (2, self.www), (1, self.files_web), (1, self.dufs_web)]
         if k == "mobile":
-            return [(3, self.wp), (2, self.wiki), (2, self.www), (2, self.todo), (1, self.cloud_dav), (1, self.graphql)]
-        return [(4, self.wp), (3, self.wiki), (2, self.www), (2, self.gitea), (1, self.rest), (1, self.graphql)]
+            return [(3, self.wp), (2, self.wiki), (2, self.www), (2, self.todo), (1, self.cloud_dav), (1, self.graphql), (1, self.files_web)]
+        return [(4, self.wp), (3, self.wiki), (2, self.www), (2, self.gitea), (1, self.rest), (1, self.graphql), (1, self.dufs_web)]
 
     def wiki_edit_random(self):
         self.wiki_edit(self.rng.choice(self.acc.get("wiki", {}).get("pages") or ["Sandbox"]))
@@ -688,6 +940,12 @@ class Persona:
     def run(self, lifetime):
         end = min(self.deadline, time.time() + lifetime)
         plan = self.plan()
+        try:
+            self._run(end, plan)
+        finally:
+            self.cleanup()
+
+    def _run(self, end, plan):
         while time.time() < end:
             fn = self.rng.choices([f for _, f in plan], [w for w, _ in plan])[0]
             try:

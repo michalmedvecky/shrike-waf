@@ -1979,6 +1979,23 @@ class HardNegatives(Base):
             for stem in hardneg.HELD_OUT_STEMS:
                 self.assertNotIn(stem, low, v[:300])
 
+    def test_lab_file_storage_folders_are_not_held_out(self):
+        # The lab's file-storage hosts are training data; their folders must not carry the benign test set's
+        # folder names or stems, or that set stops measuring unseen names.
+        import ast
+
+        from shrike_training import hardneg
+
+        labdata = fixtures.TRAINING.parent / "labs" / "benign" / "personas" / "labdata.py"
+        folders = None
+        for node in ast.parse(labdata.read_text(encoding="utf-8")).body:
+            if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "STORAGE_FOLDERS" for t in node.targets):
+                folders = [e.value for e in node.value.elts]
+        self.assertTrue(folders)
+        for name in folders:
+            self.assertFalse(hardneg.held_out(name), name)
+        self.assertFalse(set(folders) & set(hardneg.HELD_OUT_NAMES))
+
     def test_folders_are_plain_folder_names(self):
         # Leading-slash folder names as values (0.4.0 blocked `/Uploads`), and nothing a traversal or
         # injection payload carries, so the family cannot teach the model to clear one.

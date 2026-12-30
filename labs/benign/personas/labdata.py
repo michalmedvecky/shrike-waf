@@ -102,6 +102,12 @@ SNIPPETS = [
     "Wildcard search: *.txt and ?.md both work.",
 ]
 
+# Folders of the file-storage applications (dufs, File Browser, WebDAV,
+# SeaweedFS). Disjoint from the Nextcloud persona's folders, and free of
+# their stems (training/shrike_training/hardneg.py, HELD_OUT_STEMS): the
+# file-storage hosts are training data, Nextcloud is the test set.
+STORAGE_FOLDERS = ["Invoices", "Scans", "Backups", "shared docs", "Travel 2026", "Rechnungen", "Dokumenty", "Musik"]
+
 
 def name(rng):
     return f"{rng.choice(FIRST)} {rng.choice(LAST)}"

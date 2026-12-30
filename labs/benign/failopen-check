@@ -17,8 +17,8 @@
 # Usage (as root): ./failopen-check REPORT_FILE   (exit 0: PASS, 1: FAIL)
 set -eu
 report="${1:?usage: failopen-check REPORT_FILE}"
-HOSTS="wp git wiki cloud todo rest graphql www"
-PATHS="wp=/ git=/explore/repos wiki=/index.php?title=Main_Page cloud=/login todo=/api/v1/info rest=/products?limit=1 graphql=/healthz www=/"
+HOSTS="wp git wiki cloud todo rest graphql www dufs files dav filer s3"
+PATHS="wp=/ git=/explore/repos wiki=/index.php?title=Main_Page cloud=/login todo=/api/v1/info rest=/products?limit=1 graphql=/healthz www=/ dufs=/__dufs__/health files=/health dav=/__webdav__/health filer=/ s3=/"
 LOG=/var/log/nginx/lab-access.log
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"; kill -CONT "$(systemctl show -p MainPID --value shriked)" 2>/dev/null || true' EXIT
