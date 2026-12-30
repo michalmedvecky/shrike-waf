@@ -63,6 +63,7 @@ async fn slow_engine_gets_the_fail_mode_at_the_deadline() {
         ),
         "{v:?}"
     );
+    d.recorded(2).await;
     let s = d.daemon().stats();
     assert_eq!(s.failures("deadline"), 2);
     assert_eq!((s.requests("fail_open"), s.requests("fail_closed")), (1, 1));
@@ -87,6 +88,8 @@ async fn many_slow_streams_all_answer_at_the_deadline() {
         "{:?}",
         t.elapsed()
     );
+    // Every answer arrived above; the last ones may still be counting.
+    d.recorded(500).await;
     assert_eq!(d.daemon().stats().requests("fail_open"), 500);
     d.stop().await;
 }
@@ -132,6 +135,7 @@ async fn panicking_engine_gets_the_fail_mode_and_the_daemon_stays_up() {
     for t in tasks {
         t.await.unwrap();
     }
+    d.recorded(400).await;
     let s = d.daemon().stats();
     assert_eq!(s.failures("engine_error"), 400);
     // Still serving after the panics, on a new connection too.
@@ -243,6 +247,7 @@ async fn config_swap_under_load() {
         sent.load(Ordering::Relaxed),
         "a request was dropped"
     );
+    d.recorded(answered).await;
     let records = d.recorder.0.lock().unwrap().clone();
     assert_eq!(records.len() as u64, answered);
     let mut revisions_seen = std::collections::BTreeSet::new();
