@@ -84,8 +84,8 @@ def write_train(manifest, base, out, net, torch, candidate):
     write_stage(out, "train", manifest, doc["inputs"], report)
 
 
-def network(state, torch, dev):
-    net = M.torch_model()
+def network(state, torch, dev, config=None):
+    net = M.torch_model(config)
     net.load_state_dict(state)
     return net.to(dev)
 
@@ -96,7 +96,10 @@ def device(name, torch):
 
 def swa(args, manifest, torch):
     files = epochs_of(args.epochs)[-args.last:]
-    states = [torch.load(f, map_location="cpu", weights_only=False)["state_dict"] for f in files]
+    saved = [torch.load(f, map_location="cpu", weights_only=False) for f in files]
+    if any(c["config"] != saved[0]["config"] for c in saved):
+        raise SystemExit("swa: the epochs were saved with different architectures")
+    states = [c["state_dict"] for c in saved]
     avg = {}
     for k in states[0]:
         if states[0][k].dtype.is_floating_point:
@@ -104,7 +107,7 @@ def swa(args, manifest, torch):
         else:
             avg[k] = states[-1][k].clone()
     dev = device(args.device, torch)
-    net = network(avg, torch, dev)
+    net = network(avg, torch, dev, saved[0]["config"])
     # Batch normalisation: the averaged weights need their own statistics. One pass over training windows drawn
     # as train draws them, in train mode without gradients, with a cumulative mean (momentum None).
     width = data.sequence_length(read_stage(args.base, "augment", manifest))
@@ -150,8 +153,9 @@ def select(args, manifest, torch):
     vtable, _vl, _rep, reqs = data.load(args.base / "split" / "validation.jsonl.gz", width, manifest, requests=True)
     rows, best = [], None
     for f in files:
-        state = torch.load(f, map_location="cpu", weights_only=False)["state_dict"]
-        net = network(state, torch, dev)
+        saved = torch.load(f, map_location="cpu", weights_only=False)
+        state = saved["state_dict"]
+        net = network(state, torch, dev, saved["config"])
         cmdi, t, per = validation_metric(net, vtable, reqs, torch, dev)
         epoch = int(f.stem.split("-")[1])
         if math.isnan(cmdi):
@@ -160,8 +164,8 @@ def select(args, manifest, torch):
         rows.append({"epoch": epoch, "cmdi": cmdi, "threshold": t, "per_class": per})
         print(f"select: epoch {epoch} validation cmdi {cmdi:.4f} at {t:.4f}")
         if best is None or cmdi >= best[0]:
-            best = (cmdi, epoch, state)
-    net = network(best[2], torch, dev)
+            best = (cmdi, epoch, state, saved["config"])
+    net = network(best[2], torch, dev, best[3])
     write_train(manifest, args.base, args.out, net, torch,
                 {"kind": "select", "metric": f"validation cmdi request detection at {SELECT_FPR:.1%} FPR",
                  "epoch": best[1], "epochs": rows})
