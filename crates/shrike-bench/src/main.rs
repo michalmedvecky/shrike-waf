@@ -4,6 +4,7 @@
 mod hist;
 mod http;
 mod load;
+mod p5;
 mod replay;
 mod report;
 mod upstream;
@@ -24,6 +25,8 @@ usage:
                     [--requests FILE.jsonl] [--variant NAME] [--out FILE]
   shrike-bench report [--machine NAME=FILE]... [--reference-machine]
                       [--out FILE] [--markdown FILE] RUN.json...
+  shrike-bench p5-set --count N --out FILE.jsonl [--seed S] [--prefilter V]
+                      [--host H]
 ";
 
 /// Command-line arguments: `--key value` pairs, flags and positionals.
@@ -113,6 +116,7 @@ fn main() -> ExitCode {
         "upstream" => cmd_upstream(argv),
         "load" => cmd_load(argv),
         "report" => cmd_report(argv),
+        "p5-set" => cmd_p5_set(argv),
         "-h" | "--help" | "help" => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -287,6 +291,35 @@ fn cmd_load(argv: impl Iterator<Item = String>) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn cmd_p5_set(argv: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut a = Args::parse(argv, &[])?;
+    let count: usize = a.num("count", 0)?;
+    let out = PathBuf::from(a.take("out").ok_or("--out is required")?);
+    let seed: u64 = a.num("seed", 1)?;
+    let version: u32 = a.num("prefilter", 2)?;
+    let host = a.take("host").unwrap_or("bench.test".into());
+    if !a.finish()?.is_empty() {
+        return Err("unexpected argument".into());
+    }
+    if count == 0 || count > replay::MAX_REQUESTS {
+        return Err(format!("--count must be 1 to {}", replay::MAX_REQUESTS));
+    }
+    let prefilter = shrike_core::Prefilter::from_version(version)
+        .ok_or_else(|| format!("--prefilter {version}: unknown version"))?;
+    let distinct = p5::write(&out, count, seed, &host, prefilter)?;
+    println!(
+        "{}",
+        json!({
+            "requests": count,
+            "windows_per_request": p5::WINDOWS,
+            "distinct_scored_values": distinct,
+            "prefilter_version": version,
+            "seed": seed,
+        })
+    );
+    Ok(())
 }
 
 fn cmd_report(argv: impl Iterator<Item = String>) -> Result<(), String> {

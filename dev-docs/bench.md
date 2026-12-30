@@ -210,10 +210,27 @@ reach the model, so:
 The report checks all of it from the counters (`windows_requests` equal to
 the requests sent, `windows_sum` 32 times that, `cached` 0, no log-phase
 drop, distinct requests at least the requests sent), so a set that does
-not meet it fails P5 rather than passing it. The bench smoke run
-(`scripts/check bench-smoke`) generates a small set of this shape for the
-fixture bundle; team 2 supplies the release set with the bundles, because
-the prefilter version is the bundle's.
+not meet it fails P5 rather than passing it.
+
+`shrike-bench p5-set` writes a synthetic set of this shape: four query
+values of 1,450 random letters and digits (no payloads), a plain path and
+single-letter names, from a fixed seed. Before it writes a request, it
+runs that request through shrike-core's normaliser, the prefilter of
+`--prefilter` (default 2) and the window count, with the `Host` header the
+load generator sends. It refuses to write a set unless every request
+uses exactly 32 windows and every scored value is distinct. The set is
+synthetic, so unlike the P4 set it may go to any bench host (AGENTS.md
+principle 5). For a bundle of prefilter version 2, at 500 rps with the
+default 10 + 60 s and some margin:
+
+```sh
+target/release/shrike-bench p5-set --count 40000 --out p5.jsonl   # ~1 s, 234 MB
+```
+
+The bench smoke run (`scripts/check bench-smoke`) uses the same command
+for a small set and the fixture bundle. Under prefilter version 1 the path
+is scored too, so the command refuses; a bundle of that version needs a
+set of another shape.
 
 ### Provenance and the reference run
 

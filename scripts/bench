@@ -360,18 +360,12 @@ ml_smoke() {
     rate="${BENCH_SMOKE_ML_RATE:-50}"
     BENCH_BUNDLE="$root/testdata/model-bundle/valid/prefilter-2.swm"
     export BENCH_BUNDLE
-    # P5: each request has four query values of 1,450 distinct bytes, 8
-    # windows each (32), and nothing else the prefilter does not clear: a
-    # plain path (version 2) and short names. Twice the requests a run sends.
-    python3 -I - "$tmp" "$((rate * 8))" <<'PY'
-import json, random, sys
-tmp, n = sys.argv[1], int(sys.argv[2])
-rng = random.Random(5)
-alnum = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-with open(tmp + "/p5.jsonl", "w") as f:
-    for _ in range(n):
-        q = "&".join(k + "=" + "".join(rng.choice(alnum) for _ in range(1450)) for k in "abcd")
-        f.write(json.dumps({"method": "GET", "target": "/p5?" + q, "headers": []}) + "\n")
+    # P5: the synthetic set (`shrike-bench p5-set`, checked at 32 windows
+    # under prefilter version 2). Twice the requests a run sends.
+    "$BIN" p5-set --count "$((rate * 8))" --seed 5 --out "$tmp/p5.jsonl" >/dev/null
+    python3 -I - "$tmp" <<'PY'
+import json, sys
+tmp = sys.argv[1]
 with open(tmp + "/p4.jsonl", "w") as f:
     for r in [
         {"method": "GET", "target": "/search?q=red+shoes&page=2",

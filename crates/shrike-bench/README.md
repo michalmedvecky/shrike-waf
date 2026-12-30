@@ -20,6 +20,8 @@ shrike-bench load --target HOST:PORT --rate RPS [--duration 60] [--warmup 10]
                   [--out FILE]
 shrike-bench report [--machine NAME=FILE]... [--reference-machine]
                     [--out report.json] [--markdown report.md] RUN.json...
+shrike-bench p5-set --count N --out FILE.jsonl [--seed 1] [--prefilter 2]
+                    [--host bench.test]
 ```
 
 - `upstream` answers every HTTP/1.1 request with `200` and a fixed body.
@@ -49,6 +51,11 @@ shrike-bench report [--machine NAME=FILE]... [--reference-machine]
   passes only with valid, error-free runs for the scenario and its P1
   baseline, and a drain of at most 100 ms. Without `--reference-machine`,
   every gate result is marked indicative.
+- `p5-set` writes a synthetic P5 request set: `--count` distinct requests,
+  each using exactly 32 windows under prefilter version `--prefilter`. It
+  checks every request with shrike-core's normaliser, prefilter and window
+  count, and refuses to write the set otherwise. It prints a JSON summary.
+  See [dev-docs/bench.md](../../dev-docs/bench.md), "The P5 request set".
 
 ## Run file
 
