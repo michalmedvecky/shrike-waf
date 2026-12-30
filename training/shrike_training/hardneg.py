@@ -119,8 +119,9 @@ blocks were read (#268), so that set is in-sample evidence for them.
   reads like a path to a byte-level model) on ordinary page requests, and
   sometimes the same kind of value in a session header or a bearer token.
   The value is random bytes only: `token_guard` refuses any value that
-  decodes to printable text, or whose `/`-separated parts name a target
-  file, so an encoded payload (a base64 cookie is an attack carrier too) is
+  decodes to printable text, starts with `/`, or has a `/`-separated part
+  that is a target file, a path or command word or word-shaped, so a
+  path (`/usr/bin/python3`) or an encoded payload (a base64 cookie is an attack carrier too) is
   never taught as benign.
 - `file_names` (generator version 10, issue #281): requests on file-storage
   paths (`<root>/<user>/<folders>/<name>`) whose file names are what people
@@ -164,6 +165,7 @@ import base64
 import hashlib
 import json
 import random
+import re
 import urllib.parse
 import zlib
 
@@ -1030,8 +1032,12 @@ SESSION_COOKIES = ("session_token", "sess", "auth_token", "app_token", "user_tok
 SESSION_HEADERS = ("X-Session-Token", "X-Auth-Token", "X-Device-Token", "X-User-Token")
 OTHER_COOKIES = (("lang", ("en", "de", "fr", "cs", "sk", "es", "pt_BR")), ("theme", ("light", "dark", "auto")),
                  ("tz", ("UTC", "Europe-Berlin", "America-New_York")), ("consent", ("1", "0", "all", "necessary")))
-PAGE_PATHS = ("/", "/login", "/logout", "/index", "/dashboard", "/apps/{w}", "/settings/{w}", "/account/{w}",
+PAGE_PATHS = ("/", "/login", "/logout", "/index", "/dashboard", "/workspace/{w}", "/settings/{w}", "/account/{w}",
               "/api/v2/{w}", "/app/{w}/list", "/profile", "/notifications")
+# Path and command words a `/`-separated part of a token must not be (`/usr/bin/python3` is a cmdi cookie payload).
+UNIX_WORDS = ("bin", "usr", "etc", "tmp", "var", "dev", "proc", "sys", "opt", "lib", "sbin", "boot", "home", "root", "sh",
+              "bash", "zsh", "python", "python3", "perl", "php", "ruby", "nc", "ncat", "id", "ls", "cat", "env", "wget",
+              "curl", "whoami", "uname", "echo", "chmod", "rm", "mv", "cp", "ping", "run", "self", "local", "share")
 
 
 def token_guard(value):
@@ -1051,8 +1057,13 @@ def token_guard(value):
         return "decodes to UTF-8 text"
     if "//" in value:
         return "holds //"
-    if any(part.lower() in TARGET_FILES for part in value.split("/")):
-        return "a part names a target file"
+    if value.startswith("/"):
+        return "starts with /"
+    for part in value.split("/"):
+        if part.lower() in TARGET_FILES or part.lower() in UNIX_WORDS:
+            return f"part {part!r} is a path or command word"
+        if re.fullmatch(r"[a-z]{3,}[0-9]*", part):
+            return f"part {part!r} is word-shaped"
     return None
 
 
@@ -1062,8 +1073,10 @@ def session_token(rng):
         n = rng.choice((16, 18, 24, 24, 24, 30, 32, 36, 48))
         raw = bytes(rng.getrandbits(8) for _ in range(n))
         value = base64.b64encode(raw).decode()
+        if rng.random() >= 0.5:
+            value = value.rstrip("=")
         if value.count("/") >= 2 and token_guard(value) is None and not held_out(value):
-            return value if rng.random() < 0.5 else value.rstrip("=")
+            return value
 
 
 def session_tokens(i):
@@ -1113,7 +1126,7 @@ def file_path(rng, user):
         folders = [rng.choice(TOP_FOLDERS + tuple(w.capitalize() for w in NAME_WORDS)) for _ in range(rng.randrange(0, 4))]
         if rng.random() < 0.2 and folders:
             folders[-1] += rng.choice((" (copy)", " 2024", " old", " - shared"))
-        safe = rng.choice(("", "()", "()'!~", "(),"))  # clients differ in what they leave unencoded
+        safe = rng.choice(("", "()"))  # clients differ in whether they encode parentheses
         segs = [urllib.parse.quote(x, safe=safe) for x in [user] + folders + [human_file_name(rng)]]
         path = rng.choice(FILE_ROOTS) + "/" + "/".join(segs)
         if path_guard(path) is None and not held_out(urllib.parse.unquote(path)):

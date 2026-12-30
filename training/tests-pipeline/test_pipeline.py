@@ -2146,7 +2146,8 @@ class HardNegatives(Base):
         for t in texts:
             for v in (base64.b64encode(t.encode()).decode(), base64.b64encode(t.encode()).decode().rstrip("=")):
                 self.assertIsNotNone(hardneg.token_guard(v), t)
-        for bad in ("abc_def-ghi", "not base64!", "QUJD//REVG", "a/etc/passwd"):
+        for bad in ("abc_def-ghi", "not base64!", "QUJD//REVG", "a/etc/passwd", "/usr/bin/python3", "/bin/sh", "QUJD/bin/sh",
+                    "x9Kq/usr/Zp4w", "AbCd/cmd/XyZw", "AbCd/tmp/XyZw", "AbCd/whoami", "AbCd/python3"):
             self.assertIsNotNone(hardneg.token_guard(bad), bad)
         cookies = headers = 0
         for i in range(hardneg.COUNTS["session_tokens"]):
@@ -2183,7 +2184,7 @@ class HardNegatives(Base):
                 self.assertTrue(any(path.startswith(r + "/") for r in hardneg.FILE_ROOTS), path)
                 self.assertNotIn("/dav/", path)
                 decoded = urllib.parse.unquote(path)
-                for m in ("..", "%2e", "%2f", "%5c", "%00", "%25", "\\", "//", "\x00", '"', "<", ">", "`", "$", ";", "|",
+                for m in ("..", "%2e", "%2f", "%5c", "%00", "%25", "\\", "//", "\x00", '"', "'", "<", ">", "`", "$", ";", "|",
                           "{", "}", "://", "@", "?", "#"):
                     self.assertNotIn(m, path.lower(), path)
                     if m not in ("%2e", "%2f", "%5c", "%00", "%25"):
