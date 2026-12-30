@@ -114,6 +114,23 @@ templates and a seeded generator, never from captured traffic:
 Both version 9 families were written after the benign test set's false
 blocks were read (#268), so that set is in-sample evidence for them.
 
+- `session_tokens` (generator version 10, issue #281): session cookies whose
+  value is random bytes in standard base64 with at least two `/` (so it
+  reads like a path to a byte-level model) on ordinary page requests, and
+  sometimes the same kind of value in a session header or a bearer token.
+  The value is random bytes only: `token_guard` refuses any value that
+  decodes to printable text, or whose `/`-separated parts name a target
+  file, so an encoded payload (a base64 cookie is an attack carrier too) is
+  never taught as benign.
+- `file_names` (generator version 10, issue #281): requests on file-storage
+  paths (`<root>/<user>/<folders>/<name>`) whose file names are what people
+  make: several words, spaces, `(copy)`, `(2)`, ` - Copy`, version and date
+  suffixes, accented words, percent-encoded in the ways clients do.
+  `path_guard` is checked on every path, as for `opaque_paths`.
+
+Both version 10 families were written after V3's benign test false blocks
+were read (#281): that set is in-sample evidence for them too.
+
 The names of the benign test set's folders (`HELD_OUT_NAMES`, the
 Nextcloud persona's and seed's `Uploads`, `Photos` and the rest) never
 occur anywhere in a request of any family (target, body, header names and
@@ -154,11 +171,12 @@ import shrike_core
 
 from . import binfiles, records, windows
 
-GENERATOR_VERSION = 9
+GENERATOR_VERSION = 10
 SEED = 20261211
 COUNTS = {"webdav": 1500, "xml": 1000, "tokens": 2000, "identifiers": 1500, "folders": 1000, "referers": 1000,
           "uploads": 2000, "base64_tokens": 2000,
-          "upload_text": 2500, "opaque_paths": 2000, "page_referers": 1600}
+          "upload_text": 2500, "opaque_paths": 2000, "page_referers": 1600, "session_tokens": 2000,
+          "file_names": 2000}
 GROUP_SIZE = 25
 
 WORDS = ("report", "budget", "holiday", "notes", "project", "photos", "invoice", "draft", "summary", "meeting",
@@ -1005,10 +1023,127 @@ def page_referers(i):
                              ("id", str(rng.randrange(1, 10 ** 9)))], headers)
 
 
+# ------------------------------------------------------------------ session tokens (version 10, #281)
+
+SESSION_COOKIES = ("session_token", "sess", "auth_token", "app_token", "user_token", "sid", "token", "remember_token",
+                   "login_token", "device_token", "session_id", "access")
+SESSION_HEADERS = ("X-Session-Token", "X-Auth-Token", "X-Device-Token", "X-User-Token")
+OTHER_COOKIES = (("lang", ("en", "de", "fr", "cs", "sk", "es", "pt_BR")), ("theme", ("light", "dark", "auto")),
+                 ("tz", ("UTC", "Europe-Berlin", "America-New_York")), ("consent", ("1", "0", "all", "necessary")))
+PAGE_PATHS = ("/", "/login", "/logout", "/index", "/dashboard", "/apps/{w}", "/settings/{w}", "/account/{w}",
+              "/api/v2/{w}", "/app/{w}/list", "/profile", "/notifications")
+
+
+def token_guard(value):
+    """None when a base64 value is safe to teach as benign (random bytes), else what is wrong with it."""
+    try:
+        raw = base64.b64decode(value + "=" * (-len(value) % 4), validate=True)
+    except ValueError:
+        return "not standard base64"
+    printable = sum(32 <= b < 127 or b in (9, 10, 13) for b in raw)
+    if printable >= 0.75 * len(raw):
+        return "decodes to printable text"
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    if text is not None and all(c.isprintable() or c in "\t\r\n" for c in text):
+        return "decodes to UTF-8 text"
+    if "//" in value:
+        return "holds //"
+    if any(part.lower() in TARGET_FILES for part in value.split("/")):
+        return "a part names a target file"
+    return None
+
+
+def session_token(rng):
+    """Random bytes as standard base64 with at least two `/`, padded or not."""
+    while True:
+        n = rng.choice((16, 18, 24, 24, 24, 30, 32, 36, 48))
+        raw = bytes(rng.getrandbits(8) for _ in range(n))
+        value = base64.b64encode(raw).decode()
+        if value.count("/") >= 2 and token_guard(value) is None and not held_out(value):
+            return value if rng.random() < 0.5 else value.rstrip("=")
+
+
+def session_tokens(i):
+    rng = _rng("session_tokens", i)
+    headers = [("Host", "app.example.org"), ("User-Agent", rng.choice(API_CLIENTS[:2] + DAV_CLIENTS[:1]))]
+    cookies = [f"{n}={rng.choice(v)}" for n, v in rng.sample(OTHER_COOKIES, rng.randrange(0, 3))]
+    for name in rng.sample(SESSION_COOKIES, rng.choice((1, 1, 1, 2))):
+        v = session_token(rng)
+        cookies.insert(rng.randrange(len(cookies) + 1), f"{name}=" + (urllib.parse.quote(v, safe="") if rng.random() < 0.15 else v))
+    headers.append(("Cookie", "; ".join(cookies)))
+    if rng.random() < 0.2:
+        headers.append((rng.choice(SESSION_HEADERS), session_token(rng)))
+    if rng.random() < 0.1:
+        headers.append(("Authorization", f"Bearer {session_token(rng)}"))
+    path = rng.choice(PAGE_PATHS).format(w=rng.choice(NAME_WORDS))
+    if rng.random() < 0.25:
+        path += "?" + rng.choice((f"page={rng.randrange(1, 40)}", "format=json", f"v={_hex(rng, 8)}", "lang=en"))
+    if rng.random() < 0.8:
+        return "GET", path, headers, b"", "none"
+    return _send(rng, path, [(rng.choice(("name", "title", "q")), rng.choice(NAME_WORDS))], headers)
+
+
+# ------------------------------------------------------------------ file names (version 10, #281)
+
+# Not under `/dav/`: that is the held-out application's path, which the families written after its test set
+# was read never carry (test_guided_families_copy_nothing_from_the_benign_test_set).
+FILE_ROOTS = ("/webdav", "/files", "/drive/files", "/cloud/files", "/share/files", "/storage/files")
+FILE_EXTENSIONS = EXTENSIONS + ("json", "jpeg", "mp4", "pptx", "heic", "epub")
+NAME_SUFFIXES = ("", "", "_final", " final", " (copy)", " (copy) (2)", " (1)", " (2)", " (3)", " - Copy", "_v2",
+                 " v3", "_old", " draft")
+
+
+def human_file_name(rng):
+    """A file name as people make them: words, separators, a copy or version suffix, an extension."""
+    words = [rng.choice(ACCENTED if rng.random() < 0.25 else NAME_WORDS) for _ in range(rng.choice((1, 2, 2, 3, 3, 4)))]
+    name = rng.choice((" ", "-", "_", " - ", "-", " ")).join(words)
+    if rng.random() < 0.2:
+        name += rng.choice((f" {rng.randrange(2015, 2027)}-{rng.randrange(1, 13):02d}-{rng.randrange(1, 29):02d}",
+                            f"_{rng.randrange(2015, 2027)}", f" {rng.randrange(1, 100)}"))
+    name += rng.choice(NAME_SUFFIXES)
+    return f"{name}.{rng.choice(FILE_EXTENSIONS)}"
+
+
+def file_path(rng, user):
+    """`<root>/<user>/<folders>/<name>` with the segments encoded as clients do."""
+    while True:
+        folders = [rng.choice(TOP_FOLDERS + tuple(w.capitalize() for w in NAME_WORDS)) for _ in range(rng.randrange(0, 4))]
+        if rng.random() < 0.2 and folders:
+            folders[-1] += rng.choice((" (copy)", " 2024", " old", " - shared"))
+        safe = rng.choice(("", "()", "()'!~", "(),"))  # clients differ in what they leave unencoded
+        segs = [urllib.parse.quote(x, safe=safe) for x in [user] + folders + [human_file_name(rng)]]
+        path = rng.choice(FILE_ROOTS) + "/" + "/".join(segs)
+        if path_guard(path) is None and not held_out(urllib.parse.unquote(path)):
+            return path
+
+
+def file_names(i):
+    rng = _rng("file_names", i)
+    user = rng.choice(USERS) + (str(rng.randrange(1, 1000)) if rng.random() < 0.3 else "")
+    path = file_path(rng, user)
+    headers = [("Host", "files.example.org"), ("User-Agent", rng.choice(DAV_CLIENTS + API_CLIENTS[:2]))]
+    if rng.random() < 0.5:
+        headers.append(("Authorization", "Basic " + base64.b64encode(f"{user}:{_b64(rng, 18)}".encode()).decode()))
+    else:
+        headers.append(("Cookie", f"{rng.choice(('session', 'sid', 'auth'))}={token(rng)}"))
+    method = rng.choice(("GET", "GET", "GET", "HEAD", "PUT", "PUT", "DELETE", "MOVE", "COPY"))
+    if method in ("MOVE", "COPY"):
+        headers += [("Destination", f"https://files.example.org{file_path(rng, user)}"), ("Overwrite", rng.choice(("T", "F")))]
+    if method == "PUT":
+        _kind, data = binary_file(rng)
+        headers += [("Content-Type", "application/octet-stream"), ("Content-Length", str(len(data)))]
+        return method, path, headers, data, "complete"
+    return method, path, headers, b"", "none"
+
+
 FAMILIES = {"webdav": webdav, "xml": xml, "tokens": tokens, "identifiers": identifiers, "folders": folders,
             "referers": referers, "uploads": uploads,
             "base64_tokens": base64_tokens, "upload_text": upload_text,
-            "opaque_paths": opaque_paths, "page_referers": page_referers}
+            "opaque_paths": opaque_paths, "page_referers": page_referers,
+            "session_tokens": session_tokens, "file_names": file_names}
 
 
 class HardNegatives:

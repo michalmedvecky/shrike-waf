@@ -381,8 +381,8 @@ The lab captures (`labs/benign/`, issue #85) are read as follows:
 ### The hard negatives
 
 `hard-negatives` (split `auto`) is generated, not read from RAW
-(`shrike_training/hardneg.py`, generator version 8, one fixed seed): 14,500
-benign requests in nine families, `webdav` (WebDAV, CalDAV and CardDAV
+(`shrike_training/hardneg.py`, generator version 10, one fixed seed): 22,100
+benign requests in thirteen families, `webdav` (WebDAV, CalDAV and CardDAV
 methods with their XML bodies), `xml` (SOAP, XML-RPC, Atom and data
 documents), `tokens` (opaque values in cookies, bearer and CSRF
 headers, query and form fields; `text/plain` and octet-stream bodies) and
@@ -402,7 +402,13 @@ parts, version 6; issue #217),
 fields, version 7; issue #217) and
 `upload_text` (the same files with harmless text in their comments, tags
 and stored members or between two bytes, version 8; the benign side of
-"Attacks in binary bodies"). No family puts a URL in a parameter, form or JSON value
+"Attacks in binary bodies"), `opaque_paths` and `page_referers` (opaque ids
+and encoded file names in paths; page URLs on public top-level domains in
+`Referer` and `Origin`, version 9; issue #270), `session_tokens` (random
+bytes in standard base64 with `/` as session cookies and headers, behind a
+guard that refuses any value that decodes to text, version 10) and
+`file_names` (human file names with spaces, copy and version suffixes and
+accents in file-storage paths, version 10; issue #281). No family puts a URL in a parameter, form or JSON value
 (from version 4, issue #139): parameter names are not model input, so a
 benign URL there teaches every URL there, open-redirect and SSRF
 targets included; a test checks it. The header values keep a shape a
@@ -415,7 +421,8 @@ Groups are 25 consecutive requests of one family. No document has a
 DOCTYPE, an entity or an external reference. The families came from the
 false positives of model 0.1.0 on Nextcloud, so Nextcloud is a development
 set from then on; `uploads`, `base64_tokens` and `upload_text` came from a second look at the same
-test set. A test checks that they share no name, path or file data with the
+test set, the version 9 families from a third (#268) and the version 10
+families from a fourth (#281). A test checks that they share no name, path or file data with the
 code that makes the Nextcloud traffic. The held-out `hard-negatives-test` is not built yet
 (#118).
 
