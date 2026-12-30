@@ -431,6 +431,60 @@ class Tiny(unittest.TestCase):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--width", "100"])
 
+    def test_soft_targets(self):
+        # Issue #291: teacher_targets.py scores every training row with a teacher graph; train --soft-targets mixes
+        # them into the window loss. Weight 0 trains exactly as without them; another table is refused.
+        sys.path.insert(0, str(HERE.parent / "scripts"))
+        import teacher_targets
+
+        targets = self.tmp / "teacher.npz"
+        with contextlib.redirect_stdout(io.StringIO()):
+            summary = teacher_targets.build(self.manifest, self.work, targets, [self.work] * 3)
+        table = data.read_table(data.records_path_table(self.work / "augment" / "train.jsonl.gz"), M.SEQUENCE)
+        with np.load(targets) as z:
+            probs = z["probabilities"]
+            self.assertEqual(str(z["table_sha256"]), summary["table_sha256"])
+            self.assertEqual(len(z["members"]), 3)
+        self.assertEqual(probs.shape, (len(table), len(M.CLASSES)))
+        self.assertEqual(summary["out_sha256"], sha256_file(targets))
+        # The median of three copies of one member is that member.
+        one = bundlecheck.session((self.work / "export" / "model.onnx").read_bytes())
+        ref = one.run(["probabilities"], {"tokens": table[:64].astype(np.int64)})[0]
+        self.assertLess(float(np.abs(probs[:64] - ref).max()), 1e-5)
+        with self.assertRaises(SystemExit):
+            teacher_targets.build(self.manifest, self.work, self.tmp / "even.npz", [self.work] * 2)
+
+        def train_copy(name, *flags):
+            other = self.tmp / name
+            shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify", "calibrate",
+                                                                              "evaluate", "bundle"))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs",
+                                 EPOCHS, "--device", "cpu", *flags])
+            return code, other
+
+        code, zero = train_copy("soft-0", "--soft-targets", str(targets), "--soft-weight", "0")
+        self.assertEqual(code, 0)
+        a, b = dict(np.load(self.work / "train" / "weights.npz")), dict(np.load(zero / "train" / "weights.npz"))
+        for k in a:
+            self.assertTrue((a[k] == b[k]).all(), k)
+        code, half = train_copy("soft-half", "--soft-targets", str(targets))
+        self.assertEqual(code, 0)
+        doc = json.loads((half / "train" / "stage.json").read_text())
+        self.assertEqual(doc["report"]["hyperparameters"]["soft_weight"], 0.5)
+        self.assertEqual(doc["report"]["train_data"]["soft_targets"]["sha256"], sha256_file(targets))
+        self.assertEqual(doc["inputs"]["soft_targets"], sha256_file(targets))
+        self.assertNotIn("soft_weight", self.stage("train")["report"]["hyperparameters"])
+        c = dict(np.load(half / "train" / "weights.npz"))
+        self.assertFalse(all((a[k] == c[k]).all() for k in a))
+
+        other_table = self.tmp / "other-table.npz"
+        with np.load(targets) as z:
+            np.savez(other_table, probabilities=z["probabilities"], table_sha256=np.array("0" * 64),
+                     members=z["members"], combine=z["combine"])
+        self.assertEqual(train_copy("soft-other", "--soft-targets", str(other_table))[0], 1)
+        self.assertEqual(train_copy("soft-noweight", "--soft-weight", "0.5")[0], 1)
+
     def test_seed_stability_candidates(self):
         # Issue #226: --keep-epochs changes nothing in training, and each candidate of scripts/stability.py is a
         # WORK the later stages accept.
