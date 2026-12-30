@@ -55,7 +55,7 @@
   "licence": "Apache-2.0",
   "line": "public",
   "name": "general",
-  "normaliser_version": 2,
+  "normaliser_version": 3,
   "parameters": 412808,
   "prefilter_version": 1,
   "source_commit": "0123456789abcdef0123456789abcdef01234567",

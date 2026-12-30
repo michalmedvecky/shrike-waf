@@ -1,7 +1,7 @@
 {
  "name": "multipart-epilogue",
  "description": "an epilogue that is not blank makes the whole body one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

@@ -1,7 +1,7 @@
 {
  "name": "multipart-boundary-comma",
  "description": "an unquoted boundary holding a comma is ambiguous: PHP ends it at the comma",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

@@ -1,7 +1,7 @@
 {
  "name": "multipart-media-type-comma",
  "description": "multipart/form-data followed by a comma is ambiguous: PHP reads it as multipart",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

@@ -1,0 +1,20 @@
+{
+ "name": "fold-fullwidth-raw",
+ "description": "fullwidth ASCII (U+FF01 to U+FF5E) and the ideographic space (U+3000) fold to ASCII in names and values, raw or percent-encoded",
+ "normaliser_version": 3,
+ "request": {
+  "method": "GET",
+  "target": "/\uff41\uff44\uff4d\uff49\uff4e?\uff51=\uff1cscript\uff1e&r=%EF%BC%87%E3%80%80OR%E3%80%801%EF%BC%9D1",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/\uff41\uff44\uff4d\uff49\uff4e", "decoded": "/admin", "span": {"source": "target", "raw": [0, 16]}},
+  {"kind": "query_name", "kind_id": 2, "name": "q", "raw": "\uff51", "decoded": "q", "span": {"source": "target", "raw": [17, 20]}},
+  {"kind": "query", "kind_id": 1, "name": "q", "raw": "\uff1cscript\uff1e", "decoded": "<script>", "span": {"source": "target", "raw": [21, 33]}},
+  {"kind": "query_name", "kind_id": 2, "name": "r", "raw": "r", "decoded": "r", "span": {"source": "target", "raw": [34, 35]}},
+  {"kind": "query", "kind_id": 1, "name": "r", "raw": "%EF%BC%87%E3%80%80OR%E3%80%801%EF%BC%9D1", "decoded": "' OR 1=1", "span": {"source": "target", "raw": [36, 76]}}
+ ]
+}

@@ -1,7 +1,7 @@
 {
  "name": "multipart-junk-then-lf",
  "description": "junk, a bare LF and a delimiter: one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

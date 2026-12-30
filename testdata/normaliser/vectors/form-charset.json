@@ -1,7 +1,7 @@
 {
  "name": "form-charset",
  "description": "a charset other than utf-8, us-ascii or iso-8859-1 sets partial_parse: ASP.NET decodes ibm037 (EBCDIC) bodies",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/",

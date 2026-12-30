@@ -1,7 +1,7 @@
 {
  "name": "multipart-hidden-part-cr",
  "description": "a delimiter after a bare CR (Werkzeug splits lines at CR): one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

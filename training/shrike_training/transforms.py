@@ -29,6 +29,12 @@ transform is semantically new, which is what the family names and their
 review are for. Adding a transform to either list means giving it a family
 of its own.
 
+One evasion transform is the exception: `fullwidth`, which the normaliser
+folds back to ASCII (C5 decoding step 4, decision 0021). It is marked
+`undone`, and `check_lists` requires the opposite of it: on every probe,
+its decoded output must equal the payload, so the check fails if C5 ever
+stops folding.
+
 Every transform is a function of the payload bytes and a seeded
 `random.Random`, so a variant depends only on the seed, the record and the
 transform. A transform returns its input unchanged when it does not apply
@@ -47,8 +53,12 @@ _UNRESERVED = frozenset((string.ascii_letters + string.digits + "-._~").encode()
 
 
 class Transform:
-    def __init__(self, name, family, fn, labels=None, doc=""):
+    """`undone`: an evasion transform the normaliser undoes by design (decision 0021), so its
+    output reaches the model as the plain payload; `check_lists` requires exactly that of it."""
+
+    def __init__(self, name, family, fn, labels=None, doc="", undone=False):
         self.name, self.family, self.fn, self.labels, self.doc = name, family, fn, labels, doc
+        self.undone = undone
 
     def applies(self, label):
         return self.labels is None or label in self.labels
@@ -138,7 +148,11 @@ EVASION = (
               doc="each SQL keyword wrapped in a MySQL versioned comment /*!50000...*/"),
     Transform("html_entities", "html-decimal-entity", _html_entities, doc="each ASCII punctuation byte as &#NN; (decimal)"),
     Transform("overlong_utf8", "overlong-utf8", _overlong_utf8, doc="each ASCII punctuation byte as its two-byte overlong UTF-8 form"),
-    Transform("fullwidth", "fullwidth-form", _fullwidth, doc="each printable ASCII byte as its fullwidth form U+FF01 to U+FF5E"),
+    # The normaliser folds fullwidth ASCII (C5 decoding step 4, decision 0021), so this
+    # transform reaches the model as the plain payload. It stays in the evasion subset, and
+    # evaluate reports the gate with and without it.
+    Transform("fullwidth", "fullwidth-form", _fullwidth, doc="each printable ASCII byte as its fullwidth form U+FF01 to U+FF5E",
+              undone=True),
 )
 
 # (label, payload) the disjointness check runs on: every class, with
@@ -180,6 +194,13 @@ def check_lists(training=TRAINING, evasion=EVASION):
                     seen.add(shrike_core.decode("query", t(p, random.Random(s))))
         for t in evasion:
             if not t.applies(label):
+                continue
+            if t.undone:
+                # Against p itself, not decode(p): folding comes after percent and plus decoding, so the
+                # fullwidth form of `%41` or `+` folds back to those bytes and is not decoded again.
+                if any(shrike_core.decode("query", t(p, random.Random(s))) != p for s in PROBE_SEEDS):
+                    errors.append(f"evasion transform {t.name} is marked as undone by the normaliser, "
+                                  f"but its output does not decode to the payload for {p!r}")
                 continue
             for s in PROBE_SEEDS:
                 out = shrike_core.decode("query", t(p, random.Random(s)))

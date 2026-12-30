@@ -24,7 +24,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 
 # Keep in step with NORMALISER_VERSION in crates/shrike-core. Raising it means
 # every model bundle must be retrained (spec 3.2, 9.3).
-NORMALISER_VERSION = 2
+NORMALISER_VERSION = 3
 
 KIND_IDS = {
     "path": 0, "query": 1, "query_name": 2, "header": 3, "cookie": 4,
@@ -254,7 +254,7 @@ case("path-escape-left",
      [f("path", "", "/health/%2525252e%2525252e/admin", "/health/%2e%2e/admin")],
      partial=True)
 case("path-no-folding",
-     "no case folding and no Unicode normalisation", "/%41%61/e%CC%81/%C3%A9",
+     "no case folding and no Unicode normalisation beyond fullwidth ASCII", "/%41%61/e%CC%81/%C3%A9",
      [f("path", "", "/%41%61/e%CC%81/%C3%A9", "/Aa/e\u0301/\u00e9")])
 
 # --- decoding ---------------------------------------------------------------
@@ -278,6 +278,42 @@ case("decode-plus-once",
      "decoded plus stays a plus",
      "/?q=a+b%2Bc+%252B",
      [PATH_ROOT, f("query_name", "q", "q"), f("query", "q", "a+b%2Bc+%252B", "a b+c +")])
+
+# Fullwidth ASCII folds to ASCII, after percent-decoding (decision 0021).
+case("fold-fullwidth-raw",
+     "fullwidth ASCII (U+FF01 to U+FF5E) and the ideographic space (U+3000) "
+     "fold to ASCII in names and values, raw or percent-encoded",
+     "/\uff41\uff44\uff4d\uff49\uff4e?\uff51=\uff1cscript\uff1e&r=%EF%BC%87%E3%80%80OR%E3%80%801%EF%BC%9D1",
+     [f("path", "", "/\uff41\uff44\uff4d\uff49\uff4e", "/admin"),
+      f("query_name", "q", "\uff51", "q"),
+      f("query", "q", "\uff1cscript\uff1e", "<script>"),
+      f("query_name", "r", "r"),
+      f("query", "r", "%EF%BC%87%E3%80%80OR%E3%80%801%EF%BC%9D1", "' OR 1=1")])
+case("fold-fullwidth-after-decoding",
+     "folding comes after every percent-decoding round, once: a double-encoded "
+     "form folds, an escape made of fullwidth characters stays an escape, and "
+     "a fullwidth plus stays a plus",
+     "/?a=%25EF%25BC%258E%25EF%25BC%258E&b=\uff05\uff12\uff17&c=1\uff0b1",
+     [PATH_ROOT, f("query_name", "a", "a"),
+      f("query", "a", "%25EF%25BC%258E%25EF%25BC%258E", ".."),
+      f("query_name", "b", "b"), f("query", "b", "\uff05\uff12\uff17", "%27"),
+      f("query_name", "c", "c"), f("query", "c", "1\uff0b1", "1+1")])
+case("fold-fullwidth-only",
+     "nothing else is folded: the code points next to the range, halfwidth "
+     "and other compatibility forms, and invalid UTF-8 around a fullwidth form",
+     b"/?x=%EF%BC%80%EF%BD%9F%EF%BD%A1%EF%AC%81%E2%91%A0&y=%E0%EF%BC%81%BC%81",
+     [PATH_ROOT, f("query_name", "x", "x"),
+      f("query", "x", "%EF%BC%80%EF%BD%9F%EF%BD%A1%EF%AC%81%E2%91%A0",
+        "\uff00\uff5f\uff61\ufb01\u2460"),
+      f("query_name", "y", "y"),
+      f("query", "y", "%E0%EF%BC%81%BC%81", b"\xe0!\xbc\x81")])
+case("fold-fullwidth-duplicate-name",
+     "names compare after folding, so a fullwidth name repeats its ASCII twin "
+     "and sets partial_parse",
+     "/?id=1&\uff49\uff44=2",
+     [PATH_ROOT, f("query_name", "id", "id"), f("query", "id", "1"),
+      f("query_name", "id", "\uff49\uff44", "id"), f("query", "id", "2")],
+     partial=True)
 
 # --- query ------------------------------------------------------------------
 
@@ -418,6 +454,14 @@ def json_case(name, description, body, fields, partial=False,
          partial=partial)
 
 
+json_case("fold-fullwidth-json",
+          "JSON escapes resolve first, then fullwidth forms fold, in keys and "
+          "strings",
+          '{"\\uff55ser":"\\uff07 \uff35\uff2e\uff29\uff2f\uff2e\u3000SELECT"}',
+          [f("json_name", "user", "\\uff55ser", "user",
+             value='"\\uff07 \uff35\uff2e\uff29\uff2f\uff2e\u3000SELECT"'),
+           f("json", "user", "\\uff07 \uff35\uff2e\uff29\uff2f\uff2e\u3000SELECT",
+             "' UNION SELECT")])
 json_case("json-nested",
           "every key is a json_name field and every string leaf a json field, "
           "named by its path; numbers, booleans and null give no field",

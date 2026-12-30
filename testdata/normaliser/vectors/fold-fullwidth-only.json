@@ -1,0 +1,20 @@
+{
+ "name": "fold-fullwidth-only",
+ "description": "nothing else is folded: the code points next to the range, halfwidth and other compatibility forms, and invalid UTF-8 around a fullwidth form",
+ "normaliser_version": 3,
+ "request": {
+  "method": "GET",
+  "target": "/?x=%EF%BC%80%EF%BD%9F%EF%BD%A1%EF%AC%81%E2%91%A0&y=%E0%EF%BC%81%BC%81",
+  "headers": [],
+  "body": "",
+  "body_state": "none"
+ },
+ "partial_parse": false,
+ "fields": [
+  {"kind": "path", "kind_id": 0, "name": "", "raw": "/", "decoded": "/", "span": {"source": "target", "raw": [0, 1]}},
+  {"kind": "query_name", "kind_id": 2, "name": "x", "raw": "x", "decoded": "x", "span": {"source": "target", "raw": [2, 3]}},
+  {"kind": "query", "kind_id": 1, "name": "x", "raw": "%EF%BC%80%EF%BD%9F%EF%BD%A1%EF%AC%81%E2%91%A0", "decoded": "\uff00\uff5f\uff61\ufb01\u2460", "span": {"source": "target", "raw": [4, 49]}},
+  {"kind": "query_name", "kind_id": 2, "name": "y", "raw": "y", "decoded": "y", "span": {"source": "target", "raw": [50, 51]}},
+  {"kind": "query", "kind_id": 1, "name": "y", "raw": "%E0%EF%BC%81%BC%81", "decoded": {"hex": "e021bc81"}, "span": {"source": "target", "raw": [52, 70]}}
+ ]
+}

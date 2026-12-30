@@ -1,7 +1,7 @@
 {
  "name": "path-escape-left",
  "description": "an escape left after three decoding rounds sets partial_parse: a backend that decodes once more sees a dot segment",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "GET",
   "target": "/health/%2525252e%2525252e/admin",

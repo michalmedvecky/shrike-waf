@@ -1,7 +1,7 @@
 {
  "name": "multipart-part-charset",
  "description": "a part charset other than utf-8, us-ascii or iso-8859-1 sets partial_parse",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

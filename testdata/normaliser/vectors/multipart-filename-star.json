@@ -1,7 +1,7 @@
 {
  "name": "multipart-filename-star",
  "description": "filename* fills the filename, kept undecoded, and sets partial_parse; PHP ignores filename* and reads a text field, so the content is inspected too",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

@@ -1,7 +1,7 @@
 {
  "name": "multipart-quoted-boundary",
  "description": "a quoted boundary works; a blank preamble and epilogue are fine",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

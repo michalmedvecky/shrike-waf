@@ -1,7 +1,7 @@
 {
  "name": "multipart-truncated",
  "description": "a truncated body without a close delimiter does not set partial_parse",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

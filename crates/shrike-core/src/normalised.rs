@@ -18,8 +18,9 @@ use crate::transaction::{BodyState, Request};
 /// record the version they were trained with, and an engine refuses a bundle
 /// whose version differs (spec 9.3). 0 meant "no normaliser yet" (empty
 /// views); 2 is the first normaliser that shipped (work package W3, contract
-/// C5; 1 was its first review round, never used to train a model).
-pub const NORMALISER_VERSION: u32 = 2;
+/// C5; 1 was its first review round, never used to train a model); 3 folds
+/// fullwidth ASCII (decision 0021).
+pub const NORMALISER_VERSION: u32 = 3;
 
 /// Where in the request a field comes from (spec 3.2).
 ///
@@ -170,7 +171,8 @@ impl fmt::Display for LocationKind {
 /// One field of the normalised view.
 ///
 /// All values are bytes: the normaliser never case-folds, never
-/// Unicode-normalises and keeps invalid UTF-8 as it is. `Debug` prints the
+/// Unicode-normalises beyond folding fullwidth ASCII (decision 0021), and
+/// keeps invalid UTF-8 as it is. `Debug` prints the
 /// kind and the lengths of the name and values, never their bytes (spec
 /// 6.9).
 #[derive(Clone, PartialEq, Eq)]
@@ -704,6 +706,6 @@ mod tests {
 
     #[test]
     fn normaliser_version() {
-        assert_eq!(NORMALISER_VERSION, 2);
+        assert_eq!(NORMALISER_VERSION, 3);
     }
 }

@@ -1,7 +1,7 @@
 {
  "name": "multipart-transfer-encoding",
  "description": "a Content-Transfer-Encoding other than 7bit, 8bit or binary sets partial_parse",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

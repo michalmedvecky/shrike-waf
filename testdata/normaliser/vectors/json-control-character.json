@@ -1,7 +1,7 @@
 {
  "name": "json-control-character",
  "description": "a raw control character inside a string is a syntax error",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/api",

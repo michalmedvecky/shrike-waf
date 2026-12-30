@@ -152,7 +152,7 @@ invariants, so they can grow anyway.
 ## Rules for the normaliser (W3)
 
 W3 implements these; the full output rules are contract C5
-([normaliser.md](normaliser.md)), and `NORMALISER_VERSION` is now 2.
+([normaliser.md](normaliser.md)), and `NORMALISER_VERSION` is now 3 (fullwidth folding, decision 0021).
 
 - The view built after the body arrives MUST start with exactly the fields
   of the headers-only view, in the same order, then the body's fields.

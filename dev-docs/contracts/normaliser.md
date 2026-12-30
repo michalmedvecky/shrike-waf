@@ -39,6 +39,9 @@ bind the implementations as written.
 | G12 | The fields before the body take at most 511 slots; what the overflow field holds. | [Limits](#limits) |
 | G13 | The view reports where each field's raw bytes are in the request (spans), for event redaction (C7). | [Raw spans](#raw-spans) |
 
+**Spec changes:** spec 3.2 rule 3 now excepts fullwidth ASCII (decision
+0021, normaliser version 3).
+
 **Divergences from the spec: none.** The first draft kept duplicate
 parameters without `partial_parse`, against spec 12.1; this version follows
 12.1 (team 1 lead decision on PR #56).
@@ -52,12 +55,14 @@ is a file.
 
 ## Version
 
-`NORMALISER_VERSION` is **2**. It is raised on any change to the output for
+`NORMALISER_VERSION` is **3**. It is raised on any change to the output for
 any input: a field added, removed, reordered, named or decoded differently,
 or a different `partial_parse`. Model bundles record it, and the ML engine
 refuses a bundle trained with another version (spec 9.3). Each golden vector
 carries the version it was written for, and the tests fail when it differs.
 Version 1 was the first review round of PR #56; no model was trained on it.
+Version 3 folds fullwidth ASCII ([Decoding](#decoding) step 4, decision
+0021); bundles trained on version 2 must be retrained.
 
 ## Location kind ids
 
@@ -137,9 +142,23 @@ signal (team 2 decision).
    in `%2525252e`, the escape stays and `partial_parse` is set: a backend
    that decodes once more reads something else, so a limit was hit in the
    sense of rule 4. (G4)
+4. Every kind: fullwidth ASCII is folded (decision 0021). The UTF-8 of
+   U+FF01 to U+FF5E becomes the ASCII byte U+0021 to U+007E, and that of
+   U+3000 (ideographic space) a space. This happens **once, after the last
+   percent-decoding round**:
+   - `%EF%BC%9C` and `%25EF%25BC%259C` both decode to `＜`, then fold to `<`;
+   - an escape that folding makes stays: `％２７` becomes `%27`, which is
+     not decoded and does not set `partial_parse`;
+   - a fullwidth `＋` becomes `+`, after step 2, so it stays `+`;
+   - JSON escapes (step 1) resolve first, so `\uFF07` becomes `'`.
 
-Nothing is case-folded or Unicode-normalised, and invalid UTF-8 is kept
-(spec rule 3). Decoded bytes are never longer than raw bytes.
+   A byte sequence folds only where a UTF-8 decoder reads that character.
+   Invalid UTF-8 around it stays as bytes. Names fold with their values, so
+   `ｉｄ` repeats `id` (a duplicate, which sets `partial_parse`).
+
+Nothing else is case-folded or Unicode-normalised, and invalid UTF-8 is kept
+(spec rule 3, with the exception of step 4). Raw bytes are never folded.
+Decoded bytes are never longer than raw bytes.
 
 **Residuals.** Some encodings reach the decoded value unresolved on
 purpose, because only some backends resolve them: `%u002e` (IIS `%u`

@@ -1,7 +1,7 @@
 {
  "name": "query-empty",
  "description": "a lone ? or only separators give no query fields",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "GET",
   "target": "/?&&",

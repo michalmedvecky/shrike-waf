@@ -38,7 +38,7 @@ HERE = pathlib.Path(__file__).resolve().parent
 # Keep in step with crates/shrike-core (NORMALISER_VERSION, Prefilter::ALL).
 # The fixture bundle stays on prefilter version 1, the version of the
 # released bundles, so the engine is tested to keep loading it.
-NORMALISER_VERSION = 2
+NORMALISER_VERSION = 3
 PREFILTER_VERSION = 1
 SUPPORTED_PREFILTER_VERSIONS = (1, 2)
 

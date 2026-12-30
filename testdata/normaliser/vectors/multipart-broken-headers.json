@@ -1,7 +1,7 @@
 {
  "name": "multipart-broken-headers",
  "description": "a part header line without a colon makes the rest one body_raw field",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/upload",

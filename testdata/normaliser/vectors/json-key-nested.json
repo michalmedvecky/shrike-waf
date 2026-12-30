@@ -1,7 +1,7 @@
 {
  "name": "json-key-nested",
  "description": "plain keys are joined with dots: {\"a\":{\"b\":..}} is a.b, and {\"a.b\":..} is [\"a.b\"]",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/api",

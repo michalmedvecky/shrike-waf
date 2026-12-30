@@ -1,7 +1,7 @@
 {
  "name": "body-state-none",
  "description": "a body is ignored while the body state is none",
- "normaliser_version": 2,
+ "normaliser_version": 3,
  "request": {
   "method": "POST",
   "target": "/",
