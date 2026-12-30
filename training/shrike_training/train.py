@@ -55,6 +55,16 @@ a tool fingerprint (a cookie, a path, a header) instead of the payload
 shows up. The bag rows go through the network in the same forward pass as
 the window batch, so batch normalisation sees one batch.
 
+**Soft targets** (distillation, issue #291, an experiment): with
+`soft_targets`, a file `scripts/teacher_targets.py` wrote (a teacher's
+probabilities for every row of the training table, with the table's
+SHA-256, which must match), the window loss is
+`(1 - soft_weight) * cross-entropy to the label + soft_weight *
+cross-entropy to the teacher's probabilities`, on the same draws, batch and
+forward pass, at temperature 1. Only the rows the window batches draw from
+(labelled rows) get the soft term; the bag loss and the validation loss stay
+on the labels. Without `soft_targets` training is unchanged.
+
 `bag_batch` (64) and `bag_weight` (1.0) are first values, not tuned: 64
 bags of at most 32 candidates keep the extra forward pass within a few
 times the 512-window batch, and weight 1 gives one bag loss the same scale
@@ -160,7 +170,7 @@ def _class_probabilities(labels, benign_share, benign_weight=None):
 
 
 def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print, seed=None,
-        keep_epochs=None, benign_weight=None, model_width=None):
+        keep_epochs=None, benign_weight=None, model_width=None, soft_targets=None, soft_weight=None):
     """seed: None for SEED, the default every release uses; another value only for experiments (noise floor).
 
     keep_epochs: a directory outside WORK's stage directories, for experiments only (issue #226, seed
@@ -172,6 +182,10 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
 
     model_width: None for the spec 9.2 baseline, or one of model.WIDTHS (channels and hidden units), for experiments
     only (issue #291); recorded in the architecture.
+
+    soft_targets, soft_weight: the teacher file of `scripts/teacher_targets.py` and the soft term's weight
+    (default 0.5), for experiments only (issue #291, module docstring); recorded with the hyperparameters and,
+    by SHA-256, with the stage inputs.
     """
     import torch
 
@@ -181,6 +195,12 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     hp = dict(DEFAULTS)
     hp.update({k: v for k, v in {"epochs": epochs, "batch_size": batch_size, "lr": lr,
                                  "benign_weight": benign_weight}.items() if v is not None})
+    if soft_weight is not None and soft_targets is None:
+        raise ValueError("soft_weight needs soft_targets")
+    if soft_targets is not None:
+        hp["soft_weight"] = 0.5 if soft_weight is None else float(soft_weight)
+        if not 0.0 <= hp["soft_weight"] <= 1.0:
+            raise ValueError(f"soft_weight must be from 0 to 1, not {hp['soft_weight']}")
     if hp["benign_weight"] not in BENIGN_WEIGHTS:
         raise ValueError(f"benign_weight must be one of {BENIGN_WEIGHTS}, not {hp['benign_weight']!r}")
 
@@ -199,6 +219,9 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     if weights is not None:
         train_rep["benign_weights"] = _weight_summary(uses[rows][rlabels == data.BENIGN], hp["benign_weight"])
     vrows = np.flatnonzero(vlabels >= 0)
+    soft = None
+    if soft_targets is not None:
+        soft, train_rep["soft_targets"] = _soft_targets(soft_targets, work, len(table))
     load_seconds = time.monotonic() - t0
 
     if device == "auto":
@@ -222,6 +245,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         raise ValueError(f"the model has {n_params} parameters, spec 9.2 allows {M.MAX_PARAMETERS}")
     x_all = torch.from_numpy(table[rows].astype(np.int64)).to(dev)
     y_all = torch.from_numpy(rlabels).to(dev)
+    q_all = torch.from_numpy(soft[rows]).to(dev) if soft is not None else None
     vx = torch.from_numpy(vtable[vrows].astype(np.int64)).to(dev)
     vy = torch.from_numpy(vlabels[vrows].astype(np.int64)).to(dev)
     max_len = max([len(r) for r, _c, _k in bags + vbags], default=1)
@@ -244,6 +268,14 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         keep_epochs.mkdir(parents=True, exist_ok=True)
     log_lines = []
     t1 = time.monotonic()
+    def window_loss(logits, idx):
+        hard = loss_fn(logits, y_all[idx])
+        if q_all is None:
+            return hard
+        w = hp["soft_weight"]
+        soft_ce = -(q_all[idx] * torch.log_softmax(logits, dim=1)).sum(dim=1).mean()
+        return (1.0 - w) * hard + w * soft_ce
+
     for epoch in range(hp["epochs"]):
         net.train()
         draw = np_rng.choice(len(rows), size=steps * hp["batch_size"], replace=True, p=probs)
@@ -266,10 +298,10 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
                 full = logits.new_zeros((len(bsel), width_b, logits.shape[1]))
                 full[m] = logits[n:]
                 lb = bag_loss(full, m, b_y[bsel], torch)
-                loss = loss_fn(logits[:n], y_all[idx]) + hp["bag_weight"] * lb
+                loss = window_loss(logits[:n], idx) + hp["bag_weight"] * lb
                 total_bag += float(lb.detach())
             else:
-                loss = loss_fn(net.logits(x_all[idx]), y_all[idx])
+                loss = window_loss(net.logits(x_all[idx]), idx)
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -320,8 +352,28 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     }
     inputs = {"augment/stage.json": sha256_file(work / "augment" / "stage.json"),
               "split/stage.json": sha256_file(work / "split" / "stage.json")}
+    if soft_targets is not None:
+        inputs["soft_targets"] = sha256_file(soft_targets)
     write_stage(work, "train", manifest, inputs, report)
     return report
+
+
+def _soft_targets(path, work, rows):
+    """The teacher's probabilities of every training table row, after checking they belong to this table."""
+    table_path = data.records_path_table(work / "augment" / "train.jsonl.gz")
+    with np.load(path, allow_pickle=False) as z:
+        probs = z["probabilities"]
+        table_sha = str(z["table_sha256"])
+        summary = {"sha256": sha256_file(path), "table_sha256": table_sha, "combine": str(z["combine"]),
+                   "members": [str(m) for m in z["members"]]}
+    if table_sha != sha256_file(table_path):
+        raise ValueError(f"{path}: the soft targets belong to another training table (augment/train.tokens.gz)")
+    if probs.shape != (rows, len(M.CLASSES)) or probs.dtype != np.float32 or not np.isfinite(probs).all():
+        raise ValueError(f"{path}: expected float32 probabilities of shape {(rows, len(M.CLASSES))}, "
+                         f"not {probs.dtype} {probs.shape}")
+    if np.abs(probs.sum(axis=1) - 1.0).max() > 1e-3 or (probs < 0).any():
+        raise ValueError(f"{path}: the rows are not probability distributions")
+    return probs, summary
 
 
 def write_model(out, net, check_tokens, torch):
