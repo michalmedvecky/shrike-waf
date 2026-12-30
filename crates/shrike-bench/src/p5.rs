@@ -98,6 +98,28 @@ pub fn write(
     host: &str,
     prefilter: Prefilter,
 ) -> Result<usize, String> {
+    // Written beside `out` and renamed into place at the end: a set that
+    // fails a check leaves no file behind.
+    let mut name = out.as_os_str().to_owned();
+    name.push(".partial");
+    let tmp = std::path::PathBuf::from(name);
+    let r = write_to(&tmp, count, seed, host, prefilter);
+    match r {
+        Ok(_) => std::fs::rename(&tmp, out).map_err(|e| format!("{}: {e}", out.display()))?,
+        Err(_) => {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+    r
+}
+
+fn write_to(
+    out: &Path,
+    count: usize,
+    seed: u64,
+    host: &str,
+    prefilter: Prefilter,
+) -> Result<usize, String> {
     let mut rng = Rng(seed);
     let mut seen: HashSet<Bytes> = HashSet::new();
     let file = std::fs::File::create(out).map_err(|e| format!("{}: {e}", out.display()))?;
@@ -141,6 +163,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("p5-{}", std::process::id()));
         let e = write(&dir, 1, 1, "bench.test", Prefilter::V1).unwrap_err();
         assert!(e.contains("not 32"), "{e}");
+        // Nothing is left behind, not even the partial file.
+        assert!(!dir.exists());
+        let mut partial = dir.as_os_str().to_owned();
+        partial.push(".partial");
+        assert!(!std::path::PathBuf::from(partial).exists());
         let _ = std::fs::remove_file(&dir);
     }
 
