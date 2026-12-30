@@ -10,10 +10,16 @@ changes, so `export` (or, for an ensemble, `calibrate`) and the later stages run
     select   BASE EPOCHS OUT              the epoch with the highest validation cmdi detection at 0.1% FPR on
                                           validation benign requests (request score as the engine computes it,
                                           a tie goes to the later epoch); writes OUT/train/
-    ensemble OUT BASE [BASE ...]          one graph whose probabilities are the mean of the exported models of
-                                          the BASEs (each after `export`); writes OUT/train/ (the first BASE's)
-                                          and OUT/export/, with its golden vectors. Every BASE must have the
-                                          first BASE's split, augment and network shape
+    ensemble OUT BASE [BASE ...] [--combine mean|median]
+                                          one graph that combines the exported models of the BASEs (each after
+                                          `export`); writes OUT/train/ (the first BASE's) and OUT/export/, with
+                                          its golden vectors. Every BASE must have the first BASE's split,
+                                          augment and network shape. `mean` (default): the mean of the members'
+                                          probabilities. `median` (odd number of members, issue #284): the
+                                          benign probability is the median of the members', so a window's score
+                                          (1 - benign, C6) is the median of the members' scores; the attack
+                                          classes share the rest in the proportions of the members' mean, so a
+                                          row still sums to 1 and the engine's attack class is the mean's
 
 EPOCHS is the directory `train --keep-epochs` wrote for BASE. Every command takes --manifest (default
 training/data/manifest.yaml) and --device (default auto).
@@ -173,8 +179,49 @@ def unshared(bases):
     return [f"{b}: {rel}" for b in bases[1:] for rel in SHARED if sha256_file(b / rel) != first[rel]]
 
 
-def merge(models, onnx):
-    """One graph: input `tokens`, output `probabilities`, the mean of the models' probabilities."""
+COMBINES = ("mean", "median")
+
+
+def median_nodes(outputs, out="probabilities"):
+    """Nodes and initializers for the median combination of `outputs` (each [batch, 8]), as `merge` documents.
+
+    ONNX has no median operator: the members' benign columns are stacked on a new leading axis (never the batch
+    axis, so rows stay independent, C6), TopK takes the (n+1)/2 largest along it and Gather the last of them,
+    which for an odd n is the median. Default-domain operators only, no control flow (C6).
+    """
+    from onnx import TensorProto, helper
+
+    n = len(outputs)
+    if n % 2 == 0:
+        raise SystemExit(f"a median ensemble needs an odd number of members, not {n}")
+    def c(name, kind, vals):  # a 1-D tensor for a list, a scalar otherwise
+        return helper.make_tensor(name, kind, [len(vals)], vals) if isinstance(vals, list) else \
+            helper.make_tensor(name, kind, [], [vals])
+
+    inits = [c("med_axis0", TensorProto.INT64, [0]), c("med_axis1", TensorProto.INT64, [1]),
+             c("med_k", TensorProto.INT64, [(n + 1) // 2]), c("med_last", TensorProto.INT64, (n - 1) // 2),
+             c("med_b0", TensorProto.INT64, [0]), c("med_b1", TensorProto.INT64, [1]), c("med_a1", TensorProto.INT64, [8]),
+             c("med_one", TensorProto.FLOAT, 1.0), c("med_tiny", TensorProto.FLOAT, 1e-30)]
+    nodes = []
+    for i, o in enumerate(outputs):
+        nodes.append(helper.make_node("Slice", [o, "med_b0", "med_b1", "med_axis1"], [f"med_ben{i}"]))
+        nodes.append(helper.make_node("Unsqueeze", [f"med_ben{i}", "med_axis0"], [f"med_stk{i}"]))
+    nodes += [helper.make_node("Concat", [f"med_stk{i}" for i in range(n)], ["med_stack"], axis=0),
+              helper.make_node("TopK", ["med_stack", "med_k"], ["med_top", "med_top_idx"], axis=0, largest=1, sorted=1),
+              helper.make_node("Gather", ["med_top", "med_last"], ["med_benign"], axis=0),
+              helper.make_node("Mean", list(outputs), ["med_mean"]),
+              helper.make_node("Slice", ["med_mean", "med_b1", "med_a1", "med_axis1"], ["med_att"]),
+              helper.make_node("ReduceSum", ["med_att", "med_axis1"], ["med_att_sum"], keepdims=1),
+              helper.make_node("Max", ["med_att_sum", "med_tiny"], ["med_att_den"]),
+              helper.make_node("Div", ["med_att", "med_att_den"], ["med_att_share"]),
+              helper.make_node("Sub", ["med_one", "med_benign"], ["med_rest"]),
+              helper.make_node("Mul", ["med_att_share", "med_rest"], ["med_att_out"]),
+              helper.make_node("Concat", ["med_benign", "med_att_out"], [out], axis=1, name="ensemble_median")]
+    return nodes, inits
+
+
+def merge(models, onnx, combine="mean"):
+    """One graph: input `tokens`, output `probabilities`, the models' probabilities combined (`mean` or `median`)."""
     from onnx import helper
 
     nodes, inits, means = [], [], []
@@ -185,7 +232,12 @@ def merge(models, onnx):
             nodes.append(n)
         inits.extend(g.initializer)
         means.append(f"m{i}_probabilities")
-    nodes.append(helper.make_node("Mean", means, ["probabilities"], name="ensemble_mean"))
+    if combine == "median":
+        more, extra = median_nodes(means)
+        nodes += more
+        inits += extra
+    else:
+        nodes.append(helper.make_node("Mean", means, ["probabilities"], name="ensemble_mean"))
     g0 = models[0].graph
     graph = helper.make_graph(nodes, "ensemble", list(g0.input), list(g0.output), inits)
     out = helper.make_model(graph, opset_imports=list(models[0].opset_import),
@@ -224,6 +276,8 @@ def ensemble(args, manifest):
     from shrike_training import bundlecheck, export, windows
 
     bases = args.bases
+    if args.combine == "median" and len(bases) % 2 == 0:
+        raise SystemExit(f"a median ensemble needs an odd number of members, not {len(bases)}")
     for b in bases:
         read_stage(b, "export", manifest)
     differ = unshared(bases)
@@ -233,8 +287,8 @@ def ensemble(args, manifest):
     new_work(bases[0], args.out, copy=("train",))
     q = [onnx.load(str(b / "export" / "model.onnx")) for b in bases]
     f = [onnx.load(str(b / "export" / "model-float.onnx")) for b in bases]
-    quant_bytes = merge(q, onnx).SerializeToString()
-    float_bytes = merge(f, onnx).SerializeToString()
+    quant_bytes = merge(q, onnx, args.combine).SerializeToString()
+    float_bytes = merge(f, onnx, args.combine).SerializeToString()
     bundlecheck.check_model_proto(quant_bytes)
     bundlecheck.check_session_io(quant_bytes)
     if len(quant_bytes) > bundlecheck.MAX_FILE_BYTES[1]:
@@ -267,7 +321,7 @@ def ensemble(args, manifest):
     (d / "model.onnx").write_bytes(quant_bytes)
     (d / "model-float.onnx").write_bytes(float_bytes)
     (d / "vectors.jsonl").write_bytes(vectors_bytes)
-    report = {"candidate": {"kind": "ensemble", "members": [str(b) for b in bases],
+    report = {"candidate": {"kind": "ensemble", "combine": args.combine, "members": [str(b) for b in bases],
                             "member_parameters": params, "latency": lat},
               "parameters": sum(params), "model_bytes": len(quant_bytes),
               "single_model_bytes": len(single), "golden_check": local, "line": sp["report"]["line"],
@@ -277,7 +331,7 @@ def ensemble(args, manifest):
     inputs = {"train/stage.json": sha256_file(args.out / "train" / "stage.json"),
               "split/stage.json": sha256_file(args.out / "split" / "stage.json")}
     write_stage(args.out, "export", manifest, inputs, report)
-    print(f"ensemble: {len(bases)} models, {sum(params)} parameters, {len(quant_bytes)} bytes, "
+    print(f"ensemble ({args.combine}): {len(bases)} models, {sum(params)} parameters, {len(quant_bytes)} bytes, "
           f"latency x{lat['ratio']:.2f} -> {args.out}")
 
 
@@ -298,6 +352,8 @@ def main(argv=None):
     c = sub.add_parser("ensemble")
     c.add_argument("out", type=pathlib.Path)
     c.add_argument("bases", type=pathlib.Path, nargs="+")
+    c.add_argument("--combine", choices=COMBINES, default="mean",
+                   help="mean of the members' probabilities, or the median of their benign probability (#284)")
     args = p.parse_args(argv)
     manifest = Manifest(args.manifest)
     if args.command == "ensemble":

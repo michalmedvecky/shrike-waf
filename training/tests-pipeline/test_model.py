@@ -482,6 +482,48 @@ class Tiny(unittest.TestCase):
         np.testing.assert_allclose(export.window_scores((self.tmp / "ens2" / "export" / "model.onnx").read_bytes(), x),
                                    (members[0] + members[1]) / 2, atol=1e-6)
 
+        # Issue #284: a median ensemble of three different models. A window's score (1 - benign, C6) is the median
+        # of the members' scores; the attack classes share the rest as the members' mean does, so a row sums to 1
+        # and the engine's attack class (the largest attack probability) is the mean's. One graph the engine
+        # accepts, with its golden vectors, and calibrate and evaluate run on it.
+        import onnxruntime as ort
+
+        def probs(path):
+            sess = ort.InferenceSession(path.read_bytes())
+            return sess.run(None, {sess.get_inputs()[0].name: x.astype(np.int64)})[0]
+
+        three = [self.tmp / n for n in ("sel", "swa")] + [self.work]
+        with contextlib.redirect_stdout(io.StringIO()):
+            stability.main([*common, "ensemble", str(self.tmp / "med"), *map(str, three), "--combine", "median"])
+        med = self.tmp / "med" / "export"
+        rep = json.loads((med / "stage.json").read_text())["report"]
+        self.assertEqual(rep["candidate"]["combine"], "median")
+        self.assertTrue(rep["golden_check"]["passed"])
+        model = (med / "model.onnx").read_bytes()
+        bundlecheck.check_model_proto(model)
+        bundlecheck.check_session_io(model)
+        scores = np.stack([export.window_scores((b / "export" / "model.onnx").read_bytes(), x) for b in three], 1)
+        self.assertGreater((np.ptp(scores, 1) > 1e-4).mean(), 0.5)  # the members disagree, so the median is tested
+        np.testing.assert_allclose(export.window_scores(model, x), np.median(scores, 1), atol=1e-6)
+        p = probs(med / "model.onnx")
+        mean = np.mean([probs(b / "export" / "model.onnx") for b in three], 0)
+        self.assertEqual(p.shape, mean.shape)
+        np.testing.assert_allclose(p.sum(1), 1.0, atol=1e-5)
+        self.assertTrue((p >= 0).all())
+        np.testing.assert_array_equal(p[:, 1:].argmax(1), mean[:, 1:].argmax(1))
+        # Rows stay independent: one row alone scores as it does in the batch.
+        np.testing.assert_allclose(export.window_scores(model, x[:1]), export.window_scores(model, x)[:1], atol=1e-6)
+        with contextlib.redirect_stdout(io.StringIO()):
+            for st in ("calibrate", "evaluate"):
+                self.assertEqual(cli.main([st, "--manifest", str(self.manifest_path), "--work",
+                                           str(self.tmp / "med"), "--workers", "2"]), 0, st)
+        # An even number of members has no single median: refused.
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            stability.main([*common, "ensemble", str(self.tmp / "med2"), str(self.work), str(self.work),
+                            "--combine", "median"])
+        self.assertIn("odd number of members", str(ctx.exception))
+        self.assertFalse((self.tmp / "med2").exists())
+
     def test_ensemble_members_must_share_data(self):
         # The ensemble is measured on the first BASE's data: a member with another split, augment or network shape
         # (for example another token layout) is refused.
