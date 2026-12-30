@@ -1403,6 +1403,9 @@ class EvasionReport(unittest.TestCase):
         self.assertIn(f"| all (the gate) | 400 | {evaluate._fmt(0.65)} |", text)
         self.assertIn(f"| all without `fullwidth` | 300 | {evaluate._fmt(260 / 300)} |", text)
         self.assertIn(f"| `overlong_utf8` | 100 | {evaluate._fmt(0.6)} |", text)
+        # Decision 0021: the caveat says the engine folds fullwidth, so a hit there is the plain payload's.
+        self.assertIn("decision 0021", evaluate.EVASION_WORKS_IF["fullwidth"])
+        self.assertIn("decision 0021", "\n".join(evaluate._evasion_lines(e)))
         self.assertEqual(evaluate._evasion_lines({"requests": 0, "per_group": {}}), [])
         only = {"requests": 1, "detection_at_block": 0.0, "per_group": {"fullwidth": {"samples": 1, "rate": 0.0}}}
         self.assertEqual(evaluate._without(only, "fullwidth"), (0, None))

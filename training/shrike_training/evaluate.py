@@ -927,7 +927,10 @@ def _weaknesses(rep):
 
 # What each evasion transform needs of the application to be an attack at all. No variant was run against a target.
 EVASION_WORKS_IF = {
-    "fullwidth": "the application folds fullwidth letters to ASCII (NFKC or a best-fit conversion)",
+    # Since normaliser version 3 the engine folds fullwidth ASCII too (decision 0021, transforms `undone`), so the
+    # model scores these variants as the plain payload; the gate is reported with and without them.
+    "fullwidth": "the application folds fullwidth letters to ASCII (NFKC or a best-fit conversion); the engine "
+                 "folds them as well (normaliser version 3, decision 0021), so the model scores the plain payload",
     "overlong_utf8": "a decoder of the application accepts invalid UTF-8",
     "html_entities": "the application decodes HTML entities before the value is used",
     "sql_versioned_comments": "the database is MySQL or MariaDB",
