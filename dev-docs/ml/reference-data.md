@@ -17,9 +17,11 @@ Built from main at 60dc0f8 (#277), with `shrike_core` at
 | --- | ---: | --- |
 | `split/train.jsonl.gz` | 110,093 | `4c1a59db238a59a1bc41da7ae6e0d30ab4a0b455cbfd9551f7e7c7ac1c14b9ec` |
 | `split/validation.jsonl.gz` | 15,102 | `b46494282f04d9a05d720dcd82a0f3ee369a52a25add7707a70234a23c2de69a` |
+| `split/validation.tokens.gz` | | `2a0a3582ca4217f5bc3f7b5cc7b785be1eaf6334582867956c34e7b6bcfaff18` |
 | `split/test.jsonl.gz` | 53,687 (16,852 benign) | `efa054510f5be3a93658b0f78e16c6be2f531923cc85a69716f000124e5774e9` |
 | `split/test.tokens.gz` | | `5cfe228596788b3694db22ec60fa13798eefe06ee10f3ffe4d983a9deb4e59d0` |
 | `augment/train.jsonl.gz` | 173,003 | `9a569b987e2b1f73b93e87fcf296b128e468a7ad0d1218b0b4f231bf635870d6` |
+| `augment/train.tokens.gz` | | `a570343ea18ff97b4b68cef62aaf35d552c55137f008333e0676d32385c4ec5c` |
 | `augment/test-evasion.jsonl.gz` | 5,730 | `e7a9cd2a416fb028e32be7fb215d5d740cd96b4a38afd7a7491750ea39ea1a81` |
 | `augment/test-evasion.tokens.gz` | | `c1cf3b8d56faee2e5040fa522261e33b2b154ad0487f50f7caa5ae2df27642f2` |
 | `augment/body-probes.jsonl.gz` | 7,650 | `24d1c3e6c718e886017971b68c00c72589625552a800c2c857efaf5f303c31a2` |
