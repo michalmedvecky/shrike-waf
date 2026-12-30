@@ -2009,6 +2009,13 @@ class HardNegatives(Base):
         flows = {"lab_traffic.py": {"__init__", "put_local_files", "rclone", "dufs_web", "files_web", "dav_client",
                                     "filer_api"},
                  "seed.py": {"seed_file_browser", "seed_storage"}}
+        seed_tree = ast.parse((personas / "seed.py").read_text(encoding="utf-8"))
+        buckets = [n.value for n in seed_tree.body if isinstance(n, ast.Assign)
+                   and any(isinstance(t, ast.Name) and t.id == "BUCKETS" for t in n.targets)]
+        self.assertEqual(len(buckets), 1)
+        for b in ast.literal_eval(buckets[0]):
+            self.assertFalse(hardneg.held_out(b), b)
+            self.assertFalse([v for v in lab if v in b.lower()], b)
         for name, functions in flows.items():
             for fn in ast.walk(ast.parse((personas / name).read_text(encoding="utf-8"))):
                 if not (isinstance(fn, ast.FunctionDef) and fn.name in functions):
@@ -2017,7 +2024,8 @@ class HardNegatives(Base):
                     # Only the sync folder of the persona's constructor belongs to file storage.
                     nodes = [n.value for n in ast.walk(fn) if isinstance(n, ast.Assign)
                              and any(isinstance(t, ast.Attribute) and t.attr == "syncdir" for t in n.targets)]
-                    self.assertEqual(len(nodes), 1)
+                    if not nodes:
+                        continue  # another class's constructor
                 else:
                     nodes = [fn]
                 functions.discard(fn.name)
@@ -2030,8 +2038,9 @@ class HardNegatives(Base):
                         self.assertNotRegex(node.value, r"\(copy\)|_final", fn.name)
             self.assertFalse(functions, name)
 
-        # Generated names and contents.
-        made = [labdata.storage_file(random.Random(i)) for i in range(3000)]
+        # Generated names and contents. Seeds apart from a_file's below: one seed gives both makers the same random
+        # bytes, which no persona or seed run does (they draw both from one stream).
+        made = [labdata.storage_file(random.Random(10**6 + i)) for i in range(3000)]
         names = [m[0] for m in made] + [labdata.storage_slug(random.Random(i)) for i in range(3000)]
         for n in names:
             self.assertFalse(hardneg.held_out(n), n)
