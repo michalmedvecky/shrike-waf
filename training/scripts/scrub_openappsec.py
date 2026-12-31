@@ -93,7 +93,7 @@ KEEP_HEADER = re.compile(r"(?i)^(host|origin|user-agent|:authority|:scheme|:meth
 SECRET_PARAM = re.compile(r"(?i)(e-?mail|pass(word|wd)?$|passwd|pwd|phone|mobile|msisdn|tel(ephone)?$|"
                           r"first[-_ ]?name|last[-_ ]?name|full[-_ ]?name|given[-_ ]?name|family[-_ ]?name|"
                           r"sur[-_]?name|middle[-_ ]?name|birth|dob$|token|csrf|xsrf|session|^sid$|_sid$|secret|"
-                          r"api[-_]?key|auth|signature|^sig$|nonce|jwt|otp|verification|ssn|card|cvv|cvc|iban|"
+                          r"api[-_]?key|auth|signature|^sig$|nonce|jwt|otp|verification|ssn|card|cvv|cvc|iban|sessid|sessconf|"
                           r"^_?uid$|user[-_]?id|client[-_]?id|^cid$|gclid|fbclid|msclkid|dclid|gbraid|wbraid|"
                           r"visitor[-_]?id|device[-_]?id|anonymous[-_]?id|^vid$|^lat$|^lng$|^lon$|latitude|longitude)")
 # Generic ones, only in sign-up, login and account flows.
@@ -111,9 +111,18 @@ PATH_KEY = re.compile(r"(?i)^(reset|reset[-_]?password|verify|verification|verif
 # A path segment that is a token by itself: 24+ base64url characters with upper, lower and digits.
 PATH_TOKEN = re.compile(r"^(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{24,}$")
 # Bounded repeats: the input holds long base64 runs, where an unbounded local part would backtrack quadratically.
-EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}(@|%40|%2540)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}")
+# The local part may start right after a percent escape ("%22jane%40..."): escapes are not part of it, so
+# a long run of them cannot push it past its bound.
+EMAIL = re.compile(r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._+-]{1,64}(@|%40|%2540)"
+                   r"[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}")
+# An international phone number in free text: + or %2B, then 8 to 15 digits with optional separators. Not
+# after a letter, digit, point or %, so CSS ranges (U+0000), version builds (1.2.3+45678901) and spaces
+# in queries (a+12345678) are not taken.
+PHONE = re.compile(r"(?<![\w.+%])(?:\+|%2B)\d(?:(?:[ .()-]|%20)?\d){7,14}(?!\d)")
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+VERSION_BEFORE = re.compile(r"(?i)(ver(sion)?|v|build|release|chrom\w*|brand|firefox|safari|edg\w*|opr|webkit|gecko|rv|os)"
+                            r"[\W_]{0,4}$")
 TOKEN = re.compile(r"(%[0-9A-Fa-f]{2})|([^\W_]+)")
 HEX_RUN = re.compile(r"[0-9a-fA-F]*[0-9][0-9a-fA-F]*")
 CACHE = 1 << 20
@@ -123,8 +132,8 @@ PII_STOP = {"true", "false", "null", "none", "undefined", "http", "https", "www"
 
 
 def ID_RUN(run):
-    """A run that looks like an id rather than a word: 8+ characters with a digit, or 20+."""
-    return len(run) >= 20 or (len(run) >= 8 and any(c.isdigit() for c in run))
+    """A run that looks like an id rather than a word: 8+ characters with a digit."""
+    return len(run) >= 8 and any(c.isdigit() for c in run)
 
 
 DIGITS, LOWER, UPPER = "0123456789", "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -200,13 +209,17 @@ class Scrubber:
             self._cache[run] = out
         return out
 
-    def _ip(self, m):
+    def _ip(self, m, versions=True):
         s = m.group(0)
         try:
             addr = ipaddress.IPv4Address(s)
         except ValueError:
             return s
         if not addr.is_global:
+            return s
+        if versions and (s.endswith(".0.0") or all(len(o) == 1 for o in s.split("."))
+                         or VERSION_BEFORE.search(urllib.parse.unquote(m.string[max(0, m.start() - 24):m.start()]))):
+            # A version ("Chrome/126.0.0.0", "version":"4.1.0.2"), not an address.
             return s
         stream = hmac.new(self.key, b"ip" + addr.packed, hashlib.sha256).digest()
         for i in range(0, len(stream) - 3):
@@ -254,6 +267,11 @@ class Scrubber:
             newest = IPV4.sub(self._ip, newer)
             if newest != newer:
                 self._hit(rule_prefix + "ip")
+            newer = newest
+        if "+" in newer or "%2B" in newer:
+            newest = PHONE.sub(lambda m: re.sub(r"\d+", lambda d: self.shape(d.group(0)), m.group(0)), newer)
+            if newest != newer:
+                self._hit(rule_prefix + "phone")
             newer = newest
         return newer
 
@@ -306,6 +324,17 @@ class Scrubber:
         if sensitive and isinstance(v, str) and v:
             self._hit("json")
             return self._value(name, v)
+        if isinstance(v, str) and v[:1] in "{[":
+            # JSON sent as a string inside JSON: its fields get the same rules.
+            try:
+                inner = json.loads(v)
+            except ValueError:
+                return v
+            new = self.json_value(inner, flow)
+            if new != inner:
+                self._hit("json_nested")
+                return json.dumps(new, ensure_ascii=False, separators=(",", ":"))
+            return v
         if sensitive and isinstance(v, int) and not isinstance(v, bool):
             # Phone numbers and ids sent as numbers: the same count of digits.
             self._hit("json")
@@ -374,7 +403,7 @@ class Scrubber:
         if IP_HEADER.match(name):
             self._hit("ip_header")
             # IPv4 addresses mapped to other public ones; IPv6 and obfuscated ids replaced by shape.
-            v = IPV4.sub(self._ip, value)
+            v = IPV4.sub(lambda m: self._ip(m, versions=False), value)
             return re.sub(r"[0-9A-Fa-f]*:[0-9A-Fa-f:]+|_[A-Za-z0-9_-]+", lambda m: self.shape(m.group(0)), v)
         if not name.startswith(":") and SECRET_HEADER.search(name):
             self._hit("session_header")

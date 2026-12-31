@@ -6,10 +6,12 @@ survive verbatim in the scrubbed record of the same request. A kind of
 personal data the scrubber has no rule for shows up as survivors.
 
 - email: an e-mail address (@ or %40);
-- ipv4: a public IPv4 address;
+- ipv4: a public IPv4 address that is not a version (one-digit parts, a
+  .0.0 ending, or right after a product or "version");
 - phone: an international number, + or %2B then 8 to 15 digits with
   optional separators;
-- card: 13 to 19 digits, alone or in groups of 4, that pass the Luhn check;
+- card: 13 to 19 digits, alone or in groups of 4, with a card network's
+  prefix and length, that pass the Luhn check;
 - jwt: a JSON Web Token.
 
 User-Agent, Sec-CH-UA (browser versions) and Host (the site) are not
@@ -44,6 +46,7 @@ EMAIL = re.compile(r"[\w.+-]{1,64}(?:@|%40)[\w-]{1,63}(?:\.[\w-]{1,63})*\.[A-Za-
 IPV4 = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w.])")
 PHONE = re.compile(r"(?:\+|%2B)(\d(?:[ .()-]|%20)?){8,15}(?!\d)")
 CARD = re.compile(r"(?<!\d)(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?)(?!\d)")
+VERSION = re.compile(r"(?i)(?:version|ver|build|chrome|chromium|brand|firefox|safari|edge|webkit|gecko|rv)\W{0,4}$")
 JWT = re.compile(r"eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}")
 FLOW = re.compile(r"(?i)(log-?in|sign-?(in|up)|register|account|password|checkout|profile)")
 NO_IP = re.compile(r"(?i)^(user-agent|sec-ch-ua.*|host)$")
@@ -59,11 +62,24 @@ def luhn(digits):
     return total % 10 == 0
 
 
+def card_prefix(digits):
+    """Visa, Mastercard, American Express and Discover prefixes with their lengths."""
+    n = len(digits)
+    return ((digits[0] == "4" and n in (13, 16, 19)) or (digits[:2] in ("34", "37") and n == 15)
+            or (51 <= int(digits[:2]) <= 55 and n == 16) or (2221 <= int(digits[:4]) <= 2720 and n == 16)
+            or ((digits[:4] == "6011" or digits[:2] == "65") and n in (16, 19)))
+
+
 def public_ip(m):
+    """A public address, not a version: versions end in .0.0, have one-digit parts, or follow a product name."""
     try:
-        return ipaddress.IPv4Address(".".join(m.groups())).is_global
+        if not ipaddress.IPv4Address(".".join(m.groups())).is_global:
+            return False
     except ValueError:
         return False
+    if m.group(0).endswith(".0.0") or all(len(g) == 1 for g in m.groups()):
+        return False
+    return not VERSION.search(m.string[max(0, m.start() - 20):m.start()].replace("%2F", "/").replace("%3B", ";"))
 
 
 def find(text):
@@ -77,7 +93,7 @@ def find(text):
         out["phone"] += [m.group(0) for m in PHONE.finditer(text)]
     for m in CARD.finditer(text):
         digits = re.sub(r"\D", "", m.group(0))
-        if len(set(digits)) > 1 and luhn(digits):
+        if len(set(digits)) > 1 and card_prefix(digits) and luhn(digits):
             out["card"].append(m.group(0))
     if "." in text:
         out["ipv4"] += [m.group(0) for m in IPV4.finditer(text) if public_ip(m)]

@@ -154,6 +154,28 @@ def learned(requests, key=KEY):
     return sc, learner
 
 
+class FreeText(unittest.TestCase):
+    def test_phones_nested_json_encoded_emails_and_session_fields(self):
+        sc = scrub.Scrubber(KEY)
+        inner = json.dumps({"telephone": "+1-202-555-0142", "sku": "A-1"})
+        _m, target, _h, body = sc.request({
+            "method": "POST", "url": "/c?d=%7B%22to%22%3A%22jane.doe%40mail.example%22%7D&v=1.2.3%2B45678901&q=a+12345678",
+            "headers": {"Content-Type": "application/json"},
+            "data": json.dumps({"payload": inner, "note": "call +420 601 234 567", "css": "U+0000-00FF",
+                                "_dynSessConf": "4689260992731219991"})})
+        doc = json.loads(body)
+        self.assertNotIn("555", doc["payload"])
+        self.assertEqual(json.loads(doc["payload"])["sku"], "A-1")
+        self.assertNotIn("601 234 567", doc["note"])
+        self.assertRegex(doc["note"], r"^call \+\d{3} \d{3} \d{3} \d{3}$")
+        self.assertEqual(doc["css"], "U+0000-00FF")
+        self.assertNotEqual(doc["_dynSessConf"], "4689260992731219991")
+        self.assertNotIn("jane.doe", target)
+        self.assertIn("%22to%22%3A%22", target)
+        self.assertTrue(target.endswith("&v=1.2.3%2B45678901&q=a+12345678"))
+        self.assertGreaterEqual(sc.hits["json_nested"], 1)
+
+
 class Echo(unittest.TestCase):
     def test_learned_ids_are_replaced_anywhere_and_consistently(self):
         vid, sess = "a1b2c3d4e5f6", "S3ss10nKeyZ"
@@ -183,7 +205,8 @@ class Echo(unittest.TestCase):
         # Words and short runs are not learned as ids.
         self.assertFalse(scrub.ID_RUN("checkout"))
         self.assertFalse(scrub.ID_RUN("a1b2"))
-        self.assertTrue(scrub.ID_RUN("x" * 20))
+        self.assertFalse(scrub.ID_RUN("x" * 30))
+        self.assertTrue(scrub.ID_RUN("x" * 19 + "1"))
 
     def test_learning_covers_every_rule(self):
         """S2: a login from a flow form, a multipart field, a Referer query and an e-mail are learned and
@@ -233,15 +256,15 @@ class Echo(unittest.TestCase):
         _m, target, headers, body = sc.request({
             "method": "POST",
             "url": "/reset-password/Zx81kq7Lm0Pq/confirm?uid=93a1&gclid=Cj0KCQiA&lat=50.08&q=shoes&page=2",
-            "headers": {"X-Forwarded-For": "1.1.1.1, 10.0.0.1", "X-Real-IP": "8.8.4.4",
+            "headers": {"X-Forwarded-For": "1.1.1.1, 10.0.0.1", "X-Real-IP": "81.2.69.160",
                         "Content-Type": "application/json", "Referer": "https://a.example/verify/8f2KcQ1x9AbCdEfGhIjKlMnOp"},
-            "data": json.dumps({"client_id": "ab12", "where": {"latitude": 50.0875, "longitude": 14.42}, "ip": "8.8.4.4",
+            "data": json.dumps({"client_id": "ab12", "where": {"latitude": 50.0875, "longitude": 14.42}, "ip": "81.2.69.160", "version": "4.1.0.2", "ua": "Chrome/126.0.0.0",
                                 "lan": "192.168.1.10"})})
         out = dict(headers)
         xff = out["X-Forwarded-For"].split(", ")
         self.assertNotEqual(xff[0], "1.1.1.1")
         self.assertEqual(xff[1], "10.0.0.1")
-        self.assertNotEqual(out["X-Real-IP"], "8.8.4.4")
+        self.assertNotEqual(out["X-Real-IP"], "81.2.69.160")
         self.assertTrue(scrub.ipaddress.IPv4Address(out["X-Real-IP"]).is_global)
         self.assertNotIn("Zx81kq7Lm0Pq", target)
         self.assertTrue(target.startswith("/reset-password/") and target.split("?")[0].endswith("/confirm"))
@@ -253,7 +276,8 @@ class Echo(unittest.TestCase):
         self.assertNotEqual(doc["client_id"], "ab12")
         self.assertNotEqual(doc["where"]["latitude"], 50.0875)
         self.assertIsInstance(doc["where"]["longitude"], float)
-        self.assertNotEqual(doc["ip"], "8.8.4.4")
+        self.assertNotEqual(doc["ip"], "81.2.69.160")
+        self.assertEqual((doc["version"], doc["ua"]), ("4.1.0.2", "Chrome/126.0.0.0"))
         self.assertEqual(doc["lan"], "192.168.1.10")
 
     def test_hex_stays_hex(self):
@@ -329,27 +353,28 @@ class Audit(unittest.TestCase):
         self.assertEqual({k: len(v) for k, v in audit.find("mail ann%40post.example or bo@x.example").items()}, {"email": 2})
         self.assertEqual(len(audit.find("call +420 601 234 567 or %2B4915112345678")["phone"]), 2)
         self.assertEqual(len(audit.find("4111 1111 1111 1111 and 4111111111111112 and 1111111111111111")["card"]), 1)
-        self.assertEqual(audit.find("at 8.8.8.8, not 10.1.2.3 or 999.1.1.1")["ipv4"], ["8.8.8.8"])
+        self.assertEqual(audit.find("at 81.2.69.160, not 10.1.2.3, 999.1.1.1, 8.8.8.8, Chrome/126.0.0.0, "
+                                    "version 5.12.80.1")["ipv4"], ["81.2.69.160"])
         with tempfile.TemporaryDirectory() as tmp:
             t = pathlib.Path(tmp)
             raw = t / "raw"
             raw.mkdir()
             reqs = [{"method": "POST", "url": "/account/login?next=%2F",
-                     "headers": {"Host": "8.8.8.8", "User-Agent": "Chrome/120.0.0.0", "X-Forwarded-For": "1.1.1.1",
+                     "headers": {"Host": "81.2.69.160", "User-Agent": "Chrome/120.0.0.0", "X-Forwarded-For": "81.2.69.161",
                                  "Content-Type": "application/x-www-form-urlencoded"},
                      "data": "email=ann%40post.example&phone=%2B420601234567&password=x"},
-                    # A phone number in a field no rule names, which the scrubber cannot know.
+                    # A card number in free text, which no scrubber rule looks for.
                     {"method": "POST", "url": "/contact", "headers": {"Host": "a.example", "Content-Type": "application/json"},
-                     "data": json.dumps({"message": "ring me on +420 777 123 456"})}]
+                     "data": json.dumps({"message": "ring me on +420 777 123 456, card 4111 1111 1111 1111"})}]
             (raw / "browsing_2024_a.json").write_text(json.dumps(reqs), encoding="utf-8")
             scrub.run(str(raw), str(t / "o.jsonl.gz"), str(t / "r.json"), 1)
             rep = audit.audit(str(raw), str(t / "o.jsonl.gz"), str(t / "a.json"), 5, str(t / "s.jsonl"))
             self.assertEqual(rep["requests"], 2)
             got = {k: (v["found"], v["survived"]) for k, v in rep["detectors"].items()}
-            self.assertEqual(got, {"email": (1, 0), "ipv4": (1, 0), "phone": (2, 1)})
-            self.assertEqual(rep["detectors"]["phone"]["survived_in"], {"body": 1})
+            self.assertEqual(got, {"card": (1, 1), "email": (1, 0), "ipv4": (1, 0), "phone": (2, 0)})
+            self.assertEqual(rep["detectors"]["card"]["survived_in"], {"body": 1})
             self.assertEqual(rep["sample"], 1)
-            self.assertNotIn("777", (t / "a.json").read_text())
+            self.assertNotIn("1111", (t / "a.json").read_text())
             # Records that do not match the raw requests are refused.
             (raw / "browsing_2024_b.json").write_text(json.dumps(reqs[:1]), encoding="utf-8")
             with self.assertRaises(ValueError):
