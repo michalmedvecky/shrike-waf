@@ -59,7 +59,7 @@ def _run(cls, edit=None, stages=("calibrate", "evaluate")):
         assert code == 0, f"{args[0]} failed"
 
 
-def transfer_split_of(directory, work, ingested, label="benign"):
+def transfer_split_of(directory, work, ingested, label="benign", part="lab", modulus=10):
     """transfer_split.py's output for copies of ingested lab records, as an open-appsec transfer part.
 
     Each copy's path moves under /transfer, so the reference split (work's) does not drop it as a known key.
@@ -78,7 +78,8 @@ def transfer_split_of(directory, work, ingested, label="benign"):
         copies.append(rec | {"label": label})
     records.write_jsonl_gz(directory / "in.jsonl.gz", copies)
     with contextlib.redirect_stdout(io.StringIO()):
-        transfer_split.build(directory / "split", work, [("lab", directory / "in.jsonl.gz", "group")], floor=1,
+        transfer_split.build(directory / "split", work, [(part, directory / "in.jsonl.gz", "group")], floor=1,
+                             modulus=modulus,
                              manifest=Manifest())
     return directory / "split"
 
@@ -612,6 +613,137 @@ class Tiny(unittest.TestCase):
             transfer_tables.build(self.tmp / "transfer-attack", self.work, [attack_dir / "lab.jsonl.gz"])
         with self.assertRaisesRegex(transfer_tables.TablesError, "not empty"):
             transfer_tables.build(out, self.work, [src])
+
+    def test_train_transfer(self):
+        # Issue #296: train --transfer draws extra windows from transfer tables with the teacher's probabilities.
+        # Weight 0 trains exactly as without them, the labelled draws never change, a mismatched table is refused.
+        sys.path.insert(0, str(HERE.parent / "scripts"))
+        import teacher_targets
+        import transfer_tables
+
+        ingested = list(records.read_jsonl_gz(self.work / "ingest" / "benign-lab.jsonl.gz"))
+        # Modulus 2 so the few fixture groups leave a held-back part too.
+        lab_dir = transfer_split_of(self.tmp / "train-transfer-lab", self.work, ingested[:40], part="lab", modulus=2)
+        self.assertGreater(json.loads((lab_dir / "transfer.json").read_text())["parts"]["lab"]["held"], 0)
+        oa_dir = transfer_split_of(self.tmp / "train-transfer-oa", self.work, ingested[40:80], part="oa")
+        tables = self.tmp / "train-transfer-tables"
+        with contextlib.redirect_stdout(io.StringIO()):
+            transfer_tables.build(tables, self.work, [lab_dir / "lab.jsonl.gz", oa_dir / "oa.jsonl.gz",
+                                                      lab_dir / "lab-held.jsonl.gz"])
+            for name in ("lab", "oa", "lab-held"):
+                teacher_targets.build(self.manifest, self.work, self.tmp / f"tt-{name}.npz", [self.work],
+                                      table=tables / f"{name}.jsonl.gz")
+            teacher_targets.build(self.manifest, self.work, self.tmp / "tt-train.npz", [self.work])
+
+        def train_copy(name, *flags):
+            other = self.tmp / name
+            shutil.copytree(self.work, other, ignore=shutil.ignore_patterns("train", "export", "verify", "calibrate",
+                                                                              "evaluate", "bundle"))
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                code = cli.main(["train", "--manifest", str(self.manifest_path), "--work", str(other), "--epochs",
+                                 EPOCHS, "--device", "cpu", *flags])
+            return code, other
+
+        lab = ["--transfer", str(tables / "lab.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-lab.npz")]
+        oa = ["--transfer", str(tables / "oa.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-oa.npz")]
+        base = self.stage("train")["report"]
+        a = dict(np.load(self.work / "train" / "weights.npz"))
+
+        code, zero = train_copy("tr-0", *lab, "--transfer-weight", "0")
+        self.assertEqual(code, 0)
+        b = dict(np.load(zero / "train" / "weights.npz"))
+        for k in a:
+            self.assertTrue((a[k] == b[k]).all(), k)
+        doc = json.loads((zero / "train" / "stage.json").read_text())
+        self.assertEqual(doc["report"]["final"]["loss"], base["final"]["loss"])
+        self.assertEqual(doc["report"]["hyperparameters"]["transfer_weight"], 0.0)
+        self.assertNotIn("transfer_windows_per_step", doc["report"]["train_data"])
+
+        code, both = train_copy("tr-half", *lab, *oa)
+        self.assertEqual(code, 0)
+        doc = json.loads((both / "train" / "stage.json").read_text())
+        rep = doc["report"]
+        self.assertEqual(rep["labelled_draws_sha256"], base["labelled_draws_sha256"])
+        self.assertEqual(rep["hyperparameters"]["transfer_weight"], 0.5)
+        self.assertAlmostEqual(rep["hyperparameters"]["transfer_share"], 1 / 3)
+        per_step = rep["train_data"]["transfer_windows_per_step"]
+        self.assertEqual(sum(per_step), int(rep["hyperparameters"]["batch_size"] / 3))
+        self.assertLessEqual(max(per_step) - min(per_step), 1)
+        self.assertIn("transfer_loss", rep["final"])
+        for i, name in enumerate(("lab", "oa")):
+            part = rep["train_data"]["transfer"][i]
+            self.assertEqual(part["table_sha256"], sha256_file(tables / f"{name}.tokens.gz"))
+            self.assertEqual(doc["inputs"][f"transfer/{i}/table"], part["table_sha256"])
+            self.assertEqual(doc["inputs"][f"transfer/{i}/targets"], sha256_file(self.tmp / f"tt-{name}.npz"))
+        self.assertNotIn("transfer_weight", base["hyperparameters"])
+        c = dict(np.load(both / "train" / "weights.npz"))
+        self.assertFalse(all((a[k] == c[k]).all() for k in a))
+        # The exported graph keeps the architecture: config.json is unchanged.
+        self.assertEqual((both / "train" / "config.json").read_text(), (self.work / "train" / "config.json").read_text())
+
+        # Refusals: targets of another table, a table whose tables.json does not list it, unpaired options.
+        mismatched = ["--transfer", str(tables / "lab.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-oa.npz")]
+        self.assertEqual(train_copy("tr-mismatch", *mismatched)[0], 1)
+        training = ["--transfer", str(tables / "lab.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-train.npz")]
+        self.assertEqual(train_copy("tr-train-targets", *training)[0], 1)
+        changed = self.tmp / "train-transfer-changed"
+        shutil.copytree(tables, changed)
+        with open(changed / "lab.tokens.gz", "ab") as fh:
+            fh.write(b"\0")
+        bad = ["--transfer", str(changed / "lab.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-lab.npz")]
+        self.assertEqual(train_copy("tr-changed", *bad)[0], 1)
+        self.assertEqual(train_copy("tr-unpaired", "--transfer", str(tables / "lab.jsonl.gz"))[0], 1)
+        # All targets from one teacher (#300 review S1): members in order and combine must match.
+        with np.load(self.tmp / "tt-lab.npz") as z:
+            fields = {k: z[k] for k in z.files}
+        for what, change in (("members", {"members": np.array([str(self.work), str(self.work)])}),
+                             ("combine", {"combine": np.array("mean")})):
+            with self.subTest(what):
+                np.savez(self.tmp / f"tt-lab-{what}.npz", **(fields | change))
+                other = ["--transfer", str(tables / "lab.jsonl.gz"), "--transfer-targets",
+                         str(self.tmp / f"tt-lab-{what}.npz")]
+                self.assertEqual(train_copy(f"tr-teacher-{what}", *other, *oa)[0], 1)
+                self.assertEqual(train_copy(f"tr-soft-{what}", "--soft-targets", str(self.tmp / "tt-train.npz"),
+                                            *other)[0], 1)
+        code, soft = train_copy("tr-soft", "--soft-targets", str(self.tmp / "tt-train.npz"), *lab, *oa)
+        self.assertEqual(code, 0)
+        soft_rep = json.loads((soft / "train" / "stage.json").read_text())["report"]
+        self.assertEqual(soft_rep["labelled_draws_sha256"], base["labelled_draws_sha256"])
+        self.assertEqual(soft_rep["train_data"]["soft_targets"]["members"],
+                         soft_rep["train_data"]["transfer"][0]["members"])
+        # The held-back part never trains (#299 review S1).
+        held = ["--transfer", str(tables / "lab-held.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-lab-held.npz")]
+        self.assertEqual(train_copy("tr-held", *held)[0], 1)
+
+        # The transfer loss reads the teacher's probabilities only, never the records' label (benign), or this
+        # would be arm B1: targets that put all mass on sqli pull the transfer rows towards sqli.
+        import torch
+        lab_table = data.read_table(tables / "lab.tokens.gz", M.SEQUENCE)
+        sqli = np.zeros((len(lab_table), len(M.CLASSES)), dtype=np.float32)
+        sqli[:, data.CLASS_ID["sqli"]] = 1.0
+        with np.load(self.tmp / "tt-lab.npz") as z:
+            np.savez(self.tmp / "tt-sqli.npz", probabilities=sqli, table_sha256=z["table_sha256"], table=z["table"],
+                     members=z["members"], combine=z["combine"])
+        forced = ["--transfer", str(tables / "lab.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-sqli.npz")]
+        code, pulled = train_copy("tr-sqli", *forced, "--transfer-weight", "5")
+        self.assertEqual(code, 0)
+
+        def sqli_on_transfer(work):
+            ck = torch.load(work / "train" / "model.pt", weights_only=True)
+            net = M.torch_model(ck["config"])
+            net.load_state_dict(ck["state_dict"])
+            net.eval()
+            with torch.no_grad():
+                p = torch.softmax(net.logits(torch.from_numpy(lab_table.astype(np.int64))), dim=1)
+            return float(p[:, data.CLASS_ID["sqli"]].mean())
+
+        # Control: the same rows and weight with the teacher's own (benign-leaning) targets.
+        code, control = train_copy("tr-teacher-5", *lab, "--transfer-weight", "5")
+        self.assertEqual(code, 0)
+        pulled_sqli, control_sqli = sqli_on_transfer(pulled), sqli_on_transfer(control)
+        self.assertGreater(pulled_sqli, sqli_on_transfer(self.work) + 0.03)
+        self.assertGreater(pulled_sqli, control_sqli + 0.03)
+        self.assertEqual(train_copy("tr-weight-only", "--transfer-weight", "0.5")[0], 1)
 
     def test_seed_stability_candidates(self):
         # Issue #226: --keep-epochs changes nothing in training, and each candidate of scripts/stability.py is a

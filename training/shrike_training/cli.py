@@ -12,6 +12,7 @@ Usage (from training/, or with training/ on PYTHONPATH):
     python3 -m shrike_training train   --work WORK [--epochs N] [--batch-size N] [--lr X] [--device auto|cpu|cuda]
                                        [--seed N] [--keep-epochs DIR] [--benign-weight uniform|sqrt|log]
                                        [--width 64|80|96|112|128] [--soft-targets FILE [--soft-weight X]]
+                                       [--transfer RECORDS --transfer-targets NPZ ... [--transfer-weight X]]
     python3 -m shrike_training export  --work WORK
     python3 -m shrike_training verify-vectors --work WORK  (golden check on this machine's architecture)
     python3 -m shrike_training calibrate --work WORK [--workers N]
@@ -89,6 +90,12 @@ def _parser():
                    help="a teacher's probabilities of the training rows (scripts/teacher_targets.py), mixed into "
                         "the window loss, for experiments only (issue #291)")
     c.add_argument("--soft-weight", type=float, help="weight of the soft term, 0 to 1 (default 0.5)")
+    c.add_argument("--transfer", type=pathlib.Path, action="append", metavar="RECORDS",
+                   help="a transfer table's records file (scripts/transfer_tables.py); repeat for each table, each "
+                        "with its --transfer-targets, for experiments only (issue #296)")
+    c.add_argument("--transfer-targets", type=pathlib.Path, action="append", metavar="NPZ",
+                   help="the teacher's probabilities of the matching --transfer table (teacher_targets.py --table)")
+    c.add_argument("--transfer-weight", type=float, help="weight of the transfer loss (default 0.5)")
     cmd("export", "ONNX export, int8 quantisation and its check, golden vectors")
     cmd("verify-vectors", "run the golden check of the exported model on this machine (C6, both architectures)")
     for name, help in (("calibrate", "fit the six thresholds on benign validation requests through the engine"),
@@ -129,13 +136,18 @@ def main(argv=None):
         if args.command in ("train", "model"):
             from . import train
 
+            tables, targets = getattr(args, "transfer", None) or [], getattr(args, "transfer_targets", None) or []
+            if len(tables) != len(targets):
+                raise ValueError(f"{len(tables)} --transfer but {len(targets)} --transfer-targets: give one each")
             rep = train.run(manifest, work, args.epochs, getattr(args, "batch_size", None), getattr(args, "lr", None),
                             args.device, seed=getattr(args, "seed", None),
                             keep_epochs=getattr(args, "keep_epochs", None),
                             benign_weight=getattr(args, "benign_weight", None),
                             model_width=getattr(args, "width", None),
                             soft_targets=getattr(args, "soft_targets", None),
-                            soft_weight=getattr(args, "soft_weight", None))
+                            soft_weight=getattr(args, "soft_weight", None),
+                            transfer=list(zip(tables, targets)) or None,
+                            transfer_weight=getattr(args, "transfer_weight", None))
             _summary("train", {"parameters": rep["parameters"], "device": rep["device"],
                                "seconds": rep["seconds"]["train"], "final": rep["final"]})
         if args.command in ("export", "model"):

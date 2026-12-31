@@ -65,6 +65,17 @@ forward pass, at temperature 1. Only the rows the window batches draw from
 (labelled rows) get the soft term; the bag loss and the validation loss stay
 on the labels. Without `soft_targets` training is unchanged.
 
+**Transfer rows** (arm D2, issue #296, an experiment): with `transfer`, one or more pairs of a transfer token
+table (`scripts/transfer_tables.py`, built with this work's tokenisation) and the teacher's probabilities of
+its rows (`scripts/teacher_targets.py --table`, whose table SHA-256 must match), every step also draws
+`TRANSFER_SHARE` (one third) of the batch size in extra windows, uniformly from each table's rows and split
+equally between the tables, from their own generator, so the labelled window draws and the bag draws are
+exactly those of a run without them (the report's `labelled_draws_sha256` shows it). Their loss is
+`transfer_weight` (default 0.5) times the cross-entropy to the teacher's probabilities, at temperature 1,
+added to the batch loss; they have no labels. They go through the same forward pass as the window batch
+and the bags. With `transfer_weight` 0 nothing is drawn: training is exactly that without transfer (the
+D1-W control of #296), and the files are still checked and recorded. Validation is unchanged.
+
 `bag_batch` (64) and `bag_weight` (1.0) are first values, not tuned: 64
 bags of at most 32 candidates keep the extra forward pass within a few
 times the 512-window batch, and weight 1 gives one bag loss the same scale
@@ -72,6 +83,7 @@ as the window loss it is added to. Tuning them needs a validation set
 independent of the training targets (#117).
 """
 
+import hashlib
 import json
 import os
 import pathlib
@@ -88,6 +100,8 @@ SEED = 20261210
 DEFAULTS = {"epochs": 20, "batch_size": 512, "lr": 2e-3, "weight_decay": 1e-4, "benign_share": 0.5,
             "bag_batch": 64, "bag_weight": 1.0, "benign_weight": "uniform"}
 BENIGN_WEIGHTS = ("uniform", "sqrt", "log")
+# Arm D2 (issue #296): extra transfer windows per step, as a share of the batch size; fixed, not tuned.
+TRANSFER_SHARE = 1 / 3
 
 
 def bag_loss(logits, mask, y, torch):
@@ -170,7 +184,8 @@ def _class_probabilities(labels, benign_share, benign_weight=None):
 
 
 def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", log=print, seed=None,
-        keep_epochs=None, benign_weight=None, model_width=None, soft_targets=None, soft_weight=None):
+        keep_epochs=None, benign_weight=None, model_width=None, soft_targets=None, soft_weight=None,
+        transfer=None, transfer_weight=None):
     """seed: None for SEED, the default every release uses; another value only for experiments (noise floor).
 
     keep_epochs: a directory outside WORK's stage directories, for experiments only (issue #226, seed
@@ -186,6 +201,10 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     soft_targets, soft_weight: the teacher file of `scripts/teacher_targets.py` and the soft term's weight
     (default 0.5), for experiments only (issue #291, module docstring); recorded with the hyperparameters and,
     by SHA-256, with the stage inputs.
+
+    transfer, transfer_weight: a list of (transfer records file, its teacher targets file) and the weight of
+    their loss (default 0.5), for experiments only (issue #296, module docstring); recorded with the
+    hyperparameters and, by SHA-256, with the stage inputs.
     """
     import torch
 
@@ -201,6 +220,13 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         hp["soft_weight"] = 0.5 if soft_weight is None else float(soft_weight)
         if not 0.0 <= hp["soft_weight"] <= 1.0:
             raise ValueError(f"soft_weight must be from 0 to 1, not {hp['soft_weight']}")
+    if transfer_weight is not None and not transfer:
+        raise ValueError("transfer_weight needs transfer")
+    if transfer:
+        hp["transfer_weight"] = 0.5 if transfer_weight is None else float(transfer_weight)
+        hp["transfer_share"] = TRANSFER_SHARE
+        if not hp["transfer_weight"] >= 0.0:
+            raise ValueError(f"transfer_weight must be 0 or more, not {hp['transfer_weight']}")
     if hp["benign_weight"] not in BENIGN_WEIGHTS:
         raise ValueError(f"benign_weight must be one of {BENIGN_WEIGHTS}, not {hp['benign_weight']!r}")
 
@@ -222,6 +248,22 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     soft = None
     if soft_targets is not None:
         soft, train_rep["soft_targets"] = _soft_targets(soft_targets, work, len(table))
+    parts = []
+    if transfer:
+        train_rep["transfer"] = []
+        for records_path, targets_path in transfer:
+            ttable, tprobs, summary = _transfer_part(records_path, targets_path, work, width)
+            parts.append((ttable, tprobs))
+            train_rep["transfer"].append(summary)
+        # One teacher for every target file (#300 review S1): same members in the same order, same combine.
+        teachers = ([("--soft-targets", train_rep["soft_targets"])] if soft_targets is not None else []) + \
+            [(f"--transfer-targets {p['table']}", p) for p in train_rep["transfer"]]
+        first = teachers[0][1]
+        for name, other in teachers[1:]:
+            if (other["members"], other["combine"]) != (first["members"], first["combine"]):
+                raise ValueError(f"{name} comes from another teacher than {teachers[0][0]}: members "
+                                 f"{other['members']} ({other['combine']}) against {first['members']} "
+                                 f"({first['combine']}); all targets must come from one teacher")
     load_seconds = time.monotonic() - t0
 
     if device == "auto":
@@ -231,6 +273,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     torch.manual_seed(seed)
     np_rng = np.random.default_rng(seed)
     bag_rng = np.random.default_rng([seed, 1])  # bags draw apart, so the window draws never depend on them
+    transfer_rng = np.random.default_rng([seed, 2])  # transfer draws apart too
     if dev.type == "cpu":
         torch.use_deterministic_algorithms(True)
         torch.set_num_threads(min(8, os.cpu_count() or 1))
@@ -255,6 +298,17 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     else:
         bag_shares = {}
     vbag = _bag_tensors(vbags, vtable, max_len, torch, dev) if vbags else None
+    # Transfer windows per step and table (none at weight 0: training is then exactly that without them).
+    per_part = []
+    if parts and hp["transfer_weight"] > 0:
+        extra = int(hp["batch_size"] * TRANSFER_SHARE)
+        per_part = [extra // len(parts) + (i < extra % len(parts)) for i in range(len(parts))]
+        if min(per_part) < 1:
+            raise ValueError(f"{len(parts)} transfer tables need a batch of at least {len(parts) * 3} windows")
+        tx_all = [torch.from_numpy(t.astype(np.int64)).to(dev) for t, _p in parts]
+        tq_all = [torch.from_numpy(p).to(dev) for _t, p in parts]
+        train_rep["transfer_windows_per_step"] = per_part
+    draws_hash = hashlib.sha256()
     epoch_size = len(rows)
     steps = max(1, epoch_size // hp["batch_size"])
     opt = torch.optim.AdamW(net.parameters(), lr=hp["lr"], weight_decay=hp["weight_decay"])
@@ -279,13 +333,20 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
     for epoch in range(hp["epochs"]):
         net.train()
         draw = np_rng.choice(len(rows), size=steps * hp["batch_size"], replace=True, p=probs)
+        draws_hash.update(draw.astype("<i8").tobytes())
         draw_t = torch.from_numpy(draw).to(dev)
         if bags:
-            bdraw_t = torch.from_numpy(bag_rng.choice(len(bags), size=steps * hp["bag_batch"], replace=True,
-                                                     p=bag_probs)).to(dev)
-        total = total_bag = 0.0
+            bdraw = bag_rng.choice(len(bags), size=steps * hp["bag_batch"], replace=True, p=bag_probs)
+            draws_hash.update(bdraw.astype("<i8").tobytes())
+            bdraw_t = torch.from_numpy(bdraw).to(dev)
+        tdraw_t = [torch.from_numpy(transfer_rng.integers(0, len(t), size=steps * n)).to(dev)
+                   for (t, _p), n in zip(parts, per_part)]
+        total = total_bag = total_transfer = 0.0
         for s in range(steps):
             idx = draw_t[s * hp["batch_size"]:(s + 1) * hp["batch_size"]]
+            tsel = [d[s * n:(s + 1) * n] for d, n in zip(tdraw_t, per_part)]
+            tx = [x[i] for x, i in zip(tx_all, tsel)] if per_part else []
+            n_t = sum(per_part)
             if bags:
                 bsel = bdraw_t[s * hp["bag_batch"]:(s + 1) * hp["bag_batch"]]
                 m = b_mask[bsel]
@@ -293,15 +354,22 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
                 m = m[:, :width_b]
                 bi = b_idx[bsel][:, :width_b]
                 # One forward pass for windows and bag candidates (batch normalisation).
-                logits = net.logits(torch.cat([x_all[idx], bx_all[bi[m]]]))
+                logits = net.logits(torch.cat([x_all[idx], *tx, bx_all[bi[m]]]))
                 n = len(idx)
                 full = logits.new_zeros((len(bsel), width_b, logits.shape[1]))
-                full[m] = logits[n:]
+                full[m] = logits[n + n_t:]
                 lb = bag_loss(full, m, b_y[bsel], torch)
                 loss = window_loss(logits[:n], idx) + hp["bag_weight"] * lb
                 total_bag += float(lb.detach())
             else:
-                loss = window_loss(net.logits(x_all[idx]), idx)
+                logits = net.logits(torch.cat([x_all[idx], *tx]))
+                n = len(idx)
+                loss = window_loss(logits[:n], idx)
+            if per_part:
+                q = torch.cat([p[i] for p, i in zip(tq_all, tsel)])
+                lt = -(q * torch.log_softmax(logits[n:n + n_t], dim=1)).sum(dim=1).mean()
+                loss = loss + hp["transfer_weight"] * lt
+                total_transfer += float(lt.detach())
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
@@ -311,6 +379,8 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
                  "seconds": round(time.monotonic() - t1, 1)}
         if bags:
             entry["bag_loss"] = total_bag / steps
+        if per_part:
+            entry["transfer_loss"] = total_transfer / steps
         entry.update(_validate(net, vx, vy, loss_fn, torch))
         if vbag is not None:
             entry["val_attack_requests_at_0.5"] = _validate_bags(net, vbag, torch)
@@ -341,6 +411,7 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
         "bag_class_shares": bag_shares,
         "bag_picks": picks,
         "steps_per_epoch": steps,
+        "labelled_draws_sha256": draws_hash.hexdigest(),
         "train_data": train_rep,
         "validation_data": val_rep,
         "final": log_lines[-1],
@@ -354,6 +425,9 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
               "split/stage.json": sha256_file(work / "split" / "stage.json")}
     if soft_targets is not None:
         inputs["soft_targets"] = sha256_file(soft_targets)
+    for i, part in enumerate(train_rep.get("transfer", [])):
+        inputs[f"transfer/{i}/table"] = part["table_sha256"]
+        inputs[f"transfer/{i}/targets"] = part["targets_sha256"]
     write_stage(work, "train", manifest, inputs, report)
     return report
 
@@ -374,6 +448,49 @@ def _soft_targets(path, work, rows):
     if np.abs(probs.sum(axis=1) - 1.0).max() > 1e-3 or (probs < 0).any():
         raise ValueError(f"{path}: the rows are not probability distributions")
     return probs, summary
+
+
+def _transfer_part(records_path, targets_path, work, width):
+    """(token table, teacher probabilities, summary) of one transfer table, after checking they belong together.
+
+    The table must come from scripts/transfer_tables.py with this work's augment stage (its tables.json says so,
+    and lists the table's SHA-256) and be a part's kept file, never its held-back file; the targets must be the
+    teacher's probabilities of exactly that table. The records' labels are never read: only the targets.
+    """
+    records_path, targets_path = pathlib.Path(records_path), pathlib.Path(targets_path)
+    table_path = data.records_path_table(records_path)
+    made = records_path.parent / "tables.json"
+    if not made.is_file():
+        raise ValueError(f"{made} is missing: a transfer table comes from scripts/transfer_tables.py")
+    doc = json.loads(made.read_text(encoding="utf-8"))
+    table_sha = sha256_file(table_path)
+    entry = doc.get("files", {}).get(records_path.name)
+    if doc.get("reference_augment_sha256") != sha256_file(work / "augment" / "stage.json"):
+        raise ValueError(f"{table_path} was tokenised for another augment stage than this work's")
+    if entry is None or entry.get("table_sha256") != table_sha:
+        raise ValueError(f"{table_path} is not the table {made} lists")
+    if entry.get("role") != "kept":
+        raise ValueError(f"{table_path} is a transfer part's {entry.get('role')} file, not its kept file: the student "
+                         "never reads the held-back part (#296)")
+    table = data.read_table(table_path, width)
+    with np.load(targets_path, allow_pickle=False) as z:
+        probs = z["probabilities"]
+        summary = {"records": str(records_path), "part": entry.get("part"), "table": table_path.name,
+                   "rows": int(len(table)),
+                   "table_sha256": table_sha, "targets_sha256": sha256_file(targets_path),
+                   "targets_table_sha256": str(z["table_sha256"]), "combine": str(z["combine"]),
+                   "members": [str(m) for m in z["members"]]}
+    if summary["targets_table_sha256"] != table_sha:
+        raise ValueError(f"{targets_path}: the teacher targets belong to another table than {table_path}")
+    if probs.shape != (len(table), len(M.CLASSES)) or probs.dtype != np.float32 or not np.isfinite(probs).all():
+        raise ValueError(f"{targets_path}: expected float32 probabilities of shape {(len(table), len(M.CLASSES))}, "
+                         f"not {probs.dtype} {probs.shape}")
+    if np.abs(probs.sum(axis=1) - 1.0).max() > 1e-3 or (probs < 0).any():
+        raise ValueError(f"{targets_path}: the rows are not probability distributions")
+    if not len(table):
+        raise ValueError(f"{table_path} has no rows")
+    summary["mean_teacher_benign"] = round(float(probs[:, data.BENIGN].mean()), 6)
+    return table, probs, summary
 
 
 def write_model(out, net, check_tokens, torch):
