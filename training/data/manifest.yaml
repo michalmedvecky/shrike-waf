@@ -1092,3 +1092,42 @@ sources:
     live_traffic: false
     public_model: false
     expected_requests: 500000
+
+  - name: openappsec-legitimate
+    description: >-
+      open-appsec WAF comparison project, Legitimate Requests Dataset:
+      requests recorded by browsing real websites (browsing, sign-ups,
+      logins, carts, searches). Used only after scrubbing on the laptop
+      (training/scripts/scrub_openappsec.py: cookie values, credentials,
+      session and token headers, e-mail addresses, JWTs and account fields
+      replaced by random values of the same shape), then deduplicated and
+      capped at 100,000 requests (training/scripts/transfer_select.py).
+      Planned as part of arm D2's unlabelled transfer set (issue #296),
+      where it gets teacher targets only. The raw archive never leaves the
+      laptop.
+    kind: benign
+    origin: https://downloads.openappsec.io/waf-comparison-project/legitimate.zip
+    pin: "legitimate.zip of 2024-12-01 (Last-Modified), ETag 7f7b53e6e8d780e4d390c8070bffce88-71"
+    sha256: 58faee18c54229759287a574f6f8cb1e3b951fa135e403ea9a679d2b18efd778
+    licence: Apache-2.0
+    licence_url: https://github.com/openappsec/waf-comparison-project/blob/8ec8263eebba76816601f7c7052f8ffb83e31312/LICENSE
+    attribution: >-
+      open-appsec WAF comparison project, Legitimate Requests Dataset
+      (https://github.com/openappsec/waf-comparison-project), Apache License
+      2.0; scrubbed of personal data and secrets by Shrike.
+    licence_review:
+      outcome: cleared
+      notes: >-
+        The repository's README (commit 8ec8263) states that the Legitimate
+        Requests Dataset is available under the Apache 2.0 licence, and its
+        LICENSE is Apache-2.0; the archive itself is hosted outside GitHub
+        and has no licence file of its own. The data card says nothing about
+        personal data, so only the scrubbed output is used (issue #294;
+        product owner approval recorded there). Recorded from real sites by
+        a third party, not live traffic of an operator (spec 10.5). Split
+        none until arm D2's transfer split exists (#296, code PR 1): no
+        stage reads it before then.
+      reviewed_at: "2026-12-31"
+    split: none
+    live_traffic: false
+    public_model: false
