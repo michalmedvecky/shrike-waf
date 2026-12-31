@@ -257,6 +257,7 @@
         "split": {
           "enum": [
             "auto",
+            "transfer",
             "test",
             "none"
           ]

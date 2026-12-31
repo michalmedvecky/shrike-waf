@@ -778,6 +778,7 @@ CRS_FAMILIES = {
 ADAPTERS = {
     "benign-lab": EventsExport(),
     "benign-lab-test": EventsExport(),
+    "benign-lab-storage": EventsExport(),
     "attack-lab": AttackLabExport("attack", "train"),
     "attack-lab-test": AttackLabExport("attack", "test"),
     "attack-lab-benign": AttackLabExport("benign", "train"),

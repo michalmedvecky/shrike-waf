@@ -1,7 +1,9 @@
 """Stage ingest: sources listed in the manifest to common records.
 
 Reads only sources the manifest lists, through the adapter registered for
-each name (adapters.ADAPTERS), and never a source in split `none`. Live
+each name (adapters.ADAPTERS), and never a source in split `none`. Sources in
+split `transfer` are read like the others; `split` leaves them out of train,
+validation and test (issue #296). Live
 traffic sources are refused in this version: their import (spec 10.5:
 redaction check, encrypted storage, retention, review queue) runs only on
 the Spark and is not built yet.

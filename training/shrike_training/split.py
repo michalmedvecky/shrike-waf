@@ -194,11 +194,17 @@ def side(group, validation_percent=VALIDATION_PERCENT):
 
 
 def destination(source, line):
-    """test, auto (train or validation by group) or None (this line may not use it)."""
+    """test, auto (train or validation by group) or None (this line may not use it, or a transfer source).
+
+    A source in split `transfer` (issue #296) is never train, validation or test: only
+    scripts/transfer_split.py takes it, for a teacher's targets.
+    """
     why = refusal(source)
     if why is not None:
         # ingest never reads such a source; split refuses it if it shows up.
         raise StageError(f"source {source['name']} is not read: {why}")
+    if source["split"] == "transfer":
+        return None
     if source["split"] == "test":
         return "test"
     if line == "public" and not (source["public_model"] and not source["live_traffic"]):
@@ -352,14 +358,15 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         return (rec for rec in records.read_jsonl_gz(path) if rec["id"] not in give_way)
 
     # Pass 1: the groups of auto sources and their classes, then their sides.
-    group_labels, group_tools, excluded = {}, {}, {}
+    group_labels, group_tools, excluded, transfer = {}, {}, {}, {}
     for name, path in inputs:
         dest = destination(manifest.source(name), line)
         if dest == "test":
             continue
+        left = transfer if manifest.source(name)["split"] == "transfer" else excluded
         for rec in read(path):
             if dest is None:
-                excluded[name] = excluded.get(name, 0) + 1
+                left[name] = left.get(name, 0) + 1
                 continue
             g = split_group(rec, group_buckets)
             labels = group_labels.setdefault(g, set())
@@ -413,6 +420,7 @@ def run(manifest, work, line="public", validation_percent=VALIDATION_PERCENT, to
         "line": line,
         "validation_percent": validation_percent,
         "excluded_by_line": excluded,
+        "transfer_not_split": transfer,
         "left_out_for_test": left_out_for_test,
         "added_source_left_out": added_left_out,
         "groups": {"attack_lab": "<source>/<tool>/<class>/b<bucket>, bucket = SHA-256 of the dedup key "

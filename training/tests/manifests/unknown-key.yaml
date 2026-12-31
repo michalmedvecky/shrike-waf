@@ -121,6 +121,23 @@ sources:
   expected_requests: 100
   storage: Encrypted volume
   max_age_days: 180
+- name: example-transfer
+  description: An unlabelled benign set for a teacher's targets.
+  kind: benign
+  origin: https://example.org/benign.zip
+  pin: 2024 release
+  sha256: null
+  licence: Apache-2.0
+  licence_url: https://github.com/example/benign/blob/0123456789abcdef0123456789abcdef01234567/LICENSE
+  attribution: Example benign set, Apache-2.0
+  licence_review:
+    outcome: cleared
+    notes: Example review.
+    reviewed_at: '2026-12-03'
+  split: transfer
+  live_traffic: false
+  public_model: false
+  expected_requests: 100
 - name: example-excluded
   description: A source the pipeline never reads.
   kind: attack

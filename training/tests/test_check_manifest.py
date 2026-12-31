@@ -28,7 +28,7 @@ MANIFESTS = HERE / "manifests"
 NEGATIVE = {
     # Schema.
     "unknown-key": "unknown key use",
-    "bad-enum": "split must be one of auto, test, none",
+    "bad-enum": "split must be one of auto, transfer, test, none",
     "version-2": "version must be 1",
     "empty-sources": "sources must be a non-empty list",
     "max-age-zero": "max_age_days must be a whole number of days, at least 1",
@@ -49,6 +49,10 @@ NEGATIVE = {
     "excluded-not-none": "outcome excluded requires split none",
     "proposed-outcome-auto": "outcome proposed requires split test or none",
     "public-model-not-auto": "public_model true requires split auto",
+    # Rule 24: transfer sets.
+    "transfer-not-benign": "split transfer requires kind benign and live_traffic false",
+    "unknown-licence-transfer": "licence unknown requires split test or none",
+    "transfer-missing-attribution": "need attribution for the model card",
     # Rules 8 to 14: pins and provenance.
     "public-missing-pin": "public sources need a pin",
     "public-missing-licence-url": "public sources need licence_url",

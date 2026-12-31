@@ -5,6 +5,9 @@
    key is kept.
 2. A record whose key is in the reference work's split (train, validation
    or test) is dropped, so nothing of V3's data or test set comes back.
+   The keys match only with the shrike_core that wrote the reference's
+   (its extract stage's normaliser version and module build), so another
+   one is refused (transfer_split.reference_normaliser).
 3. Of the rest, at most CAP records are kept: those with the lowest
    SHA-256 of SALT followed by the key. The rule is fixed before the file
    exists, so nothing is chosen by looking at it.
@@ -25,7 +28,9 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from shrike_training import dedup, extract, records  # noqa: E402
+from transfer_split import reference_normaliser  # noqa: E402
 from shrike_training.stage import sha256_file  # noqa: E402
 
 SPLITS = ("train", "validation", "test")
@@ -39,9 +44,11 @@ def reference_keys(work):
 
 
 def select(inp, work, out, report, cap=100_000, salt="d2-20261230"):
+    normaliser = reference_normaliser(work)
     ref = reference_keys(work)
     seen, ranked = set(), []
     rep = {"input": str(inp), "input_sha256": sha256_file(pathlib.Path(inp)), "reference": str(work),
+           "normaliser": normaliser,
            "cap": cap, "salt": salt, "records": 0, "duplicates": 0, "in_reference": 0}
     for i, rec in enumerate(records.read_jsonl_gz(pathlib.Path(inp))):
         rep["records"] += 1
