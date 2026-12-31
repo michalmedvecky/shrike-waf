@@ -9,9 +9,11 @@ with random values of the same shape:
 - cookie values (names kept);
 - the credentials of Authorization and Proxy-Authorization (scheme kept);
 - the values of session-, token- and key-like headers (X-CSRF-Token,
-  X-Auth-Token, X-Api-Key, ...) and of X-Client-Data (a browser install's
-  variation id);
-- e-mail addresses and JSON Web Tokens anywhere: target, body, header values;
+  X-Auth-Token, X-Api-Key, ...), of tracing and bot-detection headers
+  (traceparent, tracestate, newrelic, X-Dtpc, X-Kpsdk-*, request and
+  correlation ids) and of X-Client-Data (a browser install's variation id);
+- e-mail addresses and JSON Web Tokens anywhere: target, body, header values,
+  cookie names;
 - query, form, JSON and multipart values whose names say they hold an
   account, a contact detail, a password or a token (email, password, phone,
   firstName, csrf_token, ...); in requests to sign-up, login and account
@@ -63,7 +65,8 @@ LICENCE = "Apache-2.0"
 # Header names whose whole value is replaced.
 SECRET_HEADER = re.compile(r"(?i)(token|session|csrf|xsrf|auth|api[-_]?key|secret|signature|jwt|bearer|"
                            r"credential|password|passwd|^x-sid$|-sid$|client[-_]?id|device[-_]?id|visitor[-_]?id|"
-                           r"x-amz-security|identity|^x-user|account|^x-client-data$)")
+                           r"x-amz-security|identity|^x-user|account|^x-client-data$|"
+                           r"trace|dtpc|newrelic|baggage|kpsdk|correlation|request[-_]?id)")
 AUTH_HEADER = re.compile(r"(?i)^(proxy-)?authorization$")
 # Parameter names that hold personal data or secrets, anywhere.
 SECRET_PARAM = re.compile(r"(?i)(e-?mail|pass(word|wd)?$|passwd|pwd|phone|mobile|msisdn|tel(ephone)?$|"
@@ -280,6 +283,8 @@ class Scrubber:
             pairs = []
             for pair in value.split(";"):
                 n, eq, v = pair.partition("=")
+                if "@" in n or "%40" in n:
+                    n = self.text(n, "cookie_name_")
                 pairs.append(n + eq + self.shape(v) if eq else pair)
             self._hit("cookie")
             return ";".join(pairs)

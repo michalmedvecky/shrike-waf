@@ -58,6 +58,7 @@ class Requests(unittest.TestCase):
         sc = scrub.Scrubber(KEY)
         h = {"Host": "shop.example", "Cookie": "SID=9ccc81a051d0; theme=dark; flag", "Authorization": "Bearer abc.DEF.123",
              "X-CSRF-Token": "tok3n-Value", "X-Client-Data": "CJa2yQEI", "User-Agent": "Mozilla/5.0 (X11)",
+             "tracestate": "123@nr=0-1-4455667-889900-ab12cd34", "X-Dtpc": "5$12345_678h9vABC-0e0",
              "Accept-Language": "en-US,en;q=0.9"}
         method, target, headers, body = sc.request(self.req(headers=h))
         out = dict(headers)
@@ -66,7 +67,7 @@ class Requests(unittest.TestCase):
         self.assertNotIn("9ccc81a051d0", out["Cookie"])
         self.assertTrue(out["Authorization"].startswith("Bearer ") and same_shape("abc.DEF.123", out["Authorization"][7:]))
         self.assertNotEqual(out["Authorization"], h["Authorization"])
-        for name in ("X-CSRF-Token", "X-Client-Data"):
+        for name in ("X-CSRF-Token", "X-Client-Data", "tracestate", "X-Dtpc"):
             self.assertTrue(same_shape(h[name], out[name]) and out[name] != h[name], name)
         for name in ("Host", "User-Agent", "Accept-Language"):
             self.assertEqual(out[name], h[name])
@@ -86,6 +87,9 @@ class Requests(unittest.TestCase):
         self.assertNotIn(jwt, everything)
         self.assertIn("page=2", dict(headers)["Referer"])
         self.assertRegex(body, r"^hello [a-z]{4}\.[a-z]{3}@[a-z]{4}\.example, bye$")
+        _m, _t, headers, _b = sc.request(self.req(headers={"Cookie": "last_jane.doe@mail.example=1; a=b"}))
+        self.assertNotIn("jane.doe", dict(headers)["Cookie"])
+        self.assertRegex(dict(headers)["Cookie"], r"^[a-z]{4}_[a-z]{4}\.[a-z]{3}@[a-z]{4}\.example=\d; a=[a-z]$")
 
     def test_login_form_json_and_multipart(self):
         sc = scrub.Scrubber(KEY)
@@ -159,7 +163,10 @@ class Echo(unittest.TestCase):
         self.assertTrue(same_shape(vid, new))
         self.assertEqual(target, f"/v/{new}/x?ref=%2F{sc.shape(sess)}")
         self.assertEqual(json.loads(body), {"visitor": new, "items": [{"lang": "en"}]})
-        self.assertEqual(dict(headers)["X-Dtpc"], f"5$1_{new}-0e0")
+        # A tracing header is replaced whole; the id inside it still maps as everywhere else.
+        dtpc = dict(headers)["X-Dtpc"]
+        self.assertTrue(same_shape(f"5$1_{vid}-0e0", dtpc))
+        self.assertEqual(dtpc.split("_")[1].split("-")[0], new)
         self.assertEqual(dict(headers)["Accept-Language"], "en")
         self.assertGreaterEqual(sc.hits["echo"], 1)
         # Words and short runs are not learned.
