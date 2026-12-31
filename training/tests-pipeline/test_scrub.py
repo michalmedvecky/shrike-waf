@@ -176,6 +176,33 @@ class FreeText(unittest.TestCase):
         self.assertGreaterEqual(sc.hits["json_nested"], 1)
 
 
+class Cards(unittest.TestCase):
+    def test_luhn_valid_numbers_anywhere_and_card_fields(self):
+        sc = scrub.Scrubber(KEY)
+        ts_luhn = next(str(t) for t in range(1719749441860, 1719749441880) if scrub.luhn_ok(str(t)))
+        ts_other = next(str(t) for t in range(1719749441860, 1719749441880) if not scrub.luhn_ok(str(t)))
+        _m, target, headers, body = sc.request({
+            "method": "POST", "url": f"/pay?ts={ts_luhn}&t2={ts_other}&pan=12345&ccnum=99&acct_number=5550001",
+            "headers": {"Content-Type": "application/json", "X-Ref": "4111 1111 1111 1111"},
+            "data": json.dumps({"note": "card 4111-1111-1111-1111", "n": 4111111111111111, "same": 1111111111111111,
+                                "cc_number": "x"})})
+        doc = json.loads(body)
+        q = dict(p.split("=", 1) for p in target.split("?", 1)[1].split("&"))
+        for new, old in ((q["ts"], ts_luhn), (dict(headers)["X-Ref"], "4111 1111 1111 1111"),
+                         (doc["note"][5:], "4111-1111-1111-1111"), (str(doc["n"]), "4111111111111111")):
+            self.assertNotEqual(new, old)
+            self.assertEqual(len(new), len(old))
+            self.assertEqual(new[:6].replace(" ", "").replace("-", "")[:5], old[:6].replace(" ", "").replace("-", "")[:5])
+            self.assertEqual(re.sub(r"\d", "9", new), re.sub(r"\d", "9", old))
+            self.assertTrue(scrub.luhn_ok(re.sub(r"\D", "", new)))
+        self.assertEqual(q["t2"], ts_other)
+        self.assertEqual(doc["same"], 1111111111111111)
+        for name, old in (("pan", "12345"), ("ccnum", "99"), ("acct_number", "5550001")):
+            self.assertNotEqual(q[name], old)
+        self.assertNotEqual(doc["cc_number"], "x")
+        self.assertGreaterEqual(sc.hits["body_card"] + sc.hits["target_card"] + sc.hits["header_card"], 1)
+
+
 class Echo(unittest.TestCase):
     def test_learned_ids_are_replaced_anywhere_and_consistently(self):
         vid, sess = "a1b2c3d4e5f6", "S3ss10nKeyZ"
@@ -363,18 +390,20 @@ class Audit(unittest.TestCase):
                      "headers": {"Host": "81.2.69.160", "User-Agent": "Chrome/120.0.0.0", "X-Forwarded-For": "81.2.69.161",
                                  "Content-Type": "application/x-www-form-urlencoded"},
                      "data": "email=ann%40post.example&phone=%2B420601234567&password=x"},
-                    # A card number in free text, which no scrubber rule looks for.
-                    {"method": "POST", "url": "/contact", "headers": {"Host": "a.example", "Content-Type": "application/json"},
+                    # A server address in Origin, which the scrubber keeps on purpose: the audit still reports it.
+                    {"method": "POST", "url": "/contact", "headers": {"Host": "a.example", "Origin": "http://81.2.69.162",
+                                                                      "Content-Type": "application/json"},
                      "data": json.dumps({"message": "ring me on +420 777 123 456, card 4111 1111 1111 1111"})}]
             (raw / "browsing_2024_a.json").write_text(json.dumps(reqs), encoding="utf-8")
             scrub.run(str(raw), str(t / "o.jsonl.gz"), str(t / "r.json"), 1)
             rep = audit.audit(str(raw), str(t / "o.jsonl.gz"), str(t / "a.json"), 5, str(t / "s.jsonl"))
             self.assertEqual(rep["requests"], 2)
             got = {k: (v["found"], v["survived"]) for k, v in rep["detectors"].items()}
-            self.assertEqual(got, {"card": (1, 1), "email": (1, 0), "ipv4": (1, 0), "phone": (2, 0)})
-            self.assertEqual(rep["detectors"]["card"]["survived_in"], {"body": 1})
+            self.assertEqual(got, {"card": (1, 0), "email": (1, 0), "ipv4": (2, 1), "phone": (2, 0)})
+            self.assertEqual(rep["detectors"]["ipv4"]["survived_in"], {"origin": 1})
             self.assertEqual(rep["sample"], 1)
             self.assertNotIn("1111", (t / "a.json").read_text())
+            self.assertNotIn("81.2.69", (t / "a.json").read_text())
             # Records that do not match the raw requests are refused.
             (raw / "browsing_2024_b.json").write_text(json.dumps(reqs[:1]), encoding="utf-8")
             with self.assertRaises(ValueError):

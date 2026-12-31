@@ -18,9 +18,14 @@ with random values of the same shape:
   User-Agent, where they are server addresses or browser versions);
 - query, form, JSON and multipart values whose names say they hold an
   account, a contact detail, a password, a token or a per-person id (email,
-  password, phone, firstName, csrf_token, uid, client_id, gclid, lat, ...);
+  password, phone, firstName, csrf_token, uid, client_id, gclid, lat,
+  cc_number, pan, acct_number, ...);
   in requests to sign-up, login and account flows also the generic ones
   (name, user, login, address, city, zip);
+- every Luhn-valid run of 13 to 19 digits (alone or in groups of 4),
+  whatever field it is in: card numbers, and ids or timestamps that pass
+  the check by chance; the first 6 digits (the issuer prefix) stay, the
+  rest is random with a new check digit, so it is still Luhn-valid;
 - path segments that are tokens: after a segment such as reset, verify,
   token or users (when they hold a digit or are 16+ long), and base64url
   segments of 24+ characters with upper, lower and digits;
@@ -94,6 +99,7 @@ SECRET_PARAM = re.compile(r"(?i)(e-?mail|pass(word|wd)?$|passwd|pwd|phone|mobile
                           r"first[-_ ]?name|last[-_ ]?name|full[-_ ]?name|given[-_ ]?name|family[-_ ]?name|"
                           r"sur[-_]?name|middle[-_ ]?name|birth|dob$|token|csrf|xsrf|session|^sid$|_sid$|secret|"
                           r"api[-_]?key|auth|signature|^sig$|nonce|jwt|otp|verification|ssn|card|cvv|cvc|iban|sessid|sessconf|"
+                          r"cc[-_]?num|^pan$|acct[-_]?num|account[-_]?num|"
                           r"^_?uid$|user[-_]?id|client[-_]?id|^cid$|gclid|fbclid|msclkid|dclid|gbraid|wbraid|"
                           r"visitor[-_]?id|device[-_]?id|anonymous[-_]?id|^vid$|^lat$|^lng$|^lon$|latitude|longitude)")
 # Generic ones, only in sign-up, login and account flows.
@@ -123,12 +129,24 @@ JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}
 IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 VERSION_BEFORE = re.compile(r"(?i)(ver(sion)?|v|build|release|chrom\w*|brand|firefox|safari|edg\w*|opr|webkit|gecko|rv|os)"
                             r"[\W_]{0,4}$")
+# 13 to 19 digits, alone or in groups of 4 separated by a space or a dash.
+CARD = re.compile(r"(?<!\d)(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?)(?!\d)")
 TOKEN = re.compile(r"(%[0-9A-Fa-f]{2})|([^\W_]+)")
 HEX_RUN = re.compile(r"[0-9a-fA-F]*[0-9][0-9a-fA-F]*")
 CACHE = 1 << 20
 # Personal values shorter than this, and these words, are not learned.
 PII_MIN = 4
 PII_STOP = {"true", "false", "null", "none", "undefined", "http", "https", "www", "com", "html", "json", "test"}
+
+
+def luhn_ok(digits):
+    total = 0
+    for i, ch in enumerate(reversed(digits)):
+        d = int(ch)
+        if i % 2:
+            d = d * 2 - 9 if d > 4 else d * 2
+        total += d
+    return total % 10 == 0
 
 
 def ID_RUN(run):
@@ -228,6 +246,21 @@ class Scrubber:
                 return str(new)
         return "203.0.113.1"
 
+    def _card(self, m):
+        """A Luhn-valid number: the first 6 digits (the issuer prefix) stay, the rest is random, the check digit
+        is recomputed, separators stay. Ids and timestamps that pass Luhn by chance are replaced too."""
+        s = m.group(0)
+        digits = re.sub(r"\D", "", s)
+        if len(set(digits)) == 1 or not luhn_ok(digits):
+            return s
+        stream = hmac.new(self.key, b"card" + digits.encode(), hashlib.sha256).digest()
+        body = digits[:6] + "".join(DIGITS[b % 10] for b in stream[:len(digits) - 7])
+        for check in DIGITS:
+            if luhn_ok(body + check):
+                break
+        new = iter(body + check)
+        return re.sub(r"\d", lambda _m: next(new), s)
+
     # -- ids that leak out of the places the rules cover ----------------------------
 
     def echo(self, value):
@@ -256,7 +289,7 @@ class Scrubber:
         return self.shape(local, True) + sep + ".".join([self.shape(x, True) for x in labels[:-1]] + [labels[-1]])
 
     def text(self, value, rule_prefix, ip=True):
-        """E-mail addresses, JWTs and public IPv4 addresses anywhere in a string."""
+        """E-mail addresses, JWTs, public IPv4 addresses, Luhn-valid numbers and phone numbers anywhere in a string."""
         new = EMAIL.sub(self._email, value) if ("@" in value or "%40" in value) else value
         if new != value:
             self._hit(rule_prefix + "email")
@@ -268,6 +301,10 @@ class Scrubber:
             if newest != newer:
                 self._hit(rule_prefix + "ip")
             newer = newest
+        newest = CARD.sub(self._card, newer)
+        if newest != newer:
+            self._hit(rule_prefix + "card")
+        newer = newest
         if "+" in newer or "%2B" in newer:
             newest = PHONE.sub(lambda m: re.sub(r"\d+", lambda d: self.shape(d.group(0)), m.group(0)), newer)
             if newest != newer:
