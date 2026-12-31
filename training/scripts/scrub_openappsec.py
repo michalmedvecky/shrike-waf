@@ -131,8 +131,8 @@ AFTER = r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![\d%]))(?<!%[0-9A-Fa-f])"
 IPV4 = re.compile(AFTER + r"(?<!\.)(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 VERSION_BEFORE = re.compile(r"(?i)(ver(sion)?|v|build|release|chrom\w*|brand|firefox|safari|edg\w*|opr|webkit|gecko|rv|os)"
                             r"[\W_]{0,4}$")
-# 13 to 19 digits, alone or in groups of 4 separated by a space or a dash.
-CARD = re.compile(AFTER + r"(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?)(?!\d)")
+# 13 to 19 digits, alone or in groups of 4 separated by a space (also + or %20) or a dash.
+CARD = re.compile(AFTER + r"(?:\d{13,19}|\d{4}(?:(?:[ +-]|%20)\d{4}){2,3}(?:(?:[ +-]|%20)\d{1,3})?)(?!\d)")
 TOKEN = re.compile(r"(%[0-9A-Fa-f]{2})|([^\W_]+)")
 HEX_RUN = re.compile(r"[0-9a-fA-F]*[0-9][0-9a-fA-F]*")
 CACHE = 1 << 20
@@ -252,7 +252,7 @@ class Scrubber:
         """A Luhn-valid number: the first 6 digits (the issuer prefix) stay, the rest is random, the check digit
         is recomputed, separators stay. Ids and timestamps that pass Luhn by chance are replaced too."""
         s = m.group(0)
-        digits = re.sub(r"\D", "", s)
+        digits = re.sub(r"\D", "", s.replace("%20", " "))
         if len(set(digits)) == 1 or not luhn_ok(digits):
             return s
         stream = hmac.new(self.key, b"card" + digits.encode(), hashlib.sha256).digest()
@@ -261,7 +261,8 @@ class Scrubber:
             if luhn_ok(body + check):
                 break
         new = iter(body + check)
-        return re.sub(r"\d", lambda _m: next(new), s)
+        # Only the number's digits: the 2 and 0 of a %20 separator stay.
+        return re.sub(r"%20|\d", lambda m: m.group(0) if m.group(0) == "%20" else next(new), s)
 
     # -- ids that leak out of the places the rules cover ----------------------------
 

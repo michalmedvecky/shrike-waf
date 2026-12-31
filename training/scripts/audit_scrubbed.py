@@ -47,7 +47,8 @@ import urllib.parse
 EMAIL = re.compile(r"[\w.+-]{1,64}(?:@|%40)[\w-]{1,63}(?:\.[\w-]{1,63})*\.[A-Za-z]{2,24}")
 IPV4 = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w.])")
 PHONE = re.compile(r"(?:\+|%2B)(\d(?:[ .()-]|%20)?){8,15}(?!\d)")
-CARD = re.compile(r"(?<!\d)(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?)(?!\d)")
+# Not starting on the hex digits of a percent escape ("%22" then a number is the number, not 22 and it).
+CARD = re.compile(r"(?<![\d%])(?<!%[0-9A-Fa-f])(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?)(?!\d)")
 VERSION = re.compile(r"(?i)(?:version|ver|build|chrome|chromium|brand|firefox|safari|edge|webkit|gecko|rv)\W{0,4}$")
 JWT = re.compile(r"eyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}")
 FLOW = re.compile(r"(?i)(log-?in|sign-?(in|up)|register|account|password|checkout|profile)")

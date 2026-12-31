@@ -201,6 +201,11 @@ class Cards(unittest.TestCase):
         self.assertNotIn("4111111111111111", enc)
         self.assertNotIn("81.2.69.160", enc)
         self.assertTrue(enc.startswith("%7B%22n%22%3A%22411111") and enc.endswith("%22%7D"))
+        for sep in ("%20", "+"):
+            out = sc.text(f"q=4111{sep}1111{sep}1111{sep}1111&x=1", "t_")
+            self.assertNotEqual(out, f"q=4111{sep}1111{sep}1111{sep}1111&x=1")
+            self.assertEqual(out.count(sep), 3)
+            self.assertTrue(scrub.luhn_ok(re.sub(r"\D", "", out.replace("%20", "")[2:-4])))
         self.assertEqual(doc["same"], 1111111111111111)
         for name, old in (("pan", "12345"), ("ccnum", "99"), ("acct_number", "5550001")):
             self.assertNotEqual(q[name], old)
@@ -386,6 +391,8 @@ class Audit(unittest.TestCase):
         self.assertEqual(len(audit.find("call +420 601 234 567 or %2B4915112345678")["phone"]), 2)
         self.assertEqual(len(audit.find("4111 1111 1111 1111 and 4111111111111112 and 1111111111111111")["card"]), 1)
         self.assertEqual(audit.find("x=%2281.2.69.160%22")["ipv4"], ["81.2.69.160"])
+        # A number after an escape: the escape's digits are not part of it.
+        self.assertNotIn("card", audit.find("%2241111111111111111%22"))
         self.assertEqual(audit.find("at 81.2.69.160, not 10.1.2.3, 999.1.1.1, 8.8.8.8, Chrome/126.0.0.0, "
                                     "version 5.12.80.1")["ipv4"], ["81.2.69.160"])
         with tempfile.TemporaryDirectory() as tmp:
