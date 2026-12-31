@@ -59,6 +59,30 @@ def _run(cls, edit=None, stages=("calibrate", "evaluate")):
         assert code == 0, f"{args[0]} failed"
 
 
+def transfer_split_of(directory, work, ingested, label="benign"):
+    """transfer_split.py's output for copies of ingested lab records, as an open-appsec transfer part.
+
+    Each copy's path moves under /transfer, so the reference split (work's) does not drop it as a known key.
+    The real manifest lists the transfer sources; the floor is 1 here.
+    """
+    sys.path.insert(0, str(HERE.parent / "scripts"))
+    import transfer_split
+
+    copies = []
+    for r in ingested:
+        method, target, headers, body, state = records.request_parts(r)
+        rec = records.request_record(id=r["id"].replace("benign-lab/", "openappsec-legitimate/", 1),
+                                     source="openappsec-legitimate", licence="Apache-2.0", label="benign",
+                                     group=r["group"], method=method, target=b"/transfer" + target, headers=headers,
+                                     body=body, body_state=state)
+        copies.append(rec | {"label": label})
+    records.write_jsonl_gz(directory / "in.jsonl.gz", copies)
+    with contextlib.redirect_stdout(io.StringIO()):
+        transfer_split.build(directory / "split", work, [("lab", directory / "in.jsonl.gz", "group")], floor=1,
+                             manifest=Manifest())
+    return directory / "split"
+
+
 class Tiny(unittest.TestCase):
     """One run of every stage, shared by the tests of this class (training is the slow part).
 
@@ -484,6 +508,110 @@ class Tiny(unittest.TestCase):
                      members=z["members"], combine=z["combine"])
         self.assertEqual(train_copy("soft-other", "--soft-targets", str(other_table))[0], 1)
         self.assertEqual(train_copy("soft-noweight", "--soft-weight", "0.5")[0], 1)
+
+    def test_transfer_tables_and_targets(self):
+        # Issue #296: a transfer table is tokenised exactly as the training table was, and teacher_targets.py
+        # --table scores it with the same teacher.
+        sys.path.insert(0, str(HERE.parent / "scripts"))
+        import teacher_targets
+        import transfer_tables
+        from shrike_training import windows
+
+        ingested = list(records.read_jsonl_gz(self.work / "ingest" / "benign-lab.jsonl.gz"))[:40]
+        split_dir = transfer_split_of(self.tmp / "transfer-in", self.work, ingested)
+        src, held = split_dir / "lab.jsonl.gz", split_dir / "lab-held.jsonl.gz"
+        n_kept = sum(1 for _ in records.read_jsonl_gz(src))
+        out = self.tmp / "transfer-tables"
+        with contextlib.redirect_stdout(io.StringIO()):
+            rep = transfer_tables.build(out, self.work, [src, held])
+        aug = self.stage("augment")
+        self.assertEqual(rep["shrike_core"], aug["report"]["shrike_core"])
+        f = rep["files"]["lab.jsonl.gz"]
+        self.assertEqual(f["records"], n_kept)
+        self.assertEqual((f["part"], f["role"]), ("lab", "kept"))
+        self.assertEqual(rep["files"]["lab-held.jsonl.gz"]["role"], "held")
+        self.assertEqual(f["transfer_json_sha256"], sha256_file(split_dir / "transfer.json"))
+        self.assertEqual(f["table_sha256"], sha256_file(out / "lab.tokens.gz"))
+        self.assertEqual(f["records_sha256"], sha256_file(out / "lab.jsonl.gz"))
+        self.assertEqual(json.loads((out / "tables.json").read_text()), rep)
+        self.assertEqual(windows.check_file(out / "lab.jsonl.gz"), [])
+        # Same fields and same token rows as the extract stage gave these requests.
+        mine = data.read_table(out / "lab.tokens.gz", M.SEQUENCE)
+        ext = data.read_table(self.work / "extract" / "benign-lab.tokens.gz", M.SEQUENCE)
+        theirs = {r["id"]: r for r in records.read_jsonl_gz(self.work / "extract" / "benign-lab.jsonl.gz")}
+        compared = 0
+        for rec in records.read_jsonl_gz(out / "lab.jsonl.gz"):
+            other = theirs.get(rec["id"].replace("openappsec-legitimate/", "benign-lab/", 1))
+            if other is None:
+                continue  # a duplicate that extract dropped
+            # The transfer copy differs only in its path (moved under /transfer, so V3's split does not drop it).
+            mine_f, their_f = windows.fields_of_record(rec), windows.fields_of_record(other)
+            self.assertEqual(mine_f[0], ("path", b"", b"/transfer" + their_f[0][2]))
+            self.assertEqual(mine_f[1:], their_f[1:])
+            for g, h in list(zip(rec["fields"], other["fields"]))[1:]:
+                (a, n), (b, m) = g["windows"], h["windows"]
+                self.assertEqual(n, m)
+                self.assertTrue((mine[a:a + n] == ext[b:b + m]).all())
+            compared += 1
+        self.assertGreater(compared, 5)
+
+        targets = self.tmp / "transfer-teacher.npz"
+        with contextlib.redirect_stdout(io.StringIO()):
+            summary = teacher_targets.build(self.manifest, self.work, targets, [self.work] * 3,
+                                            table=out / "lab.jsonl.gz")
+        with np.load(targets) as z:
+            probs = z["probabilities"]
+            self.assertEqual(str(z["table_sha256"]), f["table_sha256"])
+            self.assertEqual(str(z["table"]), "lab.tokens.gz")
+        self.assertEqual(probs.shape, (len(mine), len(M.CLASSES)))
+        self.assertEqual(summary["table"], "lab.tokens.gz")
+        one = bundlecheck.session((self.work / "export" / "model.onnx").read_bytes())
+        ref = one.run(["probabilities"], {"tokens": mine[:64].astype(np.int64)})[0]
+        self.assertLess(float(np.abs(probs[:64] - ref).max()), 1e-5)
+
+        # Refusals: a table the report does not list, a table of another augment stage, a module that differs
+        # from the reference's, a record that is not a benign request, a non-empty OUT.
+        changed = self.tmp / "transfer-changed"
+        shutil.copytree(out, changed)
+        with open(changed / "lab.tokens.gz", "ab") as fh:
+            fh.write(b"\0")
+        with self.assertRaises(SystemExit):
+            teacher_targets.build(self.manifest, self.work, self.tmp / "t2.npz", [self.work],
+                                  table=changed / "lab.jsonl.gz")
+        moved = self.tmp / "transfer-other-ref"
+        shutil.copytree(out, moved)
+        doc = json.loads((moved / "tables.json").read_text())
+        doc["reference_augment_sha256"] = "0" * 64
+        (moved / "tables.json").write_text(json.dumps(doc))
+        with self.assertRaises(SystemExit):
+            teacher_targets.build(self.manifest, self.work, self.tmp / "t3.npz", [self.work],
+                                  table=moved / "lab.jsonl.gz")
+        ref_work = self.tmp / "transfer-ref"
+        (ref_work / "augment").mkdir(parents=True)
+        doc = json.loads((self.work / "augment" / "stage.json").read_text())
+        doc["report"]["shrike_core"]["normaliser_version"] += 1
+        (ref_work / "augment" / "stage.json").write_text(json.dumps(doc))
+        with self.assertRaisesRegex(transfer_tables.TablesError, "ran with shrike_core"):
+            transfer_tables.build(self.tmp / "transfer-bad-module", ref_work, [src])
+        # Only files transfer_split.py wrote and listed, unchanged (#299 review S1).
+        loose = self.tmp / "transfer-loose" / "lab.jsonl.gz"
+        records.write_jsonl_gz(loose, ingested)
+        with self.assertRaisesRegex(transfer_tables.TablesError, "transfer.json is missing"):
+            transfer_tables.build(self.tmp / "transfer-loose-out", self.work, [loose])
+        other_file = split_dir / "other.jsonl.gz"
+        records.write_jsonl_gz(other_file, ingested[:1])
+        with self.assertRaisesRegex(transfer_tables.TablesError, "does not list other.jsonl.gz"):
+            transfer_tables.build(self.tmp / "transfer-unlisted", self.work, [other_file])
+        tampered = self.tmp / "transfer-tampered"
+        shutil.copytree(split_dir, tampered)
+        records.write_jsonl_gz(tampered / "lab.jsonl.gz", ingested[:2])
+        with self.assertRaisesRegex(transfer_tables.TablesError, "does not match its hash"):
+            transfer_tables.build(self.tmp / "transfer-tampered-out", self.work, [tampered / "lab.jsonl.gz"])
+        attack_dir = transfer_split_of(self.tmp / "transfer-attack-in", self.work, ingested[:20], label="sqli")
+        with self.assertRaisesRegex(transfer_tables.TablesError, "not a benign request"):
+            transfer_tables.build(self.tmp / "transfer-attack", self.work, [attack_dir / "lab.jsonl.gz"])
+        with self.assertRaisesRegex(transfer_tables.TablesError, "not empty"):
+            transfer_tables.build(out, self.work, [src])
 
     def test_seed_stability_candidates(self):
         # Issue #226: --keep-epochs changes nothing in training, and each candidate of scripts/stability.py is a
