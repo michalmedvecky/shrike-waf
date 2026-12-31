@@ -42,6 +42,8 @@ def cases():
 class GoldenVectors(unittest.TestCase):
     def test_vectors(self):
         for case in cases():
+            if case.get("format", 1) != 1:
+                continue  # format 2: until the bindings take a name (field-aware-input.md)
             with self.subTest(case["name"]):
                 version = case["prefilter_version"]
                 self.assertIn(version, shrike_core.PREFILTER_VERSIONS)

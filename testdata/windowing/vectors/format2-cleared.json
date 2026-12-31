@@ -1,0 +1,15 @@
+{
+ "name": "format2-cleared",
+ "description": "a cleared value has no windows, with or without a name",
+ "prefilter_version": 1,
+ "kind": "query",
+ "format": 2,
+ "field_name": "q",
+ "name_slot": "q",
+ "value": "plain",
+ "length": 5,
+ "cleared": true,
+ "window_count": 1,
+ "windows": [],
+ "tokens": []
+}
