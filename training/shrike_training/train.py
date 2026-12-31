@@ -255,6 +255,15 @@ def run(manifest, work, epochs=None, batch_size=None, lr=None, device="auto", lo
             ttable, tprobs, summary = _transfer_part(records_path, targets_path, work, width)
             parts.append((ttable, tprobs))
             train_rep["transfer"].append(summary)
+        # One teacher for every target file (#300 review S1): same members in the same order, same combine.
+        teachers = ([("--soft-targets", train_rep["soft_targets"])] if soft_targets is not None else []) + \
+            [(f"--transfer-targets {p['table']}", p) for p in train_rep["transfer"]]
+        first = teachers[0][1]
+        for name, other in teachers[1:]:
+            if (other["members"], other["combine"]) != (first["members"], first["combine"]):
+                raise ValueError(f"{name} comes from another teacher than {teachers[0][0]}: members "
+                                 f"{other['members']} ({other['combine']}) against {first['members']} "
+                                 f"({first['combine']}); all targets must come from one teacher")
     load_seconds = time.monotonic() - t0
 
     if device == "auto":

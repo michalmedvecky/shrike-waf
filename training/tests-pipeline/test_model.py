@@ -693,6 +693,24 @@ class Tiny(unittest.TestCase):
         bad = ["--transfer", str(changed / "lab.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-lab.npz")]
         self.assertEqual(train_copy("tr-changed", *bad)[0], 1)
         self.assertEqual(train_copy("tr-unpaired", "--transfer", str(tables / "lab.jsonl.gz"))[0], 1)
+        # All targets from one teacher (#300 review S1): members in order and combine must match.
+        with np.load(self.tmp / "tt-lab.npz") as z:
+            fields = {k: z[k] for k in z.files}
+        for what, change in (("members", {"members": np.array([str(self.work), str(self.work)])}),
+                             ("combine", {"combine": np.array("mean")})):
+            with self.subTest(what):
+                np.savez(self.tmp / f"tt-lab-{what}.npz", **(fields | change))
+                other = ["--transfer", str(tables / "lab.jsonl.gz"), "--transfer-targets",
+                         str(self.tmp / f"tt-lab-{what}.npz")]
+                self.assertEqual(train_copy(f"tr-teacher-{what}", *other, *oa)[0], 1)
+                self.assertEqual(train_copy(f"tr-soft-{what}", "--soft-targets", str(self.tmp / "tt-train.npz"),
+                                            *other)[0], 1)
+        code, soft = train_copy("tr-soft", "--soft-targets", str(self.tmp / "tt-train.npz"), *lab, *oa)
+        self.assertEqual(code, 0)
+        soft_rep = json.loads((soft / "train" / "stage.json").read_text())["report"]
+        self.assertEqual(soft_rep["labelled_draws_sha256"], base["labelled_draws_sha256"])
+        self.assertEqual(soft_rep["train_data"]["soft_targets"]["members"],
+                         soft_rep["train_data"]["transfer"][0]["members"])
         # The held-back part never trains (#299 review S1).
         held = ["--transfer", str(tables / "lab-held.jsonl.gz"), "--transfer-targets", str(self.tmp / "tt-lab-held.npz")]
         self.assertEqual(train_copy("tr-held", *held)[0], 1)
