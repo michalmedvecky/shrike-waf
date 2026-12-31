@@ -2195,8 +2195,92 @@ class HardNegatives(Base):
             self.assertNotIn("://", target + body.decode(), i)
             self.assertTrue(any(k == "Referer" for k, _v in headers), i)
 
-    # The families written after the benign test set's false positives were read (issue #217).
-    GUIDED = ("uploads", "base64_tokens", "upload_text", "opaque_paths", "page_referers")
+    def test_session_tokens_are_random_bytes_only(self):
+        # Issue #281: session cookies of random bytes in standard base64 with `/`, never encoded text, so the family
+        # cannot teach a base64-encoded payload in a cookie as benign.
+        import base64
+        import random
+
+        from shrike_training import hardneg
+
+        values = [hardneg.session_token(random.Random(i)) for i in range(5000)]
+        self.assertEqual(len(set(values)), len(values))
+        for v in values:
+            self.assertIsNone(hardneg.token_guard(v), v)
+            raw = base64.b64decode(v + "=" * (-len(v) % 4), validate=True)
+            self.assertGreaterEqual(len(raw), 16, v)
+            self.assertGreaterEqual(v.count("/"), 2, v)
+            self.assertNotIn("//", v)
+            self.assertLess(sum(32 <= c < 127 for c in raw), 0.75 * len(raw), v)
+        self.assertGreater(sum(v.endswith("=") for v in values), 300)
+        self.assertGreater(sum(not v.endswith("=") for v in values), 1000)
+        # The guard refuses text, however it is encoded, and what is not standard base64.
+        texts = ["cat /etc/passwd", "<script>alert(1)</script>", "' OR '1'='1' -- ", "${jndi:ldap://x.test/a}",
+                 "{\"user\":\"admin\",\"role\":\"root\"}", "příliš žluťoučký kůň úpěl", "O:8:\"stdClass\":0:{}",
+                 "a:2:{i:0;s:4:\"test\";}", "admin:secret", "\t\r\nfoo bar"]
+        for t in texts:
+            for v in (base64.b64encode(t.encode()).decode(), base64.b64encode(t.encode()).decode().rstrip("=")):
+                self.assertIsNotNone(hardneg.token_guard(v), t)
+        for bad in ("abc_def-ghi", "not base64!", "QUJD//REVG", "a/etc/passwd", "/usr/bin/python3", "/bin/sh", "QUJD/bin/sh",
+                    "x9Kq/usr/Zp4w", "AbCd/cmd/XyZw", "AbCd/tmp/XyZw", "AbCd/whoami", "AbCd/python3"):
+            self.assertIsNotNone(hardneg.token_guard(bad), bad)
+        cookies = headers = 0
+        for i in range(hardneg.COUNTS["session_tokens"]):
+            method, target, hdrs, body, _s = hardneg.session_tokens(i)
+            found = [v.split("=", 1)[1] for k, c in hdrs if k == "Cookie" for v in c.split("; ")
+                     if v.split("=", 1)[0] in hardneg.SESSION_COOKIES]
+            self.assertTrue(found, i)
+            for v in found:
+                self.assertIsNone(hardneg.token_guard(urllib.parse.unquote(v)), v)
+            cookies += len(found)
+            for k, v in hdrs:
+                if k in hardneg.SESSION_HEADERS:
+                    headers += 1
+                    self.assertIsNone(hardneg.token_guard(v), v)
+            self.assertIn(method, ("GET", "POST", "PUT", "PATCH"))
+            if target.split("?", 1)[0] != "/":
+                self.assertIsNone(hardneg.path_guard(target), target)
+        self.assertGreater(cookies, hardneg.COUNTS["session_tokens"])
+        self.assertGreater(headers, 200)
+
+    def test_file_names_teach_no_traversal_or_script_shape(self):
+        # Issue #281: human file names (spaces, copy and version suffixes, accents) in file-storage paths, never a
+        # shape an attack on paths needs; `path_guard` holds for every path and Destination.
+        import collections
+
+        from shrike_training import hardneg
+
+        kinds = collections.Counter()
+        for i in range(hardneg.COUNTS["file_names"]):
+            method, target, headers, body, _s = hardneg.file_names(i)
+            paths = [target] + [urllib.parse.urlsplit(v).path for k, v in headers if k == "Destination"]
+            for path in paths:
+                self.assertIsNone(hardneg.path_guard(path), path)
+                self.assertTrue(any(path.startswith(r + "/") for r in hardneg.FILE_ROOTS), path)
+                self.assertNotIn("/dav/", path)
+                decoded = urllib.parse.unquote(path)
+                for m in ("..", "%2e", "%2f", "%5c", "%00", "%25", "\\", "//", "\x00", '"', "'", "<", ">", "`", "$", ";", "|",
+                          "{", "}", "://", "@", "?", "#"):
+                    self.assertNotIn(m, path.lower(), path)
+                    if m not in ("%2e", "%2f", "%5c", "%00", "%25"):
+                        self.assertNotIn(m, decoded, path)
+                name = decoded.rsplit("/", 1)[1]
+                self.assertIn(name.rsplit(".", 1)[1], hardneg.FILE_EXTENSIONS, path)
+                for e in hardneg.SCRIPT_EXTENSIONS:
+                    self.assertNotIn(e, decoded.lower(), path)
+            self.assertIn(method, ("GET", "HEAD", "PUT", "DELETE", "MOVE", "COPY"))
+            name = urllib.parse.unquote(target).rsplit("/", 1)[1]
+            kinds["space"] += " " in name
+            kinds["copy"] += "copy" in name.lower()
+            kinds["number"] += bool(re.search(r"\([0-9]\)", name))
+            kinds["accent"] += any(ord(c) > 127 for c in name)
+            kinds["version"] += bool(re.search(r"v[0-9]", name))
+            kinds["raw parentheses"] += "(" in target
+        for k in ("space", "copy", "number", "accent", "version", "raw parentheses"):
+            self.assertGreater(kinds[k], 150, kinds)
+
+    # The families written after the benign test set's false positives were read (issues #217 and #281).
+    GUIDED = ("uploads", "base64_tokens", "upload_text", "opaque_paths", "page_referers", "session_tokens", "file_names")
 
     def test_uploads_are_readable_files(self):
         # Issue #217: the family stands for real uploads, so the files have to be files, not a magic number and noise.
