@@ -8,7 +8,10 @@ Usage (from the repository root, with shrike_core importable, as for `extract`; 
     python3 training/scripts/transfer_tables.py OUT REFERENCE_WORK RECORDS [RECORDS ...]
 
 Each RECORDS is a file that `transfer_split.py` wrote (`NAME.jsonl.gz`, `NAME-held.jsonl.gz`): common request
-records of the transfer set. Each becomes `OUT/<same name>` as extracted records (the extract stage's format:
+records of the transfer set. Its `transfer.json` must sit beside it and list it, by name and SHA-256, as a
+part's kept file or its held-back file; `tables.json` records which (`role`: `kept` or `held`, with the part's
+name and `transfer.json`'s SHA-256), so `train --transfer` can refuse a held-back table: the student never
+reads the held-back part (#296, section 3). Each becomes `OUT/<same name>` as extracted records (the extract stage's format:
 normalised fields with their window references) and its token table `OUT/<name>.tokens.gz` beside it
 (training/README.md, "Token tables"). The fields come from the Rust normaliser and the windows from
 `shrike_core.tokens`, exactly as `extract` makes them. The prefilter version is the one the reference
@@ -51,12 +54,31 @@ def reference_augment(work):
     return doc
 
 
+def split_role(path):
+    """(part name, role `kept` or `held`, transfer.json's SHA-256) of a file transfer_split.py wrote."""
+    path = pathlib.Path(path)
+    made = path.parent / "transfer.json"
+    if not made.is_file():
+        raise TablesError(f"{made} is missing: a transfer table is built from transfer_split.py's output")
+    doc = json.loads(made.read_text(encoding="utf-8"))
+    digest = sha256_file(path)
+    for name, part in doc.get("parts", {}).items():
+        for role in ("kept", "held"):
+            if part.get(f"{role}_file") == path.name:
+                if part.get(f"{role}_sha256") != digest:
+                    raise TablesError(f"{path} does not match its hash in {made}")
+                return name, role, sha256_file(made)
+    raise TablesError(f"{made} does not list {path.name}")
+
+
 def build(out, reference, inputs):
     """Writes OUT/<name> and its token table for each input, and OUT/tables.json; returns the report."""
     out = pathlib.Path(out)
     if out.exists() and any(out.iterdir()):
         raise TablesError(f"{out} is not empty")
     names = [pathlib.Path(p).name for p in inputs]
+    for p in inputs:
+        split_role(p)
     if not inputs or len(set(names)) != len(names) or not all(n.endswith(".jsonl.gz") for n in names):
         raise TablesError(f"inputs must be records files (*.jsonl.gz) with distinct names, not {names}")
     aug = reference_augment(reference)
@@ -66,7 +88,9 @@ def build(out, reference, inputs):
                                                                                    "augment" / "stage.json"),
               "shrike_core": windows.versions(prefilter), "files": {}}
     for path in map(pathlib.Path, inputs):
-        rep = {"input": str(path), "input_sha256": sha256_file(path)}
+        part, role, made = split_role(path)
+        rep = {"input": str(path), "input_sha256": sha256_file(path), "part": part, "role": role,
+               "transfer_json_sha256": made}
         dest = out / path.name
 
         def extracted(table):
