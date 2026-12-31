@@ -196,6 +196,10 @@ class Cards(unittest.TestCase):
             self.assertEqual(re.sub(r"\d", "9", new), re.sub(r"\d", "9", old))
             self.assertTrue(scrub.luhn_ok(re.sub(r"\D", "", new)))
         self.assertEqual(q["t2"], ts_other)
+        # An address escaped twice ("%2540") is still an address.
+        twice = sc.text("u=%26em%3Dabcdefghij%2540example.com%26dl%3D", "t_")
+        self.assertNotIn("abcdefghij", twice)
+        self.assertIn("%2540", twice)
         # After a percent escape ("%22" then the number), not inside one.
         enc = sc.text("%7B%22n%22%3A%224111111111111111%22%2C%22ip%22%3A%2281.2.69.160%22%7D", "t_")
         self.assertNotIn("4111111111111111", enc)

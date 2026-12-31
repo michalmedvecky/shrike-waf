@@ -124,6 +124,8 @@ EMAIL = re.compile(r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._+
 # An international phone number in free text: + or %2B, then 8 to 15 digits with optional separators. Not
 # after a letter, digit, point or %, so CSS ranges (U+0000), version builds (1.2.3+45678901) and spaces
 # in queries (a+12345678) are not taken.
+# Cheap test before the e-mail pattern runs. "%2540" (an escaped "%40") holds neither "@" nor "%40".
+AT_SIGNS = ("@", "%40", "%2540")
 PHONE = re.compile(r"(?<![\w.+%])(?:\+|%2B)\d(?:(?:[ .()-]|%20)?\d){7,14}(?!\d)")
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
 # Digit patterns may start right after a percent escape ("%22" then the number) but never inside one.
@@ -293,7 +295,7 @@ class Scrubber:
 
     def text(self, value, rule_prefix, ip=True):
         """E-mail addresses, JWTs, public IPv4 addresses, Luhn-valid numbers and phone numbers anywhere in a string."""
-        new = EMAIL.sub(self._email, value) if ("@" in value or "%40" in value) else value
+        new = EMAIL.sub(self._email, value) if any(a in value for a in AT_SIGNS) else value
         if new != value:
             self._hit(rule_prefix + "email")
         newer = JWT.sub(lambda m: self.shape(m.group(0)), new) if "eyJ" in new else new
@@ -431,7 +433,7 @@ class Scrubber:
             pairs = []
             for pair in value.split(";"):
                 n, eq, v = pair.partition("=")
-                if "@" in n or "%40" in n:
+                if any(a in n for a in AT_SIGNS):
                     n = self.text(n, "cookie_name_")
                 pairs.append(n + eq + self.shape(v) if eq else pair)
             self._hit("cookie")
