@@ -1102,9 +1102,10 @@ sources:
       session and token headers, e-mail addresses, JWTs and account fields
       replaced by random values of the same shape), then deduplicated and
       capped at 100,000 requests (training/scripts/transfer_select.py).
-      Planned as part of arm D2's unlabelled transfer set (issue #296),
-      where it gets teacher targets only. The raw archive never leaves the
-      laptop.
+      Part of arm D2's unlabelled transfer set (issue #296), where it gets
+      teacher targets only (training/scripts/transfer_split.py). The raw
+      archive never leaves the laptop; no adapter reads it, the transfer
+      split reads the selected records file directly.
     kind: benign
     origin: https://downloads.openappsec.io/waf-comparison-project/legitimate.zip
     pin: "legitimate.zip of 2024-12-01 (Last-Modified), ETag 7f7b53e6e8d780e4d390c8070bffce88-71"
@@ -1125,9 +1126,63 @@ sources:
         personal data, so only the scrubbed output is used (issue #294;
         product owner approval recorded there). Recorded from real sites by
         a third party, not live traffic of an operator (spec 10.5). Split
-        none until arm D2's transfer split exists (#296, code PR 1): no
-        stage reads it before then.
+        transfer: never train, validation or test, and never labelled.
       reviewed_at: "2026-12-31"
-    split: none
+    split: transfer
     live_traffic: false
     public_model: false
+    expected_requests: 100000
+
+  # Arm D2's lab part of the transfer set (issue #296, section 3): the
+  # file-storage applications of PR #295, recorded in the same benign lab
+  # captures as benign-lab and divided from it by Host. Nextcloud
+  # (cloud.lab.test) stays in benign-lab-test only.
+  - name: benign-lab-storage
+    description: >-
+      Benign lab captures of the permissive file-storage applications:
+      dufs, File Browser, hacdias/webdav and the SeaweedFS filer and S3
+      gateway, driven by the browser, sync-client and rclone personas. An
+      unlabelled transfer set for arm D2: it gets teacher targets only.
+    kind: benign
+    origin: local
+    pin: null
+    licence: own
+    licence_url: null
+    attribution: null
+    targets:
+      - name: dufs
+        origin: https://hub.docker.com/r/sigoden/dufs
+        pin: v0.47.0
+        licence: MIT OR Apache-2.0
+      - name: filebrowser
+        origin: https://hub.docker.com/r/filebrowser/filebrowser
+        pin: v2.63.23
+        licence: Apache-2.0
+      - name: webdav
+        origin: https://hub.docker.com/r/hacdias/webdav
+        pin: v5.18.0
+        licence: MIT
+      - name: seaweedfs
+        origin: https://hub.docker.com/r/chrislusf/seaweedfs
+        pin: "4.55"
+        licence: Apache-2.0
+    hosts:
+      - dufs.lab.test
+      - files.lab.test
+      - dav.lab.test
+      - filer.lab.test
+      - s3.lab.test
+    licence_review:
+      outcome: cleared
+      notes: >-
+        Same as benign-lab: our own recording of requests our personas send,
+        responses not recorded. File names and contents come from the lab's
+        separate file-storage generator (labs/benign/personas/labdata.py,
+        storage_file), not from the Nextcloud persona's. Synthetic only.
+      reviewed_at: "2026-12-31"
+    split: transfer
+    live_traffic: false
+    public_model: false
+    # Not captured yet (the capture waits on the product owner). D2 needs at
+    # least 2,000 requests after dedup and the held-back part (#296).
+    expected_requests: 0

@@ -39,8 +39,11 @@ RUN_FIELDS = {"run", "lab_commit"}
 KINDS = ("attack", "benign", "mixed")
 OUTCOMES = ("cleared", "eval_only", "excluded", "proposed")
 # Ordered from least to most restrictive; a derived source is at least as
-# restrictive as each of its inputs.
-SPLITS = ("auto", "test", "none")
+# restrictive as each of its inputs. `transfer`: an unlabelled benign set that
+# gets a teacher's probabilities only (issue #296); never train, validation or test.
+SPLITS = ("auto", "transfer", "test", "none")
+# Splits whose data trains a model, with labels (auto) or with a teacher's targets (transfer).
+TRAINED = ("auto", "transfer")
 
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 URL_RE = re.compile(r"^https?://[^\s]+$")
@@ -242,7 +245,7 @@ def _rules_source(s, by_name, where, errors):
         add(f"licence {LICENCE_PRIVATE} is only for live_traffic sources")
 
     # Licence review and split.
-    if s["licence"] == LICENCE_UNKNOWN and split == "auto":
+    if s["licence"] == LICENCE_UNKNOWN and split in TRAINED:
         add("licence unknown requires split test or none until the licence is cleared (spec 10.3)")
     if outcome == "eval_only" and split != "test":
         add("licence_review outcome eval_only requires split test")
@@ -252,6 +255,8 @@ def _rules_source(s, by_name, where, errors):
         add("licence_review outcome proposed requires split test or none until it is decided")
     if public and split != "auto":
         add("public_model true requires split auto (public_model means it may train the public model)")
+    if split == "transfer" and (s["kind"] != "benign" or live):
+        add("split transfer requires kind benign and live_traffic false (it gets a teacher's targets, no labels)")
 
     # Pins and provenance.
     if remote and s["pin"] is None:
@@ -264,7 +269,7 @@ def _rules_source(s, by_name, where, errors):
         add("pin of a GitHub source must be a full 40-digit commit SHA, not a branch or tag")
     if github and s["pin"] is not None and s["licence_url"] is not None and s["pin"] not in s["licence_url"]:
         add("licence_url of a GitHub source must point at the pinned commit")
-    if remote and split == "auto" and s["attribution"] is None:
+    if remote and split in TRAINED and s["attribution"] is None:
         add("public sources that may be trained on need attribution for the model card")
     if not remote and s["pin"] is not None:
         add("pin applies only to public sources; pin generators or targets instead")

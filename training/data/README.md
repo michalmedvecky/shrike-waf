@@ -58,7 +58,7 @@ them.
 | `licence_review.outcome` | `cleared`, `eval_only`, `excluded`, `proposed` | The licence verdict. `cleared`: may be used for training. `eval_only`: may only be evaluated on. `excluded`: not used at all. `proposed`: not decided yet (waiting for team 2 or the product owner); treated at most like `eval_only`. |
 | `licence_review.notes` | text | Why: what the licence says, what was checked, what is uncertain. |
 | `licence_review.reviewed_at` | date | Day of the review, `YYYY-MM-DD`, quoted in YAML. |
-| `split` | `auto`, `test`, `none` | Where the pipeline may put the source. `auto`: training or validation, as `split` decides. `test`: held out for the test set only; never used for training, calibration or model selection (spec 10.4). `none`: never read. |
+| `split` | `auto`, `transfer`, `test`, `none` | Where the pipeline may put the source. `auto`: training or validation, as `split` decides. `transfer`: an unlabelled benign transfer set for distillation experiments (issue #296): `ingest` and `extract` read it, `split` never puts it in train, validation or test, and only `scripts/transfer_split.py` takes it, so it reaches training as a teacher's probabilities alone, never with labels. `test`: held out for the test set only; never used for training, calibration or model selection (spec 10.4). `none`: never read. |
 | `live_traffic` | bool | The source is traffic captured from real sites (spec 10.5). |
 | `public_model` | bool | The source may train the public model shipped in packages. Requires split `auto`; always `false` for live traffic (spec 10.5.6). Evaluating the public model may use any `test` source, live ones included (10.5.6). |
 | `expected_requests` | integer, optional | Planning estimate of distinct benign requests the source yields after deduplication (for field-value sources, distinct values, each embedded in one request). Required for `benign` and `mixed` sources that are read; see [Volume](#volume). |
@@ -93,7 +93,8 @@ Besides the schema (types, enums, required and unknown keys):
    `max_age_days`, `origin: local` and `licence: private`.
 3. `storage`, `max_age_days` and `licence: private` appear only on live
    sources.
-4. `licence: unknown` requires split `test` or `none` (spec 10.3).
+4. `licence: unknown` requires split `test` or `none` (spec 10.3), so neither
+   `auto` nor `transfer`.
 5. Review outcome `eval_only` requires split `test`.
 6. Review outcome `excluded` requires split `none`.
 7. `public_model: true` requires split `auto`. With rules 4 to 6, this means
@@ -104,15 +105,15 @@ Besides the schema (types, enums, required and unknown keys):
    a branch or tag.
 10. The `licence_url` of a GitHub source, and of a GitHub generator,
     contains its pin.
-11. Public sources in split `auto` have an `attribution`.
+11. Public sources in split `auto` or `transfer` have an `attribution`.
 12. Local sources have no `pin`; pin their generators or targets instead.
 13. `paths` only on commit-pinned sources.
 14. `sha256` only on, and required on, downloads without a commit pin.
 15. `inputs` only on local sources; no source lists itself.
 16. Every input is a source in the manifest.
 17. A derived source's split is at least as restrictive as each input's
-    (`auto` < `test` < `none`): text from a test source cannot reach
-    training through a derived source.
+    (`auto` < `transfer` < `test` < `none`): text from a test source cannot
+    reach training through a derived source.
 18. A source with `public_model: true` has only inputs with
     `public_model: true`, so no live or eval-only content reaches the
     public model through a derived source.
@@ -128,6 +129,9 @@ Besides the schema (types, enums, required and unknown keys):
     attack lab's attacks and baseline), both in split `test` or both not.
 23. Review outcome `proposed` requires split `test` or `none`: an
     undecided source is never trained on.
+24. Split `transfer` requires `kind: benign` and `live_traffic: false`: a
+    transfer set gets a teacher's probabilities and no labels, so it must
+    not be meant to carry attacks.
 
 `training/tests/` holds one broken manifest per rule, each failing only
 that rule. `training/tests/make_fixtures.py` regenerates them.
