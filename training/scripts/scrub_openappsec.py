@@ -18,15 +18,22 @@ with random values of the same shape:
   flows also the generic ones (name, user, login, address, city, zip).
 
 "Same shape" means every letter becomes a random letter of the same case and
-every digit a random digit; everything else (punctuation, separators,
-length) stays. A value maps to the same replacement throughout one run (an
-HMAC with a key made at start and never written), so a session keeps one
-cookie across its requests, but nothing maps back. Header order, names,
+every digit a random digit; everything else (punctuation, percent escapes,
+length) stays. Each run of letters and digits maps to the same replacement
+throughout one run of the script (an HMAC with a key made at start and never
+written), so a session keeps one cookie across its requests, but nothing maps
+back.
+
+Sites repeat ids outside the places these rules cover: a session id in a
+JSON body, a visitor id in a path or a tracing header. So a first pass
+collects the id-like runs (8+ characters with a digit, or 20+) of every
+secret above, in all files, and the second pass replaces those runs wherever
+they appear (rule "echo"). Header order, names,
 methods, paths and the rest of each request are kept as recorded.
 
 Usage (on the laptop; the input is untrusted data, so run isolated):
 
-    python3 -I training/scripts/scrub_openappsec.py RAW_DIR OUT.jsonl.gz REPORT.json
+    python3 -I training/scripts/scrub_openappsec.py RAW_DIR OUT.jsonl.gz REPORT.json [JOBS]
 
 RAW_DIR holds the dataset's JSON files (each a list of {method, url,
 headers, data}). OUT gets one benign request record per request
@@ -39,6 +46,7 @@ import collections
 import hashlib
 import hmac
 import json
+import multiprocessing
 import os
 import pathlib
 import re
@@ -71,48 +79,109 @@ FLOW_URL = re.compile(r"(?i)(log-?in|log-?on|sign-?(in|up|on)|register|registrat
 # Bounded repeats: the input holds long base64 runs, where an unbounded local part would backtrack quadratically.
 EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}(@|%40|%2540)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}")
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
-HEX = re.compile(r"[0-9A-Fa-f]{2}")
+TOKEN = re.compile(r"(%[0-9A-Fa-f]{2})|([^\W_]+)")
+CACHE = 1 << 20
+
+
+def ID_RUN(run):
+    """A run that looks like an id rather than a word: 8+ characters with a digit, or 20+."""
+    return len(run) >= 20 or (len(run) >= 8 and any(c.isdigit() for c in run))
+
+
 DIGITS, LOWER, UPPER = "0123456789", "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 
 class Scrubber:
-    def __init__(self, key=None):
+    def __init__(self, key=None, known=None):
         self.key = key or secrets.token_bytes(32)
+        self.known = known if known is not None else set()  # id-like runs seen in secrets, see learn()
+        self._cache = {}
         self.hits = collections.Counter()  # rule -> requests touched, filled by request()
         self._touched = set()
 
     # -- values ------------------------------------------------------------------
 
     def shape(self, value):
-        """A random string of value's shape, the same for the same value in this run."""
+        """A random string of value's shape.
+
+        Each run of letters and digits is replaced on its own, keyed by the run, so the same
+        id gets the same replacement wherever it appears (in a cookie, a JSON body, a path).
+        Percent escapes and all other characters stay, so the value still decodes the same way.
+        """
         if not value:
             return value
-        stream = hmac.new(self.key, value.encode("utf-8", "surrogatepass"), hashlib.sha256).digest()
-        out, i, j = [], 0, 0
-        while j < len(value):
-            ch = value[j]
-            j += 1
-            if ch == "%" and HEX.fullmatch(value[j:j + 2]):
-                # A percent escape stays as it is, so the value still decodes the same way.
-                out.append(value[j - 1:j + 2])
-                j += 2
-                continue
-            if i + 1 >= len(stream):
-                stream += hmac.new(self.key, stream, hashlib.sha256).digest()
-            b = stream[i]
-            i += 1
-            if ch.isdigit() and ch.isascii():
-                out.append(DIGITS[b % 10])
-            elif ch.isascii() and ch.islower():
-                out.append(LOWER[b % 26])
-            elif ch.isascii() and ch.isupper():
-                out.append(UPPER[b % 26])
-            elif ch.isalpha():
-                # Non-ASCII letters: an ASCII letter of the same case keeps the shape without the text.
-                out.append((UPPER if ch.isupper() else LOWER)[b % 26])
+        return TOKEN.sub(lambda m: m.group(1) or self._run(m.group(2)), value)
+
+    def _run(self, run):
+        out = self._cache.get(run)
+        if out is not None:
+            return out
+        stream = hmac.new(self.key, run.encode("utf-8", "surrogatepass"), hashlib.sha256).digest()
+        while len(stream) < len(run):
+            stream += hmac.new(self.key, stream[-32:], hashlib.sha256).digest()
+        chars = []
+        for ch, b in zip(run, stream):
+            if ch.isdigit():
+                chars.append(DIGITS[b % 10])
+            elif ch.isupper():
+                chars.append(UPPER[b % 26])
             else:
-                out.append(ch)
-        return "".join(out)
+                # Lower case and letters without case; non-ASCII letters become ASCII ones of the same case.
+                chars.append(LOWER[b % 26])
+        out = "".join(chars)
+        if len(self._cache) < CACHE:
+            self._cache[run] = out
+        return out
+
+    # -- ids that leak out of the places the rules cover ----------------------------
+
+    def _learn_value(self, value):
+        for m in TOKEN.finditer(value or ""):
+            run = m.group(2)
+            if run and ID_RUN(run):
+                self.known.add(run)
+
+    def _learn_json(self, v, sensitive=False):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                self._learn_json(x, sensitive or bool(SECRET_PARAM.search(str(k))))
+        elif isinstance(v, list):
+            for x in v:
+                self._learn_json(x, sensitive)
+        elif sensitive and isinstance(v, (str, int)) and not isinstance(v, bool):
+            self._learn_value(str(v))
+
+    def learn(self, r):
+        """Remembers the id-like runs of a raw request's secrets: cookie values, credentials,
+        secret headers and secret parameters. echo() then replaces them anywhere, also in
+        places no rule covers (a session id repeated in a JSON body, a path or a tracing header)."""
+        headers = r.get("headers") or {}
+        for k, v in headers.items():
+            if k.lower() == "cookie":
+                for pair in v.split(";"):
+                    self._learn_value(pair.partition("=")[2])
+            elif AUTH_HEADER.match(k) or SECRET_HEADER.search(k):
+                self._learn_value(v)
+        url = r.get("url") or ""
+        data = r.get("data") or ""
+        for qs in (url.partition("?")[2], data if "=" in data and data[:1] not in "{[" else ""):
+            for pair in qs.split("&"):
+                name, eq, value = pair.partition("=")
+                if eq and SECRET_PARAM.search(urllib.parse.unquote_plus(name)):
+                    self._learn_value(value)
+        if data[:1] in "{[":
+            try:
+                self._learn_json(json.loads(data))
+            except ValueError:
+                pass
+
+    def echo(self, value):
+        if not value or not self.known:
+            return value
+        new = TOKEN.sub(lambda m: m.group(1) or (self._run(m.group(2)) if m.group(2) in self.known else m.group(2)), value)
+        if new != value:
+            self._hit("echo")
+        return new
 
     def _email(self, m):
         s = m.group(0)
@@ -234,9 +303,9 @@ class Scrubber:
         path, q, qs = url.partition("?")
         flow = bool(FLOW_URL.search(path))
         ctype = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
-        target = self.text(path, "target_") + q + self.text(self.query(qs, flow, "query"), "target_")
-        new_headers = [(k, self.header(k, v)) for k, v in headers.items()]
-        body = self.text(self.body(data, ctype, flow), "body_")
+        target = self.echo(self.text(path, "target_") + q + self.text(self.query(qs, flow, "query"), "target_"))
+        new_headers = [(k, self.echo(self.header(k, v))) for k, v in headers.items()]
+        body = self.echo(self.text(self.body(data, ctype, flow), "body_"))
         for rule in self._touched:
             self.hits[rule] += 1
         if self._touched:
@@ -244,35 +313,76 @@ class Scrubber:
         return method, target, new_headers, body
 
 
-def run(raw, out, report_path):
-    sc = Scrubber()
-    files = sorted(f for f in os.listdir(raw) if f.endswith(".json"))
-    counts = collections.Counter()
+def _load(path):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
 
-    def gen():
+
+def _learn_file(path):
+    sc = Scrubber(b"\0" * 32)
+    for r in _load(path):
+        sc.learn(r)
+    return sc.known
+
+
+_worker = None
+
+
+def _init(key, known):
+    global _worker
+    _worker = Scrubber(key, known)
+
+
+def _scrub_file(path):
+    """The records of one file and the rule counts of its requests."""
+    _worker.hits = collections.Counter()
+    group = os.path.basename(path)[: -len(".json")]
+    recs = []
+    for i, r in enumerate(_load(path)):
+        method, target, headers, body = _worker.request(r)
+        b = body.encode("utf-8", "surrogatepass")
+        recs.append(records.request_record(
+            id=f"{SOURCE}/{group}/{i}", source=SOURCE, licence=LICENCE, label="benign", group=group,
+            method=method.encode(), target=target.encode("utf-8", "surrogatepass"),
+            headers=[(k.encode("utf-8", "surrogatepass"), v.encode("utf-8", "surrogatepass")) for k, v in headers],
+            body=b, body_state="complete" if b else "none"))
+    return recs, _worker.hits
+
+
+def run(raw, out, report_path, jobs=4):
+    """Two passes over the files: learn the id-like runs of every file's secrets (an id can
+    recur in another session of the same site), then scrub. jobs worker processes share one key."""
+    files = [os.path.join(raw, f) for f in sorted(os.listdir(raw)) if f.endswith(".json")]
+    key = secrets.token_bytes(32)
+    known = set()
+    hits = collections.Counter()
+    n = 0
+
+    def gen(results):
+        nonlocal n
+        for recs, h in results:
+            hits.update(h)
+            n += len(recs)
+            yield from recs
+
+    if jobs <= 1:
         for f in files:
-            with open(os.path.join(raw, f), encoding="utf-8") as fh:
-                reqs = json.load(fh)
-            group = f[: -len(".json")]
-            for i, r in enumerate(reqs):
-                counts["requests"] += 1
-                method, target, headers, body = sc.request(r)
-                b = body.encode("utf-8", "surrogatepass")
-                yield records.request_record(
-                    id=f"{SOURCE}/{group}/{i}", source=SOURCE, licence=LICENCE, label="benign", group=group,
-                    method=method.encode(), target=target.encode("utf-8", "surrogatepass"),
-                    headers=[(k.encode("utf-8", "surrogatepass"), v.encode("utf-8", "surrogatepass")) for k, v in headers],
-                    body=b, body_state="complete" if b else "none")
-
-    written = records.write_jsonl_gz(pathlib.Path(out), gen())
-    n = counts["requests"]
-    rep = {"files": len(files), "requests": n, "written": written,
-           "touched": {k: {"requests": v, "share": round(v / n, 6) if n else 0.0} for k, v in sorted(sc.hits.items())}}
+            known |= _learn_file(f)
+        _init(key, known)
+        written = records.write_jsonl_gz(pathlib.Path(out), gen(map(_scrub_file, files)))
+    else:
+        with multiprocessing.Pool(jobs) as pool:
+            for k in pool.imap(_learn_file, files):
+                known |= k
+        with multiprocessing.Pool(jobs, initializer=_init, initargs=(key, known)) as pool:
+            written = records.write_jsonl_gz(pathlib.Path(out), gen(pool.imap(_scrub_file, files)))
+    rep = {"files": len(files), "requests": n, "written": written, "known_id_runs": len(known),
+           "touched": {k: {"requests": v, "share": round(v / n, 6) if n else 0.0} for k, v in sorted(hits.items())}}
     pathlib.Path(report_path).write_text(json.dumps(rep, indent=1) + "\n", encoding="utf-8")
     return rep
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 4:
+    if len(sys.argv) not in (4, 5):
         sys.exit(__doc__.split("Usage", 1)[1].split("\n\n")[1])
-    print(json.dumps(run(*sys.argv[1:]), indent=1))
+    print(json.dumps(run(*sys.argv[1:4], *[int(x) for x in sys.argv[4:]]), indent=1))

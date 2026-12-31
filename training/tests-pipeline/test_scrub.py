@@ -8,13 +8,14 @@ import importlib.util
 import json
 import pathlib
 import re
+import sys
 import tempfile
 import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location("scrub_openappsec", HERE.parent / "scripts" / "scrub_openappsec.py")
-scrub = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(scrub)
+# Imported by name, so the worker processes of run(jobs > 1) can import it too.
+sys.path.insert(0, str(HERE.parent / "scripts"))
+import scrub_openappsec as scrub  # noqa: E402
 
 KEY = b"k" * 32
 
@@ -139,32 +140,67 @@ class Requests(unittest.TestCase):
         self.assertEqual(sc.body("{not json", "application/json", False), "{not json")
 
 
+class Echo(unittest.TestCase):
+    def test_learned_ids_are_replaced_anywhere_and_consistently(self):
+        sc = scrub.Scrubber(KEY)
+        vid, sess = "a1b2c3d4e5f6", "S3ss10nKeyZ"
+        sc.learn({"method": "GET", "url": "/", "headers": {"Cookie": f"vid={vid}; sess={sess}; lang=en; n=12345678"}, "data": ""})
+        sc.learn({"method": "POST", "url": "/login", "headers": {}, "data": json.dumps({"token": "Tok9tok9tok9"})})
+        self.assertEqual(sc.known, {vid, sess, "12345678", "Tok9tok9tok9"})
+        cookie = dict(sc.request({"method": "GET", "url": "/", "headers": {"Cookie": f"vid={vid}"}, "data": ""})[2])["Cookie"]
+        _m, target, headers, body = sc.request({
+            "method": "POST", "url": f"/v/{vid}/x?ref=%2F{sess}",
+            "headers": {"X-Dtpc": f"5$1_{vid}-0e0", "Referer": f"https://a.example/p/{vid}", "Accept-Language": "en"},
+            "data": json.dumps({"visitor": vid, "items": [{"lang": "en"}]})})
+        everything = target + json.dumps(headers) + body
+        for v in (vid, sess):
+            self.assertNotIn(v, everything)
+        new = cookie.split("=", 1)[1]
+        self.assertTrue(same_shape(vid, new))
+        self.assertEqual(target, f"/v/{new}/x?ref=%2F{sc.shape(sess)}")
+        self.assertEqual(json.loads(body), {"visitor": new, "items": [{"lang": "en"}]})
+        self.assertEqual(dict(headers)["X-Dtpc"], f"5$1_{new}-0e0")
+        self.assertEqual(dict(headers)["Accept-Language"], "en")
+        self.assertGreaterEqual(sc.hits["echo"], 1)
+        # Words and short runs are not learned.
+        self.assertFalse(scrub.ID_RUN("checkout"))
+        self.assertFalse(scrub.ID_RUN("a1b2"))
+        self.assertTrue(scrub.ID_RUN("x" * 20))
+
+
 class Files(unittest.TestCase):
     def test_run_writes_records_and_a_report_without_values(self):
         with tempfile.TemporaryDirectory() as tmp:
             raw = pathlib.Path(tmp) / "raw"
             raw.mkdir()
-            reqs = [{"method": "GET", "url": "/", "headers": {"Host": "a.example", "Cookie": "s=1234"}, "data": ""},
+            reqs = [{"method": "GET", "url": "/", "headers": {"Host": "a.example", "Cookie": "s=1234; vid=Vv77aa88bb99"}, "data": ""},
                     {"method": "POST", "url": "/login", "headers": {"Host": "a.example", "Content-Type": "application/json"},
                      "data": json.dumps({"email": "bob@mail.example", "password": "hunter2"})},
                     {"method": "GET", "url": "/about", "headers": {"Host": "a.example"}, "data": ""}]
+            # Another session of the site repeats the visitor id without a cookie.
+            other = [{"method": "GET", "url": "/t/Vv77aa88bb99.gif", "headers": {"Host": "a.example"}, "data": ""}]
             (raw / "browsing_2024_a.json").write_text(json.dumps(reqs), encoding="utf-8")
+            (raw / "browsing_2024_b.json").write_text(json.dumps(other), encoding="utf-8")
             (raw / "notes.txt").write_text("ignored", encoding="utf-8")
-            out, rep = pathlib.Path(tmp) / "o.jsonl.gz", pathlib.Path(tmp) / "r.json"
-            r = scrub.run(str(raw), str(out), str(rep))
-            self.assertEqual((r["files"], r["requests"], r["written"]), (1, 3, 3))
-            self.assertEqual(r["touched"]["any"]["requests"], 2)
-            self.assertAlmostEqual(r["touched"]["any"]["share"], 2 / 3, places=5)
-            text = gzip.open(out, "rt", encoding="utf-8").read()
-            lines = [json.loads(x) for x in text.splitlines()]
-            self.assertEqual([x["id"] for x in lines], [f"openappsec-legitimate/browsing_2024_a/{i}" for i in range(3)])
-            self.assertEqual({(x["source"], x["licence"], x["label"], x["group"]) for x in lines},
-                             {("openappsec-legitimate", "Apache-2.0", "benign", "browsing_2024_a")})
-            self.assertEqual([x["request"]["body_state"] for x in lines], ["none", "complete", "none"])
-            for secret in ("1234", "bob@", "hunter2"):
-                self.assertNotIn(secret, text)
-                self.assertNotIn(secret, rep.read_text())
-            self.assertFalse(re.search(r"mail\.example", text))
+            for jobs in (1, 2):
+                out, rep = pathlib.Path(tmp) / f"o{jobs}.jsonl.gz", pathlib.Path(tmp) / f"r{jobs}.json"
+                r = scrub.run(str(raw), str(out), str(rep), jobs)
+                self.assertEqual((r["files"], r["requests"], r["written"], r["known_id_runs"]), (2, 4, 4, 1))
+                self.assertEqual(r["touched"]["any"]["requests"], 3)
+                self.assertEqual(r["touched"]["echo"]["requests"], 1)
+                self.assertAlmostEqual(r["touched"]["any"]["share"], 3 / 4, places=5)
+                text = gzip.open(out, "rt", encoding="utf-8").read()
+                lines = [json.loads(x) for x in text.splitlines()]
+                self.assertEqual([x["id"] for x in lines], [f"openappsec-legitimate/browsing_2024_a/{i}" for i in range(3)]
+                                 + ["openappsec-legitimate/browsing_2024_b/0"])
+                self.assertEqual({(x["source"], x["licence"], x["label"]) for x in lines},
+                                 {("openappsec-legitimate", "Apache-2.0", "benign")})
+                self.assertEqual([x["group"] for x in lines], ["browsing_2024_a"] * 3 + ["browsing_2024_b"])
+                self.assertEqual([x["request"]["body_state"] for x in lines], ["none", "complete", "none", "none"])
+                for secret in ("1234", "bob@", "hunter2", "Vv77aa88bb99"):
+                    self.assertNotIn(secret, text)
+                    self.assertNotIn(secret, rep.read_text())
+                self.assertFalse(re.search(r"mail\.example", text))
 
 
 class Select(unittest.TestCase):
