@@ -28,7 +28,7 @@ except ImportError as e:
     raise unittest.SkipTest(f"the transfer split needs shrike_core: {e}") from None
 
 import transfer_split as ts  # noqa: E402
-from shrike_training import dedup, extract, ingest, records, split  # noqa: E402
+from shrike_training import dedup, extract, ingest, records, split, windows  # noqa: E402
 from shrike_training.manifest import Manifest  # noqa: E402
 from shrike_training.stage import sha256_file  # noqa: E402
 
@@ -95,6 +95,8 @@ class TransferSplit(unittest.TestCase):
             records.write_jsonl_gz(d / f"{s}.jsonl.gz", [{"id": f"r/{k}", "dedup_key": k} for k in keys])
             outputs[f"{s}.jsonl.gz"] = sha256_file(d / f"{s}.jsonl.gz")
         (d / "stage.json").write_text(json.dumps({"stage": "split", "outputs": outputs}))
+        (work / "extract").mkdir()
+        (work / "extract" / "stage.json").write_text(json.dumps({"report": {"shrike_core": windows.versions()}}))
 
     def build(self, name, parts=None, **kw):
         parts = parts or [("lab", self.lab_path, "group")]
@@ -149,6 +151,8 @@ class TransferSplit(unittest.TestCase):
         self.assertEqual(part["input_sha256"], sha256_file(self.lab_path))
         self.assertEqual(doc["manifest_sha256"], self.manifest.sha256)
         self.assertEqual(doc["rules"]["salt"], "d2-holdout-20261230")
+        self.assertIn("commit", doc["code"])
+        self.assertEqual(doc["normaliser"]["reference"], doc["normaliser"]["current"])
         # Deterministic.
         again = self.build("again")
         self.assertEqual(again["parts"]["lab"]["kept_sha256"], part["kept_sha256"])
@@ -206,6 +210,17 @@ class TransferSplit(unittest.TestCase):
         records.write_jsonl_gz(ref / "split" / "train.jsonl.gz", [{"id": "x", "dedup_key": "y"}])
         with self.assertRaisesRegex(ts.TransferError, "does not match its hash"):
             ts.build(self.tmp / "changed", ref, [("lab", self.lab_path, "group")], manifest=self.manifest)
+        # Reference keys written by another normaliser or module build (#298 review S1): no key would match.
+        for what, change, msg in (("version", ("normaliser_version", 99), "no key would match"),
+                                  ("module", ("module_sha256", "0" * 64), "use the reference's build")):
+            with self.subTest(what):
+                other = self.tmp / f"ref-{what}"
+                shutil.copytree(self.ref, other)
+                doc = {"report": {"shrike_core": windows.versions() | dict([change])}}
+                (other / "extract" / "stage.json").write_text(json.dumps(doc))
+                with self.assertRaisesRegex(ts.TransferError, msg):
+                    ts.build(self.tmp / f"norm-{what}", other, [("lab", self.lab_path, "group")],
+                             manifest=self.manifest)
 
     def test_cli(self):
         out = io.StringIO()

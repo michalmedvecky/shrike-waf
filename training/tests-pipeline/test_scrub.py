@@ -455,6 +455,16 @@ class Select(unittest.TestCase):
             records.write_jsonl_gz(t / "in.jsonl.gz", recs)
             for s, ks in (("train", [key(recs[2])]), ("validation", []), ("test", [key(recs[3])])):
                 records.write_jsonl_gz(t / "work" / "split" / f"{s}.jsonl.gz", [{"dedup_key": k} for k in ks])
+            from shrike_training import windows
+            ext = {"report": {"shrike_core": windows.versions()}}
+            # The reference's keys must come from this normaliser (#298 review S1).
+            (t / "work" / "extract").mkdir()
+            ext["report"]["shrike_core"]["normaliser_version"] -= 1
+            (t / "work" / "extract" / "stage.json").write_text(json.dumps(ext))
+            with self.assertRaisesRegex(ValueError, "no key would match"):
+                sel.select(t / "in.jsonl.gz", t / "work", t / "out.jsonl.gz", t / "rep.json")
+            ext["report"]["shrike_core"]["normaliser_version"] += 1
+            (t / "work" / "extract" / "stage.json").write_text(json.dumps(ext))
             rep = sel.select(t / "in.jsonl.gz", t / "work", t / "out.jsonl.gz", t / "rep.json", cap=2, salt="s1")
             self.assertEqual((rep["records"], rep["duplicates"], rep["in_reference"], rep["candidates"], rep["written"]),
                              (6, 1, 2, 3, 2))
@@ -462,6 +472,7 @@ class Select(unittest.TestCase):
             want = [r["id"] for r in recs if r["id"] in {i for _h, i in ranked[:2]}]
             self.assertEqual([r["id"] for r in records.read_jsonl_gz(t / "out.jsonl.gz")], want)
             self.assertEqual(json.loads((t / "rep.json").read_text())["output_sha256"], rep["output_sha256"])
+            self.assertEqual(rep["normaliser"]["reference"], rep["normaliser"]["current"])
 
 
 if __name__ == "__main__":

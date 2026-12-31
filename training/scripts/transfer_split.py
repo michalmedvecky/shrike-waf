@@ -19,7 +19,14 @@ which source a part comes from; the manifest decides what may enter:
 - records are deduplicated on the extract stage's key (`dedup.key` over the Rust normaliser's fields):
   the first record of a key is kept, across all parts;
 - a record whose key is in the reference work's split (train, validation or test) is dropped. The split
-  files must match the hashes the reference's `split/stage.json` lists.
+  files must match the hashes the reference's `split/stage.json` lists, and this shrike_core must be the one
+  the reference's extract stage wrote its keys with (normaliser version and module build,
+  `reference_normaliser`): with another normaliser no key would match, and the drop would remove nothing
+  while looking clean.
+
+Part order matters: a record whose key an earlier part already holds counts as a duplicate of the later
+part, against its floor. Give the lab capture first (`--part lab ... group --part oa ... dedup`), so
+the floor of #296 is counted on all of the lab part.
 
 The held-back part: a record is held back when `int(SHA-256(SALT + key), 16) mod MODULUS == 0`. KEY says
 what `key` is: `group` (the record's group; for a lab capture the persona `<run>/p<n>` that ingest
@@ -30,11 +37,15 @@ scored only for the agreement line.
 Size floor: a part with fewer than FLOOR records left after the held-back part is removed is refused, and
 nothing is written but the report. It is never padded and never sampled: every other record is used.
 
+A part keyed by `dedup` holds records back one by one, so one group (an open-appsec browsing session) can
+have records on both sides; `groups_on_both_sides` is then not 0, by design.
+
 Writes into OUT (which must be empty or missing), for each part NAME:
 
     NAME.jsonl.gz       the records the student may train on, in input order
     NAME-held.jsonl.gz  the held-back records, in input order
-    transfer.json       counts, rules, the manifest's and the reference's hashes, and every file's SHA-256
+    transfer.json       counts, rules, the code commit, the manifest's and the reference's hashes, the
+                        normaliser check, and every file's SHA-256
 
 The token table and the teacher targets are built from NAME.jsonl.gz afterwards. Prints the report.
 """
@@ -48,9 +59,9 @@ import sys
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
-from shrike_training import adapters, dedup, extract, records  # noqa: E402
+from shrike_training import adapters, dedup, extract, records, windows  # noqa: E402
 from shrike_training.manifest import DEFAULT_MANIFEST, Manifest  # noqa: E402
-from shrike_training.stage import sha256_file  # noqa: E402
+from shrike_training.stage import code_state, sha256_file  # noqa: E402
 
 SALT = "d2-holdout-20261230"
 MODULUS = 10
@@ -66,6 +77,28 @@ class TransferError(ValueError):
 def held_back(key, salt=SALT, modulus=MODULUS):
     """Whether a record with this holdout key is held back."""
     return int(hashlib.sha256((salt + key).encode()).hexdigest(), 16) % modulus == 0
+
+
+def reference_normaliser(work):
+    """{reference, current}: the shrike_core of the reference's extract stage and this one, after refusing a mismatch.
+
+    The reference's dedup keys were computed by its extract stage; keys computed here match them only with
+    the same normaliser. Both the normaliser version and the module build (`module_sha256`) must match.
+    """
+    path = pathlib.Path(work) / "extract" / "stage.json"
+    if not path.is_file():
+        raise TransferError(f"{path} is missing: the reference's dedup keys cannot be checked against this module")
+    recorded = json.loads(path.read_text(encoding="utf-8"))["report"].get("shrike_core") or {}
+    current = windows.versions(recorded.get("prefilter_version"))
+    pick = ("normaliser_version", "module_sha256")
+    ref, cur = {k: recorded.get(k) for k in pick}, {k: current[k] for k in pick}
+    if ref["normaliser_version"] != cur["normaliser_version"]:
+        raise TransferError(f"the reference's keys come from normaliser {ref['normaliser_version']}, this "
+                            f"shrike_core is normaliser {cur['normaliser_version']}: no key would match")
+    if ref["module_sha256"] != cur["module_sha256"]:
+        raise TransferError(f"the reference's keys come from shrike_core module {ref['module_sha256']}, this "
+                            f"one is {cur['module_sha256']}: use the reference's build")
+    return {"reference": ref, "current": cur}
 
 
 def reference_keys(work):
@@ -112,12 +145,14 @@ def build(out, reference, parts, salt=SALT, modulus=MODULUS, floor=FLOOR, manife
             raise TransferError(f"part {name}: key must be one of {', '.join(KEYS)}, not {kind}")
         if not name.replace("-", "").isalnum() or name.endswith("-held"):
             raise TransferError(f"part name {name!r}: letters, digits and dashes, not ending in -held")
+    normaliser = reference_normaliser(reference)
     ref, ref_hashes = reference_keys(reference)
     seen = set()
     plan, report = [], {
         "rules": {"salt": salt, "modulus": modulus, "floor": floor, "held_back_when": "int(sha256(salt + key), 16) "
                   "mod modulus == 0", "dedup": "dedup.key, first record of a key kept across parts in order"},
-        "manifest": str(manifest.path), "manifest_sha256": manifest.sha256,
+        "manifest": str(manifest.path), "manifest_sha256": manifest.sha256, "code": code_state(),
+        "normaliser": normaliser,
         "reference": str(reference), "reference_split_sha256": ref_hashes, "parts": {}}
     for name, path, kind in parts:
         path = pathlib.Path(path)
