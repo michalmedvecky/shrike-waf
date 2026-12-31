@@ -126,11 +126,13 @@ EMAIL = re.compile(r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![A-Za-z0-9._%+-]))[A-Za-z0-9._+
 # in queries (a+12345678) are not taken.
 PHONE = re.compile(r"(?<![\w.+%])(?:\+|%2B)\d(?:(?:[ .()-]|%20)?\d){7,14}(?!\d)")
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
-IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
+# Digit patterns may start right after a percent escape ("%22" then the number) but never inside one.
+AFTER = r"(?:(?<=%[0-9A-Fa-f]{2})|(?<![\d%]))(?<!%[0-9A-Fa-f])"
+IPV4 = re.compile(AFTER + r"(?<!\.)(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 VERSION_BEFORE = re.compile(r"(?i)(ver(sion)?|v|build|release|chrom\w*|brand|firefox|safari|edg\w*|opr|webkit|gecko|rv|os)"
                             r"[\W_]{0,4}$")
 # 13 to 19 digits, alone or in groups of 4 separated by a space or a dash.
-CARD = re.compile(r"(?<!\d)(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?)(?!\d)")
+CARD = re.compile(AFTER + r"(?:\d{13,19}|\d{4}(?:[ -]\d{4}){2,3}(?:[ -]\d{1,3})?)(?!\d)")
 TOKEN = re.compile(r"(%[0-9A-Fa-f]{2})|([^\W_]+)")
 HEX_RUN = re.compile(r"[0-9a-fA-F]*[0-9][0-9a-fA-F]*")
 CACHE = 1 << 20

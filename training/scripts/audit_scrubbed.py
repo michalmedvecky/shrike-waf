@@ -1,8 +1,9 @@
 """Looks for personal data in request records, independently of the scrubber that made them.
 
 Shares no code and no patterns with scrub_openappsec.py. Its own detectors
-find candidates in each raw request, and it counts how many of those values
-survive verbatim in the scrubbed record of the same request. A kind of
+find candidates in each raw request (as written and percent-decoded), and it counts how many of those values
+survive verbatim in the scrubbed record of the same request (as written or
+percent-decoded). A kind of
 personal data the scrubber has no rule for shows up as survivors.
 
 - email: an e-mail address (@ or %40);
@@ -41,6 +42,7 @@ import ipaddress
 import json
 import os
 import re
+import urllib.parse
 
 EMAIL = re.compile(r"[\w.+-]{1,64}(?:@|%40)[\w-]{1,63}(?:\.[\w-]{1,63})*\.[A-Za-z]{2,24}")
 IPV4 = re.compile(r"(?<![\w.])(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?![\w.])")
@@ -83,7 +85,18 @@ def public_ip(m):
 
 
 def find(text):
-    """{detector: [values]} of what text holds."""
+    """{detector: [values]} of what text holds, as written and percent-decoded."""
+    out = find_plain(text)
+    if "%" in text:
+        for det, values in find_plain(urllib.parse.unquote(text)).items():
+            seen = {urllib.parse.unquote(v) for v in out.get(det, [])}
+            new = [v for v in values if v not in seen]
+            if new:
+                out.setdefault(det, []).extend(new)
+    return out
+
+
+def find_plain(text):
     out = collections.defaultdict(list)
     if "@" in text or "%40" in text:
         out["email"] += EMAIL.findall(text)
@@ -139,6 +152,8 @@ def audit(raw, scrubbed, report, sample=0, sample_path=None):
         for name, value in sheaders:
             out_parts[name.lower()] = out_parts.get(name.lower(), "") + "\n" + value
         everything = "\n".join(out_parts.values())
+        if "%" in everything:
+            everything += "\n" + urllib.parse.unquote(everything)
         seen, kept = set(), set()
         for part, text in [("target", target), ("body", body)] + [(name.lower(), v) for name, v in headers]:
             if NO_IP.match(part):
@@ -150,7 +165,7 @@ def audit(raw, scrubbed, report, sample=0, sample_path=None):
                     if v in everything:
                         survived[det] += 1
                         kept.add(det)
-                        where[det][next((k for k, t in out_parts.items() if v in t), "?")] += 1
+                        where[det][next((k for k, t in out_parts.items() if v in t or v in urllib.parse.unquote(t)), "?")] += 1
         for det in seen:
             req_found[det] += 1
         for det in kept:
