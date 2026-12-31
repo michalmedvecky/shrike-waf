@@ -144,12 +144,23 @@ class Requests(unittest.TestCase):
         self.assertEqual(sc.body("{not json", "application/json", False), "{not json")
 
 
+def learned(requests, key=KEY):
+    """A scrubber that has run the learning pass over requests, as run() does for one session."""
+    learner = scrub.Scrubber(key, collect=True)
+    for r in requests:
+        learner.request(r)
+    sc = scrub.Scrubber(key, learner.known, public=learner.public)
+    sc.local = learner.pii - learner.public
+    return sc, learner
+
+
 class Echo(unittest.TestCase):
     def test_learned_ids_are_replaced_anywhere_and_consistently(self):
-        sc = scrub.Scrubber(KEY)
         vid, sess = "a1b2c3d4e5f6", "S3ss10nKeyZ"
-        sc.learn({"method": "GET", "url": "/", "headers": {"Cookie": f"vid={vid}; sess={sess}; lang=en; n=12345678"}, "data": ""})
-        sc.learn({"method": "POST", "url": "/login", "headers": {}, "data": json.dumps({"token": "Tok9tok9tok9"})})
+        sc, learner = learned([
+            {"method": "GET", "url": "/", "headers": {"Host": "a.example", "Cookie": f"vid={vid}; sess={sess}; lang=en; n=12345678"},
+             "data": ""},
+            {"method": "POST", "url": "/login", "headers": {}, "data": json.dumps({"token": "Tok9tok9tok9"})}])
         self.assertEqual(sc.known, {vid, sess, "12345678", "Tok9tok9tok9"})
         cookie = dict(sc.request({"method": "GET", "url": "/", "headers": {"Cookie": f"vid={vid}"}, "data": ""})[2])["Cookie"]
         _m, target, headers, body = sc.request({
@@ -169,10 +180,109 @@ class Echo(unittest.TestCase):
         self.assertEqual(dtpc.split("_")[1].split("-")[0], new)
         self.assertEqual(dict(headers)["Accept-Language"], "en")
         self.assertGreaterEqual(sc.hits["echo"], 1)
-        # Words and short runs are not learned.
+        # Words and short runs are not learned as ids.
         self.assertFalse(scrub.ID_RUN("checkout"))
         self.assertFalse(scrub.ID_RUN("a1b2"))
         self.assertTrue(scrub.ID_RUN("x" * 20))
+
+    def test_learning_covers_every_rule(self):
+        """S2: a login from a flow form, a multipart field, a Referer query and an e-mail are learned and
+        replaced where they reappear; categories are replaced but not learned."""
+        b = "XyZ"
+        session = [
+            {"method": "POST", "url": "/account/login", "headers": {"Content-Type": "application/x-www-form-urlencoded"},
+             "data": "username=marta.kowal&country=Poland"},
+            {"method": "POST", "url": "/signup", "headers": {"Content-Type": f"multipart/form-data; boundary={b}"},
+             "data": f"--{b}\r\nContent-Disposition: form-data; name=\"nickname\"\r\n\r\nzebrafan\r\n--{b}--\r\n"},
+            {"method": "GET", "url": "/img/a.png",
+             "headers": {"Referer": "https://shop.example/register?email=ola%40post.example&step=2"}, "data": ""},
+        ]
+        sc, learner = learned(session)
+        self.assertTrue({"marta", "kowal", "zebrafan", "post"} <= sc.local)
+        self.assertNotIn("Poland", sc.local)
+        _m, target, headers, body = sc.request({
+            "method": "GET", "url": "/users/marta.kowal/wishlist?by=zebrafan",
+            "headers": {"Referer": "https://shop.example/u/marta.kowal"},
+            "data": json.dumps({"note": "Hi zebrafan, see post office in Poland"})})
+        everything = target + json.dumps(headers) + body
+        for v in ("marta", "kowal", "zebrafan", "post"):
+            self.assertNotIn(v, everything)
+        self.assertIn("Poland", body)
+        self.assertIn("wishlist", target)
+
+    def test_site_names_and_browser_headers_are_kept(self):
+        """S4: Host, Origin, User-Agent and Sec-CH-UA never change, and site names are not echoed anywhere."""
+        h = {"Host": "www.1800shop.example", "Origin": "https://www.1800shop.example",
+             "User-Agent": "Mozilla/5.0 Chrome/120.0.0.0 Safari/537.36", "sec-ch-ua": '"Chromium";v="120"',
+             ":authority": "www.1800shop.example",
+             "Cookie": "REFERRER=https%3A%2F%2Fwww.1800shop.example%2F; vid=Chrome120000x0"}
+        sc, learner = learned([{"method": "GET", "url": "/", "headers": h, "data": ""}])
+        self.assertIn("1800shop", learner.known)  # learned from the cookie ...
+        self.assertIn("1800shop", sc.public)  # ... but a site name
+        _m, target, headers, _b = sc.request({"method": "GET", "url": "/go/1800shop", "headers": h, "data": ""})
+        out = dict(headers)
+        for k in ("Host", "Origin", "User-Agent", "sec-ch-ua", ":authority"):
+            self.assertEqual(out[k], h[k], k)
+        self.assertEqual(target, "/go/1800shop")
+        self.assertNotIn("1800shop", out["Cookie"].split(";")[1])
+        self.assertEqual(sc.hits["kept_header_changed"], 0)
+
+    def test_client_addresses_and_per_person_ids(self):
+        """S3: client IP headers, public IPs anywhere, per-person id parameters and path tokens."""
+        sc = scrub.Scrubber(KEY)
+        _m, target, headers, body = sc.request({
+            "method": "POST",
+            "url": "/reset-password/Zx81kq7Lm0Pq/confirm?uid=93a1&gclid=Cj0KCQiA&lat=50.08&q=shoes&page=2",
+            "headers": {"X-Forwarded-For": "1.1.1.1, 10.0.0.1", "X-Real-IP": "8.8.4.4",
+                        "Content-Type": "application/json", "Referer": "https://a.example/verify/8f2KcQ1x9AbCdEfGhIjKlMnOp"},
+            "data": json.dumps({"client_id": "ab12", "where": {"latitude": 50.0875, "longitude": 14.42}, "ip": "8.8.4.4",
+                                "lan": "192.168.1.10"})})
+        out = dict(headers)
+        xff = out["X-Forwarded-For"].split(", ")
+        self.assertNotEqual(xff[0], "1.1.1.1")
+        self.assertEqual(xff[1], "10.0.0.1")
+        self.assertNotEqual(out["X-Real-IP"], "8.8.4.4")
+        self.assertTrue(scrub.ipaddress.IPv4Address(out["X-Real-IP"]).is_global)
+        self.assertNotIn("Zx81kq7Lm0Pq", target)
+        self.assertTrue(target.startswith("/reset-password/") and target.split("?")[0].endswith("/confirm"))
+        for v in ("uid=93a1", "gclid=Cj0KCQiA", "lat=50.08"):
+            self.assertNotIn(v, target)
+        self.assertTrue(target.endswith("&q=shoes&page=2"))
+        self.assertNotIn("8f2KcQ1x9AbCdEfGhIjKlMnOp", out["Referer"])
+        doc = json.loads(body)
+        self.assertNotEqual(doc["client_id"], "ab12")
+        self.assertNotEqual(doc["where"]["latitude"], 50.0875)
+        self.assertIsInstance(doc["where"]["longitude"], float)
+        self.assertNotEqual(doc["ip"], "8.8.4.4")
+        self.assertEqual(doc["lan"], "192.168.1.10")
+
+    def test_hex_stays_hex(self):
+        """F1: hashes and UUIDs keep their hex alphabet; other runs use all letters."""
+        sc = scrub.Scrubber(KEY)
+        uuid = "550e8400-e29b-41d4-a716-446655440000"
+        for v in (uuid, uuid.upper(), "9ccc81a051d086e47959690dd5c1a34d"):
+            out = sc.shape(v)
+            self.assertTrue(same_shape(v, out))
+            self.assertRegex(out, r"^[0-9a-fA-F-]+$")
+        many = "".join(sc.shape(f"zq{i}x") for i in range(200))
+        self.assertRegex(many, r"[g-z]")
+        # A hex-looking word without a digit is a word.
+        self.assertTrue(any(sc.shape(w)[0] > "f" for w in ("face", "bead", "cafe", "deed", "fade", "dace", "abbe")))
+
+    def test_content_length_follows_the_body(self):
+        """F2: re-serialised JSON keeps Content-Length true; untouched or same-length bodies keep it as recorded."""
+        sc = scrub.Scrubber(KEY)
+        data = '{"email": "a@b.example",  "n": 1}'
+        h = {"Content-Type": "application/json", "Content-Length": str(len(data))}
+        _m, _t, headers, body = sc.request({"method": "POST", "url": "/x", "headers": h, "data": data})
+        self.assertEqual(dict(headers)["Content-Length"], str(len(body.encode())))
+        self.assertEqual(sc.hits["json_reformatted"], 1)
+        compact = '{"email":"a@b.example","n":1}'
+        _m, _t, headers, body = sc.request({"method": "POST", "url": "/x", "headers": {
+            "Content-Type": "application/json", "Content-Length": "999"}, "data": compact})
+        self.assertEqual(len(body), len(compact))
+        self.assertEqual(dict(headers)["Content-Length"], "999")
+        self.assertEqual(sc.hits["json_reformatted"], 1)
 
 
 class Files(unittest.TestCase):
@@ -208,6 +318,42 @@ class Files(unittest.TestCase):
                     self.assertNotIn(secret, text)
                     self.assertNotIn(secret, rep.read_text())
                 self.assertFalse(re.search(r"mail\.example", text))
+
+
+class Audit(unittest.TestCase):
+    """training/scripts/audit_scrubbed.py: its detectors, and what survives scrubbing."""
+
+    def test_detectors_and_survivors(self):
+        import audit_scrubbed as audit
+
+        self.assertEqual({k: len(v) for k, v in audit.find("mail ann%40post.example or bo@x.example").items()}, {"email": 2})
+        self.assertEqual(len(audit.find("call +420 601 234 567 or %2B4915112345678")["phone"]), 2)
+        self.assertEqual(len(audit.find("4111 1111 1111 1111 and 4111111111111112 and 1111111111111111")["card"]), 1)
+        self.assertEqual(audit.find("at 8.8.8.8, not 10.1.2.3 or 999.1.1.1")["ipv4"], ["8.8.8.8"])
+        with tempfile.TemporaryDirectory() as tmp:
+            t = pathlib.Path(tmp)
+            raw = t / "raw"
+            raw.mkdir()
+            reqs = [{"method": "POST", "url": "/account/login?next=%2F",
+                     "headers": {"Host": "8.8.8.8", "User-Agent": "Chrome/120.0.0.0", "X-Forwarded-For": "1.1.1.1",
+                                 "Content-Type": "application/x-www-form-urlencoded"},
+                     "data": "email=ann%40post.example&phone=%2B420601234567&password=x"},
+                    # A phone number in a field no rule names, which the scrubber cannot know.
+                    {"method": "POST", "url": "/contact", "headers": {"Host": "a.example", "Content-Type": "application/json"},
+                     "data": json.dumps({"message": "ring me on +420 777 123 456"})}]
+            (raw / "browsing_2024_a.json").write_text(json.dumps(reqs), encoding="utf-8")
+            scrub.run(str(raw), str(t / "o.jsonl.gz"), str(t / "r.json"), 1)
+            rep = audit.audit(str(raw), str(t / "o.jsonl.gz"), str(t / "a.json"), 5, str(t / "s.jsonl"))
+            self.assertEqual(rep["requests"], 2)
+            got = {k: (v["found"], v["survived"]) for k, v in rep["detectors"].items()}
+            self.assertEqual(got, {"email": (1, 0), "ipv4": (1, 0), "phone": (2, 1)})
+            self.assertEqual(rep["detectors"]["phone"]["survived_in"], {"body": 1})
+            self.assertEqual(rep["sample"], 1)
+            self.assertNotIn("777", (t / "a.json").read_text())
+            # Records that do not match the raw requests are refused.
+            (raw / "browsing_2024_b.json").write_text(json.dumps(reqs[:1]), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                audit.audit(str(raw), str(t / "o.jsonl.gz"), str(t / "a2.json"))
 
 
 class Select(unittest.TestCase):

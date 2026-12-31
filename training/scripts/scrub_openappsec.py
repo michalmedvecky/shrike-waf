@@ -12,26 +12,39 @@ with random values of the same shape:
   X-Auth-Token, X-Api-Key, ...), of tracing and bot-detection headers
   (traceparent, tracestate, newrelic, X-Dtpc, X-Kpsdk-*, request and
   correlation ids) and of X-Client-Data (a browser install's variation id);
-- e-mail addresses and JSON Web Tokens anywhere: target, body, header values,
-  cookie names;
+- client addresses in X-Forwarded-For, X-Real-IP, Forwarded and the like;
+- e-mail addresses, JSON Web Tokens and public IPv4 addresses anywhere:
+  target, body, header values, cookie names (IPv4 not in Host, Origin and
+  User-Agent, where they are server addresses or browser versions);
 - query, form, JSON and multipart values whose names say they hold an
-  account, a contact detail, a password or a token (email, password, phone,
-  firstName, csrf_token, ...); in requests to sign-up, login and account
-  flows also the generic ones (name, user, login, address, city, zip).
+  account, a contact detail, a password, a token or a per-person id (email,
+  password, phone, firstName, csrf_token, uid, client_id, gclid, lat, ...);
+  in requests to sign-up, login and account flows also the generic ones
+  (name, user, login, address, city, zip);
+- path segments that are tokens: after a segment such as reset, verify,
+  token or users (when they hold a digit or are 16+ long), and base64url
+  segments of 24+ characters with upper, lower and digits;
+- the same in Referer's path and query.
 
 "Same shape" means every letter becomes a random letter of the same case and
-every digit a random digit; everything else (punctuation, percent escapes,
-length) stays. Each run of letters and digits maps to the same replacement
-throughout one run of the script (an HMAC with a key made at start and never
-written), so a session keeps one cookie across its requests, but nothing maps
-back.
+every digit a random digit, and a hex run with a digit stays hex; everything
+else (punctuation, percent escapes, length) stays. Each run of letters and
+digits maps to the same replacement throughout one run of the script (an
+HMAC with a key made at start and never written), so a session keeps one
+cookie across its requests and an id one value in cookie and body, but
+nothing maps back. Public IPv4 addresses map to other public ones.
 
-Sites repeat ids outside the places these rules cover: a session id in a
-JSON body, a visitor id in a path or a tracing header. So a first pass
-collects the id-like runs (8+ characters with a digit, or 20+) of every
-secret above, in all files, and the second pass replaces those runs wherever
-they appear (rule "echo"). Header order, names,
-methods, paths and the rest of each request are kept as recorded.
+Sites repeat what these rules replace in places no rule covers: a session id
+in a JSON body, a visitor id in a path, a login in a later URL. So a first
+pass runs the same rules only to learn what they replace: the id-like runs
+(8+ characters with a digit, or 20+) of every replaced value, across all
+files, and the other runs (4+ characters) of personal fields and e-mail
+addresses, within their own session. The second pass replaces those runs
+wherever they appear (rule "echo"), except the runs of site names (Host,
+Origin, Referer's host), and never in Host, Origin, User-Agent and the
+Sec-CH-UA headers. When a body's length changes (JSON is re-serialised),
+Content-Length follows. Header order, names, methods, paths and the rest
+of each request are kept as recorded.
 
 Usage (on the laptop; the input is untrusted data, so run isolated):
 
@@ -47,6 +60,7 @@ REPORT counts requests and how many each rule touched; it holds no values.
 import collections
 import hashlib
 import hmac
+import ipaddress
 import json
 import multiprocessing
 import os
@@ -62,28 +76,50 @@ from shrike_training import records  # noqa: E402
 SOURCE = "openappsec-legitimate"
 LICENCE = "Apache-2.0"
 
-# Header names whose whole value is replaced.
+# Header names whose whole value is replaced (never HTTP/2 pseudo-headers such as :authority).
 SECRET_HEADER = re.compile(r"(?i)(token|session|csrf|xsrf|auth|api[-_]?key|secret|signature|jwt|bearer|"
                            r"credential|password|passwd|^x-sid$|-sid$|client[-_]?id|device[-_]?id|visitor[-_]?id|"
                            r"x-amz-security|identity|^x-user|account|^x-client-data$|"
                            r"trace|dtpc|newrelic|baggage|kpsdk|correlation|request[-_]?id)")
 AUTH_HEADER = re.compile(r"(?i)^(proxy-)?authorization$")
-# Parameter names that hold personal data or secrets, anywhere.
+# Headers that carry a client's address: its IP addresses are replaced.
+IP_HEADER = re.compile(r"(?i)^(x-forwarded-for|forwarded|x-real-ip|true-client-ip|cf-connecting-ip|x-client-ip|"
+                       r"x-cluster-client-ip|client-ip|x-originating-ip|fastly-client-ip|x-envoy-external-address)$")
+# Headers that name the site or the browser: only the e-mail and JWT rules apply (no IP rule: browser
+# versions such as "Chrome/120.0.0.0" look like addresses), echo leaves them alone, and the runs of
+# site names are never replaced by echo anywhere.
+KEEP_HEADER = re.compile(r"(?i)^(host|origin|user-agent|:authority|:scheme|:method|sec-ch-ua.*)$")
+# Parameter names that hold personal data, secrets or per-person ids, anywhere.
 SECRET_PARAM = re.compile(r"(?i)(e-?mail|pass(word|wd)?$|passwd|pwd|phone|mobile|msisdn|tel(ephone)?$|"
                           r"first[-_ ]?name|last[-_ ]?name|full[-_ ]?name|given[-_ ]?name|family[-_ ]?name|"
                           r"sur[-_]?name|middle[-_ ]?name|birth|dob$|token|csrf|xsrf|session|^sid$|_sid$|secret|"
-                          r"api[-_]?key|auth|signature|^sig$|nonce|jwt|otp|verification|ssn|card|cvv|cvc|iban)")
+                          r"api[-_]?key|auth|signature|^sig$|nonce|jwt|otp|verification|ssn|card|cvv|cvc|iban|"
+                          r"^_?uid$|user[-_]?id|client[-_]?id|^cid$|gclid|fbclid|msclkid|dclid|gbraid|wbraid|"
+                          r"visitor[-_]?id|device[-_]?id|anonymous[-_]?id|^vid$|^lat$|^lng$|^lon$|latitude|longitude)")
 # Generic ones, only in sign-up, login and account flows.
 FLOW_PARAM = re.compile(r"(?i)^(name|user|username|user[-_]?id|login|userid|address\d?|address[-_]?line\d?|street|"
                         r"city|zip|zip[-_]?code|postal[-_]?code|postcode|state|country|company|title|gender|"
                         r"identifier|account|customer|nickname|display[-_]?name|value|answer)$")
+# Replaced, but their values are categories, not people: not learned.
+CATEGORY_PARAM = re.compile(r"(?i)^(state|country|title|gender|value|answer|company)$")
 FLOW_URL = re.compile(r"(?i)(log-?in|log-?on|sign-?(in|up|on)|register|registration|account|auth|session|"
                       r"password|profile|customer|checkout|identity|oauth|sso|user)")
+# Path segments after which the next segment is a token (password reset, e-mail verification, ...).
+PATH_KEY = re.compile(r"(?i)^(reset|reset[-_]?password|verify|verification|verify[-_]?email|confirm|confirmation|"
+                      r"activate|activation|token|tokens|invite|invitation|unsubscribe|magic|magic[-_]?link|"
+                      r"password|passwordless|auth|session|sessions|users?|accounts?|profiles?|customers?|members?)$")
+# A path segment that is a token by itself: 24+ base64url characters with upper, lower and digits.
+PATH_TOKEN = re.compile(r"^(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[0-9])[A-Za-z0-9_-]{24,}$")
 # Bounded repeats: the input holds long base64 runs, where an unbounded local part would backtrack quadratically.
 EMAIL = re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]{1,64}(@|%40|%2540)[A-Za-z0-9-]{1,63}(?:\.[A-Za-z0-9-]{1,63}){0,8}\.[A-Za-z]{2,24}")
 JWT = re.compile(r"eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}")
+IPV4 = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])")
 TOKEN = re.compile(r"(%[0-9A-Fa-f]{2})|([^\W_]+)")
+HEX_RUN = re.compile(r"[0-9a-fA-F]*[0-9][0-9a-fA-F]*")
 CACHE = 1 << 20
+# Personal values shorter than this, and these words, are not learned.
+PII_MIN = 4
+PII_STOP = {"true", "false", "null", "none", "undefined", "http", "https", "www", "com", "html", "json", "test"}
 
 
 def ID_RUN(run):
@@ -95,25 +131,50 @@ DIGITS, LOWER, UPPER = "0123456789", "abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKL
 
 
 class Scrubber:
-    def __init__(self, key=None, known=None):
+    """Replaces personal data and secrets in dataset requests; see the module's docstring.
+
+    With collect=True, request() only learns: every value a rule replaces adds its id-like
+    runs to known and, for personal fields and e-mail addresses, its other runs of PII_MIN+
+    characters to pii; the runs of site names go to public. So echo() covers exactly what
+    the rules cover, wherever else it appears.
+    """
+
+    def __init__(self, key=None, known=None, collect=False, public=None):
         self.key = key or secrets.token_bytes(32)
-        self.known = known if known is not None else set()  # id-like runs seen in secrets, see learn()
+        self.known = known if known is not None else set()  # id-like runs of secrets, all sessions
+        self.public = public if public is not None else set()  # runs of site names, never replaced by echo
+        self.local = set()  # personal runs of the current session
+        self.pii = set()  # collected personal runs (collect mode)
+        self.collect = collect
         self._cache = {}
         self.hits = collections.Counter()  # rule -> requests touched, filled by request()
         self._touched = set()
 
     # -- values ------------------------------------------------------------------
 
-    def shape(self, value):
+    def shape(self, value, pii=False):
         """A random string of value's shape.
 
         Each run of letters and digits is replaced on its own, keyed by the run, so the same
         id gets the same replacement wherever it appears (in a cookie, a JSON body, a path).
         Percent escapes and all other characters stay, so the value still decodes the same way.
+        pii marks a personal value (a name, a login, an address) for learning in collect mode.
         """
         if not value:
             return value
+        if self.collect:
+            self._learn(value, pii)
         return TOKEN.sub(lambda m: m.group(1) or self._run(m.group(2)), value)
+
+    def _learn(self, value, pii):
+        for m in TOKEN.finditer(value):
+            run = m.group(2)
+            if not run:
+                continue
+            if ID_RUN(run):
+                self.known.add(run)
+            elif pii and len(run) >= PII_MIN and run.lower() not in PII_STOP:
+                self.pii.add(run)
 
     def _run(self, run):
         out = self._cache.get(run)
@@ -122,66 +183,54 @@ class Scrubber:
         stream = hmac.new(self.key, run.encode("utf-8", "surrogatepass"), hashlib.sha256).digest()
         while len(stream) < len(run):
             stream += hmac.new(self.key, stream[-32:], hashlib.sha256).digest()
+        # A hex run with a digit (a hash, a UUID part) stays hex: its letters map to a-f.
+        hexrun = HEX_RUN.fullmatch(run) is not None and not run.isdigit()
+        lower, upper = (LOWER[:6], UPPER[:6]) if hexrun else (LOWER, UPPER)
         chars = []
         for ch, b in zip(run, stream):
             if ch.isdigit():
                 chars.append(DIGITS[b % 10])
             elif ch.isupper():
-                chars.append(UPPER[b % 26])
+                chars.append(upper[b % len(upper)])
             else:
                 # Lower case and letters without case; non-ASCII letters become ASCII ones of the same case.
-                chars.append(LOWER[b % 26])
+                chars.append(lower[b % len(lower)])
         out = "".join(chars)
         if len(self._cache) < CACHE:
             self._cache[run] = out
         return out
 
+    def _ip(self, m):
+        s = m.group(0)
+        try:
+            addr = ipaddress.IPv4Address(s)
+        except ValueError:
+            return s
+        if not addr.is_global:
+            return s
+        stream = hmac.new(self.key, b"ip" + addr.packed, hashlib.sha256).digest()
+        for i in range(0, len(stream) - 3):
+            new = ipaddress.IPv4Address(stream[i:i + 4])
+            if new.is_global:
+                return str(new)
+        return "203.0.113.1"
+
     # -- ids that leak out of the places the rules cover ----------------------------
 
-    def _learn_value(self, value):
-        for m in TOKEN.finditer(value or ""):
-            run = m.group(2)
-            if run and ID_RUN(run):
-                self.known.add(run)
-
-    def _learn_json(self, v, sensitive=False):
-        if isinstance(v, dict):
-            for k, x in v.items():
-                self._learn_json(x, sensitive or bool(SECRET_PARAM.search(str(k))))
-        elif isinstance(v, list):
-            for x in v:
-                self._learn_json(x, sensitive)
-        elif sensitive and isinstance(v, (str, int)) and not isinstance(v, bool):
-            self._learn_value(str(v))
-
-    def learn(self, r):
-        """Remembers the id-like runs of a raw request's secrets: cookie values, credentials,
-        secret headers and secret parameters. echo() then replaces them anywhere, also in
-        places no rule covers (a session id repeated in a JSON body, a path or a tracing header)."""
-        headers = r.get("headers") or {}
-        for k, v in headers.items():
-            if k.lower() == "cookie":
-                for pair in v.split(";"):
-                    self._learn_value(pair.partition("=")[2])
-            elif AUTH_HEADER.match(k) or SECRET_HEADER.search(k):
-                self._learn_value(v)
-        url = r.get("url") or ""
-        data = r.get("data") or ""
-        for qs in (url.partition("?")[2], data if "=" in data and data[:1] not in "{[" else ""):
-            for pair in qs.split("&"):
-                name, eq, value = pair.partition("=")
-                if eq and SECRET_PARAM.search(urllib.parse.unquote_plus(name)):
-                    self._learn_value(value)
-        if data[:1] in "{[":
-            try:
-                self._learn_json(json.loads(data))
-            except ValueError:
-                pass
-
     def echo(self, value):
-        if not value or not self.known:
+        """Replaces learned runs wherever they appear, except the runs of site names."""
+        if not value or self.collect or not (self.known or self.local):
             return value
-        new = TOKEN.sub(lambda m: m.group(1) or (self._run(m.group(2)) if m.group(2) in self.known else m.group(2)), value)
+
+        def one(m):
+            if m.group(1):
+                return m.group(1)
+            run = m.group(2)
+            if (run in self.known or run in self.local) and run not in self.public:
+                return self._run(run)
+            return run
+
+        new = TOKEN.sub(one, value)
         if new != value:
             self._hit("echo")
         return new
@@ -191,16 +240,21 @@ class Scrubber:
         sep = m.group(1)
         local, domain = s.split(sep, 1)
         labels = domain.split(".")
-        return self.shape(local) + sep + ".".join([self.shape(x) for x in labels[:-1]] + [labels[-1]])
+        return self.shape(local, True) + sep + ".".join([self.shape(x, True) for x in labels[:-1]] + [labels[-1]])
 
-    def text(self, value, rule_prefix):
-        """E-mail addresses and JWTs anywhere in a string."""
+    def text(self, value, rule_prefix, ip=True):
+        """E-mail addresses, JWTs and public IPv4 addresses anywhere in a string."""
         new = EMAIL.sub(self._email, value) if ("@" in value or "%40" in value) else value
         if new != value:
             self._hit(rule_prefix + "email")
         newer = JWT.sub(lambda m: self.shape(m.group(0)), new) if "eyJ" in new else new
         if newer != new:
             self._hit(rule_prefix + "jwt")
+        if ip and "." in newer:
+            newest = IPV4.sub(self._ip, newer)
+            if newest != newer:
+                self._hit(rule_prefix + "ip")
+            newer = newest
         return newer
 
     def _hit(self, rule):
@@ -211,6 +265,9 @@ class Scrubber:
     def _param(self, name, flow):
         return bool(SECRET_PARAM.search(name)) or (flow and bool(FLOW_PARAM.match(name)))
 
+    def _value(self, name, value):
+        return self.shape(value, not CATEGORY_PARAM.match(name))
+
     def query(self, qs, flow, rule):
         """An application/x-www-form-urlencoded string, its pairs kept in order and form."""
         if not qs:
@@ -220,20 +277,35 @@ class Scrubber:
             name, eq, value = pair.partition("=")
             dname = urllib.parse.unquote_plus(name)
             if eq and value and self._param(dname, flow):
-                out.append(name + "=" + self.shape(value))
+                out.append(name + "=" + self._value(dname, value))
                 self._hit(rule)
             else:
                 out.append(pair)
         return "&".join(out)
 
-    def json_value(self, v, flow, sensitive=False):
+    def path(self, path):
+        """Tokens in path segments: after a segment such as reset, verify or users, or long base64url ones."""
+        segs = path.split("/")
+        out = []
+        for i, seg in enumerate(segs):
+            prev = urllib.parse.unquote(segs[i - 1]) if i else ""
+            if seg and (PATH_TOKEN.match(seg) or (PATH_KEY.match(prev) and any(c.isdigit() for c in seg))
+                        or (PATH_KEY.match(prev) and len(seg) >= 16)):
+                out.append(self.shape(seg, True))
+                self._hit("path_token")
+            else:
+                out.append(seg)
+        return "/".join(out)
+
+    def json_value(self, v, flow, sensitive=False, name=""):
         if isinstance(v, dict):
-            return {k: self.json_value(x, flow, sensitive or self._param(str(k), flow)) for k, x in v.items()}
+            return {k: self.json_value(x, flow, sensitive or self._param(str(k), flow), str(k) if not sensitive else name)
+                    for k, x in v.items()}
         if isinstance(v, list):
-            return [self.json_value(x, flow, sensitive) for x in v]
+            return [self.json_value(x, flow, sensitive, name) for x in v]
         if sensitive and isinstance(v, str) and v:
             self._hit("json")
-            return self.shape(v)
+            return self._value(name, v)
         if sensitive and isinstance(v, int) and not isinstance(v, bool):
             # Phone numbers and ids sent as numbers: the same count of digits.
             self._hit("json")
@@ -241,6 +313,10 @@ class Scrubber:
             if len(digits) > 1 and digits[0] == "0":
                 digits = str(int(digits[0]) + 1 + v % 8) + digits[1:]
             return (-1 if v < 0 else 1) * int(digits)
+        if sensitive and isinstance(v, float):
+            # Coordinates: the digits change, the sign, point and exponent stay.
+            self._hit("json")
+            return float(re.sub(r"\d+", lambda m: self.shape(m.group(0)), repr(v)))
         return v
 
     def body(self, data, ctype, flow):
@@ -257,6 +333,9 @@ class Scrubber:
             new = self.json_value(doc, flow)
             if new == doc:
                 return data
+            # Browsers send JSON.stringify output, which this reproduces; anything else is counted.
+            if json.dumps(doc, ensure_ascii=False, separators=(",", ":")) != data:
+                self._hit("json_reformatted")
             return json.dumps(new, ensure_ascii=False, separators=(",", ":"))
         if c.startswith("multipart/form-data"):
             m = re.search(r'boundary="?([^";]+)"?', ctype)
@@ -270,7 +349,7 @@ class Scrubber:
                 if sep and nm and "filename=" not in head and self._param(nm.group(1), flow):
                     tail = "\r\n" if value.endswith("\r\n") else ""
                     core = value[: len(value) - len(tail)]
-                    out.append(head + sep + self.shape(core) + tail)
+                    out.append(head + sep + self._value(nm.group(1), core) + tail)
                     self._hit("multipart")
                 else:
                     out.append(p)
@@ -292,13 +371,33 @@ class Scrubber:
             scheme, sp, cred = value.partition(" ")
             self._hit("authorization")
             return scheme + sp + self.shape(cred) if sp else self.shape(value)
-        if SECRET_HEADER.search(name):
+        if IP_HEADER.match(name):
+            self._hit("ip_header")
+            # IPv4 addresses mapped to other public ones; IPv6 and obfuscated ids replaced by shape.
+            v = IPV4.sub(self._ip, value)
+            return re.sub(r"[0-9A-Fa-f]*:[0-9A-Fa-f:]+|_[A-Za-z0-9_-]+", lambda m: self.shape(m.group(0)), v)
+        if not name.startswith(":") and SECRET_HEADER.search(name):
             self._hit("session_header")
             return self.shape(value)
-        if low in ("referer", "origin") and "?" in value:
-            # A page address: its query is scrubbed as a request's would be.
+        if KEEP_HEADER.match(name):
+            if self.collect and low in ("host", ":authority", "origin"):
+                self.public.update(m.group(2) for m in TOKEN.finditer(value) if m.group(2))
+            # Site names and server addresses are not personal; browser versions look like IPs.
+            return self.text(value, "header_", ip=False)
+        if low == "referer":
             page, q, qs = value.partition("?")
-            value = page + q + self.query(qs, bool(FLOW_URL.search(page)), "referer_query")
+            if self.collect:
+                host = urllib.parse.urlsplit(page).hostname or ""
+                self.public.update(m.group(2) for m in TOKEN.finditer(host) if m.group(2))
+            # A page address: its path and query are scrubbed as a request's would be.
+            scheme, sep, rest = page.partition("://")
+            if sep:
+                hostpart, slash, p = rest.partition("/")
+                page = scheme + sep + hostpart + slash + self.path(p)
+            if q:
+                value = page + q + self.query(qs, bool(FLOW_URL.search(page)), "referer_query")
+            else:
+                value = page
         return self.text(value, "header_")
 
     def request(self, r):
@@ -308,9 +407,21 @@ class Scrubber:
         path, q, qs = url.partition("?")
         flow = bool(FLOW_URL.search(path))
         ctype = next((v for k, v in headers.items() if k.lower() == "content-type"), "")
-        target = self.echo(self.text(path, "target_") + q + self.text(self.query(qs, flow, "query"), "target_"))
-        new_headers = [(k, self.echo(self.header(k, v))) for k, v in headers.items()]
+        target = self.echo(self.text(self.path(path), "target_") + q + self.text(self.query(qs, flow, "query"), "target_"))
         body = self.echo(self.text(self.body(data, ctype, flow), "body_"))
+        delta = len(body.encode("utf-8", "surrogatepass")) - len(data.encode("utf-8", "surrogatepass"))
+        new_headers = []
+        for k, v in headers.items():
+            nv = self.header(k, v)
+            if not KEEP_HEADER.match(k):
+                nv = self.echo(nv)
+            elif nv != v:
+                self._hit("kept_header_changed")
+            if delta and k.lower() == "content-length" and v.strip().isdigit():
+                # The body's length changed (re-serialised JSON): the header follows it.
+                nv = str(int(v) + delta)
+                self._hit("content_length")
+            new_headers.append((k, nv))
         for rule in self._touched:
             self.hits[rule] += 1
         if self._touched:
@@ -324,26 +435,33 @@ def _load(path):
 
 
 def _learn_file(path):
-    sc = Scrubber(b"\0" * 32)
+    """The id-like runs of a file's secrets and the runs of its site names."""
+    sc = Scrubber(b"\0" * 32, collect=True)
     for r in _load(path):
-        sc.learn(r)
-    return sc.known
+        sc.request(r)
+    return sc.known, sc.public
 
 
 _worker = None
 
 
-def _init(key, known):
+def _init(key, known, public):
     global _worker
-    _worker = Scrubber(key, known)
+    _worker = Scrubber(key, known, public=public)
 
 
 def _scrub_file(path):
     """The records of one file and the rule counts of its requests."""
+    reqs = _load(path)
+    # Personal values (names, logins, addresses) are learned per session only.
+    learner = Scrubber(_worker.key, collect=True)
+    for r in reqs:
+        learner.request(r)
+    _worker.local = learner.pii - _worker.public
     _worker.hits = collections.Counter()
     group = os.path.basename(path)[: -len(".json")]
     recs = []
-    for i, r in enumerate(_load(path)):
+    for i, r in enumerate(reqs):
         method, target, headers, body = _worker.request(r)
         b = body.encode("utf-8", "surrogatepass")
         recs.append(records.request_record(
@@ -359,7 +477,7 @@ def run(raw, out, report_path, jobs=4):
     recur in another session of the same site), then scrub. jobs worker processes share one key."""
     files = [os.path.join(raw, f) for f in sorted(os.listdir(raw)) if f.endswith(".json")]
     key = secrets.token_bytes(32)
-    known = set()
+    known, public = set(), set()
     hits = collections.Counter()
     n = 0
 
@@ -372,16 +490,20 @@ def run(raw, out, report_path, jobs=4):
 
     if jobs <= 1:
         for f in files:
-            known |= _learn_file(f)
-        _init(key, known)
+            k, p = _learn_file(f)
+            known |= k
+            public |= p
+        _init(key, known, public)
         written = records.write_jsonl_gz(pathlib.Path(out), gen(map(_scrub_file, files)))
     else:
         with multiprocessing.Pool(jobs) as pool:
-            for k in pool.imap(_learn_file, files):
+            for k, p in pool.imap(_learn_file, files):
                 known |= k
-        with multiprocessing.Pool(jobs, initializer=_init, initargs=(key, known)) as pool:
+                public |= p
+        with multiprocessing.Pool(jobs, initializer=_init, initargs=(key, known, public)) as pool:
             written = records.write_jsonl_gz(pathlib.Path(out), gen(pool.imap(_scrub_file, files)))
     rep = {"files": len(files), "requests": n, "written": written, "known_id_runs": len(known),
+           "public_runs": len(public),
            "touched": {k: {"requests": v, "share": round(v / n, 6) if n else 0.0} for k, v in sorted(hits.items())}}
     pathlib.Path(report_path).write_text(json.dumps(rep, indent=1) + "\n", encoding="utf-8")
     return rep
