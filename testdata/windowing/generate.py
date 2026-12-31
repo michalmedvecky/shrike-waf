@@ -40,6 +40,13 @@ LOCATION_CLASS_BASE = 256
 PADDING = 272
 SEQUENCE = 257
 
+# Bundle format 2 (dev-docs/ml/field-aware-input.md; in C6 only if arm N1
+# passes): class token, a 32-position name slot (padding on the left, the
+# name bytes right-aligned), the separator, then the value as in format 1.
+NAME_SLOT = 32
+SEPARATOR = 273
+SEQUENCE_V2 = 1 + NAME_SLOT + 1 + 256
+
 # A 13-byte pattern: 13 and the stride 192 share no factor, so a window cut
 # at a wrong offset has different bytes.
 PATTERN = "<script>x=1;/"
@@ -84,10 +91,11 @@ def full(start):
 CASES = []
 
 
-def case(name, description, kind, value, cleared, total, windows=(), version=1):
+def case(name, description, kind, value, cleared, total, windows=(), version=1, field_name=None, slot=None):
     """One field: whether prefilter `version` clears it, its window count
     before selection, and the ranges of the windows the model scores (none
-    when the value is cleared)."""
+    when the value is cleared). With `field_name`, a format-2 case: the
+    field's C5 name and the name slot's bytes (`slot`, written by hand)."""
     assert version in PREFILTER_VERSIONS, name
     data = b(value)
     windows = list(windows)
@@ -96,13 +104,25 @@ def case(name, description, kind, value, cleared, total, windows=(), version=1):
     for start, end in windows:
         chunk = data[start:end]
         assert 1 <= len(chunk) <= 256 and len(chunk) == end - start, (name, start, end)
-        seq = [LOCATION_CLASS_BASE + KIND_IDS[kind]] + list(chunk)
-        tokens.append(seq + [PADDING] * (SEQUENCE - len(seq)))
-    CASES.append({
+        if field_name is None:
+            seq = [LOCATION_CLASS_BASE + KIND_IDS[kind]] + list(chunk)
+            tokens.append(seq + [PADDING] * (SEQUENCE - len(seq)))
+        else:
+            slot_bytes = b(slot)
+            assert len(slot_bytes) <= NAME_SLOT, name
+            seq = ([LOCATION_CLASS_BASE + KIND_IDS[kind]]
+                   + [PADDING] * (NAME_SLOT - len(slot_bytes)) + list(slot_bytes)
+                   + [SEPARATOR] + list(chunk))
+            tokens.append(seq + [PADDING] * (SEQUENCE_V2 - len(seq)))
+    c = {
         "name": name,
         "description": description,
         "prefilter_version": version,
         "kind": kind,
+    }
+    if field_name is not None:
+        c.update({"format": 2, "field_name": j(field_name), "name_slot": j(slot)})
+    c.update({
         "value": j(value),
         "length": len(data),
         "cleared": cleared,
@@ -110,6 +130,7 @@ def case(name, description, kind, value, cleared, total, windows=(), version=1):
         "windows": [list(w) for w in windows],
         "tokens": tokens,
     })
+    CASES.append(c)
 
 
 # --- Prefilter (C6 "Prefilter version") ---------------------------------
@@ -263,6 +284,46 @@ case("len-65537", "64 KiB + 1: 342 windows, the last one of 65 bytes",
       full(64896), full(65088), full(65280), (65472, 65537)])
 
 
+# --- Format 2: the name slot (field-aware-input.md, "The name bytes") -----
+
+
+def f2(name, description, kind, field_name, slot, value="<x>", total=1, windows=((0, 3),), cleared=False):
+    case("format2-" + name, description, kind, value, cleared, total, windows,
+         field_name=field_name, slot=slot)
+
+
+f2("query", "a query value carries its parameter name as it is", "query", "id", "id")
+f2("form", "a form value carries its name", "form", "comment", "comment")
+f2("cookie", "a cookie value carries its name, case kept", "cookie", "SessionID", "SessionID")
+f2("multipart", "a multipart value carries the part's name", "multipart", "upload", "upload")
+f2("multipart-filename", "a filename carries the part's name", "multipart_filename", "avatar", "avatar")
+f2("json-path", "a JSON value carries its full path, an array index and a dotted key included",
+   "json", 'a.b[0]["c.d"]', 'a.b[0]["c.d"]')
+f2("json-long", "a JSON path over 32 bytes keeps its last 32 bytes",
+   "json", "order.customer.addresses[0].street.line1", "stomer.addresses[0].street.line1")
+f2("header", "a header name is ASCII-lowercased", "header", "X-Forwarded-For", "x-forwarded-for")
+f2("header-long", "a header name over 32 bytes: lowercased, then its last 32 bytes",
+   "header", "X-Very-Long-Custom-Header-Name-ABCDEFGH", "long-custom-header-name-abcdefgh")
+f2("header-non-ascii", "only A to Z change in a header name; other bytes stay",
+   "header", b"X-\xc3\x89t\xff", b"x-\xc3\x89t\xff")
+f2("query-32", "a name of exactly 32 bytes fills the slot",
+   "query", Rep("Ab", 16), Rep("Ab", 16))
+f2("query-33", "a name of 33 bytes loses its first byte", "query", ["Z", Rep("Ab", 16)], Rep("Ab", 16))
+f2("query-non-utf8", "name bytes need not be UTF-8", "query", b"n\xff\xfe", b"n\xff\xfe")
+f2("query-empty-name", "an empty name gives an all-padding slot", "query", "", "")
+f2("path", "the path has no name: an empty slot", "path", "", "", value="/a<x>", windows=((0, 5),))
+f2("body-raw", "body_raw has no name: an empty slot", "body_raw", "", "")
+for k in ("query_name", "form_name", "cookie_name", "json_name", "multipart_name"):
+    f2(k.replace("_", "-"), f"a {k} field's value is the name: an empty slot, whatever its C5 name",
+       k, "cmd", "", value="cmd;id", windows=((0, 6),))
+f2("long-value", "every window of a long value carries the same slot",
+   "form", "msg", "msg", value=cut(1601), total=9,
+   windows=[full(0), full(192), full(384), full(576),
+            full(960), full(1152), full(1344), (1536, 1601)])
+f2("cleared", "a cleared value has no windows, with or without a name",
+   "query", "q", "q", value="plain", total=1, windows=(), cleared=True)
+
+
 def self_check(c):
     """The hand-written ranges agree with the C6 formula (catches typos)."""
     n = c["length"]
@@ -279,9 +340,11 @@ def self_check(c):
 def dump(c):
     """The case as JSON: one key per line, one token sequence per line."""
     lines = ["{"]
-    for key in ("name", "description", "prefilter_version", "kind", "value",
-                "length", "cleared", "window_count", "windows"):
-        lines.append(f" {json.dumps(key)}: {json.dumps(c[key])},")
+    for key in ("name", "description", "prefilter_version", "kind", "format",
+                "field_name", "name_slot", "value", "length", "cleared",
+                "window_count", "windows"):
+        if key in c:
+            lines.append(f" {json.dumps(key)}: {json.dumps(c[key])},")
     seqs = ",\n".join("  " + json.dumps(t, separators=(",", ":")) for t in c["tokens"])
     lines.append(' "tokens": [' + ("\n" + seqs + "\n ]" if seqs else "]"))
     lines.append("}")
